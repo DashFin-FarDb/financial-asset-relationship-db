@@ -1,0 +1,33 @@
+tests/integration/test_graph_admin_router.py
+  s_c2211f286457dc::t_44bf8b3004ebd4 34,42-43,380,451,492,518,651
+tests/integration/test_graph_rebuild_persistence.py
+  s_c2211f286457dc::t_6a790dd080c2b3 464-466
+tests/integration/test_rebuild_job_list_contract.py
+  s_c2211f286457dc::t_45ba7642d1459b 142,146,148
+tests/unit/test_api_auth.py
+  s_c2211f286457dc::t_e7aee15ff7768d 469
+tests/unit/test_app_factory.py
+  s_c2211f286457dc::t_d995033f8946b8 623,625-630
+tests/unit/test_auth_security_events.py
+  s_c2211f286457dc::t_99035e2ead8d0f 84
+tests/unit/test_rebuild_idempotency_key.py
+  s_c2211f286457dc::t_092e35f04a53b2 20,98,101-106,112-114
+tests/unit/test_repository_rebuild_jobs.py
+  s_c2211f286457dc::t_1df2b96ee85215 4,433,462,484,486
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "327e9ca6826855ffed1510f6471269f7ab1700f8",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
