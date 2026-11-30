@@ -4,28 +4,16 @@
 **Last reconciled:** 2026-11-29 against GitHub main at `0628082eb5b34dbdc71d526894b1a92b2469c4cf` and the linked issue records.
 **Purpose:** Single entry point for enterprise-readiness audit, roadmap, PR plan, release criteria, and release evidence
 
-## What To Read
+## Where to start
 
-| Document                                                      | Purpose                                                                                                                    |
-| ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `docs/audits/enterprise-readiness-audit.md`                   | Full audit of what is implemented, evidence-backed, manually gated, and still deferred                                     |
-| `docs/roadmap/enterprise-readiness-roadmap.md`                | Historical delivery sequence and planning decisions                                         |
-| `docs/roadmap/enterprise-readiness-completion-checklist.md`   | Completion-criteria checklist and non-negotiable boundaries for the 14 readiness items                             |
-| `docs/roadmap/enterprise-readiness-pr-plan.md`                | Historical implementation plan and validation references                                                                           |
-| `docs/roadmap/enterprise-readiness-pr-board.md`               | Historical PR outcomes and exit criteria                                                                         |
-| `docs/release-checklist.md`                                   | Release gates and enterprise exit criteria                                                                                 |
-| `docs/release-evidence-pack.md`                               | Gate-by-gate release evidence matrix, targeted commands, manual artefacts, and blocker rules                               |
-| `docs/operations/operational-evidence-capture-framework.md`   | Canonical evidence grammar for classifying, redacting, and reviewing operational proof artifacts                           |
-| `docs/testing/operational-drill-and-scale-validation-pack.md` | Operational drill matrix and bounded scale-validation guidance for observability, SLO, dashboard, alert, and runbook proof |
-| `docs/governance/state-machine-and-operating-authority.md`    | Current operational authority for rebuild/recovery state machines, invariants, ownership, and exception paths              |
-| `docs/adr/0007-database-authorization-boundary.md`            | Accepted hosted database authorization boundary and bounded verification contract                                          |
-| `docs/runbooks/database-authorization-closure.md`             | Operator setup and remediation path for ADR 0007 / H-P0-04 (staging Satisfied — `db_authz: PASS` + `run-30002002715`)      |
-| `docs/adr/0006-release-and-deployment-automation.md`          | Release and Deployment automation strategy, GitHub Actions constraints                                                     |
-| `docs/adr/0005-backup-restore-dr-strategy.md`                 | Backup, restore, DR strategy, data classification, RPO, and RTO                                                            |
-| `docs/adr/0012-multi-region-and-advanced-hosting-strategy.md` | Accepted Active-Passive multi-region / advanced hosting strategy and failover protocol                                     |
-| `docs/runbooks/backup-restore-dr.md`                          | Operator procedures for backup verification, restore execution, and post-restore checks                                    |
-| `docs/compound/INDEX.md`                                      | Additive architecture-expert compounded memory index (provisional vs landed)                                               |
-| `docs/strategy/fardb-project-continuity.md`                   | Cross-session continuity ledger for decisions, commitments, milestones, and agent handoffs                                 |
+| Task | Document |
+| --- | --- |
+| Check completion criteria for a tracked item | [Enterprise readiness checklist](roadmap/enterprise-readiness-completion-checklist.md) |
+| Qualify a release or collect its evidence | [Release checklist](release-checklist.md) and [release evidence pack](release-evidence-pack.md) |
+| Understand promotion, rollback, and recovery | [Deployment operating model](enterprise-deployment-operating-model.md) and [backup and restore runbook](runbooks/backup-restore-dr.md) |
+| Change a rebuild or recovery path | [State machine and operating authority](governance/state-machine-and-operating-authority.md) |
+| Verify database authorization | [ADR 0007](adr/0007-database-authorization-boundary.md) and [database authorization runbook](runbooks/database-authorization-closure.md) |
+| Capture evidence or run an operational drill | [Evidence capture framework](operations/operational-evidence-capture-framework.md) and [drill and scale pack](testing/operational-drill-and-scale-validation-pack.md) |
 
 ## Executive Summary
 
@@ -37,7 +25,7 @@ part of the repository baseline.
 
 Boundary hardening follow-ups are tracked as stable IDs **H-P0-\*** … **H-P3-\*** in
 [Release Evidence Pack — Hardening backlog](release-evidence-pack.md#hardening-backlog-p0p3)
-and mirrored on the [enterprise-readiness PR board](roadmap/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
+and mirrored on the [enterprise-readiness PR board](archive/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
 RC dispatch defaults to `hardening_tier=P0` (strict hosted readiness). Soft rehearsal uses `hardening_tier=none`.
 Cumulative tiers `P1`, `P2`, and `P3` are wired in `.github/workflows/release-evidence-verify.yml` (PR #2010) and validated by `tests/unit/test_hardening_tier_workflow.py`.
 
@@ -110,39 +98,15 @@ Status legend follows the [Release Evidence Pack](release-evidence-pack.md): **S
 | Partially satisfied                  | Hosted platform rollout of optional production controls (shared Redis rate-limit store, Grafana Cloud alerting rule upload, and GitHub Environment reviewer/branch-protection settings under `H-P1-04` / `H-P3-05`; repository code and `hardening_tier` P1–P3 workflow wiring are complete) |
 | Blocked                              | Remaining live workflow evidence dispatches (`#1909`, `#1912`, `#1913`, `#1915`, `#1923`) — including hosted promotion evidence, target-specific database authorization evidence where applicable, release-commit security scanner review, and DR restore rehearsal via `.github/workflows/release-evidence-verify.yml` and `post-recovery-readiness.yml` — are blocked on GitHub Actions billing restoration. |
 
-## Recommended Reading Order
+## Historical records
 
-1. `docs/release-evidence-pack.md`
-2. `docs/release-checklist.md`
-3. `docs/audits/enterprise-readiness-audit.md`
-4. `docs/roadmap/enterprise-readiness-roadmap.md`
-5. `docs/roadmap/enterprise-readiness-pr-board.md`
-6. `docs/roadmap/enterprise-readiness-pr-plan.md`
-7. `docs/governance/state-machine-and-operating-authority.md`
-8. `docs/adr/0007-database-authorization-boundary.md`
-9. `docs/adr/0005-backup-restore-dr-strategy.md`
-10. `docs/runbooks/backup-restore-dr.md`
+The [readiness audit](audits/enterprise-readiness-audit.md) and [original roadmap](archive/enterprise-readiness-roadmap.md)
+explain the delivery sequence. The [PR plan](archive/enterprise-readiness-pr-plan.md),
+[PR board](archive/enterprise-readiness-pr-board.md), and [strategy snapshot](archive/current-state.md)
+retain earlier checkpoints. The [continuity ledger](strategy/fardb-project-continuity.md) traces decisions to their evidence.
 
 ## Operational Rule
 
 If a change touches production behavior, deployment, security, persistence, recovery, or release promotion, it should be mapped back to the release evidence pack and the canonical state-machine authority before implementation begins.
 
 Repository tests and documentation may satisfy implementation evidence, but staging and production promotion require target-environment evidence. A bounded health response alone must not be treated as durable graph truth.
-
-## Related Entry Points
-
-- [README.md](../README.md) — main repository entry point and production setup overview
-- [docs/strategy/README.md](./strategy/README.md) — product strategy and claim taxonomy; subordinate to this
-  release-status authority
-- [docs/release-evidence-pack.md](./release-evidence-pack.md) — auditable release evidence matrix
-- [docs/operations/operational-evidence-capture-framework.md](./operations/operational-evidence-capture-framework.md) — canonical evidence grammar for claims, redaction, and review
-- [docs/testing/operational-drill-and-scale-validation-pack.md](./testing/operational-drill-and-scale-validation-pack.md) — operator-facing drill matrix and bounded scale-validation guidance
-- [docs/governance/state-machine-and-operating-authority.md](./governance/state-machine-and-operating-authority.md) — current authority for rebuild/recovery/persistence state-machine governance
-- [docs/adr/0007-database-authorization-boundary.md](./adr/0007-database-authorization-boundary.md) — accepted hosted database authorization boundary and bounded checker contract
-- [docs/runbooks/database-authorization-closure.md](./runbooks/database-authorization-closure.md) — operator remediation sequence, Environment secret readiness, and redacted PASS attachment path
-- [docs/adr/0002-hosted-deployment-and-persistence.md](./adr/0002-hosted-deployment-and-persistence.md) — hosted persistence decision
-- [docs/adr/0006-release-and-deployment-automation.md](./adr/0006-release-and-deployment-automation.md) — release and deployment automation strategy
-- [docs/adr/0005-backup-restore-dr-strategy.md](./adr/0005-backup-restore-dr-strategy.md) — backup, restore, and DR strategy
-- [docs/runbooks/backup-restore-dr.md](./runbooks/backup-restore-dr.md) — backup and restore operating procedure
-- [docs/roadmap/enterprise-readiness-completion-checklist.md](./roadmap/enterprise-readiness-completion-checklist.md) — per-item completion criteria, boundaries, and single-decision PR mapping for the remaining roadmap items
-- [docs/enterprise-deployment-operating-model.md](./enterprise-deployment-operating-model.md) — promotion, rollback, and DR operating model

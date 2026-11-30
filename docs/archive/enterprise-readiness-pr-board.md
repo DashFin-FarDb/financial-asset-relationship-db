@@ -1,7 +1,7 @@
 # Enterprise Readiness PR Board
 
 > Historical planning record. Use the [enterprise readiness index](../enterprise-readiness-index.md)
-> for current status and issue closures. Use the [completion checklist](enterprise-readiness-completion-checklist.md)
+> for current status and issue closures. Use the [completion checklist](../roadmap/enterprise-readiness-completion-checklist.md)
 > for gate criteria.
 
 

@@ -1822,7 +1822,7 @@ This manuscript should be reviewed against the following authorities:
 
 - [Claims and truth policy](claims-and-truth-policy.md).
 
-- [Current-state strategy snapshot](current-state.md).
+- [Current-state strategy snapshot](../archive/current-state.md).
 
 ## Appendix F — Review and maintenance rule
 

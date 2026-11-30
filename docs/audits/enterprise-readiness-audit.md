@@ -24,7 +24,7 @@ The remaining risk is concentrated in release evidence and operational proof rat
 
 ## Post-Roadmap Reconciliation Status
 
-Roadmap source-of-truth status is now aligned with `docs/release-evidence-pack.md`, `docs/roadmap/enterprise-readiness-roadmap.md`, and `docs/roadmap/enterprise-readiness-pr-board.md`.
+Roadmap source-of-truth status is now aligned with `docs/release-evidence-pack.md`, `docs/archive/enterprise-readiness-roadmap.md`, and `docs/archive/enterprise-readiness-pr-board.md`.
 
 | PR / Roadmap Item | Reconciled Status | Remaining note |
 | --- | --- | --- |

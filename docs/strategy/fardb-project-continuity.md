@@ -126,7 +126,7 @@ Primary authorities:
 
 - [Enterprise Readiness Index](../enterprise-readiness-index.md)
 - [Agent Task Entry Route](../agent-task-entry.md)
-- [Historical Current State of FarDB](current-state.md)
+- [Historical Current State of FarDB](../archive/current-state.md)
 - [Claims and Truth Policy](claims-and-truth-policy.md)
 - [Release Evidence Pack](../release-evidence-pack.md)
 - [State Machine and Operating Authority](../governance/state-machine-and-operating-authority.md)
@@ -546,7 +546,7 @@ The statuses in this section describe each entry’s update date. The
   handling, and prove graph save/load fidelity including stale-row removal and legacy relationship expansion.
 - **Repository scope:** PRs #1096, #1100, #1103, #1107, #1108, #1114, and #1119.
 - **Evidence and provenance:** [Enterprise Readiness Index](../enterprise-readiness-index.md),
-  [roadmap](../roadmap/enterprise-readiness-roadmap.md),
+  [roadmap](../archive/enterprise-readiness-roadmap.md),
   [audit](../audits/enterprise-readiness-audit.md), repository tests, and merged history.
 - **Last updated:** 2026-07-21
 
@@ -584,8 +584,8 @@ The statuses in this section describe each entry’s update date. The
 - **Rationale and constraints:** Durable persistence gates restart, promotion, and DR; one PR equals one decision.
 - **Evidence and provenance:** [Enterprise Readiness Index](../enterprise-readiness-index.md),
   [audit](../audits/enterprise-readiness-audit.md),
-  [roadmap](../roadmap/enterprise-readiness-roadmap.md),
-  [PR board](../roadmap/enterprise-readiness-pr-board.md), and merged implementation.
+  [roadmap](../archive/enterprise-readiness-roadmap.md),
+  [PR board](../archive/enterprise-readiness-pr-board.md), and merged implementation.
 - **Last updated:** 2026-07-21
 
 ### FPC-2026-06-27-01 — Release evidence became a canonical operating discipline
