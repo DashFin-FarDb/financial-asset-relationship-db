@@ -4,7 +4,7 @@ For the broader enterprise-readiness audit and rollout plan, see [docs/enterpris
 
 **Date:** June 18, 2026
 **Status:** Metrics and dashboards implemented. Section 6 records the agreed audit
-retention policy. Deployment verification is recorded per sink.
+retention policy. Each deployed sink requires verification.
 
 **Verification note (2026-11-19):** This status records the observability design and catalog, not live hosted scrape
 validation or Phase 1.4 completion. Current repo and dashboard metric-name reconciliation, implementation PR evidence, and
