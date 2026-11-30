@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
+from threading import Barrier
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 
 from src.data.database import create_engine_from_url
@@ -144,6 +147,39 @@ def test_assertion_linkage_is_idempotent_and_validates_run_existence() -> None:
             repo.link_assertion("run-missing", "assert-3", tenant_id="default")
     finally:
         engine.dispose()  # type: ignore[attr-defined]
+
+
+def test_concurrent_assertion_link_retries_store_one_record(tmp_path: Path) -> None:
+    """Two writers reaching the same insert must both succeed and create one link."""
+    engine = create_engine_from_url(f"sqlite:///{tmp_path / 'research.db'}")
+    repo = ResearchRunRepository(engine)
+    before_insert = Barrier(2, timeout=5)
+
+    def synchronize_inserts(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.lstrip().startswith("INSERT INTO research_run_assertion_links"):
+            before_insert.wait()
+
+    try:
+        repo.ensure_sqlite_schema()
+        repo.create_run(
+            ResearchRunCreate(
+                run_id="run-retry",
+                domain_id="financial",
+                method_id="m@1",
+                input_digest_sha256=_VALID_SHA,
+                actor_id="analyst-1",
+                created_at=_FIXED_TS,
+            )
+        )
+        event.listen(engine, "before_cursor_execute", synchronize_inserts)
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            writes = [executor.submit(repo.link_assertion, "run-retry", "assert-1") for _ in range(2)]
+            for write in writes:
+                write.result()
+
+        assert repo.list_linked_assertions("run-retry") == ["assert-1"]
+    finally:
+        engine.dispose()
 
 
 def test_ensure_sqlite_schema_fails_closed_on_postgresql() -> None:
