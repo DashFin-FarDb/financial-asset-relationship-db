@@ -1,0 +1,47 @@
+docs/agent-task-entry.md
+  s_c2211f286457dc::t_02dadf38b3ef39 73
+docs/archive/current-state.md
+  s_c2211f286457dc::t_978d34255e445c 9
+docs/archive/enterprise-readiness-pr-board.md
+  s_c2211f286457dc::t_a153cb24bac5f6 4
+docs/archive/enterprise-readiness-pr-plan.md
+  s_c2211f286457dc::t_16c5620aa26610 235-236,277-278
+docs/archive/enterprise-readiness-roadmap.md
+  s_c2211f286457dc::t_8944f7f7638b0e 4,10
+docs/audits/enterprise-readiness-audit.md
+  s_c2211f286457dc::t_0cfb22ec9d5dca 27
+docs/compound/watched-series.yml
+  s_c2211f286457dc::t_8b28810b9ef18a 10
+docs/enterprise-readiness-index.md
+  s_c2211f286457dc::t_71ab664c8d3f11 7-16,28,101,103-106
+docs/release-evidence-pack.md
+  s_c2211f286457dc::t_3d9025ea288e52 330
+docs/roadmap/enterprise-readiness-completion-checklist.md
+  s_c2211f286457dc::t_e94964c7b4c996 24,63,71,95,115,118,149,269,384,416,441,468
+docs/strategy/README.md
+  s_c2211f286457dc::t_da449689196a23 74
+docs/strategy/fardb-project-continuity.md
+  s_c2211f286457dc::t_e11e0ca59dde5f 129,549,587-588
+docs/strategy/the-big-read.md
+  s_c2211f286457dc::t_5ba4d1f417375b 1825
+tests/integration/test_adr0007_closure_setup.py
+  s_c2211f286457dc::t_57668b80940f9d 15
+tests/integration/test_cq03b_r1_adjudication_docs.py
+  s_c2211f286457dc::t_aef7dea38baf6d 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fa1ff5a2f635fa8c5c017705a9c6d7b2fe15d803",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
