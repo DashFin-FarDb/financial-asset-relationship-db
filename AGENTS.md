@@ -8,6 +8,9 @@ Before accepting a task or opening implementation files, follow the
 [agent task entry route](docs/agent-task-entry.md). It defines the authority order, required task brief, scope and
 stop conditions, and evidence needed to begin work without treating historical material as current instruction.
 
+Repo-local agent skills live in `.agents/skills/` (`financial-asset-relationship-db` for repository conventions,
+`governance-compliance` for exact-head PR contract review); `.openhands/microagents/` holds role microagents.
+
 ## IMPORTANT: Production Architecture Declaration
 
 **Production:** FastAPI backend (api/) + Next.js frontend (frontend/)
@@ -41,6 +44,9 @@ This repository contains a Python "asset relationship graph" core, exposed via t
 
 ### Python setup
 
+Supported Python is 3.10–3.12 (`requires-python = ">=3.10"`; CI matrix 3.10/3.11/3.12; black, ruff and mypy target
+`py312`).
+
 ```pwsh
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -53,6 +59,12 @@ Install dev tooling:
 pip install -r requirements-dev.txt
 ```
 
+The requirement files differ by target — pick the one that matches the work:
+
+- `requirements.txt` — full local/dev set (adds Gradio, yfinance, pandas, plotly, MCP).
+- `requirements-api.txt` — slim runtime set used by the production API image (`Dockerfile.api`).
+- `api/requirements.txt` — slimmer set for the Vercel serverless deployment.
+
 (If you have GNU Make available, see “Makefile shortcuts” below.)
 
 ### Run the FastAPI backend (for the Next.js frontend - PRODUCTION)
@@ -61,7 +73,8 @@ Note: importing `api.main` imports `api.auth` and `api.database`, which **requir
 
 Minimum env vars for startup (see `api/auth.py` and `api/database.py`):
 
-- `DATABASE_URL` (SQLite URL; e.g. `sqlite:///./dev.db` or `sqlite:///:memory:`)
+- `DATABASE_URL` (SQLite URL; e.g. `sqlite:dev.db` or `sqlite:///:memory:` — see the SQLite path gotcha under
+  "Cursor Cloud specific instructions", which applies everywhere)
 - `SECRET_KEY` (JWT signing key) — now centralized via `src/config/settings.py`
 - Either pre-populated user credentials in the DB, or seed via:
   - `ADMIN_USERNAME`
@@ -69,6 +82,9 @@ Minimum env vars for startup (see `api/auth.py` and `api/database.py`):
   - optional: `ADMIN_EMAIL`, `ADMIN_FULL_NAME`, `ADMIN_DISABLED`
 
 Auth settings (`SECRET_KEY`, `ADMIN_*`) are now centralized in `src/config/settings.py` (PR #1059).
+
+Startup also needs a graph source: with a file or Postgres `DATABASE_URL` the API answers 503 on graph endpoints until
+a graph is published (see "Data sources / graph construction").
 
 Start the API:
 
@@ -130,6 +146,14 @@ pytest tests/unit/test_api_main.py::TestValidateOrigin -v
 pytest -k "test_assets" -v
 ```
 
+`python run_tests.py [pytest args]` wraps pytest and sets `DATABASE_URL=sqlite:///:memory:`, a generated
+`SECRET_KEY`, and `ADMIN_USERNAME` / `ADMIN_PASSWORD`, which avoids the missing-env-var failures that appear when
+tests import `api.main`:
+
+```pwsh
+python run_tests.py tests/unit/test_asset_graph.py -q
+```
+
 Coverage:
 
 ```pwsh
@@ -155,10 +179,15 @@ Other useful frontend scripts:
 ```pwsh
 cd frontend
 npm run lint
+npm run type-check
 npm run test:watch
 npm run test:coverage
+npm run test:ci
+npm run test:e2e        # Playwright; browsers must be installed first
 npm run build
 ```
+
+`frontend/package.json` requires Node `^20.19.0 || ^22.13.0 || >=24` and npm `>=8`.
 
 ### Lint / format / typecheck (Python)
 
@@ -171,6 +200,10 @@ black src/ tests/ app.py
 isort src/ tests/ app.py
 mypy src/ --ignore-missing-imports
 ```
+
+CI (`.github/workflows/ci.yml`) also runs, over the whole tree: `ruff check .` (ruff pinned to `0.17.5` in
+`requirements-dev.txt` and pre-commit), `black --check --diff .`, `isort --check-only --diff .`, and
+`pylint src/ --fail-under=7.0`.
 
 ### Makefile shortcuts (if `make` is available)
 
@@ -206,12 +239,14 @@ Run `make help` for the full target list with descriptions.
 
 - `scripts/validate_manifest.py` — Validate `.elastic-copilot/memory/systemManifest.md`
   for duplicate level-2 headings (markdownlint MD024).
-- `scripts/deduplicate_manifest.py` — Deduplicate level-2 sections in `.elastic-copilot/memory/systemManifest.md`.
-  Note: the script currently contains a partial implementation; complete it before relying on this command.
+- `scripts/deduplicate_manifest.py` — Deduplicate level-2 sections in `.elastic-copilot/memory/systemManifest.md`
+  (keeps the last occurrence of each heading; `--path` selects the file).
 
 ### Docker (Production stack)
 
-Production containers live in `docker-compose.production.yml` (`Dockerfile.api` with `runtime` and `operator`-profile `migrate` targets + `Dockerfile.frontend`). See `DOCKER.md` for full production container commands.
+Production containers live in `docker-compose.production.yml`: `Dockerfile.api` builds the `runtime` stage for the
+`api` service and the `migration` stage for the `migrate` service (behind the `operator` compose profile);
+`Dockerfile.frontend` builds the Next.js image. See `DOCKER.md` for full production container commands.
 
 ### Docker (Gradio app - NON-PRODUCTION)
 
@@ -285,13 +320,19 @@ When modifying or implementing rebuild jobs and processing loops, the following 
 - `src/data/sample_data.py`: `create_sample_database()` builds the canonical in-memory demo dataset.
 - `src/data/real_data_fetcher.py`: `RealDataFetcher` can build a graph from Yahoo Finance (`yfinance`) and optionally cache to JSON.
 
-FastAPI graph initialization in `api/main.py`:
+FastAPI startup graph selection lives in `api/graph_lifecycle.py` (`initialize_graph_runtime`), with providers in
+`api/graph_lifecycle_providers.py`. Precedence:
 
-- Default: sample data (`create_sample_database`).
-- Real-data mode/caching is controlled by env vars:
-  - `USE_REAL_DATA_FETCHER` (truthy string)
-  - `GRAPH_CACHE_PATH`
-  - `REAL_DATA_CACHE_PATH`
+1. an explicit `set_graph_factory(...)` override (used by tests);
+2. the persisted graph in the durable database, when a non-in-memory `ASSET_GRAPH_DATABASE_URL` / `DATABASE_URL` is
+   configured — if none is published there, startup fails immediately;
+3. otherwise, `GRAPH_CACHE_PATH` (a `RealDataFetcher` cache file), then `USE_REAL_DATA_FETCHER` (truthy string) with
+   `REAL_DATA_CACHE_PATH`.
+
+If no source yields a graph, startup fails closed with `AuthoritativeGraphUnavailableError` and graph endpoints return
+HTTP 503 ("Graph not yet published; awaiting initial rebuild"). There is **no sample-data fallback** on this path —
+`create_sample_database()` is only used by the Gradio app and scripts. Publish a graph with
+`POST /api/graph/rebuild` as an authorized operator/admin.
 
 ### Gradio UI (Non-Production)
 
@@ -308,7 +349,8 @@ FastAPI graph initialization in `api/main.py`:
   - When `ENV=production`, `/docs`, `/redoc`, `/openapi.json`, `/api/metrics`, and `/api/slo/status` are locked down / auth-gated (H-P3-01).
   - CORS rules depend on `ENV` + `ALLOWED_ORIGINS` and include Vercel preview support.
   - Global and per-route rate limiting via `slowapi` (`api/rate_limit.py`, optional `RATE_LIMIT_STORAGE_URI`).
-  - Rebuild/admin authorization uses `REBUILD_OPERATOR_USERNAMES` (comma-separated allowlist, falling back to `ADMIN_USERNAME` when unset).
+  - Rebuild/admin authorization uses `REBUILD_OPERATOR_USERNAMES` (comma-separated allowlist, always including the
+    configured `ADMIN_USERNAME`).
 
 Configuration + persistence:
 
@@ -347,15 +389,19 @@ Configuration + persistence:
 
 ## CI reference
 
-CircleCI (`.circleci/config.yml`) runs:
-
-- Python: flake8 (critical errors), pytest with coverage, safety + bandit
-- Frontend: `npm run lint`, `npm run build`
+CircleCI (`.circleci/config.yml`) is a legacy secondary signal — GitHub Actions is the canonical gate and the
+coverage source. Only `python-test` still does work (sharded `pytest` through `circleci testsuite`); `python-lint`,
+`python-security`, `frontend-lint`, `frontend-build`, and `docker-build` are dummy no-op jobs kept for status
+compatibility.
 
 GitHub Actions (`.github/workflows/`) include, among others:
 
-- `ci.yml` — primary CI pipeline
-- `hosted-readiness.yml` — manual (`workflow_dispatch`) hosted deployment smoke check (see "Hosted readiness smoke check" above)
+- `ci.yml` — primary Python CI: 3.10/3.11/3.12 matrix running ruff, flake8, black, isort, mypy, pylint, `pytest
+  --cov=src`, and the GRAC v1 conformance check (`tools/ci/check_relationship_assertion_contract.py`), plus a
+  PostgreSQL 15/16 ledger-profile job.
+- `frontend-ci.yml` — `npm ci`, `npm run lint`, `npm run test:coverage -- --ci`, `npm run build`.
+- `hosted-readiness.yml` — manual (`workflow_dispatch`) hosted deployment smoke check (see "Hosted readiness smoke
+  check" above)
 - A range of security/scanner workflows (Bandit, Bearer, Semgrep, Snyk, Trivy, etc.)
 
 ## Cursor Cloud specific instructions
@@ -388,7 +434,10 @@ startup/update process, so you normally only need to start services and run chec
   ```
   Avoid pasting generated secrets into shared logs/history; prefer a local uncommitted `.env`.
 - **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public dashboard routes (visualization/metrics/assets) need no login; JWT is only needed for `/api/users/me` and rebuild-admin endpoints (use `/token` to obtain a JWT).
-- **Backend serves sample data by default**; no external DB or `USE_REAL_DATA_FETCHER` needed for local end-to-end.
+- **The backend needs a published graph to start.** With a file or Postgres `DATABASE_URL`, startup fails closed
+  (`AuthoritativeGraphUnavailableError`, HTTP 503 on graph endpoints) until a graph is published. Publish one with
+  `POST /api/graph/rebuild` as an operator/admin, or run with an in-memory SQLite URL plus `GRAPH_CACHE_PATH` pointing
+  at a `RealDataFetcher` cache file. Do not expect sample data from the FastAPI backend.
 - **Venv package note:** this image uses Python 3.12 and normally has venv support preinstalled. If that changes or setup is skipped, install the versioned package (`python3.12-venv`) manually (for example: `sudo apt-get install python3.12-venv`).
 - **CodeQL workflow:** `.github/workflows/codeql.yml` exists. If a workflow-YAML test fails, inspect the workflow,
   validator output, and recent changes before attributing the defect; do not rely on the former missing-workflow
