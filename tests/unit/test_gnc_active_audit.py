@@ -3,6 +3,7 @@
 import io
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -76,6 +77,22 @@ def test_evaluation_receipt_boundary(tmp_path, monkeypatch):
     }
     assert reader.get("/api/gnc/audit", headers=headers).json()["events"] == [{"event_id": "42-1", "version": "v1"}]
 
+    client.list_object_versions.return_value.update(
+        IsTruncated=True, NextKeyMarker=write["Key"], NextVersionIdMarker="v1"
+    )
+    page = reader.get("/api/gnc/audit", headers=headers).json()
+    client.list_object_versions.return_value = {
+        "Versions": [{"IsLatest": False, "Key": write["Key"], "VersionId": "older"}],
+        "IsTruncated": False,
+    }
+    second = reader.get(
+        "/api/gnc/audit",
+        headers=headers,
+        params={"after": page["next_after"], "after_version": page["next_after_version"]},
+    )
+    assert second.status_code == 503
+    assert client.list_object_versions.call_args.kwargs["VersionIdMarker"] == "v1"
+
 
 def test_writer_refuses_pass_bound_to_another_head(tmp_path, monkeypatch):
     """Reject a pass for a stale revision before requesting storage."""
@@ -102,3 +119,60 @@ def test_writer_refuses_pass_bound_to_another_head(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="revision mismatch"):
         record_audit.main()
+
+
+def test_writer_account_scope(monkeypatch):
+    """Require a configured owner and bind it to each storage request."""
+    monkeypatch.setattr(audit, "get_settings", load_settings)
+    monkeypatch.delenv("GNC_AUDIT_OWNER", raising=False)
+    monkeypatch.setenv("GNC_AUDIT_BUCKET", "test-bucket")
+    client = Mock()
+    monkeypatch.setattr(audit, "_client", client)
+    with pytest.raises(ValueError):
+        audit.storage()
+    client.assert_not_called()
+    monkeypatch.setenv("GNC_AUDIT_OWNER", "123456789012")
+    assert audit.storage()[1] == {"Bucket": "test-bucket", "ExpectedBucketOwner": "123456789012"}
+
+
+@pytest.mark.parametrize("state", ["pass", "block"])
+def test_matching_evaluated_revisions(tmp_path, monkeypatch, state):
+    """Capture the actual evaluated revisions for either definitive outcome."""
+    for key, value in {
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_RUN_ID": "6",
+        "GITHUB_RUN_ATTEMPT": "1",
+        "GITHUB_EVENT_PATH": str(tmp_path / "event"),
+    }.items():
+        monkeypatch.setenv(key, value)
+    head, base = "a" * 40, "b" * 40
+    event = {
+        "repository": {"full_name": audit.REPOSITORY},
+        "pull_request": {"number": 8, "head": {"sha": head}, "base": {"sha": base}},
+    }
+    (tmp_path / "event").write_text(json.dumps(event))
+    report = {
+        "repository": audit.REPOSITORY,
+        "pr_number": 8,
+        "state": state,
+        "bindings": {"head_sha": head, "target_sha": base},
+    }
+    artifact = tmp_path / "gnc-advisory.json"
+    artifact.write_text(json.dumps(report))
+    store = Mock(return_value="v1")
+    monkeypatch.setattr(record_audit, "append", store)
+    record_audit.main()
+    receipt = store.call_args.args[0]
+    assert (receipt.evaluated_head_sha, receipt.evaluated_target_sha) == (head, base)
+    contract = json.loads(
+        (Path(__file__).resolve().parents[2] / "docs/governance/gnc-active-audit-contract.json").read_text()
+    )
+    assert receipt.contract == contract["contract_id"]
+    for key, wrong in (("repository", "other/repo"), ("pr_number", 9)):
+        artifact.write_text(json.dumps({**report, key: wrong}))
+        with pytest.raises(ValueError):
+            record_audit.main()
+    artifact.write_text("x" * (record_audit.MAX_ARTIFACT_BYTES + 1))
+    with pytest.raises(ValueError):
+        record_audit.main()
+    assert store.call_count == 1

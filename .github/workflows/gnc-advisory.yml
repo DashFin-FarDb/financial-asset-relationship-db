@@ -6,7 +6,6 @@ name: GNC Phase 2 advisory
     types: [opened, reopened, edited, synchronize, ready_for_review]
 
 permissions:
-  id-token: write
   actions: read
   checks: read
   contents: read
@@ -49,6 +48,42 @@ jobs:
           --repository "$GITHUB_REPOSITORY"
           --token-env GITHUB_TOKEN
 
+      - name: Upload bounded normalized advisory
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnc-advisory-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/gnc-advisory.json
+          if-no-files-found: error
+          retention-days: 30
+
+  record:
+    name: Record immutable audit receipt
+    needs: advisory
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout trusted pull-request base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Download current evaluation
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gnc-advisory-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}
+
       - name: Install trusted audit writer dependencies
         run: >-
           python -m pip install --only-binary=:all: --require-hashes
@@ -65,12 +100,3 @@ jobs:
           GNC_AUDIT_BUCKET: ${{ vars.GNC_AUDIT_BUCKET }}
           GNC_AUDIT_OWNER: ${{ vars.GNC_AUDIT_OWNER }}
         run: python -m scripts.gnc.record_audit
-
-      - name: Upload bounded normalized advisory
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gnc-advisory-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/gnc-advisory.json
-          if-no-files-found: error
-          retention-days: 30

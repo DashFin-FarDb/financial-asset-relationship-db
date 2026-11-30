@@ -16,7 +16,11 @@ def main() -> None:
     if len(raw) > MAX_ARTIFACT_BYTES:
         raise ValueError("Oversized advisory")
     report = json.loads(raw)
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    with Path(os.environ["GITHUB_EVENT_PATH"]).open("rb") as stream:
+        payload = stream.read(MAX_ARTIFACT_BYTES + 1)
+    if len(payload) > MAX_ARTIFACT_BYTES:
+        raise ValueError("Oversized event")
+    event = json.loads(payload)
     pr = event["pull_request"]
     if (
         report["repository"].lower() != REPOSITORY

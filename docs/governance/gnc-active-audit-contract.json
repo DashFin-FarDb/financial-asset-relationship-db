@@ -1,4 +1,6 @@
 {
+  "schema_version": 1,
+  "version": 1,
   "contract_id": "gnc.active-audit.v1",
   "predecessor": "gnc.phase3a-shadow-method",
   "mode": "enforced-audit-recording",

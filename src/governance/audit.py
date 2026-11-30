@@ -3,16 +3,18 @@
 import base64
 import hashlib
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Annotated, Final, Literal
 
 import boto3
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from src.config import get_settings
 
 PREFIX = "gnc/fardb/v1/"
 REPOSITORY: Final = "dashfin-fardb/financial-asset-relationship-db"
 EventId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}-[1-9][0-9]{0,9}$")]
+EVENT_ID = TypeAdapter(EventId)
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Commit = Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
 
@@ -33,12 +35,18 @@ class Receipt(BaseModel):
     report_sha256: Digest
 
 
+@lru_cache(maxsize=1)
+def _client():
+    """Share the S3 client and its connection pool within one process."""
+    return boto3.client("s3")
+
+
 def storage():
     """Bind the client to the configured bucket and AWS account."""
     settings = get_settings()
     if not settings.gnc_audit_bucket or not settings.gnc_audit_owner:
         raise ValueError("Missing GNC audit storage configuration")
-    return boto3.client("s3"), {
+    return _client(), {
         "Bucket": settings.gnc_audit_bucket,
         "ExpectedBucketOwner": settings.gnc_audit_owner,
     }

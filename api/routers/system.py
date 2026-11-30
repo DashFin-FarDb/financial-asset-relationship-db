@@ -454,22 +454,42 @@ def _audit_unavailable(exc: Exception) -> NoReturn:
 
 @router.get("/api/gnc/audit", dependencies=[Depends(_audit_reviewer)])
 def list_audit_receipts(
-    response: Response, after: str = Query("", max_length=31, pattern=r"^([1-9][0-9]{0,19}-[1-9][0-9]{0,9})?$")
+    response: Response,
+    after_version: str | None = Query(None, min_length=1, max_length=1024),
+    after: str = Query("", max_length=31, pattern=r"^([1-9][0-9]{0,19}-[1-9][0-9]{0,9})?$"),
 ):
     """List up to 100 event IDs and their exact immutable version references."""
     response.headers["Cache-Control"] = "no-store"
+    if bool(after) != bool(after_version):
+        raise HTTPException(status_code=422, detail="Supply both pagination markers")
     try:
         client, target = audit.storage()
-        page = client.list_object_versions(**target, Prefix=audit.PREFIX, KeyMarker=audit.PREFIX + after, MaxKeys=100)
+        page = client.list_object_versions(
+            **target,
+            Prefix=audit.PREFIX,
+            MaxKeys=100,
+            **({"KeyMarker": audit.PREFIX + after, "VersionIdMarker": after_version} if after else {}),
+        )
         if page.get("DeleteMarkers") or any(not item["IsLatest"] for item in page.get("Versions", [])):
             raise ValueError("Unexpected mutation in audit prefix")
         items = [
-            {"event_id": item["Key"][len(audit.PREFIX) :], "version": item["VersionId"]}
+            {
+                "event_id": audit.EVENT_ID.validate_python(item["Key"].removeprefix(audit.PREFIX)),
+                "version": item["VersionId"],
+            }
             for item in page.get("Versions", [])
         ]
         if page["IsTruncated"] and not items:
             raise ValueError("Missing audit continuation")
-        return {"events": items, "next_after": items[-1]["event_id"] if page["IsTruncated"] else None}
+        return {
+            "events": items,
+            "next_after": (
+                audit.EVENT_ID.validate_python(page["NextKeyMarker"].removeprefix(audit.PREFIX))
+                if page["IsTruncated"]
+                else None
+            ),
+            "next_after_version": page["NextVersionIdMarker"] if page["IsTruncated"] else None,
+        }
     except (BotoCoreError, ClientError, KeyError, ValueError) as exc:
         _audit_unavailable(exc)
 
