@@ -155,7 +155,7 @@ def test_concurrent_assertion_link_retries_store_one_record(tmp_path: Path) -> N
     repo = ResearchRunRepository(engine)
     before_insert = Barrier(2, timeout=5)
 
-    def synchronize_inserts(_conn, _cursor, statement, _parameters, _context, _executemany):
+    def synchronize_inserts(statement: str, **_event: object) -> None:
         if statement.lstrip().startswith("INSERT INTO research_run_assertion_links"):
             before_insert.wait()
 
@@ -171,7 +171,7 @@ def test_concurrent_assertion_link_retries_store_one_record(tmp_path: Path) -> N
                 created_at=_FIXED_TS,
             )
         )
-        event.listen(engine, "before_cursor_execute", synchronize_inserts)
+        event.listen(engine, "before_cursor_execute", synchronize_inserts, named=True)
         with ThreadPoolExecutor(max_workers=2) as executor:
             writes = [executor.submit(repo.link_assertion, "run-retry", "assert-1") for _ in range(2)]
             for write in writes:

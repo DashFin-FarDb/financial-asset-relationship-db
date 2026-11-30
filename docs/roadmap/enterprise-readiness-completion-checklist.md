@@ -13,7 +13,8 @@ operation, or replace the evidence authorities it summarizes.
 Each item below lists:
 
 - **Status** — recorded outcome or evidence still required. See the [current issue status](../enterprise-readiness-index.md#current-issue-and-evidence-status) for closure links.
-- **Completion criteria** — checkboxes that must all be true before the item is closed.
+- **Completion criteria** — checks for the target and candidate under review. For closed items, the linked evidence
+  records the completed run. Unchecked boxes there are reusable criteria for a later execution.
 - **Non-negotiable boundary** — what the item must never do, even when convenient.
 - **PR mapping** — each item maps to a single-decision PR (or, where stated, one PR per sub-item) under the
   repository's one-decision-per-PR rule in [PR Scope Guardrails](../PR_SCOPE_GUARDRAILS.md). Evidence-only items close
