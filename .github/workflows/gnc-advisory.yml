@@ -6,6 +6,7 @@ name: GNC Phase 2 advisory
     types: [opened, reopened, edited, synchronize, ready_for_review]
 
 permissions:
+  id-token: write
   actions: read
   checks: read
   contents: read
@@ -14,8 +15,8 @@ permissions:
   statuses: read
 
 concurrency:
-  group: gnc-advisory-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: gnc-audit-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
   advisory:
@@ -47,6 +48,21 @@ jobs:
           --runtime-root "$RUNNER_TEMP"
           --repository "$GITHUB_REPOSITORY"
           --token-env GITHUB_TOKEN
+
+      - name: Install trusted audit writer dependencies
+        run: python -m pip install boto3==1.44.15 pydantic==2.14.3
+
+      - name: Assume retention-only writer role
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: ${{ vars.GNC_AUDIT_ROLE }}
+          aws-region: ${{ vars.GNC_AUDIT_REGION }}
+
+      - name: Commit immutable receipt
+        env:
+          GNC_AUDIT_BUCKET: ${{ vars.GNC_AUDIT_BUCKET }}
+          GNC_AUDIT_OWNER: ${{ vars.GNC_AUDIT_OWNER }}
+        run: python -m scripts.gnc.record_audit
 
       - name: Upload bounded normalized advisory
         if: always()

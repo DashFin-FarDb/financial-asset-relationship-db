@@ -5,10 +5,12 @@ import logging
 import os
 from typing import Any, Literal, NoReturn, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest  # pylint: disable=import-error
 
+from src.governance import audit
 from src.models.financial_models import AssetClass
 from src.observability.facade import ObservabilityEvent, log_event
 
@@ -421,3 +423,47 @@ async def get_sectors() -> dict[str, list[str]]:
         return {"sectors": sorted({a.sector for a in g.assets.values() if a.sector})}
     except Exception as e:
         _raise_system_route_error("Error getting sectors:", e)
+
+
+def _audit_reviewer(request: Request) -> None:
+    """Authenticate the dedicated FarDb audit reader."""
+    expected = os.getenv("GNC_AUDIT_REVIEWER_TOKEN", "")
+    scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+    if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Audit reader authentication required")
+
+
+@router.get("/api/gnc/audit", dependencies=[Depends(_audit_reviewer)])
+def list_audit_receipts(
+    response: Response, after: str = Query("", max_length=31, pattern=r"^([1-9][0-9]{0,19}-[1-9][0-9]{0,9})?$")
+):
+    """List up to 100 event IDs and their exact immutable version references."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        client, target = audit.storage()
+        page = client.list_object_versions(**target, Prefix=audit.PREFIX, KeyMarker=audit.PREFIX + after, MaxKeys=100)
+        if page.get("DeleteMarkers") or any(not item["IsLatest"] for item in page.get("Versions", [])):
+            raise ValueError("Unexpected mutation in audit prefix")
+        items = [
+            {"event_id": item["Key"][len(audit.PREFIX) :], "version": item["VersionId"]}
+            for item in page.get("Versions", [])
+        ]
+        return {"events": items, "next_after": items[-1]["event_id"] if page["IsTruncated"] else None}
+    except (BotoCoreError, ClientError, KeyError, ValueError, IndexError) as exc:
+        raise HTTPException(status_code=503, detail="Audit inventory unavailable") from exc
+
+
+@router.get("/api/gnc/audit/{event_id}", dependencies=[Depends(_audit_reviewer)])
+def get_audit_receipt(
+    event_id: audit.EventId, response: Response, version: str = Query(min_length=1, max_length=1024)
+) -> audit.Receipt:
+    """Read a specific retained version."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return audit.read(event_id, version)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] in {"NoSuchKey", "NoSuchVersion", "404"}:
+            raise HTTPException(status_code=404, detail="Receipt unavailable") from exc
+        raise HTTPException(status_code=503, detail="Audit storage unavailable") from exc
+    except (BotoCoreError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=503, detail="Audit receipt unavailable") from exc

@@ -1,0 +1,12 @@
+{
+  "contract_id": "gnc.active-audit.v1",
+  "predecessor": "gnc.phase3a-shadow-method",
+  "mode": "enforced-audit-recording",
+  "evaluation": "gnc-phase2.v1",
+  "scope": "FarDb trusted pull-request evaluations",
+  "verdict_effect": "advisory",
+  "storage": "S3 Object Lock COMPLIANCE",
+  "minimum_retention_days": 365,
+  "identity": ["repository", "workflow run ID", "workflow attempt"],
+  "read_scope": "redacted FarDb receipts"
+}
