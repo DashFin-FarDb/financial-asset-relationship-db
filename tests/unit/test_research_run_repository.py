@@ -156,6 +156,7 @@ def test_concurrent_assertion_link_retries_store_one_record(tmp_path: Path) -> N
     before_insert = Barrier(2, timeout=5)
 
     def synchronize_inserts(statement: str, **_event: object) -> None:
+        """Wait for both writers before either inserts the assertion link."""
         if statement.lstrip().startswith("INSERT INTO research_run_assertion_links"):
             before_insert.wait()
 
