@@ -90,15 +90,17 @@ For this runbook PR, record the verified head, changed paths, substitute checks 
 
 ## Access revocation service levels
 
-These proposed FarDb deadlines apply to staging and hosting access after
-adoption. The custodian tracks elapsed time in UTC. The approval and execution
+These deadlines apply to staging and hosting access. The custodian tracks elapsed time in UTC. The approval and execution
 order above governs credential changes throughout the response.
 
 | Trigger                            | Clock starts                                        | Deadline for effective removal                        |
 | ---------------------------------- | --------------------------------------------------- | ----------------------------------------------------- |
 | Scheduled departure or role change | Approved effective time                             | At the effective time. Prepare the change in advance. |
-| Unscheduled loss of entitlement    | Receipt of authorized removal notice                | Within 4 elapsed hours                                |
+| Lower-risk unscheduled removal     | Receipt of authorized removal notice                | Within 4 elapsed hours                                |
 | Suspected credential compromise    | First report to the custodian or incident responder | Within 1 elapsed hour                                 |
+
+If compromise is reported during a pending removal, apply the earlier of the
+existing deadline and one hour from the first compromise report.
 
 The custodian identifies affected grants, credentials, active sessions and
 consumer bindings. The clock stops when provider evidence confirms removal of

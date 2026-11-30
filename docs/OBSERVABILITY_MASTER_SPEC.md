@@ -127,7 +127,7 @@ The master dashboard is partitioned into 8 thematic rows, designed for rapid inc
 
 ## 6. Security audit log retention
 
-Proposed FarDb target for adoption by the platform owner: retain security audit
+Retain security audit
 events for 365 days from their UTC event time, with the most recent 90 days
 searchable. Apply this to access grants and revocations, privileged credential
 changes and security-relevant administrative actions. Preserve records subject

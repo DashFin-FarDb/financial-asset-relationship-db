@@ -170,7 +170,7 @@ No auto-merge is authorized.
 ## 9. Operational control mapping
 
 Use the matrix to select evidence for a review period. The GNC rows describe
-Phase 1 offline records. The operational rows describe proposed procedures
+Phase 1 offline records. The operational rows describe FarDb requirements
 whose effectiveness requires dated evidence from the environment under review.
 
 | FarDb control                                                           | SOC 2 criterion                                            | ISO/IEC 27001:2022 Annex A                              | Evidence to inspect                                                                                                                                    |
