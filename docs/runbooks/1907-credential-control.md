@@ -6,7 +6,6 @@ Credential changes require approval for the reviewed inventory, action, target a
 This runbook grants no live authority. Stage 1 requires a one-use collection authorization and hosted preflight
 requires a separate permit under the [migration authority procedure](database-migration-authority.md).
 
-
 ## Definitions
 
 - **Custodian**: The operator responsible for preparing and executing credential rotations/updates, producing the inventory and non-secret evidence, and stopping execution on partial failure to follow the approved recovery method.
