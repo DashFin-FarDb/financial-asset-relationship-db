@@ -3,7 +3,7 @@
 For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Date:** 2026-06-18
-**Purpose:** Convert the readiness roadmap into a sequenced implementation plan with concrete PR boundaries
+**Purpose:** Preserve the original implementation plan and PR boundaries. The [readiness index](../enterprise-readiness-index.md) records current delivery status.
 
 ## Plan Principles
 

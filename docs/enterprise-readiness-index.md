@@ -1,7 +1,7 @@
 # Enterprise Readiness Index
 
 **Publication date:** 2026-07-15
-**Last reconciled:** 2026-11-27 (post-hardening, operational drills, PG18 scale baseline, ADR-0012, operator sign-off, observability/OTLP/Loki/Tempo integration, RBAC role hierarchy, Dependabot 0-alert remediation, and `hardening_tier` P1–P3 workflow wiring; `main@02be2e729`)
+**Last reconciled:** 2026-11-29 against GitHub main at `0628082eb5b34dbdc71d526894b1a92b2469c4cf` and the linked issue records.
 **Purpose:** Single entry point for enterprise-readiness audit, roadmap, PR plan, release criteria, and release evidence
 
 ## What To Read
@@ -9,10 +9,10 @@
 | Document                                                      | Purpose                                                                                                                    |
 | ------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `docs/audits/enterprise-readiness-audit.md`                   | Full audit of what is implemented, evidence-backed, manually gated, and still deferred                                     |
-| `docs/roadmap/enterprise-readiness-roadmap.md`                | High-level release-execution roadmap after the PR #1287-#1301 reconciliation point                                         |
-| `docs/roadmap/enterprise-readiness-completion-checklist.md`   | Completion-criteria checklist and non-negotiable boundaries for the 14 remaining roadmap items                             |
-| `docs/roadmap/enterprise-readiness-pr-plan.md`                | PR-by-PR execution plan with validation commands                                                                           |
-| `docs/roadmap/enterprise-readiness-pr-board.md`               | Operational PR board with status and exit criteria                                                                         |
+| `docs/roadmap/enterprise-readiness-roadmap.md`                | Historical delivery sequence and planning decisions                                         |
+| `docs/roadmap/enterprise-readiness-completion-checklist.md`   | Completion-criteria checklist and non-negotiable boundaries for the 14 readiness items                             |
+| `docs/roadmap/enterprise-readiness-pr-plan.md`                | Historical implementation plan and validation references                                                                           |
+| `docs/roadmap/enterprise-readiness-pr-board.md`               | Historical PR outcomes and exit criteria                                                                         |
 | `docs/release-checklist.md`                                   | Release gates and enterprise exit criteria                                                                                 |
 | `docs/release-evidence-pack.md`                               | Gate-by-gate release evidence matrix, targeted commands, manual artefacts, and blocker rules                               |
 | `docs/operations/operational-evidence-capture-framework.md`   | Canonical evidence grammar for classifying, redacting, and reviewing operational proof artifacts                           |
@@ -73,7 +73,7 @@ for the evidence boundary and remaining criteria.
 
 Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Actions readiness milestones landed:
 
-- **H-P1–H-P3 hardening backlog (PRs #1965–#1975):** All 11 hardening IDs implemented and merged (`H-P1-04`, `H-P2-01`–`H-P2-05`, `H-P3-01`–`H-P3-05`), and the `H-P2-03` single-running-job partial unique index was applied live to hosted Supabase with SHA-bound verification (`docs/evidence-records/hp203-single-running-index-migration-48a36108.md`, PR #1976). Only `hardening_tier` P1–P3 workflow wiring remains open under `#1917`.
+- **H-P1–H-P3 hardening backlog (PRs #1965–#1975):** All 11 hardening IDs implemented and merged (`H-P1-04`, `H-P2-01`–`H-P2-05`, `H-P3-01`–`H-P3-05`), and the `H-P2-03` single-running-job partial unique index was applied live to hosted Supabase with SHA-bound verification (`docs/evidence-records/hp203-single-running-index-migration-48a36108.md`, PR #1976). The cumulative `hardening_tier` P1–P3 workflow wiring subsequently merged in PR #2010 and #1917 closed.
 - **Operational drills (PR #1982, closing #1919):** All 5 representative operational drills executed and passed (`docs/testing/operational-drill-execution-records.md`).
 - **Production-scale validation (PR #1983, closing #1918):** Deterministic `SCALE10K` (10,000 assets / 50,000 directed relationships) PostgreSQL 18.6 baseline recorded (`docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md`).
 - **Multi-region / advanced hosting strategy (PR #1984, closing #1920):** Accepted Active-Passive single-writer topology in `docs/adr/0012-multi-region-and-advanced-hosting-strategy.md`.
@@ -82,7 +82,21 @@ Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Action
 - **Security, resilience, concurrency & performance (PRs #1993–#2000, #2008, #2011):** Added JWT key rotation (`JWT_KEY_ID`, `JWT_PREVIOUS_SECRET_KEYS`) and `jti` revocation (`POST /api/auth/logout`), shared rate-limit store precedence and fail-closed guard (`RATE_LIMIT_STORAGE_URI`, `REQUIRE_SHARED_RATE_LIMIT_STORE`), Playwright E2E smoke suite (`npm run test:e2e`), resilient ingestion adapter (`src/data/ingestion_resilience.py`), atomic monotonic fencing CAS, rebuild `Idempotency-Key` support, PostgreSQL chunked bulk upsert fast path, 0-alert Dependabot remediation (`filelock==4.2.1`, `minimatch==11.0.9`), and application RBAC role hierarchy (`resolve_user_roles`, `require_roles`, JWT `roles` claim, assertion proposer guard).
 - **Full-stack observability, readiness & release automation (PRs #1995, #2001–#2007, #2009–#2010):** Wired Grafana dashboard auto-provisioning (`api-overview.json`, `rebuild-operations.json`, `slo-compliance.json`, `graph-postgres-bridge.json`), Prometheus/Alertmanager routing, Grafana datasource plugins (`vercel`, `netlify`, `sentry`), Graph↔DB boundary metrics (`fardb_graph_persistence_configured`, `graph_projection_last_published_timestamp_seconds`, `graph_db_persistence_duration_seconds`), optional OTLP tracing (`src/observability/tracing.py`) and JSON log file output (`LOG_FILE_PATH`), strict `GET /api/ready` readiness probe, security/resilience Prometheus metrics, production Docker `/api/ready` healthcheck and env passthroughs (`Dockerfile.api`, `docker-compose.production.yml`), and cumulative `hardening_tier` P1–P3 workflow wiring (`#1917`).
 
-All remaining open enterprise-readiness issues (`#1909`, `#1912`, `#1913`, `#1915`, `#1923`) now depend solely on GitHub Actions billing restoration for live workflow dispatch.
+### Current issue and evidence status
+
+| Work | Status and scope |
+| --- | --- |
+| CQ-03D-02 preflight | [#1907 closed](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907#issuecomment-7201350568) on 26 November with a bounded hosted read-only PASS on `24917b6fb911ea75af41228279c3d0bb871c8d74`. |
+| CQ-03D history marker | [#1908 closed](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1908#issuecomment-7201440599) with a separately ratified history-only action and post-action PASS on the same SHA. The closure records an unchanged catalog digest. A future action requires its own authorization. |
+| Completed readiness items | #1910 staging baseline, #1911 hosted durable smoke, #1914 operator sign-off, #1916 observability, #1917 hardening and workflow wiring, #1918 local PG18 scale baseline, #1919 scratch drills, and #1920 topology decision are closed in their recorded scopes. |
+| Release and hosted evidence | [#1909](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1909), [#1912](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1912), [#1913](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1913), [#1915](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1915), and [#1923](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1923) remain open. GitHub Actions billing restoration enables dispatch. Closure still requires applicable exact-candidate checks, evidence and sign-off. |
+| Scratch drill records | #1977–#1981 remain open as evidence records for passed scratch drills under closed parent #1919. |
+
+The [release evidence pack](release-evidence-pack.md) defines the release proof. The
+[completion checklist](roadmap/enterprise-readiness-completion-checklist.md) applies those criteria to each tracked item.
+The cross-repository review of the audited SHA identified a clean-install OpenTelemetry test dependency gap,
+failing auth/rebuild regressions, and an unresolved tenant ownership contract for rebuild jobs. These findings
+remain separate from earlier SHA-bound closures and need disposition before relying on current release evidence.
 
 ## Roadmap Status Snapshot
 

@@ -1,12 +1,17 @@
 # Enterprise Readiness PR Board
 
+> Historical planning record. Use the [enterprise readiness index](../enterprise-readiness-index.md)
+> for current status and issue closures. Use the [completion checklist](enterprise-readiness-completion-checklist.md)
+> for gate criteria.
+
+
 For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Date:** 2026-11-19
 **Format:** Release evidence board
 **Purpose:** Track enterprise-readiness PR outcomes and the remaining release-evidence gates after PR #1287-#1301
 
-**Current reconciliation checkpoint — 2026-11-20:** the named human ratifier selected the existing production FarDb
+**Historical reconciliation checkpoint — 2026-11-20:** the named human ratifier selected the existing production FarDb
 Supabase project as the single target for CQ-03D-02 read-only preflight. No separate project or branch is designated
 as FarDb staging. The protected target binding and exact-SHA single-use permit are pending; no hosted preflight has run.
 This target decision authorizes no DDL, DML, migration-history adoption, provider configuration change, credential

@@ -1,5 +1,10 @@
 # Enterprise Readiness Remediation Roadmap
 
+> Historical planning record. Use the [enterprise readiness index](../enterprise-readiness-index.md)
+> for current status and issue closures. Use the [completion checklist](enterprise-readiness-completion-checklist.md)
+> for gate criteria.
+
+
 For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 For per-item completion criteria and non-negotiable boundaries, see the
 [Enterprise Readiness Completion Checklist](enterprise-readiness-completion-checklist.md).
@@ -18,7 +23,7 @@ The release evidence pack also exists and governs release-proof capture.
 
 The remaining roadmap is about release execution: attaching target-environment evidence, rehearsing restore, and closing bounded follow-up seams without reopening the architecture.
 
-## Current execution checkpoint — 2026-11-21
+## Historical execution checkpoint — 2026-11-21
 
 The named human ratifier selected the existing production FarDb Supabase project as the single CQ-03D-02 target on
 2026-11-20 and approved a separate bounded read-only evidence-collection stage on 2026-11-21. No separate project or

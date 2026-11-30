@@ -339,6 +339,9 @@ requires durable graph/reconciliation persistence.
 
 ## CQ-03D approval pack and read-only preflight
 
+The [readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status) links the completed
+preflight and the separate history-marker record. This runbook describes the procedure for a newly authorized action.
+
 CQ-03D is not an extension of the normal PostgreSQL migration command. It is a separate, manual, history-only
 workflow for one selected hosted target after read-only evidence proves that its schema already equals the reviewed
 repository ledger. This section prepares that decision; it does not authorize a connected target operation.

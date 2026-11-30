@@ -1,6 +1,9 @@
 # FarDb staging and hosting credential control
 
-Proposed for review under [#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907) (canonical tracking issue for review/approvals and links to redacted execution receipts). Adoption requires review and verification. This document does not authorize live connections, credential changes, or hosted preflight.
+The original proposal and the bounded preflight closure are recorded in
+[#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907#issuecomment-7201350568).
+Use this procedure for a future credential-control task after separately reviewing its inventory and obtaining approval
+for its exact target, action and window.
 
 ## Definitions
 
