@@ -1,0 +1,19 @@
+docs/OBSERVABILITY_MASTER_SPEC.md
+  s_c2211f286457dc::t_8d0f7d05fe817d 7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5cf439b46eedc4a7dc87e6ee4e5720d51d57f46f",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
