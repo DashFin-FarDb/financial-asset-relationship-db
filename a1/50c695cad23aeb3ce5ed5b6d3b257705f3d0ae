@@ -1,0 +1,37 @@
+ROADMAP_STATUS.md
+  s_c2211f286457dc::t_dc91a3560e9673 47,49-52
+docs/ci-required-checks-policy.md
+  s_c2211f286457dc::t_3bdd387a64b3e6 60
+docs/enterprise-readiness-index.md
+  s_c2211f286457dc::t_6ac76b7b4df78e 4,12-15,76,85-99
+docs/roadmap/enterprise-readiness-completion-checklist.md
+  s_c2211f286457dc::t_2de7770dd47096 6-7,15,22,46-63,67-69,77,91-93,100,112,145-147,175-176,203,231,264-265,287,311-312,335,379-380,412-414,422,438-439,464-466,474
+docs/roadmap/enterprise-readiness-pr-board.md
+  s_c2211f286457dc::t_44d2d1d616e183 3-7,14
+docs/roadmap/enterprise-readiness-pr-plan.md
+  s_c2211f286457dc::t_d586a7abda4069 6
+docs/roadmap/enterprise-readiness-roadmap.md
+  s_c2211f286457dc::t_d725bc69a49f63 3-7,26
+docs/runbooks/1907-credential-control.md
+  s_c2211f286457dc::t_4507757f6d2cac 3-6
+docs/runbooks/database-migration-authority.md
+  s_c2211f286457dc::t_13403fa99be21d 342-344
+docs/strategy/fardb-project-continuity.md
+  s_c2211f286457dc::t_7bbc73d5193cb8 12,16-18,140-143,712-715,750-755,771
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a150c695cad23aeb3ce5ed5b6d3b257705f3d0ae",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
