@@ -87,3 +87,27 @@ Capture the collector CLI's complete stdout report only in protected operator st
 ## Merge verification during the billing lock
 
 For this runbook PR, record the verified head, changed paths, substitute checks and results, and identify any required Actions check skipped specifically because of billing. Reference a dated project-owner approval outside this runbook before applying any exception, and identify the exact checks it covers in the PR. Review requirements, actual check failures and operational permits retain their usual effect. Revisit automated CI/CD after Actions billing is restored.
+
+## Access revocation service levels
+
+These proposed FarDb deadlines apply to staging and hosting access after
+adoption. The custodian tracks elapsed time in UTC. The approval and execution
+order above governs credential changes throughout the response.
+
+| Trigger | Clock starts | Deadline for effective removal |
+| --- | --- | --- |
+| Scheduled departure or role change | Approved effective time | At the effective time. Prepare the change in advance. |
+| Unscheduled loss of entitlement | Receipt of authorized removal notice | Within 4 elapsed hours |
+| Suspected credential compromise | First report to the custodian or incident responder | Within 1 elapsed hour |
+
+The custodian identifies affected grants, credentials, active sessions and
+consumer bindings. The clock stops when provider evidence confirms removal of
+the affected access, including invalidation of applicable sessions. For a
+shared credential, follow the approved rotation and consumer verification
+procedure above. Escalate immediately to the ratifier if authorization,
+provider access or dependencies threaten the deadline. Keep partial removals
+open and record any missed deadline.
+
+The ratifier reviews the protected record of trigger time, effective removal
+time, scope, outcome and redacted provider receipt references. Link only the
+redacted receipt from the tracking issue.
