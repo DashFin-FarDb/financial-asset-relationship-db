@@ -1,0 +1,21 @@
+pyproject.toml
+  s_c2211f286457dc::t_4adbd35649bba9 65-66
+requirements-dev.txt
+  s_c2211f286457dc::t_67a58ae040e923 14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cf658a4f07bee3eaefa64bfa42e0b34e10c99e7f",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
