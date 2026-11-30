@@ -86,9 +86,8 @@ Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Action
 
 The [release evidence pack](release-evidence-pack.md) defines the release proof. The
 [completion checklist](roadmap/enterprise-readiness-completion-checklist.md) applies those criteria to each tracked item.
-The cross-repository review of the audited SHA identified a clean-install OpenTelemetry test dependency gap,
-failing auth/rebuild regressions, and an unresolved tenant ownership contract for rebuild jobs. These findings
-remain separate from earlier SHA-bound closures and need disposition before relying on current release evidence.
+[PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044) restored the developer
+tracing dependencies and auth/rebuild regression coverage. Rebuild-job tenant ownership still needs disposition.
 
 ## Roadmap Status Snapshot
 

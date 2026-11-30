@@ -327,7 +327,7 @@ Stable IDs for boundary hardening follow-ups. Status legend matches this pack. A
 items require the machine-checkable evidence markers listed under
 [Hardening evidence markers](#hardening-evidence-markers).
 
-Board mirror: [Enterprise Readiness PR Board — Hardening backlog](archive/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
+Current hardening status is tracked in the [enterprise readiness index](enterprise-readiness-index.md).
 
 | ID      | Priority | Work                                                                                                                 | Mapped gate                        | Automation                                       | Status                                                             |
 | ------- | -------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
