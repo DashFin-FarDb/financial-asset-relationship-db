@@ -397,7 +397,7 @@ compatibility.
 GitHub Actions (`.github/workflows/`) include, among others:
 
 - `ci.yml` — primary Python CI: 3.10/3.11/3.12 matrix running ruff, flake8, black, isort, mypy, pylint, `pytest
-  --cov=src`, and the GRAC v1 conformance check (`tools/ci/check_relationship_assertion_contract.py`), plus a
+--cov=src`, and the GRAC v1 conformance check (`tools/ci/check_relationship_assertion_contract.py`), plus a
   PostgreSQL 15/16 ledger-profile job.
 - `frontend-ci.yml` — `npm ci`, `npm run lint`, `npm run test:coverage -- --ci`, `npm run build`.
 - `hosted-readiness.yml` — manual (`workflow_dispatch`) hosted deployment smoke check (see "Hosted readiness smoke
