@@ -61,7 +61,11 @@ for the evidence boundary and remaining criteria.
 
 Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Actions readiness milestones landed:
 
-- **H-P1–H-P3 hardening backlog (PRs #1965–#1975):** All 11 hardening IDs implemented and merged (`H-P1-04`, `H-P2-01`–`H-P2-05`, `H-P3-01`–`H-P3-05`), and the `H-P2-03` single-running-job partial unique index was applied live to hosted Supabase with SHA-bound verification (`docs/evidence-records/hp203-single-running-index-migration-48a36108.md`, PR #1976). The cumulative `hardening_tier` P1–P3 workflow wiring subsequently merged in PR #2010 and #1917 closed.
+- **H-P1–H-P3 hardening backlog (PRs #1965–#1975):** All 11 hardening IDs implemented and merged (`H-P1-04`,
+  `H-P2-01`–`H-P2-05`, `H-P3-01`–`H-P3-05`), and the `H-P2-03` single-running-job partial unique index was
+  applied live to hosted Supabase with SHA-bound verification
+  (`docs/evidence-records/hp203-single-running-index-migration-48a36108.md`, PR #1976). The cumulative
+  `hardening_tier` P1–P3 workflow wiring subsequently merged in PR #2010 and #1917 closed.
 - **Operational drills (PR #1982, closing #1919):** All 5 representative operational drills executed and passed (`docs/testing/operational-drill-execution-records.md`).
 - **Production-scale validation (PR #1983, closing #1918):** Deterministic `SCALE10K` (10,000 assets / 50,000 directed relationships) PostgreSQL 18.6 baseline recorded (`docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md`).
 - **Multi-region / advanced hosting strategy (PR #1984, closing #1920):** Accepted Active-Passive single-writer topology in `docs/adr/0012-multi-region-and-advanced-hosting-strategy.md`.
