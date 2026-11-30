@@ -17,6 +17,7 @@ from api.idempotency import (
 )
 from api.models import User
 from api.routers import graph_admin
+from api.tenant_context import DEFAULT_TENANT_ID, TenantContext
 
 UTC = timezone.utc
 
@@ -94,16 +95,23 @@ async def test_rebuild_graph_replays_cached_response_for_same_idempotency_key(
     monkeypatch.setattr(graph_admin, "_claim_rebuild_or_raise", lambda: _DummyLock())
     monkeypatch.setattr(graph_admin, "_execute_rebuild_with_error_handling", _fake_execute)
     user = User(username="admin", disabled=False)
+    tenant_context = TenantContext(tenant_id=DEFAULT_TENANT_ID, actor_id=user.username, isolation_enforced=False)
 
     try:
-        first = await graph_admin.rebuild_graph(current_user=user, idempotency_key="idem-rebuild-001")
-        second = await graph_admin.rebuild_graph(current_user=user, idempotency_key="idem-rebuild-001")
+        first = await graph_admin.rebuild_graph(
+            current_user=user, _tenant_ctx=tenant_context, idempotency_key="idem-rebuild-001"
+        )
+        second = await graph_admin.rebuild_graph(
+            current_user=user, _tenant_ctx=tenant_context, idempotency_key="idem-rebuild-001"
+        )
         assert first == second == {"status": "rebuilt", "job_id": "job-1"}
         assert calls == 1
 
         # Malformed key returns 400
         with pytest.raises(HTTPException) as exc_info:
-            await graph_admin.rebuild_graph(current_user=user, idempotency_key="invalid key!")
+            await graph_admin.rebuild_graph(
+                current_user=user, _tenant_ctx=tenant_context, idempotency_key="invalid key!"
+            )
         assert exc_info.value.status_code == 400
     finally:
         rebuild_idempotency_store.clear()

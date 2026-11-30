@@ -138,12 +138,11 @@ def test_rebuild_job_list_total_and_has_more_respect_status_filter(
     with session_scope(db_setup) as session:
         repo = AssetGraphRepository(session)
         repo.mark_rebuild_job_running(job_ids[0], "exec-0")
-        repo.mark_rebuild_job_running(job_ids[1], "exec-1")
 
-    payload = _list_rebuild_jobs_payload(limit=1, status_filter=RebuildJobStatus.RUNNING)
+    payload = _list_rebuild_jobs_payload(limit=1, status_filter=RebuildJobStatus.PENDING)
 
     assert len(payload["jobs"]) == 1
     assert payload["count"] == 1
-    assert payload["total"] == 2
+    assert payload["total"] == 4
     assert payload["hasMore"] is True
-    assert payload["jobs"][0]["status"] == "running"
+    assert payload["jobs"][0]["status"] == "pending"

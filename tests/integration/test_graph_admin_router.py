@@ -31,12 +31,15 @@ from api.auth import (
     get_current_active_user,
 )
 from api.graph_lifecycle import reset_graph, set_graph
+from api.tenant_context import DEFAULT_TENANT_ID, TenantContext
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, create_session_factory, init_db
 from src.data.repository import AssetGraphRepository, RebuildFailureDetails, session_scope
 from src.data.sample_data import create_sample_database
 
 pytestmark = pytest.mark.integration
+
+ADMIN_TENANT_CONTEXT = TenantContext(tenant_id=DEFAULT_TENANT_ID, actor_id="admin", isolation_enforced=False)
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import sessionmaker
@@ -374,7 +377,7 @@ def test_rebuild_transition_emitters_cover_job_lifecycle(
             yield session
 
     monkeypatch.setattr(graph_admin, "_rebuild_persistence_session", persistence_session)
-    graph_admin.cancel_rebuild_job(cancel_job_id, User(username="admin", disabled=False))
+    graph_admin.cancel_rebuild_job(cancel_job_id, User(username="admin", disabled=False), ADMIN_TENANT_CONTEXT)
     graph_admin._finalize_cancellation_safe(  # pylint: disable=protected-access
         session_factory, cancel_job_id, "exec-cancel"
     )
@@ -445,7 +448,7 @@ async def test_rebuild_returns_429_when_rebuild_already_running(
     graph_admin._REBUILD_RUNTIME.mark_busy()  # pylint: disable=protected-access
     try:
         with caplog.at_level(logging.INFO, logger="api.routers.graph_admin"), pytest.raises(HTTPException) as exc_info:
-            await graph_admin.rebuild_graph(User(username="admin", disabled=False))
+            await graph_admin.rebuild_graph(User(username="admin", disabled=False), ADMIN_TENANT_CONTEXT)
     finally:
         graph_admin._REBUILD_RUNTIME.mark_idle(succeeded=True)  # pylint: disable=protected-access
 
@@ -486,7 +489,7 @@ async def test_rebuild_contention_maps_to_429_without_claiming_success_when_exec
     monkeypatch.setattr(graph_admin, "_run_rebuild_in_executor", _fake_executor_acquisition_error)
     try:
         with pytest.raises(HTTPException) as exc_info:
-            await graph_admin.rebuild_graph(User(username="admin", disabled=False))
+            await graph_admin.rebuild_graph(User(username="admin", disabled=False), ADMIN_TENANT_CONTEXT)
         assert exc_info.value.status_code == 429
         assert graph_admin.get_runtime_lifecycle_state() == graph_admin.GraphRuntimeLifecycleState.FAILED
     finally:
@@ -512,7 +515,7 @@ async def test_rebuild_lock_lost_maps_to_503_when_executor_raises_directly(
 
     try:
         with pytest.raises(HTTPException) as exc_info:
-            await graph_admin.rebuild_graph(User(username="admin", disabled=False))
+            await graph_admin.rebuild_graph(User(username="admin", disabled=False), ADMIN_TENANT_CONTEXT)
 
         assert exc_info.value.status_code == 503
 
@@ -645,7 +648,7 @@ async def test_rebuild_unexpected_programming_error_emits_sentinel_and_audits(
 
     try:
         with caplog.at_level(logging.INFO, logger="api.routers.graph_admin"), pytest.raises(HTTPException) as exc_info:
-            await graph_admin.rebuild_graph(User(username="admin", disabled=False))
+            await graph_admin.rebuild_graph(User(username="admin", disabled=False), ADMIN_TENANT_CONTEXT)
 
         assert exc_info.value.status_code == 500
 
