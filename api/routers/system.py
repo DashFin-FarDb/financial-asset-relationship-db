@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest  # pylint: disable=import-error
 
+from src.config import get_settings
 from src.governance import audit
 from src.models.financial_models import AssetClass
 from src.observability.facade import ObservabilityEvent, log_event
@@ -427,10 +428,28 @@ async def get_sectors() -> dict[str, list[str]]:
 
 def _audit_reviewer(request: Request) -> None:
     """Authenticate the dedicated FarDb audit reader."""
-    expected = os.getenv("GNC_AUDIT_REVIEWER_TOKEN", "")
+    expected = get_settings().gnc_audit_reviewer_token
     scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
-    if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode(), expected.encode()):
-        raise HTTPException(status_code=401, detail="Audit reader authentication required")
+    if (
+        not expected
+        or scheme.lower() != "bearer"
+        or not hmac.compare_digest(supplied.strip().encode(), expected.encode())
+    ):
+        raise HTTPException(
+            status_code=401, detail="Audit reader authentication required", headers={"WWW-Authenticate": "Bearer"}
+        )
+
+
+def _audit_unavailable(exc: Exception) -> NoReturn:
+    """Log only the error type and return a bounded response."""
+    log_event(
+        logger,
+        logging.ERROR,
+        ObservabilityEvent(
+            event="gnc_audit_read_failed", message="Audit read failed", metadata={"error": type(exc).__name__}
+        ),
+    )
+    raise HTTPException(status_code=503, detail="Audit storage unavailable") from exc
 
 
 @router.get("/api/gnc/audit", dependencies=[Depends(_audit_reviewer)])
@@ -448,9 +467,11 @@ def list_audit_receipts(
             {"event_id": item["Key"][len(audit.PREFIX) :], "version": item["VersionId"]}
             for item in page.get("Versions", [])
         ]
+        if page["IsTruncated"] and not items:
+            raise ValueError("Missing audit continuation")
         return {"events": items, "next_after": items[-1]["event_id"] if page["IsTruncated"] else None}
-    except (BotoCoreError, ClientError, KeyError, ValueError, IndexError) as exc:
-        raise HTTPException(status_code=503, detail="Audit inventory unavailable") from exc
+    except (BotoCoreError, ClientError, KeyError, ValueError) as exc:
+        _audit_unavailable(exc)
 
 
 @router.get("/api/gnc/audit/{event_id}", dependencies=[Depends(_audit_reviewer)])
@@ -464,6 +485,6 @@ def get_audit_receipt(
     except ClientError as exc:
         if exc.response["Error"]["Code"] in {"NoSuchKey", "NoSuchVersion", "404"}:
             raise HTTPException(status_code=404, detail="Receipt unavailable") from exc
-        raise HTTPException(status_code=503, detail="Audit storage unavailable") from exc
+        _audit_unavailable(exc)
     except (BotoCoreError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=503, detail="Audit receipt unavailable") from exc
+        _audit_unavailable(exc)

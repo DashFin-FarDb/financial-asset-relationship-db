@@ -11,6 +11,7 @@ python-multipart>=0.0.20
 numpy>=1.26.0
 
 # Serverless / database dependencies
+boto3==1.44.15  # S3 Object Lock audit receipts
 mangum==0.22.0
 psycopg2-binary>=2.9.9
 sqlalchemy>=2.0.0,<2.1.0

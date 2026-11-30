@@ -39,3 +39,9 @@ receipt IDs. Record missing or cancelled jobs and failed writes as coverage
 gaps. Before declaring hosted observation active, verify the reader can retrieve
 a real receipt and that replacement, delete and shortened retention are denied
 under the deployed policies. Local tests establish application behavior only.
+
+For stale or incomplete evaluations, a needs-human receipt preserves the
+triggering revision separately from the evaluated head and target (null when
+unavailable). A pass or block requires exact agreement with the triggering
+head and base. Provision the archive before enabling the workflow on main:
+missing storage or credentials fail recording.

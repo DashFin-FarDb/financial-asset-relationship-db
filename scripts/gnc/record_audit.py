@@ -24,11 +24,18 @@ def main() -> None:
         or pr["number"] != report["pr_number"]
     ):
         raise ValueError("Advisory target mismatch")
+    bindings = report["bindings"]
+    head = bindings.get("head_sha")
+    target = bindings.get("target_sha")
+    if report["state"] != "needs-human" and (head != pr["head"]["sha"] or target != pr["base"]["sha"]):
+        raise ValueError("Advisory revision mismatch")
     receipt = Receipt(
         event_id=f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
         repository=REPOSITORY,
         pr_number=pr["number"],
         head_sha=pr["head"]["sha"],
+        evaluated_head_sha=head,
+        evaluated_target_sha=target,
         evaluator_sha=pr["base"]["sha"],
         state=report["state"],
         report_sha256=hashlib.sha256(raw).hexdigest(),

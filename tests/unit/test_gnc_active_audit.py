@@ -12,7 +12,10 @@ from fastapi.testclient import TestClient
 
 from api.routers import system
 from scripts.gnc import record_audit
+from src.config.settings import load_settings
 from src.governance import audit
+
+pytestmark = pytest.mark.unit
 
 
 def test_evaluation_receipt_boundary(tmp_path, monkeypatch):
@@ -24,12 +27,21 @@ def test_evaluation_receipt_boundary(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_RUN_ID", "42")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
     monkeypatch.setenv("GNC_AUDIT_REVIEWER_TOKEN", "local-review-only")
+    monkeypatch.setattr(system, "get_settings", load_settings)
     pr = {"number": 7, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}}
     (tmp_path / "event.json").write_text(
         json.dumps({"repository": {"full_name": audit.REPOSITORY}, "pull_request": pr})
     )
     (tmp_path / "gnc-advisory.json").write_text(
-        json.dumps({"repository": audit.REPOSITORY, "pr_number": 7, "state": "needs-human", "subject": "private"})
+        json.dumps(
+            {
+                "repository": audit.REPOSITORY,
+                "pr_number": 7,
+                "state": "needs-human",
+                "subject": "private",
+                "bindings": {},
+            }
+        )
     )
     client.put_object.return_value = {"VersionId": "v1"}
     record_audit.main()
@@ -43,7 +55,9 @@ def test_evaluation_receipt_boundary(tmp_path, monkeypatch):
     app.include_router(system.router)
     reader = TestClient(app)
     path = "/api/gnc/audit/42-1?version=v1"
-    assert reader.get(path).status_code == 401
+    unauthorized = reader.get(path)
+    assert unauthorized.status_code == 401
+    assert unauthorized.headers["WWW-Authenticate"] == "Bearer"
     assert reader.delete(path).status_code == 405
     headers = {"Authorization": "Bearer local-review-only"}
     obj = dict(
@@ -61,3 +75,30 @@ def test_evaluation_receipt_boundary(tmp_path, monkeypatch):
         "IsTruncated": False,
     }
     assert reader.get("/api/gnc/audit", headers=headers).json()["events"] == [{"event_id": "42-1", "version": "v1"}]
+
+
+def test_writer_refuses_pass_bound_to_another_head(tmp_path, monkeypatch):
+    """Reject a pass for a stale revision before requesting storage."""
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    event_path = tmp_path / "event.json"
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    event_path.write_text(
+        json.dumps(
+            {
+                "repository": {"full_name": audit.REPOSITORY},
+                "pull_request": {"number": 7, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}},
+            }
+        )
+    )
+    (tmp_path / "gnc-advisory.json").write_text(
+        json.dumps(
+            {
+                "repository": audit.REPOSITORY,
+                "pr_number": 7,
+                "state": "pass",
+                "bindings": {"head_sha": "c" * 40, "target_sha": "b" * 40},
+            }
+        )
+    )
+    with pytest.raises(ValueError, match="revision mismatch"):
+        record_audit.main()

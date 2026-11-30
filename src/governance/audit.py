@@ -2,15 +2,16 @@
 
 import base64
 import hashlib
-import os
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 import boto3
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.config import get_settings
+
 PREFIX = "gnc/fardb/v1/"
-REPOSITORY = "dashfin-fardb/financial-asset-relationship-db"
+REPOSITORY: Final = "dashfin-fardb/financial-asset-relationship-db"
 EventId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}-[1-9][0-9]{0,9}$")]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Commit = Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
@@ -25,6 +26,8 @@ class Receipt(BaseModel):
     repository: Literal["dashfin-fardb/financial-asset-relationship-db"]
     pr_number: Annotated[int, Field(gt=0)]
     head_sha: Commit
+    evaluated_head_sha: Commit | None = None
+    evaluated_target_sha: Commit | None = None
     evaluator_sha: Commit
     state: Literal["pass", "block", "needs-human"]
     report_sha256: Digest
@@ -32,9 +35,12 @@ class Receipt(BaseModel):
 
 def storage():
     """Bind the client to the configured bucket and AWS account."""
+    settings = get_settings()
+    if not settings.gnc_audit_bucket or not settings.gnc_audit_owner:
+        raise ValueError("Missing GNC audit storage configuration")
     return boto3.client("s3"), {
-        "Bucket": os.environ["GNC_AUDIT_BUCKET"],
-        "ExpectedBucketOwner": os.environ["GNC_AUDIT_OWNER"],
+        "Bucket": settings.gnc_audit_bucket,
+        "ExpectedBucketOwner": settings.gnc_audit_owner,
     }
 
 
