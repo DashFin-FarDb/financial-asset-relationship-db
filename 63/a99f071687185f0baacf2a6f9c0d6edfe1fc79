@@ -1,0 +1,19 @@
+docs/roadmap/enterprise-readiness-completion-checklist.md
+  s_c2211f286457dc::t_8c80b64a932c2a 16-19
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "63a99f071687185f0baacf2a6f9c0d6edfe1fc79",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
