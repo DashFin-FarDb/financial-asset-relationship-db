@@ -100,10 +100,12 @@ order above governs credential changes throughout the response.
 | Suspected credential compromise    | First report to the custodian or incident responder | Within 1 elapsed hour                                 |
 
 If compromise is reported during a pending removal, apply the earlier of the
-existing deadline and one hour from the first compromise report.
+existing deadline and one hour from the first compromise report. Whoever receives
+the first report immediately alerts the custodian and ratifier with its original
+UTC time. Record receipt and hand-off in the protected incident record.
 
 The four-hour limit covers every unscheduled removal unless an earlier deadline
-applies. When compromise is suspected, contact the ratifier immediately. Use a
+applies. For credential containment, use a
 standing emergency authorization if the ratifier has issued one in advance.
 It must identify the custodian and backup, affected environment and identity,
 permitted containment actions, activation trigger, validity window and receipt
@@ -111,8 +113,9 @@ location. On a matching report, the named responder may disable the affected
 grant and invalidate its sessions within that scope immediately, notify the
 ratifier, and record the actions for review. Shared credential rotation still
 follows the approved consumer and recovery plan. Without a matching authorization,
-seek incident-specific approval. If the
-ratifier is unavailable, escalate to the incident owner to obtain authorization.
+seek incident-specific approval. If the ratifier is unavailable, escalate to
+the incident owner to obtain authorization. Any rebuild, recovery or graph
+state transition requires its own [operating authority](../governance/state-machine-and-operating-authority.md).
 Waiting for approval does not pause the clock.
 
 Under the applicable authorization, the custodian:
