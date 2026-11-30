@@ -620,9 +620,14 @@ def test_startup_reconciliation_lock_release_behavior(
 
         def __init__(self, **_kwargs) -> None:
             self.lock_was_reacquired = lock_reacquired
+            self.lock = fake_lock
 
-        def ensure_safe_to_execute(self, cancellation_event=None) -> None:
-            """Simulate blocking execution or passing."""
+        def get_reconciliation_plan(self) -> object:
+            """Return the plan used by this test double."""
+            return object()
+
+        def consume_reconciliation_plan(self, plan: object, cancellation_event=None) -> None:
+            """Simulate execution being blocked or completing."""
             if should_raise:
                 raise ExecutionBlockedError("wait", action="wait", inconsistency_type="none")
             return None
