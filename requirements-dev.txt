@@ -10,6 +10,7 @@ pytest-codspeed>=4.0.0
 pytest-mergify>=2026.11.5
 anyio==4.16.0
 PyYAML>=6.0.3
+opentelemetry-sdk==1.45.2
 
 # Lint / format / typing / repo tools
 flake8>=6.0.0
