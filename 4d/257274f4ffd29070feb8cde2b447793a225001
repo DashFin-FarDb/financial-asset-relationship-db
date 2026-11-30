@@ -1,0 +1,23 @@
+docs/OBSERVABILITY_MASTER_SPEC.md
+  s_c2211f286457dc::t_bac167b447d0be 127-144
+docs/governance/governance-and-compliance-agent-v1.md
+  s_c2211f286457dc::t_11477c471a0f2a 169-186
+docs/runbooks/1907-credential-control.md
+  s_c2211f286457dc::t_cb645e7ffed183 90-113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4d257274f4ffd29070feb8cde2b447793a225001",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
