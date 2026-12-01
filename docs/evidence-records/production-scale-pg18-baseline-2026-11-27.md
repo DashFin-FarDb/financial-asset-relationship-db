@@ -30,17 +30,17 @@ this record establishes the deterministic PostgreSQL scale dataset and advisory 
 
 ## 3. Observed Measurements
 
-| Measurement | Observed Result | Advisory Budget | Status |
-| --- | ---: | ---: | --- |
-| Graph construction (`SCALE10K`, 10k / 50k) | `0.607 s` | `<= 5.0 s` | Within budget |
-| PostgreSQL 18 snapshot persistence (`save_graph`) | `21.881 s` | `<= 60.0 s` | Within budget |
-| PostgreSQL 18 persistence load (`load_graph`) | `1.614 s` | `<= 10.0 s` | Within budget |
-| Loaded assets / directed relationships | `10,000 / 50,000` | Exact match | Exact match |
-| Distributed lock refreshes (`graph_rebuild`) | `25 / 25` succeeded | `25 / 25` | Passed |
-| Lock refresh median / max latency | `3.986 ms` / `6.924 ms` | `<= 250 ms` | Within budget |
-| PostgreSQL database size (`pg_database_size`) | `22,288,063 bytes` (`21.3 MiB`) | — | Recorded |
-| Peak traced Python allocation (`tracemalloc`) | `176,657,936 bytes` (`168.5 MiB`) | `<= 512 MiB` | Within budget |
-| Process max RSS (`ru_maxrss`) | `439,964 KiB` (`429.7 MiB`) | `<= 1,024 MiB` | Within budget |
+| Measurement                                       |                   Observed Result | Advisory Budget | Status        |
+| ------------------------------------------------- | --------------------------------: | --------------: | ------------- |
+| Graph construction (`SCALE10K`, 10k / 50k)        |                         `0.607 s` |      `<= 5.0 s` | Within budget |
+| PostgreSQL 18 snapshot persistence (`save_graph`) |                        `21.881 s` |     `<= 60.0 s` | Within budget |
+| PostgreSQL 18 persistence load (`load_graph`)     |                         `1.614 s` |     `<= 10.0 s` | Within budget |
+| Loaded assets / directed relationships            |                 `10,000 / 50,000` |     Exact match | Exact match   |
+| Distributed lock refreshes (`graph_rebuild`)      |               `25 / 25` succeeded |       `25 / 25` | Passed        |
+| Lock refresh median / max latency                 |           `3.986 ms` / `6.924 ms` |     `<= 250 ms` | Within budget |
+| PostgreSQL database size (`pg_database_size`)     |   `22,288,063 bytes` (`21.3 MiB`) |               — | Recorded      |
+| Peak traced Python allocation (`tracemalloc`)     | `176,657,936 bytes` (`168.5 MiB`) |    `<= 512 MiB` | Within budget |
+| Process max RSS (`ru_maxrss`)                     |       `439,964 KiB` (`429.7 MiB`) |  `<= 1,024 MiB` | Within budget |
 
 ## 4. Non-Negotiable Boundary & Limits
 
@@ -61,16 +61,16 @@ No rerun is needed to preserve these valid results.
 
 ### Proposed institutional SLA v1 (owner-approved targets, 2026-12-01)
 
-| Term | Target / calculation |
-| --- | --- |
-| Availability | At least 99.9% of eligible minutes in a UTC calendar month |
-| Calculation | `(eligible_minutes - downtime_minutes) / eligible_minutes * 100` |
-| Standard traversal and relationship-index latency | p95 < 250 ms and p99 < 500 ms, excluding 4xx and over-quota requests |
-| Rate entitlement | 50 requests/second per enrolled institutional tenant by default; explicit tenant overrides |
-| Monthly availability [99.0%, 99.9%) | 10% monthly fee credit |
-| Monthly availability [95.0%, 99.0%) | 25% monthly fee credit |
-| Monthly availability < 95.0% | 50% monthly fee credit; proposed client termination right |
-| Monthly availability >= 99.9% | No availability credit |
+| Term                                              | Target / calculation                                                                       |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Availability                                      | At least 99.9% of eligible minutes in a UTC calendar month                                 |
+| Calculation                                       | `(eligible_minutes - downtime_minutes) / eligible_minutes * 100`                           |
+| Standard traversal and relationship-index latency | p95 < 250 ms and p99 < 500 ms, excluding 4xx and over-quota requests                       |
+| Rate entitlement                                  | 50 requests/second per enrolled institutional tenant by default; explicit tenant overrides |
+| Monthly availability [99.0%, 99.9%)               | 10% monthly fee credit                                                                     |
+| Monthly availability [95.0%, 99.0%)               | 25% monthly fee credit                                                                     |
+| Monthly availability < 95.0%                      | 50% monthly fee credit; proposed client termination right                                  |
+| Monthly availability >= 99.9%                     | No availability credit                                                                     |
 
 Excluded minutes require recorded scheduled maintenance with at least 48 hours
 advance notice or an approved force-majeure event (including a provider regional
