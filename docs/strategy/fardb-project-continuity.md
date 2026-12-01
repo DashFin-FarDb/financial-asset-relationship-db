@@ -137,6 +137,13 @@ Primary authorities:
 
 ## Active commitments
 
+### FPC-2026-12-01-AIRLOCK — Implement standalone ingestion staging
+
+- **Status:** NEXT. [ADR 0014](../adr/0014-ingestion-airlock-staging-boundary.md) defines the architecture.
+- **Owner:** FarDb maintainer.
+- **Completion evidence:** Implementation refs and staging results for schema parity, vault custody,
+  reviewer-bound signing and replay-safe outbox delivery into the frozen GRAC v1 contract.
+
 ### FPC-2026-11-21-01 — Ratify staged CQ-03D-02 evidence collection
 
 - **Type:** Read-only production evidence-collection procedure and status reconciliation
@@ -812,9 +819,3 @@ Update this ledger whenever a FarDB discussion produces an agreed plan, architec
 conclusion, roadmap change, material blocker, milestone, handoff, or completion claim. Reconcile existing entries
 instead of appending duplicates, and require repository or target-environment evidence before advancing an item to
 `Implemented` or `Verified`.
-
-### FPC-2026-12-01-AIRLOCK
-
-[ADR 0014](../adr/0014-ingestion-airlock-staging-boundary.md) defines standalone staging upstream
-of the frozen GRAC v1 boundary. The schema, vault, reviewer signing and outbox implementation
-remain NEXT pending their respective implementation and verification.

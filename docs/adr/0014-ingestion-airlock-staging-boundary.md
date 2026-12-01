@@ -89,8 +89,8 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
 
 - `grac.v1` remains frozen, devoid of raw payload bytes, and insulated from probabilistic triage queues and webhook
   bursts.
-- Placing `airlock_*` in the `coordination` ledger isolates staging write amplification from `ASSET_GRAPH_DATABASE_URL`
-  while preserving SQLite test parity.
+- The coordination ledger separates staging schema ownership from graph schema ownership. Physical write isolation
+  depends on separately provisioned database resources.
 - Domain-partitioned vault retention allows distinct accounting retention and personal-data erasure procedures.
 - Reviewer-scoped STS + KMS signing prevents server-initiated forgery of human approvals and records principal-tagged
   CloudTrail audit evidence.
