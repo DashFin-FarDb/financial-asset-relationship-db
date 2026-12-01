@@ -31,3 +31,23 @@
 - Captured on Linux x86_64, Python 3.14.4 using isolated local SQLite (file-backed per-thread connections for contention mode, in-memory for capacity mode).
 - Complements the PostgreSQL 18.6 `SCALE10K` baseline in [production-scale-pg18-baseline-2026-11-27.md](production-scale-pg18-baseline-2026-11-27.md).
 - Does **not** claim million-node production certification; provides a reproducible local harness (`scripts/benchmark_capacity_envelope.py`) that also accepts `--database-url <postgres_url>` for hosted/disposable PostgreSQL runs.
+
+## 4. Explicit admission and rate limits
+
+| Dimension | Enforced / evidenced boundary |
+| --- | --- |
+| Simultaneous running graph rebuilds | **1** per database, enforced by `uq_rebuild_jobs_single_running` |
+| Tested local contention | Eight SQLite workers, 120 acquisition attempts; not eight concurrent rebuilds |
+| Institutional request rate | Proposed default **50 RPS per tenant**; requires shared gateway/application limiter |
+| Simultaneous read requests | No production ceiling established by these retained measurements |
+
+RPS is a rate quota, not a simultaneous-request count. Returning 429 before
+execution enforces the rate entitlement; these rejected requests are excluded
+from SLA latency and availability request evidence. A per-IP limit does not
+implement a per-tenant entitlement. Deployments must verify shared enforcement
+across workers before advertising the quota as active.
+
+The evidence manifest linked from the PG18 record hashes the original retained
+capacity report at its source commit. Preserve that snapshot; attach any later
+measurements as new records. The [institutional SLA profile](production-scale-pg18-baseline-2026-11-27.md#proposed-institutional-sla-v1-owner-approved-targets-2026-12-01)
+sets commercial targets without treating the SQLite run as a PG18 saturation test.

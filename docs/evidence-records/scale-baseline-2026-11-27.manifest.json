@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "sealed_at": "2026-12-01",
+  "source_commit": "2257993c700c80304c5a7d599e1e3b8076d94a9f",
+  "classification": "retained-local-measurements",
+  "records": [
+    {
+      "path": "docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md",
+      "sha256": "1083488cc946c5aad6d0ab1970c75edc97aaf0271d9450ada417108f15544b83"
+    },
+    {
+      "path": "docs/evidence-records/capacity-envelope-baseline-2026-11-27.md",
+      "sha256": "88c31868de8b3ad3b4fd45924065d58e80103993dacf75cd95011b5358c950a3"
+    }
+  ]
+}
