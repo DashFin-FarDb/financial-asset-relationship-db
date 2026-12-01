@@ -88,5 +88,86 @@ services:
       api:
         condition: service_healthy
 
+  tlpt-api:
+    image: ${FARDB_API_IMAGE:-fardb-api}
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      target: runtime
+    profiles: ["tlpt"]
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    ports:
+      - "127.0.0.1:18000:8000"
+    networks: [tlpt]
+    volumes:
+      - tlpt-data:/data
+    tmpfs:
+      - /tmp
+    env_file:
+      - .env.tlpt
+    environment:
+      ENV: production
+      DATABASE_URL: sqlite:////data/fardb.db
+      ASSET_GRAPH_DATABASE_URL: sqlite:////data/fardb.db
+      COORDINATION_DATABASE_URL: sqlite:////data/fardb.db
+      # Provisioning credentials belong only to the migration service.
+      ADMIN_PASSWORD: ""
+      ALLOWED_ORIGINS: http://localhost:13000
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  tlpt-migrate:
+    image: ${FARDB_MIGRATION_IMAGE:-fardb-migration}
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      target: migration
+    profiles: ["tlpt"]
+    restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    networks: [tlpt]
+    volumes:
+      - tlpt-data:/data
+    tmpfs:
+      - /tmp
+    env_file:
+      - .env.tlpt
+    environment:
+      ENV: production
+      DATABASE_URL: sqlite:////data/fardb.db
+      ASSET_GRAPH_DATABASE_URL: sqlite:////data/fardb.db
+      COORDINATION_DATABASE_URL: sqlite:////data/fardb.db
+    command: ["python", "-m", "scripts.migrate_database"]
+
+  tlpt-frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:18000
+    profiles: ["tlpt"]
+    restart: "no"
+    networks: [tlpt]
+    ports:
+      - "127.0.0.1:13000:3000"
+    depends_on:
+      tlpt-api:
+        condition: service_healthy
+
+networks:
+  tlpt:
+    internal: true
+
 volumes:
   api-data:
+  tlpt-data:

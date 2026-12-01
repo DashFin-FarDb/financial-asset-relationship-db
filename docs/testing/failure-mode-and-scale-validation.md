@@ -52,3 +52,61 @@ pytest tests/integration/test_graph_persistence_scale_validation.py -q
 pytest tests/integration/test_distributed_hosting_failure_modes.py -q
 # 6 passed
 ```
+
+## Threat-led red-team preparation
+
+Use the Compose `tlpt` profile to rehearse an approved engagement against the
+same API build target and frontend source as the production Compose stack.
+The replica uses a separate data volume, internal network and loopback ports.
+Record image digests and commit SHA, selected fixtures, runtime configuration,
+and differences from the target deployment before the exercise. This SQLite
+replica covers application rehearsal. PostgreSQL behavior, hosted identity,
+provider networks and production controls require their own scoped environment.
+
+### Rules of engagement
+
+The control team lead records the business functions, target systems and exact
+addresses, threat intelligence scenarios, tester identities, provider consent,
+test window, permitted techniques and evidence objectives. Obtain written
+approval of scope and rules before active testing. The plan records permitted
+data access, rate and resource limits, cleanup steps, communications cadence
+and the stop contact. Approve any changes to targets or techniques through the
+control team and test managers.
+
+Stop immediately on unexpected external access, unapproved data exposure,
+uncontrolled availability impact or a control-team stop request. Preserve
+timestamps and bounded logs, notify the control team and resume only after
+the owner approves the revised plan. Exercise accounts and secrets must be
+unique to the replica. Use synthetic or approved sanitized fixtures and
+keep findings and raw test evidence in access-controlled storage.
+
+### Replica operation
+
+Create a protected, ignored `.env.tlpt` with unique SECRET_KEY, ADMIN_USERNAME
+and ADMIN_PASSWORD values. Restrict access to its owner. Set the Compose
+interpolation variables SECRET_KEY, ADMIN_USERNAME and NEXT_PUBLIC_API_URL
+to exercise-only values as well, because Compose validates the full file.
+Use project name `fardb-tlpt` consistently and explicit service names:
+
+```bash
+docker compose -p fardb-tlpt -f docker-compose.production.yml --profile tlpt build tlpt-api tlpt-migrate tlpt-frontend
+docker compose -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm tlpt-migrate
+docker compose -p fardb-tlpt -f docker-compose.production.yml --profile tlpt up -d tlpt-api tlpt-frontend
+```
+
+Verify readiness at localhost:18000/api/ready and the UI at localhost:13000.
+Confirm the project network and volume identities before loading fixtures.
+Use the control team's secure tunnel for remote testers. Capture results,
+stop the replica services, revoke exercise credentials and clean test data
+after the evidence owner accepts the retained record.
+
+### Results and remediation
+
+Capture red-team and blue-team timelines, observed detection and response,
+business impact, and deviations from the approved plan. Assign findings an
+owner and remediation deadline, retest each fix and retain evidence of closure.
+Formal DORA TLPT follows the applicable authority's scope and methodology,
+including live production testing and the required closure process.
+The control team determines how rehearsal evidence supports that engagement.
+
+[Commission Delegated Regulation (EU) 2025/1190](https://eur-lex.europa.eu/eli/reg_del/2025/1190/oj/eng)
