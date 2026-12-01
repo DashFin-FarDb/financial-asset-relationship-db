@@ -166,3 +166,21 @@ Later phases require new approved contracts. Blocking enforcement additionally
 requires measured shadow-mode accuracy, a live ruleset/bypass audit, protected
 GNC paths, a last-known-good evaluator for self-changes, and named human review.
 No auto-merge is authorized.
+
+## 9. Operational control mapping
+
+Use the matrix to select evidence for a review period. The GNC rows describe
+Phase 1 offline records. The operational rows describe FarDb requirements
+whose effectiveness requires dated evidence from the environment under review.
+
+| FarDb control                                                           | SOC 2 criterion                                            | ISO/IEC 27001:2022 Annex A                              | Evidence to inspect                                                                                                                                    |
+| ----------------------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Approve a versioned change contract and evaluate the exact head (§§2–4) | CC8.1, change management                                   | A.8.32, change management                               | Approved contract hash, review head and execution reference for each mandatory requirement                                                             |
+| Track confirmed findings, recurrence and time-limited waivers (§§5–6)   | CC4.2, evaluate and communicate deficiencies               | A.5.36, compliance with security policies and standards | Finding history, remediation evidence or scoped waiver with approver and expiry                                                                        |
+| Remove access when entitlement ends                                     | CC6.2, removal of credentials during access administration | A.5.18, access rights                                   | Custodian receipt and ratifier verification under the [credential runbook](../runbooks/1907-credential-control.md#access-revocation-service-levels)    |
+| Preserve security events for monitoring and investigation               | CC7.2, monitor system components for anomalies             | A.8.15, logging                                         | Retention configuration and retrieval evidence under the [observability specification](../OBSERVABILITY_MASTER_SPEC.md#6-security-audit-log-retention) |
+
+The mappings describe how FarDb contributes to each control. An assessor
+evaluates scope and operating evidence separately. Framework references are the
+[AICPA Trust Services Criteria, revised points of focus 2022](https://www.aicpa-cima.com/resources/download/2017-trust-services-criteria-with-revised-points-of-focus-2022)
+and [ISO/IEC 27001:2022](https://www.iso.org/standard/27001).
