@@ -45,3 +45,8 @@ triggering revision separately from the evaluated head and target (null when
 unavailable). A pass or block requires exact agreement with the triggering
 head and base. Provision the archive before enabling the workflow on main:
 missing storage or credentials fail recording.
+
+Set the repository variable `GNC_AUDIT_ENABLED` to `true` after provisioning
+and validating the writer configuration. Until then, the advisory job runs
+and publishes its advisory, and the recording job is skipped. Once enabled,
+recording errors fail the recording job.

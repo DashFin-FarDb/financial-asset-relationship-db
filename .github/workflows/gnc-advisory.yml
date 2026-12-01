@@ -60,6 +60,7 @@ jobs:
   record:
     name: Record immutable audit receipt
     needs: advisory
+    if: ${{ vars.GNC_AUDIT_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
