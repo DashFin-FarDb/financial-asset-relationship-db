@@ -20,23 +20,23 @@ persistence behavior.
 
 ## Failure-Mode Results
 
-| Scenario | Expected | Test |
-|---|---|---|
-| Crash before persist | job fails, durable truth remains empty or unchanged | `test_rebuild_crash_before_persist_marks_failed_without_partial_graph_truth` |
-| Crash after persist metadata failure | graph truth remains loadable and internally consistent | `test_rebuild_failure_after_persist_does_not_corrupt_durable_graph_truth` |
-| Fresh foreign owner | reset blocked while owner heartbeat is fresh | `test_recovery_does_not_reset_running_job_with_fresh_foreign_heartbeat` |
-| Stale owner | reset allowed only through RecoveryGate lock reacquisition | `test_recovery_resets_stale_running_job_after_lock_reacquisition` |
-| Lock lost | rebuild aborts fail-closed before persistence success | `test_lock_lost_during_rebuild_aborts_before_success_marking` |
-| Restart during live rebuild | restarted instance does not take ownership from a fresh owner | `test_restart_during_live_rebuild_does_not_steal_fresh_owner` |
+| Scenario                             | Expected                                                      | Test                                                                         |
+| ------------------------------------ | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Crash before persist                 | job fails, durable truth remains empty or unchanged           | `test_rebuild_crash_before_persist_marks_failed_without_partial_graph_truth` |
+| Crash after persist metadata failure | graph truth remains loadable and internally consistent        | `test_rebuild_failure_after_persist_does_not_corrupt_durable_graph_truth`    |
+| Fresh foreign owner                  | reset blocked while owner heartbeat is fresh                  | `test_recovery_does_not_reset_running_job_with_fresh_foreign_heartbeat`      |
+| Stale owner                          | reset allowed only through RecoveryGate lock reacquisition    | `test_recovery_resets_stale_running_job_after_lock_reacquisition`            |
+| Lock lost                            | rebuild aborts fail-closed before persistence success         | `test_lock_lost_during_rebuild_aborts_before_success_marking`                |
+| Restart during live rebuild          | restarted instance does not take ownership from a fresh owner | `test_restart_during_live_rebuild_does_not_steal_fresh_owner`                |
 
 ## Baseline Timings
 
-| Path | Graph size | Baseline | Guardrail |
-|---|---:|---:|---:|
-| repository save/load | 250 / 1,000 | recorded by test log | non-SLO |
-| repository save/load | 1,000 / 5,000 | recorded by test log | non-SLO |
-| startup persisted load | 250 / 1,000 | recorded by test log | < 15s |
-| rebuild persist path | 250 / 1,000 | recorded by test log | < 20s |
+| Path                   |    Graph size |             Baseline | Guardrail |
+| ---------------------- | ------------: | -------------------: | --------: |
+| repository save/load   |   250 / 1,000 | recorded by test log |   non-SLO |
+| repository save/load   | 1,000 / 5,000 | recorded by test log |   non-SLO |
+| startup persisted load |   250 / 1,000 | recorded by test log |     < 15s |
+| rebuild persist path   |   250 / 1,000 | recorded by test log |     < 20s |
 
 ## Notes
 
