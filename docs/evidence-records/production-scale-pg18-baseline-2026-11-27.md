@@ -78,8 +78,8 @@ outage). Excluded minutes leave both numerator and denominator. Client 4xx and
 over-quota 429 responses are excluded request observations, not proof of service
 downtime. Coverage gaps remain unknown; zero observations never mean 100% uptime.
 Use independent read and write probes to measure availability, rather than the
-ratio of successful HTTP requests. A minute is down if either core probe fails;
-it is unknown if either observation is missing.
+ratio of successful HTTP requests. Classify a minute with either observation missing as unknown.
+When both observations exist, a failure of either probe counts as downtime.
 
 During a month, report month-to-date results as provisional. Settlement requires
 a closed month with complete eligible-minute coverage. Latency breaches produce
@@ -88,6 +88,8 @@ at 50%, not added together, and are informational until a commercial agreement
 adopts this profile. These targets do not change the advisory classification or
 measured hardware scope of the retained PG18 baseline.
 
-Prometheus SLA rules consume the validated monthly report gauges from PR 7. Loki
+The Prometheus rules require monthly gauges with identical tenant, month and deployment labels.
+The enrollment inventory supplies an independent expected-report gauge for each active window.
+Alert evaluation requires deployment of both the inventory and the report producer. Loki
 can carry private operational evidence but is not an independent settlement
 calculator; it must use the same report/window when routing an SLA notification.
