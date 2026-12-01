@@ -1,0 +1,29 @@
+name: DORA reporting clocks
+
+on:
+  issues:
+    types: [opened, edited, labeled, reopened]
+  schedule:
+    - cron: "3,18,33,48 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: dora-reporting-clocks
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'dora-incident')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/operations/dora_clocks.py
+        env:
+          GH_TOKEN: ${{ github.token }}

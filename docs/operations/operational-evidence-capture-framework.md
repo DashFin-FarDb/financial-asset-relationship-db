@@ -273,3 +273,36 @@ Over-redaction that removes required proof fields is ambiguous evidence.
 - [Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md)
 - [Backup, Restore, and DR Runbook](../runbooks/backup-restore-dr.md)
 - [Observability & SLO Master Specification](../OBSERVABILITY_MASTER_SPEC.md)
+
+## DORA major ICT incident reporting
+
+The incident owner records awareness in UTC and asks Legal/Compliance to
+determine reportability. P0 API alerts fan out to the Legal/Compliance webhook
+and critical paging. Configure the hosted receiver URL and authenticate delivery
+before enabling operational use. Alert firing time and major classification
+time can differ. Legal/Compliance confirms the reporting entity and owns
+submission through the competent authority's channel.
+
+- Send the initial notification as early as possible, within four hours of
+  major classification and within 24 hours of awareness. If the incident first
+  qualifies as major after 24 hours, submit within four hours of classification.
+- Submit the intermediate report within 72 hours of the initial notification.
+  Submit updated reports as required, including when regular activities recover.
+- Submit the final report and root cause analysis within one calendar month of
+  the intermediate report or the latest updated intermediate report. Assign an
+  RCA owner at the intermediate milestone and record impact, root cause,
+  corrective actions and the final submission receipt in protected evidence.
+- If a deadline cannot be met, notify the competent authority by the applicable
+  deadline and explain the delay. Legal/Compliance reviews any applicable
+  Article 5 derogations. Automation uses the ordinary deadlines.
+
+Use the [operational drill issue template](../../.github/ISSUE_TEMPLATE/operational_drill_evidence.md)
+and create the `dora-incident` label before enrollment. Use approved redacted
+timestamps on public issues and keep incident details and receipts in protected
+storage. Keep enrolled issues open through final submission. Issue changes and
+a 15-minute GitHub Actions schedule refresh the deadline comment. Overdue or
+invalid milestones fail the workflow. Assign a responder to monitor failures.
+GitHub scheduling and billing can delay or prevent runs. Keep independent
+calendar reminders for live incidents and verify webhook receipt during drills.
+
+[Commission Delegated Regulation (EU) 2025/301, Articles 4 and 5](https://eur-lex.europa.eu/eli/reg_del/2025/301/oj/eng)

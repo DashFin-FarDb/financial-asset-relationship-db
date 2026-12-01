@@ -140,6 +140,24 @@ Approver / reviewer:
 - [ ] No secrets, raw database URLs, bearer tokens, private keys, provider account identifiers, full graph dumps, or raw exception traces are included.
 - [ ] Redaction preserved field names, booleans, counts, status labels, timestamps needed for ordering, environment labels, and boundary labels.
 
+## DORA reporting milestones
+
+For an enrolled drill or approved redacted incident tracker, record actual
+timestamps in UTC (YYYY-MM-DDTHH:MM:SSZ). Leave pending fields empty. The
+incident owner applies the `dora-incident` label to enable deadline tracking.
+
+```dora-clock
+aware:
+major:
+initial:
+intermediate:
+updated:
+final:
+```
+
+**Reporting owner:**
+**Protected evidence and submission receipt reference:**
+
 ## Closure
 
 **Decision:** <!-- Passed / Failed / Blocked / Follow-up required -->
