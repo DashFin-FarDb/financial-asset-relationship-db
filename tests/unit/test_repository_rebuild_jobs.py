@@ -1,7 +1,7 @@
 """Unit tests for AssetGraphRepository rebuild job methods."""
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from src.data.database import create_session_factory, init_db
 from src.data.repository import AssetGraphRepository, RebuildFailureDetails
@@ -425,12 +425,12 @@ class TestRebuildJobRepository:
 
         job_id_pending = repo.create_rebuild_job(requested_by="user1")
         job_id_running = repo.create_rebuild_job(requested_by="user2")
-        repo.mark_rebuild_job_running(job_id_running, "test_exec_id")
         job_id_succeeded = repo.create_rebuild_job(requested_by="user3")
         repo.mark_rebuild_job_running(job_id_succeeded, "test_exec_id")
         repo.mark_rebuild_job_succeeded(
             job_id_succeeded, execution_id="test_exec_id", node_count=10, edge_count=20, duration_ms=100
         )
+        repo.mark_rebuild_job_running(job_id_running, "test_exec_id")
         repo.session.commit()
 
         pending_jobs = repo.list_rebuild_jobs(status="pending")
@@ -454,12 +454,12 @@ class TestRebuildJobRepository:
 
         repo.create_rebuild_job(requested_by="user1")
         running_job_id = repo.create_rebuild_job(requested_by="user2")
-        repo.mark_rebuild_job_running(running_job_id, "test_exec_id")
         succeeded_job_id = repo.create_rebuild_job(requested_by="user3")
         repo.mark_rebuild_job_running(succeeded_job_id, "test_exec_id")
         repo.mark_rebuild_job_succeeded(
             succeeded_job_id, execution_id="test_exec_id", node_count=10, edge_count=20, duration_ms=100
         )
+        repo.mark_rebuild_job_running(running_job_id, "test_exec_id")
         repo.session.commit()
 
         assert repo.count_rebuild_jobs() == 3
@@ -481,8 +481,9 @@ class TestRebuildJobRepository:
             repo.count_rebuild_jobs(status="invalid_status")
 
     def test_get_active_rebuild_state_raises_when_multiple_running_jobs_exist(self, repository_factory):
-        """Multiple running jobs should be surfaced as an invalid state."""
+        """The reader must reject multiple running jobs in a pre-index database."""
         repo = repository_factory()
+        repo.session.execute(text("DROP INDEX uq_rebuild_jobs_single_running"))
         first_job = repo.create_rebuild_job(requested_by="user1")
         second_job = repo.create_rebuild_job(requested_by="user2")
         repo.mark_rebuild_job_running(first_job, "test_exec_id")
