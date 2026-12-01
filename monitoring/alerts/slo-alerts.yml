@@ -51,7 +51,7 @@ groups:
   - name: institutional-sla
     rules:
       - alert: SLACoverageIncomplete
-        expr: (fardb_sla_report_complete == 0) or (fardb_sla_report_expected == 1 unless fardb_sla_report_complete)
+        expr: (fardb_sla_report_complete == 0) or (fardb_sla_report_expected == 1 unless on (tenant, month, deployment) fardb_sla_report_complete)
         for: 3m
         labels:
           severity: warning
@@ -61,7 +61,7 @@ groups:
           description: "Monthly SLA coverage is incomplete; do not infer compliance or settle credits."
 
       - alert: SLAAvailabilityCredit10
-        expr: (fardb_sla_availability_percent < 99.9) and (fardb_sla_availability_percent >= 99) and (fardb_sla_report_complete == 1)
+        expr: (fardb_sla_availability_percent < 99.9) and (fardb_sla_availability_percent >= 99) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: warning
           component: sla
@@ -71,7 +71,7 @@ groups:
           description: "Availability is below 99.9% and at least 99%; month-to-date values remain provisional."
 
       - alert: SLAAvailabilityCredit25
-        expr: (fardb_sla_availability_percent < 99) and (fardb_sla_availability_percent >= 95) and (fardb_sla_report_complete == 1)
+        expr: (fardb_sla_availability_percent < 99) and (fardb_sla_availability_percent >= 95) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: critical
           component: sla
@@ -81,7 +81,7 @@ groups:
           description: "Availability is below 99% and at least 95%; month-to-date values remain provisional."
 
       - alert: SLAAvailabilityCredit50
-        expr: (fardb_sla_availability_percent < 95) and (fardb_sla_report_complete == 1)
+        expr: (fardb_sla_availability_percent < 95) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: critical
           component: sla
@@ -91,7 +91,7 @@ groups:
           description: "Availability is below 95%; proposed terms include client termination rights after settled review."
 
       - alert: SLALatencyTargetBreach
-        expr: ((fardb_sla_latency_p95_seconds >= 0.25) or (fardb_sla_latency_p99_seconds >= 0.5)) and (fardb_sla_report_complete == 1)
+        expr: ((fardb_sla_latency_p95_seconds >= 0.25) or (fardb_sla_latency_p99_seconds >= 0.5)) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: warning
           component: sla

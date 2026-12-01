@@ -82,7 +82,8 @@ ratio of successful HTTP requests. Classify a minute with either observation mis
 When both observations exist, a failure of either probe counts as downtime.
 
 During a month, report month-to-date results as provisional. Settlement requires
-a closed month with complete eligible-minute coverage. Latency breaches produce
+a closed month with complete coverage and at least one eligible minute. A window with zero eligible minutes
+has undefined availability and cannot generate a credit. Latency breaches produce
 alerts; the approved credit tiers apply to availability only. Credits are capped
 at 50%, not added together, and are informational until a commercial agreement
 adopts this profile. These targets do not change the advisory classification or
