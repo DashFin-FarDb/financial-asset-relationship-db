@@ -40,9 +40,9 @@ The remaining work is no longer primarily architectural. It is concentrated in l
 - DR restore rehearsal evidence against the documented backup/restore process;
 - release-commit security scanner review and named operator sign-off (captured/reviewed via
   `.github/workflows/release-evidence-verify.yml` plus scanner workflows);
-- the operational evidence-capture framework and drill pack for classifying operational proof;
+- release-specific operational proof using the evidence-capture framework and drill pack;
 - the operational drill and scale-validation pack for observability and runbook proof;
-- production-scale validation and evidence-capture discipline for operational drills that stays bounded outside normal CI.
+- target-specific scale and drill evidence when a release requires it.
 
 The DR documentation gap is closed at the strategy and runbook level through [ADR 0005](adr/0005-backup-restore-dr-strategy.md) and the [backup/restore/DR runbook](runbooks/backup-restore-dr.md). Final enterprise release readiness still requires operators to rehearse restore at least once and record the evidence in the release process.
 
@@ -86,7 +86,7 @@ Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Action
 
 The [release evidence pack](release-evidence-pack.md) defines the release proof. The
 [completion checklist](roadmap/enterprise-readiness-completion-checklist.md) applies those criteria to each tracked item.
-[PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044) restored the developer
+[PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044) landed the CircleCI repair for developer
 tracing dependencies and auth/rebuild regression coverage. Rebuild-job tenant ownership still needs disposition.
 
 ## Roadmap Status Snapshot
