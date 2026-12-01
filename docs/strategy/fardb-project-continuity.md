@@ -812,3 +812,9 @@ Update this ledger whenever a FarDB discussion produces an agreed plan, architec
 conclusion, roadmap change, material blocker, milestone, handoff, or completion claim. Reconcile existing entries
 instead of appending duplicates, and require repository or target-environment evidence before advancing an item to
 `Implemented` or `Verified`.
+
+### FPC-2026-12-01-AIRLOCK
+
+[ADR 0014](../adr/0014-ingestion-airlock-staging-boundary.md) defines standalone staging upstream
+of the frozen GRAC v1 boundary. The schema, vault, reviewer signing and outbox implementation
+remain NEXT pending their respective implementation and verification.

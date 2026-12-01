@@ -19,11 +19,9 @@ Ingesting high-volume structured webhooks alongside unstructured or probabilisti
 tool outputs) introduces three boundary tensions if pushed directly into `grac.v1`:
 
 1. **Core Ledger Isolation:** Modifying `grac.v1` to carry ingestion-queue states (`ESCALATED`), fuzzy entity
-   candidates, or raw payload bytes would violate `grac.v1` Invariants #5 (no evidence bodies) and #10 (narrow core
-   contract).
-2. **Retention vs. Erasure Law:** Applying uniform multi-year S3 `COMPLIANCE` Object Lock across all raw evidence
-   satisfies statutory financial retention (UK Companies Act 2006 s.388) for accounting documents, but conflicts with
-   UK GDPR Article 17 erasure obligations when raw payloads contain unstructured employee or third-party personal data.
+   candidates, or raw payload bytes would cross the narrow core boundary. Invariant #5 excludes evidence bodies.
+2. **Retention and erasure:** Accounting records and employee data require distinct retention schedules,
+   access controls and erasure procedures. Each deployment assigns the schedule for its record class.
 3. **Server-Side Approval Forgery:** Allowing the FastAPI runtime's ambient IAM role to invoke `kms:Sign` for
    human-in-the-loop (HITL) approvals would allow a compromised application process to forge a human reviewer's
    cryptographic sign-off without human interaction.
@@ -39,11 +37,16 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
    - Because `COORDINATION_DATABASE_URL` (`coordination` ledger) and `ASSET_GRAPH_DATABASE_URL` (`graph` ledger) may
      resolve to separate PostgreSQL databases, `airlock_*` tables hold no foreign keys into `relationship_*` and
      promote approved items via an idempotent two-step outbox handoff (`APPROVED_PENDING_EMIT -> EMITTED`).
-   - On emission into `grac.v1`, the airlock registers only bounded evidence metadata (`source_uri` + 64-character
-     lowercase SHA-256 hex), submits a `Proposed` assertion under the upstream source principal (`connector:<id>` or
-     `extractor:<id>`), and records `Proposed -> Accepted` under a distinct determining principal
-     (`system:airlock_triage_acceptor` or `reviewer:<user_id>`), preserving `grac.v1` Invariant #12
-     (`proposer != acceptor`). Graph edges continue to publish exclusively via `RebuildJobStatus.SUCCEEDED`.
+   - Persist a stable tenant-scoped delivery key and immutable envelope digest before emission. On retry,
+     look up the prior graph-side effect by the same key, verify digest and actor bindings, and acknowledge
+     the staging outbox only after graph commit. A conflicting replay requires review.
+   - Construct the existing EvidenceRecord with evidence_id, opaque source_ref, content_sha256, media_type,
+     visibility, custody_id and recorded_at, plus applicable observation, licensing and reuse metadata.
+     Submit the proposal under its authenticated upstream principal. Acceptance requires separately
+     authorized reviewer determination by a principal distinct from the proposer. A system triage
+     signature alone confers no determination authority.
+   - Publish through the GRAC rebuild transaction that commits SUCCEEDED together with the unique
+     revision publication row and its matching non-null execution identity.
 2. **No-Alembic Dialect Parity (`postgresql` + `sqlite`):**
    - Hosted PostgreSQL DDL (`FORCE ROW LEVEL SECURITY`, `btree_gist` deferrable overlap exclusion, `pg_trgm` GIN
      indexes, append-only triggers, and least-privilege grants to `fardb_runtime_coordination`) is provisioned
@@ -56,12 +59,12 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
      proposition-immutability guards, and a zero-dependency padded 3-gram Jaccard function matching `pg_trgm`.
 3. **Airlock-Owned Evidence Vault & Domain Retention Partitioning:**
    - The airlock computes SHA-256 over raw wire bytes prior to parsing and writes payloads to an airlock-owned
-     content-addressed object vault before forwarding `evidence_uri` and `sha256` to `grac.v1`.
-   - Statutory accounting artifacts (`uk_accounting`) use S3 Object Lock `COMPLIANCE` mode (default 2,555 days / 7
-     years).
-   - Operational/PII artifacts (`hr_operations`, transcripts) use S3 Object Lock `GOVERNANCE` mode paired with
-     per-tenant/per-subject SSE-KMS envelope encryption, permitting lawful UK GDPR Article 17 crypto-shredding or
-     retention expiry while leaving `grac.v1`'s digest-only history intact.
+     content-addressed vault. Namespace deduplication by tenant, retention class and erasure key scope.
+     Use opaque references without subject identifiers. Assess linkability of retained references and digests.
+   - For accounting records assigned the seven-year policy, compute the retain-until date in calendar
+     years, accounting for leap years. Apply the approved class-specific schedule before locking bytes.
+   - HR payloads use GOVERNANCE retention and tenant/subject-scoped encryption keys. Erasure procedures
+     cover object versions, replicas, backups, derived data and retained metadata under applicable holds.
 4. **Hybrid Signing Key Custody (`Ed25519`):**
    - High-throughput deterministic auto-commits sign canonical float-free payloads using a bounded-TTL cached
      `Ed25519` private key loaded from AWS Secrets Manager (`kid = sys-*`).
@@ -69,7 +72,9 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
      `ECC_NIST_EDWARDS25519` (`ED25519_SHA_512`, `MessageType='RAW'`) using short-lived STS credentials obtained via
      `AssumeRoleWithWebIdentity` from the reviewer's hardware-MFA/WebAuthn OIDC token
      (`aws:PrincipalTag/reviewer_id` and `tenant_id`). The FastAPI ambient runtime role holds no `kms:Sign` grant on
-     reviewer keys.
+     reviewer keys. A reviewer-controlled client exchanges its token directly and signs the exact tenant-bound
+     decision, including a single-use challenge and expiry. The API receives the signed decision only,
+     verifies its bindings, and atomically consumes the challenge.
 
 ### Claim discipline
 
@@ -86,7 +91,7 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
   bursts.
 - Placing `airlock_*` in the `coordination` ledger isolates staging write amplification from `ASSET_GRAPH_DATABASE_URL`
   while preserving SQLite test parity.
-- Domain-partitioned vault retention reconciles UK statutory accounting retention with UK GDPR erasure obligations.
+- Domain-partitioned vault retention allows distinct accounting retention and personal-data erasure procedures.
 - Reviewer-scoped STS + KMS signing prevents server-initiated forgery of human approvals and records principal-tagged
   CloudTrail audit evidence.
 
