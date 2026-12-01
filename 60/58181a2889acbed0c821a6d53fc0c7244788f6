@@ -1,0 +1,25 @@
+.dockerignore
+  s_c2211f286457dc::t_e242594758a5ef 1-2
+.gitignore
+  s_c2211f286457dc::t_a390d31563a6c4 145-147
+docker-compose.production.yml
+  s_c2211f286457dc::t_d78966e1ea1593 91-170,173
+docs/testing/failure-mode-and-scale-validation.md
+  s_c2211f286457dc::t_32dead827963eb 55-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6058181a2889acbed0c821a6d53fc0c7244788f6",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
