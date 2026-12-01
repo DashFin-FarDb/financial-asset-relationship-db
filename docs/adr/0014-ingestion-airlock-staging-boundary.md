@@ -73,9 +73,9 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
 
 ### Claim discipline
 
-| Artefact | Claim class after this ADR |
-| :--- | :--- |
-| ADR 0014 architecture decision | **Accepted** (decision ratified) |
+| Artefact                                                                  | Claim class after this ADR                                                               |
+| :------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------- |
+| ADR 0014 architecture decision                                            | **Accepted** (decision ratified)                                                         |
 | Airlock staging schema, vault, KMS custody, and `grac.v1` emitter runtime | **`NEXT`** until implemented in bounded PR slices with exact-SHA CI and staging evidence |
 
 ## Consequences
