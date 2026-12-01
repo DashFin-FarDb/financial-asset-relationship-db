@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "services": [
+    {
+      "id": "github-source",
+      "vendor_group": "microsoft",
+      "control_plane": "source-control",
+      "function": "source and release evidence",
+      "source": "https://github.com/DashFin-FarDb/financial-asset-relationship-db",
+      "critical": true,
+      "commercial": true,
+      "countries": [],
+      "owner": "platform-operations",
+      "exit": {
+        "alternative": "Independent Git hosting with protected branches",
+        "steps": "Mirror Git refs and export issue and release records; restore permissions and verify a signed release.",
+        "verification": "pending",
+        "evidence": null
+      }
+    },
+    {
+      "id": "github-actions",
+      "vendor_group": "microsoft",
+      "control_plane": "source-control",
+      "function": "release verification",
+      "source": "https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions",
+      "critical": true,
+      "commercial": true,
+      "countries": [],
+      "owner": "platform-operations",
+      "exit": {
+        "alternative": "CI runners independent of the GitHub control plane",
+        "steps": "Port required jobs and artifact retention; replay a release candidate and verify evidence against its commit.",
+        "verification": "pending",
+        "evidence": null
+      }
+    },
+    {
+      "id": "supabase-postgres",
+      "vendor_group": "supabase",
+      "control_plane": "database",
+      "function": "durable relational data",
+      "source": "docs/enterprise-deployment-operating-model.md",
+      "critical": true,
+      "commercial": true,
+      "countries": [],
+      "owner": "platform-operations",
+      "exit": {
+        "alternative": "Independent managed PostgreSQL",
+        "steps": "Restore an export, verify ledger and grants, replay smoke checks, then switch consumers after cutover approval.",
+        "verification": "pending",
+        "evidence": null
+      }
+    },
+    {
+      "id": "vercel-hosting",
+      "vendor_group": "vercel",
+      "control_plane": "hosting",
+      "function": "production application delivery",
+      "source": "docs/enterprise-deployment-operating-model.md",
+      "critical": true,
+      "commercial": true,
+      "countries": [],
+      "owner": "platform-operations",
+      "exit": {
+        "alternative": "Independent container and Next.js hosting",
+        "steps": "Build the API image and frontend, restore environment bindings and test preview parity before DNS cutover.",
+        "verification": "pending",
+        "evidence": null
+      }
+    }
+  ]
+}

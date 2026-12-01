@@ -185,3 +185,50 @@ A dependency PR is not ready until all of the following are true:
 - validators and workflows reflect the dependency model rather than redefine it
 - the PR description clearly states the scope and non-scope
 - the listed validation commands have been run and reported
+
+## ICT third-party risk and exit planning
+
+**Open-source packages.** Require an approved license compatible with how
+FarDb distributes and operates the software, identifiable source and release
+provenance, a maintained security contact or advisory channel, and a supported
+upgrade path. Critical packages also need a documented replacement or
+maintenance path. Resolve known unacceptable security and licensing risks
+before adoption. Classify paid support and managed hosting for OSS separately
+as commercial services.
+
+**Commercial ICT services.** Require a named owner, confirmed service and
+data-processing locations (including material subcontractors), vendor group,
+security assessment, and contractual terms covering incident notification,
+access and audit, continuity, data export and secure return or deletion.
+Reject new critical arrangements if those terms, substitutability or the
+exit plan cannot be established. Document proposed controls and evidence in
+the dependency PR before adopting the service.
+
+Maintain the [ICT register](operations/ict-third-party-register.json) when
+adopting, renewing or retiring a service or changing its locations, vendor
+group or criticality. Use the ultimate vendor group across affiliates and
+country codes for verified deployment, processing and storage locations.
+An empty countries list is a verification gap. Keep contract references,
+detailed residency evidence and drill receipts in protected records when
+they contain confidential information. The checked-in inventory starts with
+repository-visible services. Owners reconcile it against purchased services,
+subcontractors and actual deployment settings.
+
+For each critical service, record the replacement, data and configuration
+transfer, cutover checks, and verification status. Before adopting a new
+critical service, the owner confirms transition triggers, rollback, recovery
+targets and exit times, and rehearses the exit with protected evidence.
+Reassess after material changes. Mark an exit as tested only when a receipt
+exists for the stated service and procedure.
+
+CI rejects malformed entries and missing critical exit plans. It flags unknown
+locations, pending exit drills, and two or more critical services sharing a
+vendor group, control plane or country. That threshold is a FarDb review
+signal. The owner evaluates correlated failures and substitutability and
+records a mitigation or explicit risk decision. CI evaluates declared records,
+so owners must verify completeness and locations independently.
+
+This internal inventory supports DORA Articles 28 and 29. Regulated entities
+maintain their contractual register in the applicable regulatory format.
+[Regulation (EU) 2022/2554](https://eur-lex.europa.eu/eli/reg/2022/2554/oj) ·
+[Implementing Regulation (EU) 2024/2956](https://eur-lex.europa.eu/eli/reg_impl/2024/2956/oj/eng)
