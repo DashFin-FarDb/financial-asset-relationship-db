@@ -40,9 +40,8 @@ The remaining work is no longer primarily architectural. It is concentrated in l
 - DR restore rehearsal evidence against the documented backup/restore process;
 - release-commit security scanner review and named operator sign-off (captured/reviewed via
   `.github/workflows/release-evidence-verify.yml` plus scanner workflows);
-- release-specific operational proof using the evidence-capture framework and drill pack;
-- the operational drill and scale-validation pack for observability and runbook proof;
-- target-specific scale and drill evidence when a release requires it.
+- deployment-specific scale or drill evidence when the release profile requires it. The November PG18 baseline
+  and five completed scratch drills remain the evidence for their recorded scopes (#1983 and #1982).
 
 The DR documentation gap is closed at the strategy and runbook level through [ADR 0005](adr/0005-backup-restore-dr-strategy.md) and the [backup/restore/DR runbook](runbooks/backup-restore-dr.md). Final enterprise release readiness still requires operators to rehearse restore at least once and record the evidence in the release process.
 
