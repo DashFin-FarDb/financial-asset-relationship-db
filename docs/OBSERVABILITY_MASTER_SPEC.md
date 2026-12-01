@@ -3,7 +3,8 @@
 For the broader enterprise-readiness audit and rollout plan, see [docs/enterprise-readiness-index.md](./enterprise-readiness-index.md).
 
 **Date:** June 18, 2026
-**Status:** Implemented
+**Status:** Metrics and dashboards implemented. Section 6 records the agreed audit
+retention policy. Each deployed sink requires verification.
 
 **Verification note (2026-11-19):** This status records the observability design and catalog, not live hosted scrape
 validation or Phase 1.4 completion. Current repo and dashboard metric-name reconciliation, implementation PR evidence, and
@@ -124,3 +125,22 @@ The master dashboard is partitioned into 8 thematic rows, designed for rapid inc
 6. **Rebuild Liveness & Heartbeat (4 panels):** Seconds since last heartbeat, lock refresh latencies.
 7. **Rebuild Resilience & Recovery (4 panels):** Inconsistency events, recovery triggers, crash anomalies.
 8. **Reconciliation Drift (5 panels):** Active drift volume, drift severities, and reconciliation evaluation durations.
+
+## 6. Security audit log retention
+
+Retain security audit
+events for 365 days from their UTC event time, with the most recent 90 days
+searchable. Apply this to authentication successes and failures, authorization
+denials, access grants and revocations, privileged credential
+changes and security-relevant administrative actions. Preserve records subject
+to an authorized hold until release, then resume scheduled expiry.
+
+Record UTC time, actor or service identity, action, non-sensitive target,
+outcome and correlation ID. Exclude credentials, connection strings and raw
+protected reports. Restrict read access to authorized reviewers and protect
+retained records against alteration or early deletion by event producers.
+
+For each deployed sink, the platform owner records its retention and access
+settings and verifies retrieval of a known event from each populated storage
+tier. Record the UTC check time, event age and outcome in protected evidence.
+Record any coverage gap, including a provider history limit, with its owner.

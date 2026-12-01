@@ -461,7 +461,9 @@ async def test_lock_ttl_behavioral_contract(test_client: httpx.AsyncClient, sess
         passed_lock_ttl = args[4]
         assert passed_lock_ttl == 30
         assert mock_renew.call_count == 3
-        mock_renew.assert_called_with(lock_name="graph_rebuild", holder_id="test_worker", ttl_seconds=30)
+        mock_renew.assert_called_with(
+            lock_name="graph_rebuild", holder_id="test_worker", ttl_seconds=30, expected_fencing_token=None
+        )
 
 
 # --- Resilience Guardrail Enforcements ---

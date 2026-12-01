@@ -81,7 +81,7 @@ def _assert_rebuild_operator_denial(
     assert event.event == _SECURITY_AUDIT_ACCESS_DENIED
     assert event.metadata["username"] == "analyst"
     assert event.metadata["reason"] == expected_reason
-    assert event.metadata["required_role"] == "operator"
+    assert event.metadata["required_role"] == "rebuild_operator"
 
 
 @pytest.mark.parametrize(
