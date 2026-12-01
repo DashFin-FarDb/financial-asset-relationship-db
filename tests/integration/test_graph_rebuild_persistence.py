@@ -452,7 +452,7 @@ async def test_lock_ttl_behavioral_contract(test_client: httpx.AsyncClient, sess
         patch("api.routers.graph_admin.CoordinationLockRepository.renew_owned_lock", return_value=True) as mock_renew,
         patch(
             "api.routers.graph_admin.CoordinationLockRepository.get_lock_state",
-            return_value=MagicMock(fencing_token=17),
+            side_effect=[MagicMock(fencing_token=token) for token in (18, 19, 20)],
         ),
     ):
         response = await test_client.post("/api/graph/rebuild")
@@ -466,9 +466,9 @@ async def test_lock_ttl_behavioral_contract(test_client: httpx.AsyncClient, sess
         passed_lock_ttl = args[4]
         assert passed_lock_ttl == 30
         assert mock_renew.call_count == 3
-        for renewal in mock_renew.call_args_list:
+        for renewal, token in zip(mock_renew.call_args_list, (17, 18, 19), strict=True):
             assert renewal.kwargs == dict(
-                lock_name="graph_rebuild", holder_id="test_worker", ttl_seconds=30, expected_fencing_token=17
+                lock_name="graph_rebuild", holder_id="test_worker", ttl_seconds=30, expected_fencing_token=token
             )
 
 
