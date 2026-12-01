@@ -1,0 +1,21 @@
+docs/runbooks/1907-credential-control.md
+  s_c2211f286457dc::t_2e0c75f8cb5a55 3
+tests/integration/test_graph_rebuild_persistence.py
+  s_c2211f286457dc::t_a8f550b57177c9 455,469,471
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "382602aeaaa7c855be0579b1d8d567cc0aa4516c",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
