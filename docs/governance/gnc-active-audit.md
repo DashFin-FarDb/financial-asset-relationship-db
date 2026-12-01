@@ -50,3 +50,6 @@ Set the repository variable `GNC_AUDIT_ENABLED` to `true` after provisioning
 and validating the writer configuration. Until then, the advisory job runs
 and publishes its advisory, and the recording job is skipped. Once enabled,
 recording errors fail the recording job.
+
+Rerun the whole workflow after a recording failure. Each recording job
+downloads only the advisory artifact produced by its own workflow attempt.
