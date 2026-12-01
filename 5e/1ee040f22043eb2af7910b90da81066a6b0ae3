@@ -1,0 +1,21 @@
+.github/workflows/gnc-advisory.yml
+  s_c2211f286457dc::t_64cdfc9cca6cc8 55,85
+docs/governance/gnc-active-audit.md
+  s_c2211f286457dc::t_c151018524a4cd 53-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5e1ee040f22043eb2af7910b90da81066a6b0ae3",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
