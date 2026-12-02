@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from src.logic.relationship_parser import parse_relationship_args
+from src.logic.sector_peer_builder import build_bounded_relationships, resolve_max_sector_peers
 from src.models.financial_models import Asset, Bond, RegulatoryEvent
 
 Relationship = tuple[str, str, float]
@@ -58,19 +59,18 @@ class AssetRelationshipGraph:
             same_sector_strength = settings.same_sector_strength
         if corporate_bond_strength is None:
             corporate_bond_strength = settings.corporate_bond_strength
-        if max_sector_peers is None:
-            max_sector_peers = getattr(settings, "max_sector_peers", None)
 
         if not -1.0 <= same_sector_strength <= 1.0:
             raise ValueError(f"same_sector_strength must be between -1.0 and 1.0, got {same_sector_strength}")
         if not -1.0 <= corporate_bond_strength <= 1.0:
             raise ValueError(f"corporate_bond_strength must be between -1.0 and 1.0, got {corporate_bond_strength}")
-        if max_sector_peers is not None and (isinstance(max_sector_peers, bool) or max_sector_peers < 1):
-            raise ValueError(f"max_sector_peers must be a positive integer or None, got {max_sector_peers}")
 
         self.same_sector_strength = same_sector_strength
         self.corporate_bond_strength = corporate_bond_strength
-        self.max_sector_peers = max_sector_peers
+        self.max_sector_peers = resolve_max_sector_peers(
+            max_sector_peers,
+            getattr(settings, "max_sector_peers", None),
+        )
 
     def add_asset(self, asset: Asset) -> None:
         """
@@ -91,17 +91,25 @@ class AssetRelationshipGraph:
         Rebuild the internal relationships mapping based on asset metrics.
 
         This clears the existing relationships and repopulates them by:
-        - Adding a bidirectional "same_sector" relationship between
-          assets that share a meaningful sector.
-        - Adding a unidirectional "corporate_link" from a bond to
-          its issuer when an issuer relationship exists.
-        After pairwise processing, applies regulatory event impacts as
+        - When `max_sector_peers` is `None` (default), adding bidirectional
+          `"same_sector"` edges between all pairs sharing a non-`"Unknown"` sector.
+        - When `max_sector_peers` is set to `K >= 1`, adding directional
+          `"same_sector"` edges from each asset to up to `K` top sector leaders
+          ranked by market cap (excluding self).
+        - Adding a unidirectional `"corporate_link"` from a bond to its issuer
+          when an issuer relationship exists.
+        After sector and bond processing, applies regulatory event impacts as
         event-driven relationships.
         """
         self.relationships = {}
 
         if self.max_sector_peers is not None:
-            self._build_bounded_relationships(self.max_sector_peers)
+            self.relationships = build_bounded_relationships(
+                self.assets,
+                self.max_sector_peers,
+                self.same_sector_strength,
+                self.corporate_bond_strength,
+            )
             self._apply_event_impacts()
             return
 
@@ -132,40 +140,6 @@ class AssetRelationshipGraph:
                     )
 
         self._apply_event_impacts()
-
-    def _build_bounded_relationships(self, max_sector_peers: int) -> None:
-        """Build O(N * K) sector-hub same_sector edges and O(N) bond corporate_link edges."""
-        by_sector: dict[str, list[Asset]] = {}
-        for asset in self.assets.values():
-            if asset.sector and asset.sector != "Unknown":
-                by_sector.setdefault(asset.sector, []).append(asset)
-
-        for sector_assets in by_sector.values():
-            leaders = sorted(
-                sector_assets,
-                key=lambda item: (-(item.market_cap or 0.0), item.id),
-            )[:max_sector_peers]
-            for asset in sector_assets:
-                for leader in leaders:
-                    if leader.id != asset.id:
-                        self.add_relationship(
-                            asset.id,
-                            leader.id,
-                            "same_sector",
-                            self.same_sector_strength,
-                            bidirectional=False,
-                        )
-
-        for asset_id, asset in self.assets.items():
-            if isinstance(asset, Bond) and asset.issuer_id and asset.issuer_id in self.assets:
-                if asset.issuer_id != asset_id:
-                    self.add_relationship(
-                        asset_id,
-                        asset.issuer_id,
-                        "corporate_link",
-                        self.corporate_bond_strength,
-                        bidirectional=False,
-                    )
 
     def add_relationship(
         self,
