@@ -5,7 +5,9 @@
 **Exact Base Commit SHA:** `a65470e81` (`main`) + PR `#2023` (`max_sector_peers` bounded sector-peer mode)
 **Captured (UTC):** `2026-12-02T15:43:29Z`
 **Classification:** Advisory deterministic operating bounds and topology complexity reference (isolated local SQLite + FastAPI `TestClient` + PostgreSQL 18.6 cross-reference; not a production hardware SLO)
-**Dataset & Harness Provenance:** Deterministic 5,578-equity universe reproducing the 11-sector US market distribution (`Financial: 1,098`, `Healthcare: 1,054`, `Technology: 800` incl. `AAPL`, `Industrials: 715`, `Consumer Cyclical: 520`, `Basic Materials: 298`, `Communication Services: 252`, `Energy: 252`, `Real Estate: 244`, `Consumer Defensive: 240`, `Utilities: 105`), evaluated via `AssetRelationshipGraph.build_relationships()`, `AssetGraphRepository.save_graph()` / `load_graph()` on file-backed SQLite, and `fastapi.testclient.TestClient(api.main.app)` (`1` warm-up + `10` sequential requests per route).
+**Dataset & Harness Provenance:**
+- Deterministic `5,578`-equity universe reproducing the 11-sector US market distribution (`Financial: 1,098`, `Healthcare: 1,054`, `Technology: 800` incl. `AAPL`, `Industrials: 715`, `Consumer Cyclical: 520`, `Basic Materials: 298`, `Communication Services: 252`, `Energy: 252`, `Real Estate: 244`, `Consumer Defensive: 240`, `Utilities: 105`).
+- Evaluated via `AssetRelationshipGraph.build_relationships()`, `AssetGraphRepository.save_graph()` / `load_graph()` on file-backed SQLite, and `fastapi.testclient.TestClient(api.main.app)` (`1` warm-up + `10` sequential requests per route).
 
 ## 1. Graph Minimums, Maximums & Topology Formulas
 
@@ -34,8 +36,13 @@ Measured on Linux x86_64, Python 3.14.4, file-backed SQLite (`AssetGraphReposito
 
 ### Empirical Scaling as a Function of $N$ and $E$
 
-- **Unbounded all-pairs ($K=\text{None}$):** Edge count scales quadratically with sector size ($E = \sum_s n_s(n_s - 1) \approx \frac{N^2}{S}$). Doubling $N$ from `250 -> 500` increased $E$ by **4.09×** (`5,434 -> 22,230`) and peak memory by **3.55×** (`11.0 -> 39.0 MiB`). Across all `5,578` equities, $E = 4,076,540$, exceeding interactive memory and JSON payload budgets.
-- **Bounded sector-hub ($K=10$):** Edge count, construction latency, persistence latency, and memory scale linearly with $E = N \cdot K$ (when all sectors satisfy $n_s > K$):
+- **Unbounded all-pairs ($K=\text{None}$):** Edge count scales quadratically with sector size
+  ($E = \sum_s n_s(n_s - 1) \approx \frac{N^2}{S}$). Doubling $N$ from `250 -> 500` increased $E$ by **4.09×**
+  (`5,434 -> 22,230`) and peak memory by **3.55×** (`11.0 -> 39.0 MiB`). Across all `5,578` equities,
+  $E = 4,076,540$, exceeding interactive memory and JSON payload budgets.
+- **Bounded sector-hub ($K=10$):** Leader selection uses `heapq.nsmallest(K + 1, ...)` in $O(n_s \log(K + 1))$ per
+  sector, so total construction work is $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ for all $K \ge 1$. Edge count,
+  construction latency, persistence latency, and memory scale linearly with $E = N \cdot K$ (when $n_s > K$):
   - `build_s` $\approx 0.86\ \mu\text{s/edge}$ (`0.048s` for `55,780` edges via direct non-scanning adjacency construction)
   - `save_s` $\approx 42\ \mu\text{s/edge}$ (`2.34s` for `55,780` edges)
   - `load_s` $\approx 32\ \mu\text{s/edge}$ (`1.78s` for `55,780` edges)
@@ -56,8 +63,12 @@ Measured over `10` sequential requests per route (after `1` warm-up request) aga
 
 ## 4. Recommended Operating Guardrails
 
-1. **Set `MAX_SECTOR_PEERS` (e.g., `10`–`20`) when $N > 500$** so `build_relationships()` remains $O(N \cdot K)$ instead of $O(N^2)$.
-2. **Keep single-snapshot edge counts $E \le 100,000$** for interactive FastAPI + SQLite/single-node PostgreSQL responsiveness until `/api/relationships` and `/api/visualization` add server-side pagination or subgraph filtering.
+1. **Set `MAX_SECTOR_PEERS` (e.g., `10`–`20`) when $N > 500$** so `build_relationships()` remains
+   $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ instead of $O(N^2)$. Because `AssetGraphRepository.load_graph()`
+   preserves exact persisted snapshot round-trip fidelity, operators enabling `MAX_SECTOR_PEERS` on a pre-existing
+   unbounded database should run a graph rebuild (`POST /api/graph/rebuild`) to publish a bounded snapshot.
+2. **Keep single-snapshot edge counts $E \le 100,000$** for interactive FastAPI + SQLite/single-node PostgreSQL
+   responsiveness until `/api/relationships` and `/api/visualization` add server-side pagination or subgraph filtering.
 3. **Reference baselines:**
    - Local dense-hub & lock contention (`scripts/benchmark_capacity_envelope.py`): [capacity-envelope-baseline-2026-11-27.md](capacity-envelope-baseline-2026-11-27.md)
    - PostgreSQL 18.6 `10k`/`50k` baseline: [production-scale-pg18-baseline-2026-11-27.md](production-scale-pg18-baseline-2026-11-27.md)

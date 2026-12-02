@@ -206,6 +206,7 @@ def test_bounded_sector_peers_edge_count_scales_linearly_with_asset_count() -> N
     sectors = ("Technology", "Financial", "Healthcare", "Energy")
 
     def _build_count(asset_count: int) -> AssetRelationshipGraph:
+        """Build a bounded 4-sector graph with asset_count equities."""
         graph = AssetRelationshipGraph(max_sector_peers=10)
         for idx in range(asset_count):
             graph.add_asset(_make_equity(f"EQ{idx:04d}", sectors[idx % len(sectors)], float(idx + 1)))

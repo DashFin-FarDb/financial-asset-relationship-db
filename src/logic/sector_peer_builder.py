@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Mapping
 from typing import Any
 
@@ -93,10 +94,11 @@ def _append_sector_peer_edges(
     strength: float,
 ) -> None:
     """Assign up to `max_sector_peers` directional leader-peer edges for each asset in one sector."""
-    candidates = sorted(
+    candidates = heapq.nsmallest(
+        max_sector_peers + 1,
         sector_assets,
         key=lambda item: (-(item.market_cap or 0.0), item.id),
-    )[: max_sector_peers + 1]
+    )
     for asset in sector_assets:
         peers = [peer for peer in candidates if peer.id != asset.id][:max_sector_peers]
         if peers:
