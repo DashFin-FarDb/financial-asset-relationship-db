@@ -6,6 +6,7 @@
 **Captured (UTC):** `2026-12-02T15:43:29Z`
 **Classification:** Advisory deterministic operating bounds and topology complexity reference (isolated local SQLite + FastAPI `TestClient` + PostgreSQL 18.6 cross-reference; not a production hardware SLO)
 **Dataset & Harness Provenance:**
+
 - Deterministic `5,578`-equity universe reproducing the 11-sector US market distribution (`Financial: 1,098`, `Healthcare: 1,054`, `Technology: 800` incl. `AAPL`, `Industrials: 715`, `Consumer Cyclical: 520`, `Basic Materials: 298`, `Communication Services: 252`, `Energy: 252`, `Real Estate: 244`, `Consumer Defensive: 240`, `Utilities: 105`).
 - Evaluated via `AssetRelationshipGraph.build_relationships()`, `AssetGraphRepository.save_graph()` / `load_graph()` on file-backed SQLite, and `fastapi.testclient.TestClient(api.main.app)` (`1` warm-up + `10` sequential requests per route).
 
