@@ -13,7 +13,7 @@ from enum import Enum
 from functools import lru_cache
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, field_validator
 
 _POSTGRES_REQUEST_STATEMENT_TIMEOUT_FIELD = "postgres_request_statement_timeout_milliseconds"
 _POSTGRES_REQUEST_STATEMENT_TIMEOUT_MAXIMUM = 2_147_483_647
@@ -23,6 +23,7 @@ _INTEGER_ENV_FIELDS = frozenset(
         "slo_rebuild_duration_max_seconds",
         "slo_api_latency_min_requests",
         "gradio_port",
+        "max_sector_peers",
         _POSTGRES_REQUEST_STATEMENT_TIMEOUT_FIELD,
     }
 )
@@ -142,6 +143,7 @@ class Settings(BaseModel):
     # Relationship strengths
     same_sector_strength: float = Field(default=0.7)
     corporate_bond_strength: float = Field(default=0.9)
+    max_sector_peers: StrictInt | None = Field(default=None, ge=1)
 
     # Database configuration
     asset_graph_database_url: str | None = Field(default=None)
@@ -178,6 +180,7 @@ class Settings(BaseModel):
         "line_length",
         "same_sector_strength",
         "corporate_bond_strength",
+        "max_sector_peers",
         "rebuild_lock_ttl_seconds",
         "slo_api_latency_avg_seconds",
         "slo_api_latency_min_requests",
@@ -325,6 +328,7 @@ def load_settings() -> Settings:
         line_length=os.getenv("LINE_LENGTH"),  # type: ignore[arg-type]
         same_sector_strength=os.getenv("SAME_SECTOR_STRENGTH"),  # type: ignore[arg-type]
         corporate_bond_strength=os.getenv("CORPORATE_BOND_STRENGTH"),  # type: ignore[arg-type]
+        max_sector_peers=os.getenv("MAX_SECTOR_PEERS"),  # type: ignore[arg-type]
         asset_graph_database_url=os.getenv("ASSET_GRAPH_DATABASE_URL"),
         database_url=os.getenv("DATABASE_URL") or postgres_url,
         coordination_database_url=os.getenv("COORDINATION_DATABASE_URL") or os.getenv("DATABASE_URL") or postgres_url,
