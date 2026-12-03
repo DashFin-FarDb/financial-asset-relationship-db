@@ -8,6 +8,7 @@ from functools import lru_cache
 from typing import Annotated, Final, Literal
 
 import boto3
+from botocore.config import Config
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from src.config import get_settings
@@ -41,7 +42,7 @@ class Receipt(BaseModel):
 @lru_cache(maxsize=1)
 def _client():
     """Share the S3 client and its connection pool within one process."""
-    return boto3.client("s3")
+    return boto3.client("s3", config=Config(connect_timeout=3, read_timeout=5, retries={"total_max_attempts": 2}))
 
 
 def storage():
