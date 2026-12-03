@@ -5,7 +5,8 @@ name: GNC Phase 2 advisory
     branches: [main]
     types: [opened, reopened, edited, synchronize, ready_for_review]
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: gnc-audit-${{ github.run_id }}
