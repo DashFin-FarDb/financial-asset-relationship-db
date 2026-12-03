@@ -142,6 +142,13 @@ Primary authorities:
 The statuses in this section describe each entry’s update date. The
 [enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status) records later closures.
 
+### FPC-2026-12-01-AIRLOCK — Implement standalone ingestion staging
+
+- **Status:** NEXT. [ADR 0014](../adr/0014-ingestion-airlock-staging-boundary.md) defines the architecture.
+- **Owner:** FarDb maintainer.
+- **Completion evidence:** Implementation refs and staging results for schema parity, vault custody,
+  reviewer-bound signing and replay-safe outbox delivery into the frozen GRAC v1 contract.
+
 ### FPC-2026-11-21-01 — Ratify staged CQ-03D-02 evidence collection
 
 - **Type:** Read-only production evidence-collection procedure and status reconciliation
