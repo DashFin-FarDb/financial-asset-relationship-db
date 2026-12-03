@@ -5,13 +5,7 @@ name: GNC Phase 2 advisory
     branches: [main]
     types: [opened, reopened, edited, synchronize, ready_for_review]
 
-permissions:
-  actions: read
-  checks: read
-  contents: read
-  issues: read
-  pull-requests: read
-  statuses: read
+permissions: {}
 
 concurrency:
   group: gnc-audit-${{ github.run_id }}
@@ -20,6 +14,13 @@ concurrency:
 jobs:
   advisory:
     name: Deterministic exact-head advisory
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

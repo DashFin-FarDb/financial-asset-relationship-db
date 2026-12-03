@@ -452,7 +452,15 @@ def _audit_unavailable(exc: Exception) -> NoReturn:
     raise HTTPException(status_code=503, detail="Audit storage unavailable") from exc
 
 
-@router.get("/api/gnc/audit", dependencies=[Depends(_audit_reviewer)])
+@router.get(
+    "/api/gnc/audit",
+    dependencies=[Depends(_audit_reviewer)],
+    responses={
+        401: {"description": "Reader authentication required"},
+        422: {"description": "Invalid pagination"},
+        503: {"description": "Audit storage unavailable"},
+    },
+)
 def list_audit_receipts(
     response: Response,
     after_version: str | None = Query(None, min_length=1, max_length=1024),
@@ -494,7 +502,15 @@ def list_audit_receipts(
         _audit_unavailable(exc)
 
 
-@router.get("/api/gnc/audit/{event_id}", dependencies=[Depends(_audit_reviewer)])
+@router.get(
+    "/api/gnc/audit/{event_id}",
+    dependencies=[Depends(_audit_reviewer)],
+    responses={
+        401: {"description": "Reader authentication required"},
+        404: {"description": "Receipt unavailable"},
+        503: {"description": "Audit storage unavailable"},
+    },
+)
 def get_audit_receipt(
     event_id: audit.EventId, response: Response, version: str = Query(min_length=1, max_length=1024)
 ) -> audit.Receipt:

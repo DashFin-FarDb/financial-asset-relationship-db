@@ -47,7 +47,8 @@ def test_evaluation_receipt_boundary(tmp_path, monkeypatch):
     client.put_object.return_value = {"VersionId": "v1"}
     record_audit.main()
     write = client.put_object.call_args.kwargs
-    assert write["IfNoneMatch"] == "*" and write["ObjectLockMode"] == "COMPLIANCE"
+    assert write["IfNoneMatch"] == "*"
+    assert write["ObjectLockMode"] == "COMPLIANCE"
     assert b"private" not in write["Body"]
     client.put_object.side_effect = ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
     with pytest.raises(ClientError):
@@ -136,7 +137,8 @@ def test_writer_account_scope(monkeypatch):
 
 
 @pytest.mark.parametrize("state", ["pass", "block"])
-def test_matching_evaluated_revisions(tmp_path, monkeypatch, state):
+@pytest.mark.parametrize("oid_length", [40, 64])
+def test_matching_evaluated_revisions(tmp_path, monkeypatch, state, oid_length):
     """Capture the actual evaluated revisions for either definitive outcome."""
     for key, value in {
         "RUNNER_TEMP": str(tmp_path),
@@ -145,7 +147,7 @@ def test_matching_evaluated_revisions(tmp_path, monkeypatch, state):
         "GITHUB_EVENT_PATH": str(tmp_path / "event"),
     }.items():
         monkeypatch.setenv(key, value)
-    head, base = "a" * 40, "b" * 40
+    head, base = "a" * oid_length, "b" * oid_length
     event = {
         "repository": {"full_name": audit.REPOSITORY},
         "pull_request": {"number": 8, "head": {"sha": head}, "base": {"sha": base}},
@@ -212,5 +214,32 @@ def test_writer_rejects_oversized_event(tmp_path, monkeypatch):
     writer = Mock()
     monkeypatch.setattr(record_audit, "append", writer)
     with pytest.raises(ValueError, match="Oversized event"):
+        record_audit.main()
+    writer.assert_not_called()
+
+
+@pytest.mark.parametrize("mismatch", ["report_repository", "event_repository", "pr_number", "oversized"])
+def test_writer_rejects_target_mismatch_without_storage(tmp_path, monkeypatch, mismatch):
+    """Reject foreign or oversized artifacts before any receipt write."""
+    event = {
+        "repository": {"full_name": audit.REPOSITORY},
+        "pull_request": {"number": 7, "head": {"sha": "a" * 40}, "base": {"sha": "b" * 40}},
+    }
+    report = {"repository": audit.REPOSITORY, "pr_number": 7, "state": "needs-human", "bindings": {}}
+    if mismatch == "report_repository":
+        report["repository"] = "other/repository"
+    elif mismatch == "event_repository":
+        event["repository"]["full_name"] = "other/repository"
+    elif mismatch == "pr_number":
+        report["pr_number"] = 8
+    event_path = tmp_path / "event.json"
+    event_path.write_text(json.dumps(event))
+    raw = b" " * (record_audit.MAX_ARTIFACT_BYTES + 1) if mismatch == "oversized" else json.dumps(report).encode()
+    (tmp_path / "gnc-advisory.json").write_bytes(raw)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event_path))
+    writer = Mock()
+    monkeypatch.setattr(record_audit, "append", writer)
+    with pytest.raises(ValueError):
         record_audit.main()
     writer.assert_not_called()

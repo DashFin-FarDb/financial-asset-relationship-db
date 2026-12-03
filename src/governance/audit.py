@@ -19,7 +19,7 @@ REPOSITORY: Final[Literal["dashfin-fardb/financial-asset-relationship-db"]] = (
 EventId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}-[1-9][0-9]{0,9}$")]
 EVENT_ID = TypeAdapter(EventId)
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Commit = Annotated[str, Field(pattern=r"^[a-f0-9]{40}$")]
+Commit = Annotated[str, Field(pattern=r"^(?:[a-f0-9]{40}|[a-f0-9]{64})$")]
 
 
 class Receipt(BaseModel):
