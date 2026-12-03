@@ -1,0 +1,19 @@
+docs/enterprise-readiness-index.md
+  s_c2211f286457dc::t_dde70771172658 43-44
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "856ff244cce67a611f55ab27d113885a95409aca",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
