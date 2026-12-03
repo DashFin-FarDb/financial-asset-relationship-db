@@ -156,6 +156,7 @@ final:
 ```
 
 Each milestone records the actual event time, rather than alert delivery time.
+
 - `aware` records when the financial entity became aware of the incident.
 - `major` records classification as a major ICT incident.
 - `initial` records submission of the initial notification to the competent authority.
