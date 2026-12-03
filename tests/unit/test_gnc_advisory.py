@@ -702,7 +702,6 @@ class _SnapshotClient(GitHubMetadataClient):
         raise AssertionError(f"unexpected GET path: {path}")
 
     def pages(self, path: str, *, key: str | None, limit: int) -> list[Any]:
-        del key, limit
         assert "&&" not in path
         if "/issues/1739/comments?" in path:
             return [_approval(self.contract)]
