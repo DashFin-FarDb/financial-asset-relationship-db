@@ -43,7 +43,7 @@ Measured on Linux x86_64, Python 3.14.4, file-backed SQLite (`AssetGraphReposito
   $E = 4,076,540$, exceeding interactive memory and JSON payload budgets.
 - **Bounded sector-hub ($K=10$):** Leader selection uses `heapq.nsmallest(K + 1, ...)` in $O(n_s \log(K + 1))$ per
   sector, so total construction work is $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ for all $K \ge 1$. Edge count,
-  construction latency, persistence latency, and memory scale linearly with $E = N \cdot K$ (when $n_s > K$):
+  construction latency, persistence latency, and memory scale linearly with $E = N \cdot K$ (when every sector satisfies $n_s > K$):
   - `build_s` $\approx 0.86\ \mu\text{s/edge}$ (`0.048s` for `55,780` edges via direct non-scanning adjacency construction)
   - `save_s` $\approx 42\ \mu\text{s/edge}$ (`2.34s` for `55,780` edges)
   - `load_s` $\approx 32\ \mu\text{s/edge}$ (`1.78s` for `55,780` edges)
