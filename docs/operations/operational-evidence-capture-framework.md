@@ -306,3 +306,9 @@ GitHub scheduling and billing can delay or prevent runs. Keep independent
 calendar reminders for live incidents and verify webhook receipt during drills.
 
 [Commission Delegated Regulation (EU) 2025/301, Articles 4 and 5](https://eur-lex.europa.eu/eli/reg_del/2025/301/oj/eng)
+
+For hosted legal/compliance notification, mount a protected file at
+`/run/secrets/legal_compliance_webhook_url` containing the approved HTTPS recipient
+webhook URL. Validate the route and recipient delivery during the operational drill.
+The configuration requires this endpoint before enabling the legal/compliance route.
+Keep incident evidence and recipient secrets in protected storage.

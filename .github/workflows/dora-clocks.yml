@@ -17,13 +17,16 @@ concurrency:
 
 jobs:
   reconcile:
-    if: github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'dora-incident')
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'dora-incident'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+          ref: refs/heads/main
       - run: python3 scripts/operations/dora_clocks.py
         env:
           GH_TOKEN: ${{ github.token }}

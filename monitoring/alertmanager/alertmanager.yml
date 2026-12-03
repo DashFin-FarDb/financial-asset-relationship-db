@@ -51,5 +51,5 @@ receivers:
 
   - name: legal-compliance
     webhook_configs:
-      - url: "http://127.0.0.1:5001/alerts/legal-compliance"
+      - url_file: /run/secrets/legal_compliance_webhook_url
         send_resolved: false

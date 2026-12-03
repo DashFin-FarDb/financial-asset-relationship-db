@@ -1,0 +1,103 @@
+"""Regression checks for DORA deadlines and resilient issue reconciliation."""
+
+import json
+import subprocess
+from datetime import datetime, timezone
+
+import pytest
+
+from scripts.operations import dora_clocks as clocks
+
+pytestmark = pytest.mark.unit
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def block(**values):
+    """Build a milestone block with empty pending fields."""
+    return "```dora-clock\n" + "\n".join(f"{key}: {values.get(key, '')}" for key in clocks.FIELDS) + "\n```"
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_indented_milestones_and_line_endings(newline):
+    """Indented UTC fields work for browser CRLF and local LF content."""
+    body = block(aware="2026-11-01T00:00:00Z", major="2026-11-01T23:00:00Z")
+    body = body.replace("aware:", "  aware:").replace("\n", newline)
+    assert "Initial notification — 2026-11-02T00:00:00+00:00" in clocks.deadlines(body, now=NOW)
+
+
+def test_late_classification_uses_four_hours():
+    """Classification after the awareness cap starts its own four-hour limit."""
+    body = block(aware="2026-11-01T00:00:00Z", major="2026-11-03T00:00:00Z")
+    assert "Initial notification — 2026-11-03T04:00:00+00:00" in clocks.deadlines(body, now=NOW)
+
+
+def test_intermediate_and_final_use_submission_anchors():
+    """The latest intermediate update sets the calendar-month RCA deadline."""
+    body = block(
+        aware="2026-10-01T00:00:00Z",
+        major="2026-10-01T01:00:00Z",
+        initial="2026-10-01T02:00:00Z",
+        intermediate="2026-10-03T00:00:00Z",
+        updated="2026-10-31T00:00:00Z",
+    )
+    result = clocks.deadlines(body, now=NOW)
+    assert "Intermediate report — 2026-10-04T02:00:00+00:00" in result
+    assert "Final report and RCA — 2026-11-30T00:00:00+00:00" in result
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        block(aware="2027-01-01T00:00:00Z"),
+        block(aware="2026-11-01T00:00:00Z", initial="2026-11-01T01:00:00Z"),
+        block(aware="2026-11-01T00:00:00Z", major="2026-10-31T00:00:00Z"),
+        block(aware="2026-11-01T00:00:00Z") + "\n" + block(),
+        "```dora-clock\naware:",
+    ],
+)
+def test_invalid_milestones_fail_closed(body):
+    """Reject future, missing, reordered, duplicate and incomplete evidence."""
+    with pytest.raises(ValueError):
+        clocks.deadlines(body, now=NOW)
+
+
+def test_closed_reporting_history_keeps_lateness_without_failing_job(monkeypatch):
+    """A completed late submission remains visible without perpetual incident paging."""
+    issue = {
+        "number": 1,
+        "body": block(
+            aware="2026-01-01T00:00:00Z",
+            major="2026-01-01T01:00:00Z",
+            initial="2026-01-01T06:00:00Z",
+            intermediate="2026-01-02T00:00:00Z",
+            final="2026-01-03T00:00:00Z",
+        ),
+    }
+    calls = []
+
+    def fake(*args, stdin=None):
+        """Return a deleted-account comment and capture the resulting update."""
+        calls.append((args, stdin))
+        return '[[{"user": null, "body": "old"}]]' if "--paginate" in args else "{}"
+
+    monkeypatch.setattr(clocks, "gh", fake)
+    assert clocks.update_issue("org/repo", issue) is False
+    assert "submitted late" in calls[-1][1]
+
+
+def test_api_failure_does_not_skip_later_issues(monkeypatch):
+    """An API error fails the run while later enrolled issues still reconcile."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setattr(clocks, "gh", lambda *args: json.dumps([[{"number": 1}, {"number": 2}]]))
+    visited = []
+
+    def update(repo, issue):
+        """Fail one issue and record the next invocation."""
+        visited.append(issue["number"])
+        if issue["number"] == 1:
+            raise subprocess.CalledProcessError(1, "gh")
+        return False
+
+    monkeypatch.setattr(clocks, "update_issue", update)
+    assert clocks.main() == 1
+    assert visited == [1, 2]
