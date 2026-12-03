@@ -223,3 +223,20 @@ def test_bounded_sector_peers_edge_count_scales_linearly_with_asset_count() -> N
     assert edges_1000 == 1000 * 10
     assert edges_1000 == 5 * edges_200
     assert max(len(rels) for rels in graph_1000.relationships.values()) == 10
+
+
+def test_schema_report_preserves_graph_mode_after_settings_change(monkeypatch) -> None:
+    """An existing unbounded graph remains accurately described after reconfiguration."""
+    from src.config.settings import get_settings
+
+    monkeypatch.delenv("MAX_SECTOR_PEERS", raising=False)
+    get_settings.cache_clear()
+    graph = AssetRelationshipGraph()
+    try:
+        monkeypatch.setenv("MAX_SECTOR_PEERS", "3")
+        get_settings.cache_clear()
+        report = generate_schema_report(graph)
+        assert "(bidirectional)" in report
+        assert "link directionally to up to 3 top sector peers" not in report
+    finally:
+        get_settings.cache_clear()

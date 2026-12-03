@@ -252,13 +252,15 @@ def _density_recommendation_line(density: float) -> str:
 
 def _resolve_report_max_sector_peers(graph: Any, settings_default: int | None) -> int | None:
     """Resolve an active positive integer sector-peer cap from the graph or runtime settings."""
-    raw_cap = getattr(graph, "max_sector_peers", None)
+    raw_cap = getattr(graph, "max_sector_peers", settings_default)
+    if raw_cap is None:
+        return None
     if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1:
         return raw_cap
     return settings_default
 
 
-def _business_rules_lines(max_sector_peers: int | None = None) -> list[str]:
+def _business_rules_lines(max_sector_peers: int | None) -> list[str]:
     """
     Provide static markdown lines describing business rules, constraints, and how events and relationships are modeled.
 
@@ -268,7 +270,7 @@ def _business_rules_lines(max_sector_peers: int | None = None) -> list[str]:
     from src.config.settings import get_settings  # pylint: disable=import-outside-toplevel
 
     settings = get_settings()
-    effective_cap = settings.max_sector_peers if max_sector_peers is None else max_sector_peers
+    effective_cap = max_sector_peers
     if effective_cap is None:
         sector_rule = (
             "- **Sector Affinity**: Assets in the same sector are linked with "
