@@ -1,0 +1,27 @@
+.github/ISSUE_TEMPLATE/operational_drill_evidence.md
+  s_c2211f286457dc::t_a2673098aff038 158-165
+.github/workflows/dora-clocks.yml
+  s_c2211f286457dc::t_8122f66e930085 20-22,29
+docs/operations/operational-evidence-capture-framework.md
+  s_c2211f286457dc::t_23c982b327cc4b 309-314
+monitoring/alertmanager/alertmanager.yml
+  s_c2211f286457dc::t_68c2443a71855b 54
+tests/unit/test_dora_clocks.py
+  s_c2211f286457dc::t_77d57dfa2939f9 1-103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5b6804c7d94c229698eaafb23ee7a3c4b5282e72",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
