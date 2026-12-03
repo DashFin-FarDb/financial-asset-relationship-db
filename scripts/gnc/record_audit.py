@@ -35,7 +35,7 @@ def main() -> None:
         raise ValueError("Advisory revision mismatch")
     receipt = Receipt(
         event_id=f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
-        repository=REPOSITORY,
+        repository="dashfin-fardb/financial-asset-relationship-db",
         pr_number=pr["number"],
         head_sha=pr["head"]["sha"],
         evaluated_head_sha=head,
