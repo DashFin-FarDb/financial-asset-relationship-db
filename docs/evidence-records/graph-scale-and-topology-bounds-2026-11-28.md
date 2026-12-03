@@ -22,7 +22,7 @@ Let $N$ be total assets, $S$ be meaningful sectors (`sector != "Unknown"`), $n_s
 | **Relationship strength**           | `-1.0` (configured defaults)                                  | `[-1.0, 1.0]` enforced for configured constructor strengths        | `[-1.0, 1.0]` enforced for configured constructor strengths                                 | `same_sector_strength` default `0.7`; `corporate_bond_strength` default `0.9` (`add_relationship()` accepts arbitrary floats)                            |
 | **`max_sector_peers` ($K$)**        | `1` (`0`, negative, `bool`, or non-`int` raises `ValueError`) | `None` (all-pairs bidirectional)                                   | Integer $\ge 1$ (`MAX_SECTOR_PEERS` env var)                                                | Ranks top $K+1$ sector leaders and links each asset to up to $K$ non-self leaders; recommended $K \in [5, 25]$ for $N > 500$                             |
 | **API `/api/assets` page size**     | `page=1&per_page=1`                                           | Paginated (`page >= 1`, `1 <= per_page <= 1000`, default `50`)     | Paginated (`page >= 1`, `1 <= per_page <= 1000`, default `50`)                              | Sub-4 ms p50 at $N = 5,578$                                                                                                                              |
-| **Frontend rendering thresholds**   | `1`                                                           | `NEXT_PUBLIC_MAX_NODES` (`500`) / `NEXT_PUBLIC_MAX_EDGES` (`2000`) | `NEXT_PUBLIC_MAX_NODES` (`500`) / `NEXT_PUBLIC_MAX_EDGES` (`2000`)                          | Client-side oversize guard (refuses to render oversized payloads rather than truncating); `/api/visualization` returns full graph unless filtered/capped |
+| **Frontend rendering thresholds**   | `1`                                                           | `NEXT_PUBLIC_MAX_NODES` (`500`) / `NEXT_PUBLIC_MAX_EDGES` (`2000`) | `NEXT_PUBLIC_MAX_NODES` (`500`) / `NEXT_PUBLIC_MAX_EDGES` (`2000`)                          | Client-side oversize guard (refuses to render oversized payloads rather than truncating); `/api/visualization` currently returns the full graph without server-side filtering or caps |
 
 ## 2. Measured Scaling Curves (`5,578`-Equity 11-Sector Universe)
 
@@ -42,7 +42,7 @@ Measured on Linux x86_64, Python 3.14.4, file-backed SQLite (`AssetGraphReposito
   (`5,434 -> 22,230`) and peak memory by **3.55×** (`11.0 -> 39.0 MiB`). Across all `5,578` equities,
   $E = 4,076,540$, exceeding interactive memory and JSON payload budgets.
 - **Bounded sector-hub ($K=10$):** Leader selection uses `heapq.nsmallest(K + 1, ...)` in $O(n_s \log(K + 1))$ per
-  sector, so total construction work is $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ for all $K \ge 1$. Edge count,
+  sector, so sector relationship construction work is $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ for all $K \ge 1$. Edge count,
   construction latency, persistence latency, and memory scale linearly with $E = N \cdot K$ (when every sector satisfies $n_s > K$):
   - `build_s` $\approx 0.86\ \mu\text{s/edge}$ (`0.048s` for `55,780` edges via direct non-scanning adjacency construction)
   - `save_s` $\approx 42\ \mu\text{s/edge}$ (`2.34s` for `55,780` edges)
@@ -60,11 +60,11 @@ Measured over `10` sequential requests per route (after `1` warm-up request) aga
 | `GET /api/assets/AAPL`                                  | `200` |      `0.17 KiB` |   `1.68 ms` |   `2.13 ms` |   `2.13 ms` | $O(1)$ dictionary lookup                                                                                                                          |
 | `GET /api/graph/metrics`                                | `200` |      `0.15 KiB` |  `19.27 ms` |  `22.00 ms` |  `22.00 ms` | Aggregates `MetricsResponse` across `55,780` edges within ~20 ms                                                                                  |
 | `GET /api/relationships`                                | `200` |  `5,064.38 KiB` | `155.49 ms` | `172.45 ms` | `172.45 ms` | **Caution:** unpaginated route returns full edge list (~5.0 MB at 55.8k edges); add pagination before $E > 100\text{k}$                           |
-| `GET /api/visualization`                                | `200` | `10,109.52 KiB` | `599.71 ms` | `915.27 ms` | `915.27 ms` | **Caution:** ~9.9 MB JSON at 5.6k nodes / 55.8k edges; exceeds default Next.js `500`-node / `2,000`-edge oversize guard unless filtered or raised |
+| `GET /api/visualization`                                | `200` | `10,109.52 KiB` | `599.71 ms` | `915.27 ms` | `915.27 ms` | **Caution:** ~9.9 MB JSON at 5.6k nodes / 55.8k edges; exceeds default Next.js `500`-node / `2,000`-edge oversize guard unless the client guard is raised |
 
 ## 4. Recommended Operating Guardrails
 
-1. **Set `MAX_SECTOR_PEERS` (e.g., `10`–`20`) when $N > 500$** so `build_relationships()` remains
+1. **Set `MAX_SECTOR_PEERS` (e.g., `10`–`20`) when $N > 500$** so sector relationship construction remains
    $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ instead of $O(N^2)$. Because `AssetGraphRepository.load_graph()`
    preserves exact persisted snapshot round-trip fidelity, operators enabling `MAX_SECTOR_PEERS` on a pre-existing
    unbounded database should run a graph rebuild (`POST /api/graph/rebuild`) to publish a bounded snapshot.
@@ -73,3 +73,6 @@ Measured over `10` sequential requests per route (after `1` warm-up request) aga
 3. **Reference baselines:**
    - Local dense-hub & lock contention (`scripts/benchmark_capacity_envelope.py`): [capacity-envelope-baseline-2026-11-27.md](capacity-envelope-baseline-2026-11-27.md)
    - PostgreSQL 18.6 `10k`/`50k` baseline: [production-scale-pg18-baseline-2026-11-27.md](production-scale-pg18-baseline-2026-11-27.md)
+
+The whole graph build also applies event impacts. Its work includes the event-impact pass,
+which is additional to the sector relationship bound above.
