@@ -67,7 +67,8 @@ Measured over `10` sequential requests per route (after `1` warm-up request) aga
 1. **Set `MAX_SECTOR_PEERS` (e.g., `10`–`20`) when $N > 500$** so sector relationship construction remains
    $O(N \log(K + 1) + N \cdot K) = O(N \cdot K)$ instead of $O(N^2)$. Because `AssetGraphRepository.load_graph()`
    preserves exact persisted snapshot round-trip fidelity, operators enabling `MAX_SECTOR_PEERS` on a pre-existing
-   unbounded database should run a graph rebuild (`POST /api/graph/rebuild`) to publish a bounded snapshot.
+   unbounded database must also invalidate any previously built graph cache before the rebuild
+   (`POST /api/graph/rebuild`). Verify the resulting same-sector degree bound before treating the snapshot as bounded.
 2. **Keep single-snapshot edge counts $E \le 100,000$** for interactive FastAPI + SQLite/single-node PostgreSQL
    responsiveness until `/api/relationships` and `/api/visualization` add server-side pagination or subgraph filtering.
 3. **Reference baselines:**
