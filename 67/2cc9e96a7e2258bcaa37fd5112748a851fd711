@@ -1,0 +1,19 @@
+scripts/gnc/record_audit.py
+  s_c2211f286457dc::t_b627957d17033d 38
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "672cc9e96a7e2258bcaa37fd5112748a851fd711",
+  "prompts": {},
+  "sessions": {
+    "s_c2211f286457dc": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2261f-bc27-75b2-9456-de5b63959b78",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
