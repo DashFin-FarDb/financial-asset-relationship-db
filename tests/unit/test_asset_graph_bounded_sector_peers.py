@@ -227,8 +227,6 @@ def test_bounded_sector_peers_edge_count_scales_linearly_with_asset_count() -> N
 
 def test_schema_report_preserves_graph_mode_after_settings_change(monkeypatch) -> None:
     """An existing unbounded graph remains accurately described after reconfiguration."""
-    from src.config.settings import get_settings
-
     monkeypatch.delenv("MAX_SECTOR_PEERS", raising=False)
     get_settings.cache_clear()
     graph = AssetRelationshipGraph()
