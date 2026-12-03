@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Annotated, Final, Literal
@@ -12,7 +13,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from src.config import get_settings
 
 PREFIX = "gnc/fardb/v1/"
-REPOSITORY: Final = "dashfin-fardb/financial-asset-relationship-db"
+REPOSITORY: Final[Literal["dashfin-fardb/financial-asset-relationship-db"]] = (
+    "dashfin-fardb/financial-asset-relationship-db"
+)
 EventId = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,19}-[1-9][0-9]{0,9}$")]
 EVENT_ID = TypeAdapter(EventId)
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
@@ -73,9 +76,10 @@ def append(receipt: Receipt) -> str:
 
 def read(event_id: str, version: str) -> Receipt:
     """Return only a locked version whose receipt matches the requested event."""
+    event_id = EVENT_ID.validate_python(event_id)
     client, target = storage()
     obj = client.get_object(**target, Key=PREFIX + event_id, VersionId=version)
-    with obj["Body"] as stream:
+    with closing(obj["Body"]) as stream:
         raw = stream.read(4097)
     if (
         len(raw) > 4096

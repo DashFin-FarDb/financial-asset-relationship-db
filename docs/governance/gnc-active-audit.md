@@ -3,7 +3,7 @@
 The [successor contract](gnc-active-audit-contract.json) applies to FarDb's live
 PR evaluation workflow. The [Phase 3a method](gnc-phase-3a-shadow-method.md)
 and its fixture corpus remain reproducible at their frozen identities. The accepted freeze is recorded in [PR #1818](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/1818). The
-workflow evaluates trusted base code and records every completed advisory,
+workflow evaluates trusted base code. When audit recording is enabled, it records every completed advisory,
 including block and needs-human, before reporting job success. A failed write
 fails the job. A retry gets a new attempt ID.
 

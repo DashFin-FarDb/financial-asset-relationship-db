@@ -176,3 +176,41 @@ def test_matching_evaluated_revisions(tmp_path, monkeypatch, state):
     with pytest.raises(ValueError):
         record_audit.main()
     assert store.call_count == 1
+
+
+def test_storage_binds_owner_and_rejects_missing_configuration(monkeypatch):
+    """Every S3 operation uses the configured account binding."""
+    from types import SimpleNamespace
+
+    client = Mock()
+    monkeypatch.setattr(audit, "_client", lambda: client)
+    settings = SimpleNamespace(gnc_audit_bucket="audit-test", gnc_audit_owner="123456789012")
+    monkeypatch.setattr(audit, "get_settings", lambda: settings)
+    assert audit.storage() == (client, {"Bucket": "audit-test", "ExpectedBucketOwner": "123456789012"})
+    settings.gnc_audit_owner = ""
+    with pytest.raises(ValueError, match="Missing GNC"):
+        audit.storage()
+
+
+def test_read_rejects_invalid_identity_before_storage(monkeypatch):
+    """Invalid object identifiers never reach S3."""
+    storage = Mock()
+    monkeypatch.setattr(audit, "storage", storage)
+    with pytest.raises(ValueError):
+        audit.read("../other", "v1")
+    storage.assert_not_called()
+
+
+def test_writer_rejects_oversized_event(tmp_path, monkeypatch):
+    """Bound the event read before JSON parsing or any storage call."""
+    artifact = tmp_path / "gnc-advisory.json"
+    artifact.write_text("{}")
+    event = tmp_path / "event.json"
+    event.write_bytes(b" " * (record_audit.MAX_ARTIFACT_BYTES + 1))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    writer = Mock()
+    monkeypatch.setattr(record_audit, "append", writer)
+    with pytest.raises(ValueError, match="Oversized event"):
+        record_audit.main()
+    writer.assert_not_called()
