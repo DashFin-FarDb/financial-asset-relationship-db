@@ -118,6 +118,9 @@ class Settings(BaseModel):
     allowed_origins_raw: str = Field(default="")
 
     # Auth configuration
+    gnc_audit_reviewer_token: str = Field(default="", repr=False, exclude=True)
+    gnc_audit_bucket: str = ""
+    gnc_audit_owner: str = ""
     secret_key: str | None = Field(default=None)
     jwt_key_id: str = Field(default="primary")
     jwt_previous_secret_keys_raw: str = Field(default="", repr=False, exclude=True)
@@ -311,6 +314,9 @@ def load_settings() -> Settings:
         sentry_environment=os.getenv("SENTRY_ENVIRONMENT"),
         sentry_release=os.getenv("SENTRY_RELEASE"),
         allowed_origins_raw=os.getenv("ALLOWED_ORIGINS", ""),
+        gnc_audit_reviewer_token=os.getenv("GNC_AUDIT_REVIEWER_TOKEN", "").strip(),
+        gnc_audit_bucket=os.getenv("GNC_AUDIT_BUCKET", "").strip(),
+        gnc_audit_owner=os.getenv("GNC_AUDIT_OWNER", "").strip(),
         secret_key=os.getenv("SECRET_KEY"),
         jwt_key_id=(os.getenv("JWT_KEY_ID") or "primary").strip() or "primary",
         jwt_previous_secret_keys_raw=os.getenv("JWT_PREVIOUS_SECRET_KEYS", ""),

@@ -2,6 +2,7 @@
 # Development and test tooling lives in requirements-dev.txt.
 
 Markdown>=3.4,<4.0
+boto3==1.44.15  # Match the GNC audit writer SDK used for conditional Object Lock writes.
 bleach>=6.1.0
 curl-cffi>=0.7.0  # >=0.7.0 required; libcurl vulnerability in <=0.6.4
 requests>=2.32.4
