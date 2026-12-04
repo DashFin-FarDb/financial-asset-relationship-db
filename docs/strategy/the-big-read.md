@@ -260,18 +260,18 @@ The present platform can be summarised as follows.
 
 <!-- markdownlint-disable MD013 -->
 
-| Layer | Current role | Current qualification |
-| --- | --- | --- |
-| Next.js | Primary production user experience | Product-specific, bounded graph views; not a generic dashboard builder |
-| FastAPI | Production application and API boundary | Validation, graph operations, health/readiness and recovery integration |
-| PostgreSQL | Hosted durable target | Managed on Supabase; an access-control hardening item remains open |
-| SQLite | Local development default | Deliberately simple; not the hosted durability claim |
-| Graph repository | Persists assets and relationships | Small evidenced dataset; production-scale envelope unmeasured |
-| Recovery control plane | Coordinates rebuild authority and failure handling | Database-backed locks, leases, heartbeat, fencing and reconciliation |
-| Gradio | Demo, research and internal interface | Explicitly non-production and without canonical mutation authority |
-| GitHub delivery system | Code, tests, ADRs, evidence and review history | Repository evidence complements but does not replace target-environment proof |
-| Vercel | Current web and function hosting | Current production deployment READY; earlier project history records iteration |
-| Supabase | Current managed PostgreSQL service | ACTIVE_HEALTHY; access-control policy requires remediation before broader exposure |
+| Layer                  | Current role                                       | Current qualification                                                              |
+| ---------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| Next.js                | Primary production user experience                 | Product-specific, bounded graph views; not a generic dashboard builder             |
+| FastAPI                | Production application and API boundary            | Validation, graph operations, health/readiness and recovery integration            |
+| PostgreSQL             | Hosted durable target                              | Managed on Supabase; an access-control hardening item remains open                 |
+| SQLite                 | Local development default                          | Deliberately simple; not the hosted durability claim                               |
+| Graph repository       | Persists assets and relationships                  | Small evidenced dataset; production-scale envelope unmeasured                      |
+| Recovery control plane | Coordinates rebuild authority and failure handling | Database-backed locks, leases, heartbeat, fencing and reconciliation               |
+| Gradio                 | Demo, research and internal interface              | Explicitly non-production and without canonical mutation authority                 |
+| GitHub delivery system | Code, tests, ADRs, evidence and review history     | Repository evidence complements but does not replace target-environment proof      |
+| Vercel                 | Current web and function hosting                   | Current production deployment READY; earlier project history records iteration     |
+| Supabase               | Current managed PostgreSQL service                 | ACTIVE_HEALTHY; access-control policy requires remediation before broader exposure |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -300,10 +300,10 @@ The current architecture has three distinct concerns even when one provider host
 
 <!-- markdownlint-disable MD013 -->
 
-| Concern | Question it answers | Current implementation |
-| --- | --- | --- |
-| Product plane | What may an authorised user see or request? | Next.js and FastAPI |
-| Durable truth plane | Which assets and relationships survive process failure? | Repository abstractions backed by PostgreSQL hosted and SQLite local |
+| Concern                | Question it answers                                           | Current implementation                                                   |
+| ---------------------- | ------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Product plane          | What may an authorised user see or request?                   | Next.js and FastAPI                                                      |
+| Durable truth plane    | Which assets and relationships survive process failure?       | Repository abstractions backed by PostgreSQL hosted and SQLite local     |
 | Recovery control plane | Who may change or rebuild truth, and how is failure resolved? | Locks, leases, jobs, heartbeat, fencing, RecoveryGate and reconciliation |
 
 <!-- markdownlint-enable MD013 -->
@@ -864,17 +864,17 @@ as specialist visualisation technology.
 
 <!-- markdownlint-disable MD013 -->
 
-| Buyer need | Stronger current default | Current FarDB position |
-| --- | --- | --- |
-| Store and traverse a very large general graph | Mature graph database and analytics engine | Capacity not certified; PostgreSQL-backed product architecture |
-| Develop and optimise graph queries | Neo4j Browser and established query tooling | Product-specific APIs; no equivalent general graph language or ecosystem |
-| Let analysts explore arbitrary networks | Bloom, Linkurious, Hume, SemSpect | Bounded financial product views |
-| Build configurable graph dashboards | NeoDash, Graphileon and BI tools | Not a dashboard-construction product |
-| Embed high-performance network rendering | NVL, Cytoscape, Cosmograph, KeyLines, yFiles and similar libraries | Working 2D/3D product visualisation, without specialist breadth or scale proof |
-| Receive enterprise support and training | Established vendors | Early platform and small human-led organisation |
-| Reconstruct how a disputed relationship became accepted | Usually a custom application workflow | FarDB's target differentiation; semantic model not yet implemented |
-| Separate research proposals from accepted production truth | Usually custom governance | FarDB's target Research Workbench; current Gradio boundary provides groundwork |
-| Align relationship governance with recovery and release evidence | Usually assembled across several layers | FarDB has relevant operational groundwork; full product alignment is NEXT |
+| Buyer need                                                       | Stronger current default                                           | Current FarDB position                                                         |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| Store and traverse a very large general graph                    | Mature graph database and analytics engine                         | Capacity not certified; PostgreSQL-backed product architecture                 |
+| Develop and optimise graph queries                               | Neo4j Browser and established query tooling                        | Product-specific APIs; no equivalent general graph language or ecosystem       |
+| Let analysts explore arbitrary networks                          | Bloom, Linkurious, Hume, SemSpect                                  | Bounded financial product views                                                |
+| Build configurable graph dashboards                              | NeoDash, Graphileon and BI tools                                   | Not a dashboard-construction product                                           |
+| Embed high-performance network rendering                         | NVL, Cytoscape, Cosmograph, KeyLines, yFiles and similar libraries | Working 2D/3D product visualisation, without specialist breadth or scale proof |
+| Receive enterprise support and training                          | Established vendors                                                | Early platform and small human-led organisation                                |
+| Reconstruct how a disputed relationship became accepted          | Usually a custom application workflow                              | FarDB's target differentiation; semantic model not yet implemented             |
+| Separate research proposals from accepted production truth       | Usually custom governance                                          | FarDB's target Research Workbench; current Gradio boundary provides groundwork |
+| Align relationship governance with recovery and release evidence | Usually assembled across several layers                            | FarDB has relevant operational groundwork; full product alignment is NEXT      |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -912,17 +912,17 @@ The mature target comparison therefore looks different from a feature checklist.
 
 <!-- markdownlint-disable MD013 -->
 
-| Layer | Fully formed FarDB strategy | Competitors that remain stronger in their speciality |
-| --- | --- | --- |
-| Storage and traversal | Pluggable, workload-measured persistence; PostgreSQL baseline | Neo4j and other graph engines for raw graph scale, algorithms and query ecosystem |
-| Rendering | Integrate the best licensed/open component for each product profile | Specialist libraries for layout breadth and browser-scale rendering |
-| Exploration | Purpose-built evidence and decision workflows | Bloom, Linkurious, Hume and similar tools for generic analyst exploration |
-| Dashboards | Curated operational and decision views; integrate BI | NeoDash, Graphileon and general BI for no-code dashboards |
-| Domain records | Preserve source-system authority through adapters | EHR, HRIS, patent, tax, customs, case-management and other systems of record |
-| Relationship semantics | Governed assertion lifecycle with time, provenance and contestability | Usually custom modelling in general graph platforms |
-| Research boundary | Immutable runs propose; authorised workflows determine | Usually assembled from notebooks, MLOps and workflow tools |
-| Operational trust | Recovery authority, readiness and artefact-bound evidence | Infrastructure vendors provide components; FarDB makes the alignment product-visible |
-| Rights and governance | Purpose, correction, explanation, review and prohibited uses in the product contract | Varies widely by application and implementation |
+| Layer                  | Fully formed FarDB strategy                                                          | Competitors that remain stronger in their speciality                                 |
+| ---------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| Storage and traversal  | Pluggable, workload-measured persistence; PostgreSQL baseline                        | Neo4j and other graph engines for raw graph scale, algorithms and query ecosystem    |
+| Rendering              | Integrate the best licensed/open component for each product profile                  | Specialist libraries for layout breadth and browser-scale rendering                  |
+| Exploration            | Purpose-built evidence and decision workflows                                        | Bloom, Linkurious, Hume and similar tools for generic analyst exploration            |
+| Dashboards             | Curated operational and decision views; integrate BI                                 | NeoDash, Graphileon and general BI for no-code dashboards                            |
+| Domain records         | Preserve source-system authority through adapters                                    | EHR, HRIS, patent, tax, customs, case-management and other systems of record         |
+| Relationship semantics | Governed assertion lifecycle with time, provenance and contestability                | Usually custom modelling in general graph platforms                                  |
+| Research boundary      | Immutable runs propose; authorised workflows determine                               | Usually assembled from notebooks, MLOps and workflow tools                           |
+| Operational trust      | Recovery authority, readiness and artefact-bound evidence                            | Infrastructure vendors provide components; FarDB makes the alignment product-visible |
+| Rights and governance  | Purpose, correction, explanation, review and prohibited uses in the product contract | Varies widely by application and implementation                                      |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -938,13 +938,13 @@ Architecture alone does not create a market category. FarDB needs proof across f
 
 <!-- markdownlint-disable MD013 -->
 
-| Dimension | Proof required |
-| --- | --- |
-| Semantic | Two independent domains use the same assertion lifecycle without core forks |
-| Operational | Published workload, latency, failure, recovery and cost envelopes are repeatable |
-| Human | Users can understand, contest and correct consequential relationship decisions |
-| Ecosystem | Standards adapters and an external implementation exchange data through conformance tests |
-| Market | Design partners select FarDB for the governed relationship workflow and measure an improvement |
+| Dimension   | Proof required                                                                                 |
+| ----------- | ---------------------------------------------------------------------------------------------- |
+| Semantic    | Two independent domains use the same assertion lifecycle without core forks                    |
+| Operational | Published workload, latency, failure, recovery and cost envelopes are repeatable               |
+| Human       | Users can understand, contest and correct consequential relationship decisions                 |
+| Ecosystem   | Standards adapters and an external implementation exchange data through conformance tests      |
+| Market      | Design partners select FarDB for the governed relationship workflow and measure an improvement |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1391,15 +1391,15 @@ becomes appropriate only after adoption, not at schema publication.
 
 <!-- markdownlint-disable MD013 -->
 
-| Gate | Highest-value result | Board-level evidence |
-| --- | --- | --- |
-| Immediate | Secure data boundary | Adviser errors resolved, policy tests and staged rollback proof |
-| 1 | Repeatable release | Two immutable-artefact promotions with recovery evidence |
-| 2 | Known scale and cost | Approved workload envelope and fault-tested limits |
-| 3 | Differentiating semantic core | Governed lifecycle running the financial domain |
-| 4 | Platform generality | Two domains, one core, measurable expert workflow outcome |
-| 5 | Operational profile | Independently reviewed offline and field-safety evidence |
-| 6 | Ecosystem potential | External conformance implementation and exchange |
+| Gate      | Highest-value result          | Board-level evidence                                            |
+| --------- | ----------------------------- | --------------------------------------------------------------- |
+| Immediate | Secure data boundary          | Adviser errors resolved, policy tests and staged rollback proof |
+| 1         | Repeatable release            | Two immutable-artefact promotions with recovery evidence        |
+| 2         | Known scale and cost          | Approved workload envelope and fault-tested limits              |
+| 3         | Differentiating semantic core | Governed lifecycle running the financial domain                 |
+| 4         | Platform generality           | Two domains, one core, measurable expert workflow outcome       |
+| 5         | Operational profile           | Independently reviewed offline and field-safety evidence        |
+| 6         | Ecosystem potential           | External conformance implementation and exchange                |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1433,20 +1433,20 @@ Several decisions should remain stable unless new evidence justifies an ADR:
 
 <!-- markdownlint-disable MD013 -->
 
-| Decision | Why it matters | Preferred direction to test |
-| --- | --- | --- |
-| Database authorisation | Open access-control finding and future sensitive data | Private-by-default schemas, least-privilege roles and tested purpose-bound access |
-| Connection management | Serverless concurrency can exhaust PostgreSQL | Bounded pooling and measured connection budget |
-| Assertion contract | Defines FarDB's product category | Five-layer lifecycle with explicit actor, evidence, time, authority and status |
-| Bitemporality | Corrections must not erase historical decisions | Effective and system time as first-class fields |
-| Evidence custody | Centralisation creates cost and privacy risk | Integrity-verified references by default; store content only with a defined purpose |
-| Identity separation | Multi-domain sensitive work requires minimisation | Protected vault, pseudonymous graph and aggregate views |
-| Domain extensions | Prevents a universal-schema trap | Versioned namespaces and conformance fixtures |
-| Research promotion | Protects canonical truth | Immutable runs propose; governed services accept |
-| Graph engine threshold | Avoids both premature rewrite and late bottleneck | Add a specialist engine only after a measured workload crosses a defined boundary |
-| Multi-tenancy | Determines security and commercial topology | Isolation model selected before sensitive design-partner data |
-| Federation | Cross-organisation work should not require one data lake | Verify necessary assertions while evidence remains with lawful custodians |
-| Operational profile | Offline and crisis work changes the safety case | Separate optional profile and certification envelope |
+| Decision               | Why it matters                                           | Preferred direction to test                                                         |
+| ---------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| Database authorisation | Open access-control finding and future sensitive data    | Private-by-default schemas, least-privilege roles and tested purpose-bound access   |
+| Connection management  | Serverless concurrency can exhaust PostgreSQL            | Bounded pooling and measured connection budget                                      |
+| Assertion contract     | Defines FarDB's product category                         | Five-layer lifecycle with explicit actor, evidence, time, authority and status      |
+| Bitemporality          | Corrections must not erase historical decisions          | Effective and system time as first-class fields                                     |
+| Evidence custody       | Centralisation creates cost and privacy risk             | Integrity-verified references by default; store content only with a defined purpose |
+| Identity separation    | Multi-domain sensitive work requires minimisation        | Protected vault, pseudonymous graph and aggregate views                             |
+| Domain extensions      | Prevents a universal-schema trap                         | Versioned namespaces and conformance fixtures                                       |
+| Research promotion     | Protects canonical truth                                 | Immutable runs propose; governed services accept                                    |
+| Graph engine threshold | Avoids both premature rewrite and late bottleneck        | Add a specialist engine only after a measured workload crosses a defined boundary   |
+| Multi-tenancy          | Determines security and commercial topology              | Isolation model selected before sensitive design-partner data                       |
+| Federation             | Cross-organisation work should not require one data lake | Verify necessary assertions while evidence remains with lawful custodians           |
+| Operational profile    | Offline and crisis work changes the safety case          | Separate optional profile and certification envelope                                |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1494,18 +1494,18 @@ If the roadmap is executed in order, the expected outcomes are:
 
 <!-- markdownlint-disable MD013 -->
 
-| Risk | Present signal | Response |
-| --- | --- | --- |
-| Access-control gap | Unresolved database access-control finding | Treat as immediate release-blocking hardening |
-| Scope dilution | Many plausible domains | Apply the domain admission test and explicit exclusions |
-| Semantic overreach | Universal graph models erase domain distinctions | Own the governance envelope; preserve domain standards |
-| Scale uncertainty | Small 19/73 evidence dataset | Gate claims through representative benchmark and fault harnesses |
-| Vendor/topology drift | Several historical Vercel project identities | Maintain topology manifest and immutable release mapping |
-| Documentation inflation | Strategy can outrun implementation | Use PR1 taxonomy and evidence dates for every publication |
-| Founder concentration | Architectural context and authority are concentrated | Decision records, runbooks, conformance tests and named backup capability |
-| AI-assisted change volume | Automated contributors can widen scope or add noise | One PR equals one decision, explicit production boundary and human approval |
-| High-stakes misuse | Attractive domains include people, rights and safety | Prohibited uses, purpose controls, independent review and staged shadow mode |
-| Premature standardisation | A schema without adopters creates ceremony | Cross-domain and external implementation before standards claims |
+| Risk                      | Present signal                                       | Response                                                                     |
+| ------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Access-control gap        | Unresolved database access-control finding           | Treat as immediate release-blocking hardening                                |
+| Scope dilution            | Many plausible domains                               | Apply the domain admission test and explicit exclusions                      |
+| Semantic overreach        | Universal graph models erase domain distinctions     | Own the governance envelope; preserve domain standards                       |
+| Scale uncertainty         | Small 19/73 evidence dataset                         | Gate claims through representative benchmark and fault harnesses             |
+| Vendor/topology drift     | Several historical Vercel project identities         | Maintain topology manifest and immutable release mapping                     |
+| Documentation inflation   | Strategy can outrun implementation                   | Use PR1 taxonomy and evidence dates for every publication                    |
+| Founder concentration     | Architectural context and authority are concentrated | Decision records, runbooks, conformance tests and named backup capability    |
+| AI-assisted change volume | Automated contributors can widen scope or add noise  | One PR equals one decision, explicit production boundary and human approval  |
+| High-stakes misuse        | Attractive domains include people, rights and safety | Prohibited uses, purpose controls, independent review and staged shadow mode |
+| Premature standardisation | A schema without adopters creates ceremony           | Cross-domain and external implementation before standards claims             |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1669,23 +1669,23 @@ still attached.
 
 <!-- markdownlint-disable MD013 -->
 
-| Date or period | Milestone | Meaning |
-| --- | --- | --- |
-| 19 October 2025 | Current Supabase project created | Managed PostgreSQL entered the platform story during the prototype period |
-| 26 October 2025 | Initial repository commit | Financial Asset Relationship Database became a versioned engineering project |
-| 28 October 2025 | Major 2D/3D and formulaic-analysis enhancement | The visual graph proposition became tangible |
-| 31 October 2025 | Vercel Next.js and FastAPI integration work | Hosting began to force frontend/backend and serverless decisions |
-| November–December 2025 | High-volume CI, test, security, deployment and review iteration | Prototype breadth met the realities of maintainability and hosting |
-| 17 April 2026 | ADR 0001 accepted | FastAPI and Next.js declared production; Gradio classified non-production |
-| 30 April 2026 | ADR 0002 adopted | PostgreSQL chosen for hosted durability; SQLite retained locally |
-| PRs 1096–1119 | PostgreSQL URL handling, health, persistence and repository round-trip | Hosted graph truth moved out of process memory |
-| PRs 1141–1193 | Audit logging, operator authority, job persistence, observability, failure detection, RecoveryGate and reconciliation | The recovery control plane became explicit |
-| PRs 1287–1301 | Enterprise-readiness remediation sequence | Persistence, promotion, contracts, recovery, hosting, security, DR and evidence were reconciled |
-| 29 June 2026 | RC1 follow-up evidence | Small persisted graph, restore rehearsal and operator evidence captured for the identified candidate |
-| 13 July 2026 | Main at 2afe7721 | Baseline used by the current-state strategy snapshot |
-| 14 July 2026 | PR 1477 opened | CURRENT/NEXT/RESEARCH/ASPIRATION/EXCLUDED taxonomy proposed as documentation policy |
-| 15 July 2026 | PR 1477 merged | Claim taxonomy accepted into main through merge commit 7b424b00 |
-| 15 July 2026 | Live Vercel and Supabase observation | Current production deployment READY; PostgreSQL ACTIVE_HEALTHY; access-control finding surfaced |
+| Date or period         | Milestone                                                                                                             | Meaning                                                                                              |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 19 October 2025        | Current Supabase project created                                                                                      | Managed PostgreSQL entered the platform story during the prototype period                            |
+| 26 October 2025        | Initial repository commit                                                                                             | Financial Asset Relationship Database became a versioned engineering project                         |
+| 28 October 2025        | Major 2D/3D and formulaic-analysis enhancement                                                                        | The visual graph proposition became tangible                                                         |
+| 31 October 2025        | Vercel Next.js and FastAPI integration work                                                                           | Hosting began to force frontend/backend and serverless decisions                                     |
+| November–December 2025 | High-volume CI, test, security, deployment and review iteration                                                       | Prototype breadth met the realities of maintainability and hosting                                   |
+| 17 April 2026          | ADR 0001 accepted                                                                                                     | FastAPI and Next.js declared production; Gradio classified non-production                            |
+| 30 April 2026          | ADR 0002 adopted                                                                                                      | PostgreSQL chosen for hosted durability; SQLite retained locally                                     |
+| PRs 1096–1119          | PostgreSQL URL handling, health, persistence and repository round-trip                                                | Hosted graph truth moved out of process memory                                                       |
+| PRs 1141–1193          | Audit logging, operator authority, job persistence, observability, failure detection, RecoveryGate and reconciliation | The recovery control plane became explicit                                                           |
+| PRs 1287–1301          | Enterprise-readiness remediation sequence                                                                             | Persistence, promotion, contracts, recovery, hosting, security, DR and evidence were reconciled      |
+| 29 June 2026           | RC1 follow-up evidence                                                                                                | Small persisted graph, restore rehearsal and operator evidence captured for the identified candidate |
+| 13 July 2026           | Main at 2afe7721                                                                                                      | Baseline used by the current-state strategy snapshot                                                 |
+| 14 July 2026           | PR 1477 opened                                                                                                        | CURRENT/NEXT/RESEARCH/ASPIRATION/EXCLUDED taxonomy proposed as documentation policy                  |
+| 15 July 2026           | PR 1477 merged                                                                                                        | Claim taxonomy accepted into main through merge commit 7b424b00                                      |
+| 15 July 2026           | Live Vercel and Supabase observation                                                                                  | Current production deployment READY; PostgreSQL ACTIVE_HEALTHY; access-control finding surfaced      |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1762,13 +1762,13 @@ staged testing and rollback evidence because incorrect controls can block legiti
 
 <!-- markdownlint-disable MD013 -->
 
-| Class | Meaning in this manuscript |
-| --- | --- |
-| CURRENT | Implemented or observed at the named baseline, with stated limitations |
-| NEXT | Approved or recommended next work, not yet a current capability |
-| RESEARCH | Hypothesis, experiment or reference-domain investigation |
-| ASPIRATION | Long-range possibility dependent on prior proofs |
-| EXCLUDED | Capability or use that should not be claimed or pursued under the stated platform direction |
+| Class      | Meaning in this manuscript                                                                  |
+| ---------- | ------------------------------------------------------------------------------------------- |
+| CURRENT    | Implemented or observed at the named baseline, with stated limitations                      |
+| NEXT       | Approved or recommended next work, not yet a current capability                             |
+| RESEARCH   | Hypothesis, experiment or reference-domain investigation                                    |
+| ASPIRATION | Long-range possibility dependent on prior proofs                                            |
+| EXCLUDED   | Capability or use that should not be claimed or pursued under the stated platform direction |
 
 <!-- markdownlint-enable MD013 -->
 
@@ -1822,7 +1822,7 @@ This manuscript should be reviewed against the following authorities:
 
 - [Claims and truth policy](claims-and-truth-policy.md).
 
-- [Current-state strategy snapshot](current-state.md).
+- [Current-state strategy snapshot](../archive/current-state.md).
 
 ## Appendix F — Review and maintenance rule
 

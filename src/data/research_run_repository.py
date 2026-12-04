@@ -236,24 +236,11 @@ class ResearchRunRepository:
             if run_row is None:
                 raise ResearchRunNotFoundError(f"ResearchRun {run_id!r} not found for tenant {tenant_id!r}")
 
-            existing = (
-                conn.execute(
-                    text(
-                        "SELECT 1 FROM research_run_assertion_links "
-                        "WHERE run_id = :run_id AND assertion_id = :assertion_id"
-                    ),
-                    {"run_id": run_id, "assertion_id": assertion_id},
-                )
-                .mappings()
-                .first()
-            )
-            if existing is not None:
-                return
-
             conn.execute(
                 text("""
                     INSERT INTO research_run_assertion_links (run_id, assertion_id, tenant_id, linked_at)
                     VALUES (:run_id, :assertion_id, :tenant_id, :linked_at)
+                    ON CONFLICT (run_id, assertion_id) DO NOTHING
                     """),
                 {
                     "run_id": run_id,

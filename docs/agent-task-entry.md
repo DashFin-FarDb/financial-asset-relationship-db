@@ -70,7 +70,7 @@ priority authority plus continuity handoff are reconciled.
 
 ## Historical and generated material
 
-- [`docs/strategy/current-state.md`](strategy/current-state.md) is a dated historical snapshot.
+- [`docs/archive/current-state.md`](archive/current-state.md) is a dated historical snapshot.
 - [`.elastic-copilot/memory/`](../.elastic-copilot/memory/README.md) is retained legacy memory, not active
   instruction.
 - [`docs/compound/`](compound/INDEX.md) is generated navigational memory and must not override source evidence or

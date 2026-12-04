@@ -1,6 +1,10 @@
 # FarDb staging and hosting credential control
 
-The access revocation deadlines below are agreed. The credential change procedure is proposed for review under [#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907) (canonical tracking issue for review/approvals and links to redacted execution receipts). Adoption requires review and verification. This document does not authorize live connections, credential changes, or hosted preflight.
+The access revocation deadlines below are recorded in [PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044). The original proposal and bounded preflight closure are recorded in
+[#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907#issuecomment-7201350568).
+Credential changes require approval for the reviewed inventory, action, target and window.
+This runbook grants no live authority. Stage 1 requires a one-use collection authorization and hosted preflight
+requires a separate permit under the [migration authority procedure](database-migration-authority.md).
 
 ## Definitions
 

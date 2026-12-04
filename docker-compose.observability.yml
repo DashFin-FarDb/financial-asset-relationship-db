@@ -29,6 +29,8 @@ services:
     volumes:
       - ./monitoring/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
       - alertmanager_data:/alertmanager
+    secrets:
+      - legal_compliance_webhook_url
     restart: unless-stopped
 
   grafana:
@@ -55,3 +57,7 @@ volumes:
   prometheus_data:
   alertmanager_data:
   grafana_data:
+
+secrets:
+  legal_compliance_webhook_url:
+    file: ${LEGAL_COMPLIANCE_WEBHOOK_URL_FILE:?Set LEGAL_COMPLIANCE_WEBHOOK_URL_FILE to a protected HTTPS webhook URL file}
