@@ -150,6 +150,19 @@ def update_issue(repo: str, issue: dict) -> bool:
     return invalid or "**OVERDUE**" in result
 
 
+def issue_pages(repo: str) -> list[list[dict]]:
+    """Include a closing event issue outside the scheduled open inventory."""
+    pages = json.loads(gh("--paginate", "--slurp", f"repos/{repo}/issues?state=open&labels=dora-incident&per_page=100"))
+    event_number = os.environ.get("DORA_EVENT_ISSUE", "")
+    if event_number:
+        if not event_number.isascii() or not event_number.isdecimal():
+            raise ValueError("Invalid event issue number")
+        event_issue = json.loads(gh(f"repos/{repo}/issues/{event_number}"))
+        pages = [[item for item in page if item["number"] != int(event_number)] for page in pages]
+        pages.append([event_issue])
+    return pages
+
+
 def main() -> int:
     """Process every enrolled issue even if one API operation fails."""
     repo = os.environ.get("GITHUB_REPOSITORY")
@@ -157,16 +170,7 @@ def main() -> int:
         print("Missing repository configuration", file=sys.stderr)
         return 2
     try:
-        pages = json.loads(
-            gh("--paginate", "--slurp", f"repos/{repo}/issues?state=open&labels=dora-incident&per_page=100")
-        )
-        event_number = os.environ.get("DORA_EVENT_ISSUE", "")
-        if event_number:
-            if not event_number.isascii() or not event_number.isdecimal():
-                raise ValueError("Invalid event issue number")
-            event_issue = json.loads(gh(f"repos/{repo}/issues/{event_number}"))
-            pages = [[item for item in page if item["number"] != int(event_number)] for page in pages]
-            pages.append([event_issue])
+        pages = issue_pages(repo)
     except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
         print(f"Issue inventory: {type(exc).__name__}", file=sys.stderr)
         return 2
