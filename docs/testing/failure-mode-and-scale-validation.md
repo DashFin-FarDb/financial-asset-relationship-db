@@ -103,7 +103,8 @@ docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.y
 
 A new volume has no published graph. Before starting the API, load the approved
 complete graph-cache fixture into the exercise volume. Set `TLPT_GRAPH_CACHE_FILE`
-to its absolute host path and ensure it is readable by the migration container's
+as an exported shell variable (not only an entry in `.env.tlpt`), pointing
+to its absolute host path, and ensure it is readable by the migration container's
 `appuser`. Record its hash and provenance in engagement evidence. The fixture must
 satisfy the existing real-data cache completeness checks; partial or arbitrary
 sample data is rejected. This command copies it without enabling network fetching:
@@ -143,3 +144,12 @@ including live production testing and the required closure process.
 The control team determines how rehearsal evidence supports that engagement.
 
 [Commission Delegated Regulation (EU) 2025/1190](https://eur-lex.europa.eu/eli/reg_del/2025/1190/oj/eng)
+
+After retaining the accepted evidence, remove only the dedicated exercise project:
+
+```bash
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt down --volumes --remove-orphans
+```
+
+This deletes the exercise database, fixture and local credentials. Revoke any
+external exercise credentials separately. Never substitute a production project name.

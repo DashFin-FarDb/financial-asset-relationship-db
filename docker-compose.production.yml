@@ -94,6 +94,9 @@ services:
       context: .
       dockerfile: Dockerfile.api
       target: runtime
+    depends_on:
+      tlpt-migrate:
+        condition: service_completed_successfully
     profiles: ["tlpt"]
     restart: "no"
     read_only: true
@@ -162,6 +165,13 @@ services:
         NEXT_PUBLIC_API_URL: ${TLPT_PUBLIC_API_URL:-https://api.tlpt.invalid}
     profiles: ["tlpt"]
     restart: "no"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1000,gid=1000,mode=0700
     networks: [tlpt]
     ports:
       - "127.0.0.1:13000:3000"
