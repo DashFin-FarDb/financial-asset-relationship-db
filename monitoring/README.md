@@ -30,10 +30,12 @@ monitoring/
 
 ## Quick Start (Docker Compose)
 
-Start Prometheus (`:9090`), Alertmanager (`:9093`), and Grafana (`:3001`) with all three FarDB dashboards auto-provisioned:
+Before starting, prepare the [protected legal/compliance webhook file](#legalcompliance-notification-prerequisite).
+Then start Prometheus (`:9090`), Alertmanager (`:9093`), and Grafana (`:3001`):
 
 ```bash
 export GF_SECURITY_ADMIN_PASSWORD="replace-with-a-strong-password"
+export LEGAL_COMPLIANCE_WEBHOOK_URL_FILE=/absolute/path/to/protected-webhook-url
 docker compose -f docker-compose.observability.yml up -d
 ```
 
