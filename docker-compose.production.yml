@@ -89,7 +89,7 @@ services:
         condition: service_healthy
 
   tlpt-api:
-    image: ${FARDB_API_IMAGE:-fardb-api}
+    image: ${FARDB_TLPT_API_IMAGE:-fardb-tlpt-api}
     build:
       context: .
       dockerfile: Dockerfile.api
@@ -107,24 +107,25 @@ services:
       - tlpt-data:/data
     tmpfs:
       - /tmp
-    env_file:
-      - .env.tlpt
     environment:
       ENV: production
+      SECRET_KEY: ${TLPT_SECRET_KEY:-}
+      ADMIN_USERNAME: ${TLPT_ADMIN_USERNAME:-}
       DATABASE_URL: sqlite:////data/fardb.db
       ASSET_GRAPH_DATABASE_URL: sqlite:////data/fardb.db
       COORDINATION_DATABASE_URL: sqlite:////data/fardb.db
       # Provisioning credentials belong only to the migration service.
       ADMIN_PASSWORD: ""
-      ALLOWED_ORIGINS: http://localhost:13000
+      ALLOWED_ORIGINS: ${TLPT_FRONTEND_ORIGIN:-https://ui.tlpt.invalid}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 10s
 
   tlpt-migrate:
-    image: ${FARDB_MIGRATION_IMAGE:-fardb-migration}
+    image: ${FARDB_TLPT_MIGRATION_IMAGE:-fardb-tlpt-migration}
     build:
       context: .
       dockerfile: Dockerfile.api
@@ -140,10 +141,12 @@ services:
       - tlpt-data:/data
     tmpfs:
       - /tmp
-    env_file:
-      - .env.tlpt
     environment:
       ENV: production
+      ALLOW_BOOT_ADMIN_UPSERT: "true"
+      ADMIN_PASSWORD: ${TLPT_ADMIN_PASSWORD:-}
+      SECRET_KEY: ${TLPT_SECRET_KEY:-}
+      ADMIN_USERNAME: ${TLPT_ADMIN_USERNAME:-}
       DATABASE_URL: sqlite:////data/fardb.db
       ASSET_GRAPH_DATABASE_URL: sqlite:////data/fardb.db
       COORDINATION_DATABASE_URL: sqlite:////data/fardb.db
@@ -154,7 +157,7 @@ services:
       context: .
       dockerfile: Dockerfile.frontend
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:18000
+        NEXT_PUBLIC_API_URL: ${TLPT_PUBLIC_API_URL:-https://api.tlpt.invalid}
     profiles: ["tlpt"]
     restart: "no"
     networks: [tlpt]
@@ -166,7 +169,7 @@ services:
 
 networks:
   tlpt:
-    internal: true
+    driver: bridge
 
 volumes:
   api-data:

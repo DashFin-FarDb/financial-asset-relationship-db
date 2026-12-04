@@ -57,7 +57,7 @@ pytest tests/integration/test_distributed_hosting_failure_modes.py -q
 
 Use the Compose `tlpt` profile to rehearse an approved engagement against the
 same API build target and frontend source as the production Compose stack.
-The replica uses a separate data volume, internal network and loopback ports.
+The replica uses a separate data volume, dedicated bridge network and loopback ports.
 Record image digests and commit SHA, selected fixtures, runtime configuration,
 and differences from the target deployment before the exercise. This SQLite
 replica covers application rehearsal. PostgreSQL behavior, hosted identity,
@@ -82,23 +82,34 @@ keep findings and raw test evidence in access-controlled storage.
 
 ### Replica operation
 
-Create a protected, ignored `.env.tlpt` with unique SECRET_KEY, ADMIN_USERNAME
-and ADMIN_PASSWORD values. Restrict access to its owner. Set the Compose
-interpolation variables SECRET_KEY, ADMIN_USERNAME and NEXT_PUBLIC_API_URL
-to exercise-only values as well, because Compose validates the full file.
+Create a protected, ignored `.env.tlpt` with unique `TLPT_SECRET_KEY`,
+`TLPT_ADMIN_USERNAME` and `TLPT_ADMIN_PASSWORD` values. Restrict access to its
+owner. Set `TLPT_FRONTEND_ORIGIN` and `TLPT_PUBLIC_API_URL` to the approved HTTPS
+frontend and API origins. Provision TLS ingress forwarding those origins to
+loopback ports 13000 and 18000 respectively. Production-mode CORS requires HTTPS. The `.invalid` origin defaults are inert
+placeholders; replace both before building. Missing exercise secrets fail runtime
+validation. TLPT variables remain optional during production-only Compose rendering.
+Only the migration service receives the exercise admin password and explicit
+bootstrap permission; the API receives an empty password.
+
+Also set `SECRET_KEY`, `ADMIN_USERNAME` and `NEXT_PUBLIC_API_URL` to exercise-only
+values in that file because Compose interpolates the full production model.
 Use project name `fardb-tlpt` consistently and explicit service names:
 
 ```bash
-docker compose -p fardb-tlpt -f docker-compose.production.yml --profile tlpt build tlpt-api tlpt-migrate tlpt-frontend
-docker compose -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm tlpt-migrate
-docker compose -p fardb-tlpt -f docker-compose.production.yml --profile tlpt up -d tlpt-api tlpt-frontend
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt build tlpt-api tlpt-migrate tlpt-frontend
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm tlpt-migrate
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt up -d tlpt-api tlpt-frontend
 ```
 
-Verify readiness at localhost:18000/api/ready and the UI at localhost:13000.
-Confirm the project network and volume identities before loading fixtures.
-Use the control team's secure tunnel for remote testers. Capture results,
-stop the replica services, revoke exercise credentials and clean test data
-after the evidence owner accepts the retained record.
+Verify readiness at localhost:18000/api/ready and browser operation through the
+approved HTTPS origins. The dedicated bridge permits loopback publishing; it
+also permits outbound connections. Enforce approved egress at the host firewall
+before active testing. Confirm project network and volume identities before
+loading fixtures. Both frontend and API origins must be reachable through the
+control team's approved TLS ingress or secure tunnel for remote testers.
+Capture results, stop the replica, revoke exercise credentials and clean test
+data after the evidence owner accepts the retained record.
 
 ### Results and remediation
 

@@ -1,2 +1,5 @@
 # Never send local exercise credentials to the build daemon.
 .env.tlpt
+
+.env
+.env.*

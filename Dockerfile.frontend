@@ -1,6 +1,7 @@
 FROM node:20.19.0-slim AS builder
 
 WORKDIR /app
+ENV FARDB_CONTAINER_BUILD=1
 
 COPY frontend/package*.json ./
 RUN npm ci
@@ -15,6 +16,7 @@ RUN npm run build
 FROM node:20.19.0-slim AS runner
 
 WORKDIR /app
+ENV FARDB_CONTAINER_BUILD=1
 
 ENV NODE_ENV=production
 ENV PORT=3000
