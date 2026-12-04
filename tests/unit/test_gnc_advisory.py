@@ -702,7 +702,6 @@ class _SnapshotClient(GitHubMetadataClient):
         raise AssertionError(f"unexpected GET path: {path}")
 
     def pages(self, path: str, *, key: str | None, limit: int) -> list[Any]:
-        del key, limit
         assert "&&" not in path
         if "/issues/1739/comments?" in path:
             return [_approval(self.contract)]
@@ -1078,7 +1077,7 @@ class TestWorkflowStaticContract:
         assert "ref: ${{ github.event.pull_request.base.sha }}" in text
         assert not re.search(r"ref:\s*\$\{\{[^\n]*head\.sha", text)
         assert "persist-credentials: false" in text
-        assert "cancel-in-progress: true" in text
+        assert "cancel-in-progress: false" in text
         assert "retention-days: 30" in text
         assert "continue-on-error" not in text
         assert "secrets." not in text
@@ -1086,7 +1085,8 @@ class TestWorkflowStaticContract:
         assert "issues: write" not in text
         assert "contents: write" not in text
         assert "checks: write" not in text
-        assert "id-token: write" not in text
+        assert "id-token: write" in text
+        assert "python -m scripts.gnc.record_audit" in text
         for permission in ("actions: read", "checks: read", "contents: read", "issues: read", "pull-requests: read"):
             assert permission in text
         uses = re.findall(r"uses:\s*[^@\s]+@([^\s]+)", text)

@@ -5,12 +5,13 @@
 
 fastapi==0.162.5
 uvicorn[standard]>=0.24.0
-pydantic==2.14.3
+pydantic==2.14.4
 h11==0.16.0
-python-multipart>=0.0.20
+python-multipart>=0.0.32
 numpy>=1.26.0
 
 # Serverless / database dependencies
+boto3==1.44.15  # S3 Object Lock audit receipts
 mangum==0.22.0
 psycopg2-binary>=2.9.9
 sqlalchemy>=2.0.0,<2.1.0

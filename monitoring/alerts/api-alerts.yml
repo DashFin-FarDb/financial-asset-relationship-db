@@ -6,6 +6,8 @@ groups:
         for: 5m
         labels:
           severity: critical
+          priority: P0
+          compliance_triage: dora
           component: api
         annotations:
           summary: "High API Latency detected on route {{ $labels.route }}"
@@ -21,6 +23,8 @@ groups:
         for: 5m
         labels:
           severity: critical
+          priority: P0
+          compliance_triage: dora
           component: api
         annotations:
           summary: "Elevated API Error Rate on route {{ $labels.route }}"

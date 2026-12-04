@@ -230,7 +230,7 @@ Run this subsection for staging and production promotions. Do not use basic read
 - [ ] Verify all dependencies are in package.json
 - [ ] Test build locally: `cd frontend && npm run build`
 - [ ] Check for TypeScript errors
-- [ ] Ensure Node.js version is compatible (`22 LTS`, minimum `>=20.19.0`)
+- [ ] Ensure Node.js version is compatible (`22 LTS`, minimum `22.13.0`)
 
 #### Issue 2: API Not Found (404)
 
