@@ -1,0 +1,220 @@
+"""SLA arithmetic, integrity and disclosure boundary regression tests."""
+
+import hashlib
+import json
+from datetime import datetime, timezone
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from prometheus_client import generate_latest
+
+from api.routers.sla import router
+from api.sla_metrics import render_sla_metrics
+from api.sla_models import MonthlySLAReport, SLAInventory, SLAWindow, proposed_credit, report_summary
+from api.sla_store import read_inventory, read_report
+from api.tenant_context import TenantContext, get_tenant_context
+from src.config.settings import Settings, get_settings
+
+pytestmark = pytest.mark.unit
+NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+def report_data():
+    """Return a closed-month aggregate with all required scope variables."""
+    return dict(
+        schema_version=1,
+        tenant="institution",
+        deployment="staging",
+        month="2026-11",
+        observed_through="2026-12-01T00:00:00Z",
+        probe_model="independent-read-write-minutes-v1",
+        eligible_minutes=43200,
+        downtime_minutes=44,
+        excluded_minutes=0,
+        unknown_minutes=0,
+        latency_population="standard-queries-excluding-4xx-and-over-quota",
+        latency_samples=100,
+        latency_p95_seconds=0.24,
+        latency_p99_seconds=0.49,
+    )
+
+
+def evidence(tmp_path):
+    """Write a content-addressed record and independent enrollment inventory."""
+    content = json.dumps(report_data()).encode()
+    digest = hashlib.sha256(content).hexdigest()
+    directory = tmp_path / "institution"
+    directory.mkdir()
+    path = directory / f"2026-11-{digest}.json"
+    path.write_bytes(content)
+    inventory = SLAInventory(
+        schema_version=1,
+        deployment="staging",
+        windows=[SLAWindow(tenant="institution", month="2026-11", sha256=digest)],
+    )
+    inventory_path = tmp_path / "inventory.json"
+    inventory_path.write_text(inventory.model_dump_json(), encoding="utf-8")
+    return inventory, inventory_path, path
+
+
+@pytest.mark.parametrize(
+    "availability,credit", [(100, 0), (99.9, 0), (99, 10), (98.99, 25), (95, 25), (94.99, 50), (None, None)]
+)
+def test_exclusive_credit_boundaries(availability, credit):
+    """Credit tiers are non-additive and preserve their exact boundary semantics."""
+    assert proposed_credit(availability) == credit
+
+
+def test_closed_report_uses_minutes_and_allowlisted_fields():
+    """Closed-month availability uses eligible minutes, without leaking source fields."""
+    report = MonthlySLAReport.model_validate(report_data())
+    window = SLAWindow(tenant="institution", month="2026-11", sha256="a" * 64)
+    summary = report_summary(report, window, NOW)
+    assert summary["availability_percent"] == pytest.approx(100 * (43200 - 44) / 43200)
+    assert summary["proposed_credit_percent"] == 10
+    assert summary["settlement_eligible"] is True
+    assert "tenant" not in summary and "sha256" not in summary
+    assert "probe_model" not in summary and "latency_population" not in summary
+
+
+def test_missing_coverage_and_zero_eligible_minutes_never_claim_uptime():
+    """Unknown minutes and entirely excluded windows cannot earn a numeric credit."""
+    window = SLAWindow(tenant="institution", month="2026-11", sha256="a" * 64)
+    data = report_data()
+    data.update(eligible_minutes=43199, unknown_minutes=1)
+    missing = report_summary(MonthlySLAReport.model_validate(data), window, NOW)
+    assert missing["coverage_complete"] is False
+    assert missing["availability_percent"] is None
+    data.update(eligible_minutes=0, downtime_minutes=0, unknown_minutes=0, excluded_minutes=43200)
+    excluded = report_summary(MonthlySLAReport.model_validate(data), window, NOW)
+    assert excluded["settlement_eligible"] is False
+    assert excluded["proposed_credit_percent"] is None
+
+
+def test_month_to_date_is_observed_but_not_settleable():
+    """Fresh month-to-date latency can alert before final monthly settlement."""
+    data = report_data()
+    data.update(observed_through="2026-11-01T00:01:00Z", eligible_minutes=1, downtime_minutes=0)
+    report = MonthlySLAReport.model_validate(data)
+    window = SLAWindow(tenant="institution", month="2026-11", sha256="a" * 64)
+    current = report_summary(report, window, datetime(2026, 11, 1, 0, 2, tzinfo=timezone.utc))
+    assert current["coverage_complete"] is True
+    assert current["latency_p95_seconds"] == 0.24
+    assert current["settlement_eligible"] is False
+    stale = report_summary(report, window, datetime(2026, 11, 1, 0, 7, tzinfo=timezone.utc))
+    assert stale["coverage_complete"] is False
+    assert stale["availability_percent"] is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema_version": True},
+        {"eligible_minutes": True},
+        {"unknown_minutes": 1},
+        {"downtime_minutes": 43201},
+        {"latency_p95_seconds": float("nan")},
+        {"latency_p95_seconds": True},
+        {"latency_p95_seconds": 0.6},
+        {"month": "../../x"},
+        {"observed_through": "2026-12-01T00:00:01Z"},
+        {"proprietary_agc_logic": "private"},
+    ],
+)
+def test_malformed_or_oversharing_records_rejected(change):
+    """Reject ambiguous types, impossible coverage and unapproved payload fields."""
+    data = report_data()
+    data.update(change)
+    with pytest.raises(ValueError):
+        MonthlySLAReport.model_validate(data)
+
+
+def test_integrity_binding_and_private_metrics(tmp_path):
+    """A missing or tampered report yields incomplete coverage, never zero downtime."""
+    inventory, _, path = evidence(tmp_path)
+    assert read_report(str(tmp_path), inventory, inventory.windows[0]).tenant == "institution"
+    metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
+    assert 'fardb_sla_availability_percent{deployment="staging",month="2026-11",tenant="institution"}' in metrics
+    assert b"fardb_sla_report_complete" not in generate_latest()
+    path.write_bytes(path.read_bytes() + b"\n")
+    incomplete = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
+    assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in incomplete
+    assert "fardb_sla_availability_percent{" not in incomplete
+
+
+def test_duplicate_inventory_and_path_escape_rejected(tmp_path):
+    """Registry ambiguity and symlink traversal cannot disclose outside files."""
+    path = tmp_path / "bad.json"
+    path.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_inventory(str(path))
+    inventory, _, _ = evidence(tmp_path)
+    with pytest.raises(ValueError):
+        SLAInventory(schema_version=1, deployment="staging", windows=inventory.windows * 2)
+
+
+def test_authenticated_summary_and_dedicated_scrape_token(tmp_path):
+    """Tenant summaries and cross-tenant metric exports use separate credentials."""
+    import secrets
+
+    inventory, inventory_path, _ = evidence(tmp_path)
+    token = secrets.token_urlsafe(32)
+    settings = Settings(
+        sla_inventory_path=str(inventory_path), sla_reports_directory=str(tmp_path), sla_metrics_token=token
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    assert client.get("/api/sla/summary?month=2026-11").status_code == 401
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext("other", "other-user", True)
+    assert client.get("/api/sla/summary?month=2026-11").status_code == 404
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext("institution", "viewer", True)
+    result = client.get("/api/sla/summary?month=2026-11")
+    assert result.status_code == 200
+    assert result.json()["proposed_credit_percent"] == 10
+    assert client.get("/api/sla/metrics").status_code == 401
+    assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer user-jwt"}).status_code == 401
+    assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer " + token}).status_code == 200
+
+
+def test_report_symlink_cannot_escape_configured_directory(tmp_path):
+    """Reject even valid-looking names when a tenant directory escapes its root."""
+    root = tmp_path / "reports"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (root / "institution").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("Symlink creation unavailable on this host")
+    inventory = SLAInventory(
+        schema_version=1,
+        deployment="staging",
+        windows=[SLAWindow(tenant="institution", month="2026-11", sha256="a" * 64)],
+    )
+    with pytest.raises(ValueError, match="outside"):
+        read_report(str(root), inventory, inventory.windows[0])
+
+
+def test_real_tenant_header_guard_cannot_select_another_report(tmp_path):
+    """Use the existing verified-user boundary instead of trusting a tenant header."""
+    from types import SimpleNamespace
+
+    from api.auth import get_current_active_user
+
+    _, path, _ = evidence(tmp_path)
+    settings = Settings(
+        sla_inventory_path=str(path), sla_reports_directory=str(tmp_path), tenant_isolation_enforced=True
+    )
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_settings] = lambda: settings
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
+        username="reader", tenant_id="institution"
+    )
+    client = TestClient(app)
+    assert client.get("/api/sla/summary?month=2026-11", headers={"X-Tenant-ID": "other"}).status_code == 403
+    assert client.get("/api/sla/summary?month=2026-11").status_code == 200
+    assert client.get("/api/sla/summary?month=9999-12").status_code == 422

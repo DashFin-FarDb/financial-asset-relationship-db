@@ -113,3 +113,61 @@ For file-based Compose secrets, host ownership and permissions are preserved.
 Grant read access to Alertmanager's container UID/GID `65534:65534` (for example,
 an administrator can assign that ownership and mode `0400`), while restricting
 host access. An operator-owned `0600` file will not be readable by the container.
+
+## Institutional SLA report export
+
+FastAPI `/api/sla/summary` returns the authenticated tenant's allowlisted report.
+`/api/sla/metrics` exports all enrolled windows only to the dedicated
+`SLA_METRICS_TOKEN` (at least 32 characters); user JWTs cannot scrape it.
+These series use a separate registry and do not appear in `/api/metrics`.
+
+Set API `SLA_INVENTORY_PATH`, `SLA_REPORTS_DIRECTORY` and `SLA_METRICS_TOKEN`.
+The operator-owned inventory contains `schema_version: 1`, a `deployment`
+identifier and `windows`, each with `tenant`, UTC `month`, full report `sha256`
+and optional proposed `rps_target` (default 50). An explicit empty list means
+zero enrolled windows. Missing or invalid inventory is unavailable, not zero.
+
+Reports live at `<directory>/<tenant>/<month>-<sha256>.json`. Publish each complete
+content-addressed file before atomically replacing the inventory. Keep files
+outside the source tree, accessible only to authorized operators and the API.
+Full-file digest, tenant, month and deployment must match enrollment.
+
+Generate the exact required schemas before producing new reports:
+
+```bash
+python -c 'import json; from api.sla_models import SLAInventory, MonthlySLAReport; print(json.dumps({"inventory": SLAInventory.model_json_schema(), "report": MonthlySLAReport.model_json_schema()}, indent=2))'
+```
+
+The report records an aligned UTC `observed_through` cutoff, independent read/write
+minute-probe model, eligible/downtime/excluded/unknown minute counts, eligible
+standard-query sample count and p95/p99 seconds. Counts must cover exactly the
+elapsed month; downtime cannot exceed eligible minutes. Missing either probe
+makes a minute unknown; failure of either observed probe makes it downtime.
+Exclusions require retained approval evidence: maintenance notice at least 48
+hours in advance, or approved force majeure. Owners retain those receipts and
+underlying filtered query observations privately. The exporter validates declared
+arithmetic, identity and scope; it does not collect probes, recompute percentiles
+from raw samples, verify approval receipts or attest that observations occurred.
+
+Zero samples have null percentiles. Latency excludes 4xx and over-quota requests
+and covers standard graph traversal and relationship-index queries. Current-month
+cutoffs more than five minutes old are incomplete. Closed-month coverage must
+reach month end. Unknown coverage suppresses numeric compliance/credit readings;
+zero eligible minutes never mean 100% availability. Month-to-date credits remain
+indicative. RPS targets do not enable enforcement; a shared tenant limiter is
+required before offering an active quota. Retained scale measurements keep their
+original scope and validity.
+
+The optional Compose file enables the independent authenticated scrape without
+adding a secret prerequisite to the ordinary observability stack:
+
+```bash
+export SLA_METRICS_TOKEN_FILE=/absolute/path/to/protected-sla-token
+# Match the API token; grant the Prometheus container UID 65534 read access.
+docker compose -f docker-compose.observability.yml -f docker-compose.sla-monitoring.yml --profile sla up -d sla-prometheus
+```
+
+Prepare the existing Grafana/webhook prerequisites above for the base Compose
+model. SLA Prometheus binds loopback port 9091 and targets the API's private
+export. Verify scrape health and recipient delivery during deployment; repository
+configuration alone is not hosted execution evidence.

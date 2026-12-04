@@ -1,0 +1,215 @@
+"use client";
+
+import React, { useEffect, useRef, useState } from "react";
+import axios from "axios";
+import { api } from "../lib/api";
+import type { InstitutionalSLAReport } from "../types/api";
+
+/** Show only the signed-in tenant's report; credentials remain in component memory. */
+export default function InstitutionalSLAPanel() {
+  const [username, setUsername] = useState("");
+  const [month, setMonth] = useState(() =>
+    new Date().toISOString().slice(0, 7),
+  );
+  const [password, setPassword] = useState("");
+  const [token, setToken] = useState<string | null>(null);
+  const [report, setReport] = useState<InstitutionalSLAReport | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const controllerRef = useRef<AbortController | null>(null);
+  const busy = useRef(false);
+  useEffect(() => {
+    const active = new AbortController();
+    controllerRef.current = active;
+    return () => active.abort();
+  }, []);
+
+  async function loadReport(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const controller = controllerRef.current;
+    if (busy.current || !controller || controller.signal.aborted) return;
+    busy.current = true;
+    setLoading(true);
+    setError("");
+    setReport(null);
+    try {
+      const accessToken =
+        token ??
+        (await api.signInForSLA(username, password, controller.signal))
+          .access_token;
+      if (controller.signal.aborted) return;
+      setToken(accessToken);
+      const nextReport = await api.getSLAReport(
+        accessToken,
+        controller.signal,
+        month,
+      );
+      if (!controller.signal.aborted) setReport(nextReport);
+    } catch (failure) {
+      if (!controller.signal.aborted) {
+        const status = axios.isAxiosError(failure)
+          ? failure.response?.status
+          : undefined;
+        if (status === 401 || status === 403) {
+          setToken(null);
+          setError(
+            "Sign-in was not accepted. Check your details and try again.",
+          );
+        } else {
+          setError(
+            status === 404
+              ? "No service report is available for this account and window."
+              : "Service reporting is temporarily unavailable.",
+          );
+        }
+      }
+    } finally {
+      busy.current = false;
+      if (!controller.signal.aborted) {
+        setPassword("");
+        setLoading(false);
+      }
+    }
+  }
+
+  return (
+    <section
+      aria-labelledby="service-level-title"
+      className="col-span-full rounded-lg bg-white p-6 shadow-md"
+    >
+      <h2
+        id="service-level-title"
+        className="text-lg font-semibold text-gray-700"
+      >
+        Service levels
+      </h2>
+      <p className="mt-2 text-sm text-gray-600">
+        Proposed targets: 99.9% monthly availability, p95 below 250 ms and p99
+        below 500 ms. Reports inform proposed service credits; they do not
+        establish a commercial agreement.
+      </p>
+      <form
+        onSubmit={loadReport}
+        className="mt-4 flex flex-wrap items-end gap-3"
+      >
+        <label className="text-sm">
+          Reporting month (UTC)
+          <input
+            aria-label="Service reporting month"
+            type="month"
+            value={month}
+            onChange={(event) => {
+              setMonth(event.target.value);
+              setReport(null);
+            }}
+            required
+            disabled={loading}
+            className="block rounded border p-2"
+          />
+        </label>
+        {!token && (
+          <>
+            <label className="text-sm">
+              Username
+              <input
+                aria-label="Service report username"
+                autoComplete="username"
+                value={username}
+                onChange={(event) => setUsername(event.target.value)}
+                disabled={loading}
+                required
+                className="block rounded border p-2"
+              />
+            </label>
+            <label className="text-sm">
+              Password
+              <input
+                aria-label="Service report password"
+                type="password"
+                autoComplete="current-password"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+                disabled={loading}
+                required
+                className="block rounded border p-2"
+              />
+            </label>
+          </>
+        )}
+        <button
+          type="submit"
+          disabled={loading}
+          className="rounded bg-blue-700 px-4 py-2 text-white disabled:opacity-50"
+        >
+          {loading
+            ? "Loading report…"
+            : token
+              ? "Refresh report"
+              : "Sign in for service report"}
+        </button>
+        {token && (
+          <button
+            type="button"
+            disabled={loading}
+            className="rounded border px-4 py-2"
+            onClick={() => {
+              setToken(null);
+              setReport(null);
+              setUsername("");
+              setError("");
+            }}
+          >
+            Sign out
+          </button>
+        )}
+      </form>
+      {error && (
+        <p role="alert" className="mt-3 text-sm text-red-700">
+          {error}
+        </p>
+      )}
+      {report && (
+        <div className="mt-4 space-y-2 text-sm">
+          <p>
+            {report.month} · observed through {report.observed_through}
+          </p>
+          <p>
+            {report.coverage_complete
+              ? "Complete observed coverage"
+              : "Incomplete coverage — no compliance conclusion"}
+            {report.month_closed
+              ? " · closed month"
+              : " · provisional month-to-date"}
+          </p>
+          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <dt>Availability</dt>
+              <dd>
+                {report.availability_percent === null
+                  ? "Unknown"
+                  : `${report.availability_percent.toFixed(3)}%`}
+              </dd>
+            </div>
+            <div>
+              <dt>Query p95 / p99</dt>
+              <dd>
+                {report.latency_p95_seconds === null ||
+                report.latency_p99_seconds === null
+                  ? "Unknown"
+                  : `${(report.latency_p95_seconds * 1000).toFixed(1)} / ${(report.latency_p99_seconds * 1000).toFixed(1)} ms`}
+              </dd>
+            </div>
+            <div>
+              <dt>Indicative availability credit</dt>
+              <dd>
+                {report.proposed_credit_percent === null
+                  ? "Not determinable"
+                  : `${report.proposed_credit_percent}%`}
+              </dd>
+            </div>
+          </dl>
+        </div>
+      )}
+    </section>
+  );
+}

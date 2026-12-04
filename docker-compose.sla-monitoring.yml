@@ -1,0 +1,30 @@
+services:
+  sla-prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: [sla]
+    command:
+      - --config.file=/etc/prometheus/sla.yml
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "127.0.0.1:${SLA_PROMETHEUS_PORT:-9091}:9090"
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    volumes:
+      - ./monitoring/prometheus/sla.yml:/etc/prometheus/sla.yml:ro
+      - ./monitoring/alerts:/etc/prometheus/alerts:ro
+      - sla-prometheus-data:/prometheus
+    secrets:
+      - sla_metrics_token
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    tmpfs:
+      - /tmp
+
+secrets:
+  sla_metrics_token:
+    file: ${SLA_METRICS_TOKEN_FILE:?Set the protected SLA monitoring token file}
+
+volumes:
+  sla-prometheus-data:

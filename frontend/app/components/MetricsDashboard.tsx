@@ -2,6 +2,7 @@
 
 import React from "react";
 import type { Metrics } from "../types/api";
+import InstitutionalSLAPanel from "./InstitutionalSLAPanel";
 
 type MetricsDashboardProps = Readonly<{
   metrics: Metrics;
@@ -25,6 +26,7 @@ type MetricsDashboardProps = Readonly<{
 export default function MetricsDashboard({ metrics }: MetricsDashboardProps) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+      <InstitutionalSLAPanel />
       <div className="bg-white rounded-lg shadow-md p-6">
         <h3 className="text-lg font-semibold text-gray-700 mb-2">
           Total Assets

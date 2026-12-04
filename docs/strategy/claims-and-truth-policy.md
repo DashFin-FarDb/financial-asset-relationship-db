@@ -161,3 +161,15 @@ Before publication, verify:
 - a reasonable reader cannot mistake a research prototype for a deployed product.
 
 If any test fails, the material is not ready to publish.
+
+## Client SLA telemetry boundary
+
+Client service reports disclose only the authenticated tenant's reporting window,
+coverage counts, availability, eligible-query percentiles, proposed targets and
+indicative availability-credit tier. Audit payloads, source report hashes, graph
+contents, GRAC evidence and proprietary AGC implementation details are excluded.
+Cross-tenant monitoring series require a separate monitoring credential, including
+outside production; user JWTs do not authorize that export. The service-report widget does not persist passwords or bearer tokens in
+browser storage or application logs. The profile remains proposed until adopted by an
+agreement; report integrity and arithmetic validation do not independently attest
+the observations or establish production capacity, certification or legal compliance.

@@ -1,0 +1,65 @@
+"""Tenant-bound SLA summaries and independently authenticated private metrics."""
+
+import hmac
+from datetime import datetime, timezone
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from prometheus_client import CONTENT_TYPE_LATEST
+
+from src.config.settings import Settings, get_settings
+
+from ..sla_metrics import render_sla_metrics
+from ..sla_models import month_bounds, report_summary
+from ..sla_store import read_inventory, read_report
+from ..tenant_context import TenantContext, get_tenant_context
+
+router = APIRouter()
+
+
+def _inventory(settings: Settings):
+    """Fail unavailable configuration without exposing paths or report content."""
+    if not settings.sla_inventory_path or not settings.sla_reports_directory:
+        raise HTTPException(status_code=503, detail="SLA reporting is not configured")
+    try:
+        return read_inventory(settings.sla_inventory_path)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=503, detail="SLA enrollment evidence unavailable") from None
+
+
+@router.get("/api/sla/summary")
+def sla_summary(
+    tenant: Annotated[TenantContext, Depends(get_tenant_context)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    month: Annotated[str | None, Query(max_length=7)] = None,
+) -> dict:
+    """Return only the authenticated tenant's approved reporting fields."""
+    now = datetime.now(timezone.utc)
+    selected = month or now.strftime("%Y-%m")
+    try:
+        month_bounds(selected)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid reporting month") from None
+    inventory = _inventory(settings)
+    windows = [window for window in inventory.windows if (window.tenant, window.month) == (tenant.tenant_id, selected)]
+    if not windows:
+        raise HTTPException(status_code=404, detail="No enrolled SLA report for this window")
+    try:
+        report = read_report(settings.sla_reports_directory, inventory, windows[0])
+        return report_summary(report, windows[0], now)
+    except (OSError, ValueError, OverflowError):
+        raise HTTPException(status_code=503, detail="SLA report evidence unavailable") from None
+
+
+@router.get("/api/sla/metrics")
+def sla_metrics(request: Request, settings: Annotated[Settings, Depends(get_settings)]) -> Response:
+    """Require the dedicated monitoring credential for cross-tenant series."""
+    expected = settings.sla_metrics_token
+    if len(expected) < 32:
+        raise HTTPException(status_code=503, detail="SLA monitoring is not configured")
+    scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Monitoring credential required")
+    inventory = _inventory(settings)
+    content = render_sla_metrics(inventory, settings.sla_reports_directory, datetime.now(timezone.utc))
+    return Response(content=content, media_type=CONTENT_TYPE_LATEST)

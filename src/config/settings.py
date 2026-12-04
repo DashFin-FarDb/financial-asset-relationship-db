@@ -121,6 +121,9 @@ class Settings(BaseModel):
     gnc_audit_reviewer_token: str = Field(default="", repr=False, exclude=True)
     gnc_audit_bucket: str = ""
     gnc_audit_owner: str = ""
+    sla_inventory_path: str = ""
+    sla_reports_directory: str = ""
+    sla_metrics_token: str = Field(default="", repr=False, exclude=True)
     secret_key: str | None = Field(default=None)
     jwt_key_id: str = Field(default="primary")
     jwt_previous_secret_keys_raw: str = Field(default="", repr=False, exclude=True)
@@ -317,6 +320,9 @@ def load_settings() -> Settings:
         gnc_audit_reviewer_token=os.getenv("GNC_AUDIT_REVIEWER_TOKEN", "").strip(),
         gnc_audit_bucket=os.getenv("GNC_AUDIT_BUCKET", "").strip(),
         gnc_audit_owner=os.getenv("GNC_AUDIT_OWNER", "").strip(),
+        sla_inventory_path=os.getenv("SLA_INVENTORY_PATH", "").strip(),
+        sla_reports_directory=os.getenv("SLA_REPORTS_DIRECTORY", "").strip(),
+        sla_metrics_token=os.getenv("SLA_METRICS_TOKEN", "").strip(),
         secret_key=os.getenv("SECRET_KEY"),
         jwt_key_id=(os.getenv("JWT_KEY_ID") or "primary").strip() or "primary",
         jwt_previous_secret_keys_raw=os.getenv("JWT_PREVIOUS_SECRET_KEYS", ""),
