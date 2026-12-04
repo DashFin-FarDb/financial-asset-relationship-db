@@ -158,7 +158,7 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path, monkeypatch)
     """Tenant summaries and cross-tenant metric exports use separate credentials."""
     import secrets
 
-    inventory, inventory_path, _ = evidence(tmp_path)
+    _, inventory_path, _ = evidence(tmp_path)
     token = secrets.token_urlsafe(32)
     settings = Settings(
         sla_inventory_path=str(inventory_path), sla_reports_directory=str(tmp_path), sla_metrics_token=token
@@ -237,3 +237,11 @@ def test_report_and_inventory_read_budget(tmp_path):
     windows = [SLAWindow(tenant=f"tenant-{index}", month="2026-11", sha256="a" * 64) for index in range(257)]
     with pytest.raises(ValueError):
         SLAInventory(schema_version=1, deployment="staging", windows=windows)
+
+
+def test_nested_json_is_invalid_evidence_not_a_failed_scrape(tmp_path):
+    """An over-nested report cannot abort other tenants' metrics export."""
+    inventory, _, path = evidence(tmp_path)
+    path.write_bytes(b'{"a":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}")
+    metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
+    assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in metrics

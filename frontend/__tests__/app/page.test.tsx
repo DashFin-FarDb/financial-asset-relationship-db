@@ -683,8 +683,7 @@ describe("Loading States", () => {
 
   it("renders metrics data while visualization remains pending", async () => {
     let resolveVisualization:
-      | ((value: typeof mockVisualizationData) => void)
-      | undefined;
+      ((value: typeof mockVisualizationData) => void) | undefined;
     mockedApi.getMetrics.mockResolvedValue(mockMetrics);
     mockedApi.getVisualizationData.mockImplementation(
       () =>
@@ -812,6 +811,9 @@ describe("Independent resource loading and retries", () => {
     fireEvent.click(screen.getByText("Metrics & Analytics"));
 
     await act(async () => metricsRequest.reject(new Error("metrics failed")));
+    expect(
+      screen.getByRole("heading", { name: "Service levels" }),
+    ).toBeInTheDocument();
 
     expect(
       screen.getByText("Failed to load metrics data."),
@@ -873,8 +875,14 @@ describe("Independent resource loading and retries", () => {
   it("ignores stale Metrics responses after a second mount effect", async () => {
     const first = deferred<Metrics>();
     const second = deferred<Metrics>();
-    mockedApi.getMetrics.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    render(<React.StrictMode><Home /></React.StrictMode>);
+    mockedApi.getMetrics
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    render(
+      <React.StrictMode>
+        <Home />
+      </React.StrictMode>,
+    );
     fireEvent.click(screen.getByText("Metrics & Analytics"));
     await act(async () => first.resolve(mockMetrics));
     expect(screen.getByText("Loading data...")).toBeInTheDocument();
@@ -885,15 +893,20 @@ describe("Independent resource loading and retries", () => {
   it("ignores stale VisualizationData responses after a second mount effect", async () => {
     const first = deferred<VisualizationData>();
     const second = deferred<VisualizationData>();
-    mockedApi.getVisualizationData.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-    render(<React.StrictMode><Home /></React.StrictMode>);
+    mockedApi.getVisualizationData
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    render(
+      <React.StrictMode>
+        <Home />
+      </React.StrictMode>,
+    );
     fireEvent.click(screen.getByText("3D Visualization"));
     await act(async () => first.resolve(mockVisualizationData));
     expect(screen.getByText("Loading data...")).toBeInTheDocument();
     await act(async () => second.resolve(mockVisualizationData));
     expect(screen.queryByText("Loading data...")).not.toBeInTheDocument();
   });
-
 });
 
 describe("Footer and Static Content", () => {

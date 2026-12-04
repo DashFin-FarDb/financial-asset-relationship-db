@@ -23,7 +23,10 @@ def _read_json(path: Path, limit: int = 1_048_576) -> tuple[dict, bytes]:
         content = stream.read(limit + 1)
     if len(content) > limit:
         raise ValueError("SLA evidence exceeds size limit")
-    value = json.loads(content, object_pairs_hook=_unique_object)
+    try:
+        value = json.loads(content, object_pairs_hook=_unique_object)
+    except RecursionError:
+        raise ValueError("SLA evidence exceeds nesting limit") from None
     if not isinstance(value, dict):
         raise ValueError("SLA evidence must be an object")
     return value, content

@@ -6,6 +6,7 @@ import NetworkVisualization from "./components/NetworkVisualization";
 import axios from "axios";
 import InstitutionalDemo from "./components/InstitutionalDemo";
 import MetricsDashboard from "./components/MetricsDashboard";
+import InstitutionalSLAPanel from "./components/InstitutionalSLAPanel";
 import AssetList from "./components/AssetList";
 import type { Metrics, VisualizationData } from "./types/api";
 
@@ -543,6 +544,7 @@ export default function Home() {
 
       {/* Content */}
       <div className="container mx-auto px-4 py-8">
+        {activeTab === "metrics" && <InstitutionalSLAPanel />}
         <HomeContent
           activeTab={activeTab}
           vizData={vizData}

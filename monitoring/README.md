@@ -145,7 +145,8 @@ The report records an aligned UTC `observed_through` cutoff, independent read/wr
 minute-probe model, eligible/downtime/excluded/unknown minute counts, eligible
 standard-query sample count and p95/p99 seconds. Counts must cover exactly the
 elapsed month; downtime cannot exceed eligible minutes. Missing either probe
-makes a minute unknown; failure of either observed probe makes it downtime.
+makes a minute unknown, including when the other probe failed. Only when both
+probes are present does failure of either make the minute eligible downtime.
 Exclusions require retained approval evidence: maintenance notice at least 48
 hours in advance, or approved force majeure. Owners retain those receipts and
 underlying filtered query observations privately. The exporter validates declared

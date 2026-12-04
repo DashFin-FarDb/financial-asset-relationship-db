@@ -73,10 +73,7 @@ describe("Accessibility Tests", () => {
 
     const grid = container.querySelector(".grid");
     expect(grid).toBeInTheDocument();
-    expect(grid?.children.length).toBe(7);
-    expect(
-      screen.getByRole("heading", { name: "Service levels" }),
-    ).toBeInTheDocument();
+    expect(grid?.children.length).toBe(6);
   });
 
   it("should have readable text contrast", () => {
