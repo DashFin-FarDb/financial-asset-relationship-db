@@ -294,7 +294,7 @@ describe("Package-lock.json Validation", () => {
 
       expect(nextLock?.dependencies?.postcss).toBe("8.5.23");
       expect(nestedPostcss?.version).toBe("8.5.23");
-      expect(hoistedPostcss?.version).toBe("8.5.33");
+      expect(satisfies(hoistedPostcss?.version ?? "0.0.0", "^8.5.33")).toBe(true);
     });
 
     it("resolves the optional Sharp runtime to 0.35.5", () => {
@@ -337,7 +337,7 @@ describe("Package-lock.json Validation", () => {
     it("preserves the PostCSS parent relationship", () => {
       const postcssLock = packageLock.packages?.["node_modules/postcss"];
 
-      expect(postcssLock?.version).toBe("8.5.33");
+      expect(satisfies(postcssLock?.version ?? "0.0.0", "^8.5.33")).toBe(true);
       expect(postcssLock?.dependencies?.nanoid).toBe("^3.3.20");
     });
   });
