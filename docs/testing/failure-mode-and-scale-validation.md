@@ -110,6 +110,7 @@ satisfy the existing real-data cache completeness checks; partial or arbitrary
 sample data is rejected. This command copies it without enabling network fetching:
 
 ```bash
+export TLPT_GRAPH_CACHE_FILE=/absolute/path/to/approved-graph.json
 docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm --volume "${TLPT_GRAPH_CACHE_FILE:?Set the approved complete fixture path}:/approved-graph.json:ro" --entrypoint python tlpt-migrate -c "from pathlib import Path; Path('/data/approved-graph.json').write_bytes(Path('/approved-graph.json').read_bytes())"
 ```
 
@@ -151,5 +152,14 @@ After retaining the accepted evidence, remove only the dedicated exercise projec
 docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt down --volumes --remove-orphans
 ```
 
-This deletes the exercise database, fixture and local credentials. Revoke any
-external exercise credentials separately. Never substitute a production project name.
+This removes the project containers, network and database volume, including its
+copied fixture and seeded credentials. Remove the host credential file separately:
+
+```bash
+rm -- .env.tlpt
+unset TLPT_GRAPH_CACHE_FILE
+```
+
+Dispose of exercise-only host fixture copies according to the accepted retention
+rules; retain the authoritative fixture and evidence as required. Revoke any
+external exercise credentials separately. Use the dedicated exercise project name.
