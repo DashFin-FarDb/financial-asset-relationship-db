@@ -44,7 +44,7 @@ This repository contains a Python "asset relationship graph" core, exposed via t
 
 ### Python setup
 
-Supported Python is 3.10–3.12 (`requires-python = ">=3.10"`; CI matrix 3.10/3.11/3.12; black, ruff and mypy target
+The primary CI matrix covers Python 3.10–3.12 (`requires-python = ">=3.10"`; CI matrix 3.10/3.11/3.12; black, ruff and mypy target
 `py312`).
 
 ```pwsh
@@ -187,7 +187,7 @@ npm run test:e2e        # Playwright; browsers must be installed first
 npm run build
 ```
 
-`frontend/package.json` requires Node `^20.19.0 || ^22.13.0 || >=24` and npm `>=8`.
+`frontend/package.json` requires Node `^22.13.0` and npm `>=8`.
 
 ### Lint / format / typecheck (Python)
 
@@ -201,7 +201,7 @@ isort src/ tests/ app.py
 mypy src/ --ignore-missing-imports
 ```
 
-CI (`.github/workflows/ci.yml`) also runs, over the whole tree: `ruff check .` (ruff pinned to `0.17.5` in
+CI (`.github/workflows/ci.yml`) also runs, over the whole tree: `ruff check .` (use the Ruff pins in
 `requirements-dev.txt` and pre-commit), `black --check --diff .`, `isort --check-only --diff .`, and
 `pylint src/ --fail-under=7.0`.
 
@@ -325,11 +325,11 @@ FastAPI startup graph selection lives in `api/graph_lifecycle.py` (`initialize_g
 
 1. an explicit `set_graph_factory(...)` override (used by tests);
 2. the persisted graph in the durable database, when a non-in-memory `ASSET_GRAPH_DATABASE_URL` / `DATABASE_URL` is
-   configured — if none is published there, startup fails immediately;
+   configured — a clean installation remains degraded until initial publication;
 3. otherwise, `GRAPH_CACHE_PATH` (a `RealDataFetcher` cache file), then `USE_REAL_DATA_FETCHER` (truthy string) with
    `REAL_DATA_CACHE_PATH`.
 
-If no source yields a graph, startup fails closed with `AuthoritativeGraphUnavailableError` and graph endpoints return
+If no source yields a graph, graph availability fails closed with `AuthoritativeGraphUnavailableError` and graph endpoints return
 HTTP 503 ("Graph not yet published; awaiting initial rebuild"). There is **no sample-data fallback** on this path —
 `create_sample_database()` is only used by the Gradio app and scripts. Publish a graph with
 `POST /api/graph/rebuild` as an authorized operator/admin.
@@ -434,10 +434,9 @@ startup/update process, so you normally only need to start services and run chec
   ```
   Avoid pasting generated secrets into shared logs/history; prefer a local uncommitted `.env`.
 - **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public dashboard routes (visualization/metrics/assets) need no login; JWT is only needed for `/api/users/me` and rebuild-admin endpoints (use `/token` to obtain a JWT).
-- **The backend needs a published graph to start.** With a file or Postgres `DATABASE_URL`, startup fails closed
-  (`AuthoritativeGraphUnavailableError`, HTTP 503 on graph endpoints) until a graph is published. Publish one with
-  `POST /api/graph/rebuild` as an operator/admin, or run with an in-memory SQLite URL plus `GRAPH_CACHE_PATH` pointing
-  at a `RealDataFetcher` cache file. Do not expect sample data from the FastAPI backend.
+- **Graph endpoints need a published graph.** With a file or Postgres `DATABASE_URL`, a clean installation remains degraded
+  (`AuthoritativeGraphUnavailableError`, HTTP 503 on graph endpoints) until a graph is published. Configure an approved complete `GRAPH_CACHE_PATH` or real-data source, then publish with
+  `POST /api/graph/rebuild` as an operator/admin. With in-memory SQLite, startup can use a configured cache directly. Do not expect sample data from the FastAPI backend.
 - **Venv package note:** this image uses Python 3.12 and normally has venv support preinstalled. If that changes or setup is skipped, install the versioned package (`python3.12-venv`) manually (for example: `sudo apt-get install python3.12-venv`).
 - **CodeQL workflow:** `.github/workflows/codeql.yml` exists. If a workflow-YAML test fails, inspect the workflow,
   validator output, and recent changes before attributing the defect; do not rely on the former missing-workflow
