@@ -14,13 +14,15 @@ pytestmark = pytest.mark.unit
 
 def register():
     """Load repository declarations for independent mutation tests."""
-    return json.loads((checker.ROOT / checker.REGISTER).read_text())
+    return json.loads((checker.ROOT / checker.REGISTER).read_text(encoding="utf-8"))
 
 
 def test_shared_control_plane_and_unknown_noncritical_locations():
     """Shared planes cross vendor boundaries and all location gaps are visible."""
     data = register()
     data["services"][1]["vendor_group"] = "independent"
+    noncritical = next(service for service in data["services"] if service["id"] == "netlify")
+    noncritical.update(countries=[], countries_verified=False)
     warnings = checker.findings(data)
     assert any("Concentration by control plane source-control" in w for w in warnings)
     assert any(w.startswith("netlify: deployment") for w in warnings)

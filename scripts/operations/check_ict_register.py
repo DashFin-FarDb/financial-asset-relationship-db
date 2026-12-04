@@ -29,12 +29,16 @@ COUNTRY_CODES = frozenset(
 )
 
 
+class RegisterError(ValueError):
+    """A bounded diagnostic composed from validated IDs and fixed field names."""
+
+
 def unique_object(pairs: list[tuple]) -> dict:
     """Reject ambiguous duplicate JSON keys."""
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate JSON field")
+            raise RegisterError("Duplicate JSON field")
         result[key] = value
     return result
 
@@ -43,14 +47,14 @@ def load_record(path: Path) -> tuple[dict, bytes]:
     """Read bounded JSON files contained within this repository."""
     resolved = (ROOT / path).resolve()
     if not resolved.is_relative_to(ROOT) or resolved.stat().st_size > 1_048_576:
-        raise ValueError("Record outside repository or too large")
+        raise RegisterError("Record outside repository or too large")
     with resolved.open("rb") as stream:
         content = stream.read(1_048_577)
     if len(content) > 1_048_576:
-        raise ValueError("Record too large")
+        raise RegisterError("Record too large")
     record = json.loads(content, object_pairs_hook=unique_object)
     if not isinstance(record, dict):
-        raise ValueError("Record must be an object")
+        raise RegisterError("Record must be an object")
     return record, content
 
 
@@ -58,10 +62,13 @@ def verify_receipt(exit_plan: dict, service_id: str) -> None:
     """Bind a tested exit to a passed, dated receipt and the exact procedure."""
     evidence = exit_plan.get("evidence")
     if not isinstance(evidence, dict):
-        raise ValueError(f"{service_id}: missing receipt reference")
-    receipt, content = load_record(Path(text_field(evidence, "path")))
+        raise RegisterError(f"{service_id}: missing receipt reference")
+    receipt_path = Path(text_field(evidence, "path"))
+    if receipt_path.is_absolute():
+        raise RegisterError(f"{service_id}: receipt path must be repository-relative")
+    receipt, content = load_record(receipt_path)
     if hashlib.sha256(content).hexdigest() != evidence.get("sha256"):
-        raise ValueError(f"{service_id}: receipt hash mismatch")
+        raise RegisterError(f"{service_id}: receipt hash mismatch")
     procedure = exit_plan["alternative"] + "\n" + exit_plan["steps"]
     expected = hashlib.sha256(procedure.encode()).hexdigest()
     if (
@@ -69,17 +76,17 @@ def verify_receipt(exit_plan: dict, service_id: str) -> None:
         or receipt.get("result") != "passed"
         or receipt.get("procedure_sha256") != expected
     ):
-        raise ValueError(f"{service_id}: receipt scope mismatch")
+        raise RegisterError(f"{service_id}: receipt scope mismatch")
     executed = datetime.fromisoformat(text_field(receipt, "executed_at").replace("Z", "+00:00"))
     if executed.utcoffset() is None or executed > datetime.now(timezone.utc):
-        raise ValueError(f"{service_id}: invalid receipt timestamp")
+        raise RegisterError(f"{service_id}: invalid receipt timestamp")
 
 
 def text_field(record: dict, name: str) -> str:
     """Require a nonempty, single-line field."""
     value = record.get(name)
     if not isinstance(value, str) or not value.strip() or not value.isprintable():
-        raise ValueError(f"Invalid or missing {name}")
+        raise RegisterError(f"Invalid or missing {name}")
     return value
 
 
@@ -87,7 +94,7 @@ def exit_warning(service: dict, service_id: str) -> str | None:
     """Validate the exit plan and signal missing exercise evidence."""
     exit_plan = service.get("exit")
     if not isinstance(exit_plan, dict):
-        raise ValueError(f"{service_id}: missing exit plan")
+        raise RegisterError(f"{service_id}: missing exit plan")
     for field in ("alternative", "steps"):
         text_field(exit_plan, field)
     verification = text_field(exit_plan, "verification")
@@ -96,7 +103,7 @@ def exit_warning(service: dict, service_id: str) -> str | None:
     elif verification == "pending":
         return f"{service_id}: exit exercise pending"
     else:
-        raise ValueError(f"{service_id}: unknown exit verification status")
+        raise RegisterError(f"{service_id}: unknown exit verification status")
     return None
 
 
@@ -106,17 +113,17 @@ def declared_countries(service: dict, service_id: str) -> list[str]:
     if not isinstance(countries, list) or any(
         not isinstance(country, str) or country not in COUNTRY_CODES for country in countries
     ):
-        raise ValueError(f"{service_id}: invalid country codes")
+        raise RegisterError(f"{service_id}: invalid country codes")
     return countries
 
 
 def validate_service(service: dict, seen: set[str]) -> tuple[str, str, str, list[str]]:
     """Validate one service independently of concentration grouping."""
     if not isinstance(service, dict):
-        raise ValueError("Service must be an object")
+        raise RegisterError("Service must be an object")
     service_id = text_field(service, "id")
     if not re.fullmatch(r"[a-z0-9-]+", service_id) or service_id in seen:
-        raise ValueError("Invalid or duplicate service ID")
+        raise RegisterError("Invalid or duplicate service ID")
     seen.add(service_id)
     for field in ("function", "source", "owner"):
         text_field(service, field)
@@ -124,10 +131,10 @@ def validate_service(service: dict, seen: set[str]) -> tuple[str, str, str, list
     plane = text_field(service, "control_plane").strip().casefold()
     for field in ("critical", "commercial", "countries_verified", "upstream_verified"):
         if type(service.get(field)) is not bool:
-            raise ValueError(f"{service_id}: classifications must be boolean")
+            raise RegisterError(f"{service_id}: classifications must be boolean")
     upstream = service.get("upstream_vendor_groups")
     if not isinstance(upstream, list):
-        raise ValueError(f"{service_id}: missing upstream inventory")
+        raise RegisterError(f"{service_id}: missing upstream inventory")
     for group in upstream:
         text_field({"group": group}, "group")
     return service_id, vendor, plane, declared_countries(service, service_id)
@@ -159,10 +166,10 @@ def service_findings(service: dict, seen: set[str], groups: dict) -> list[str]:
 def findings(register: dict) -> list[str]:
     """Fail malformed inventory and flag risks using declared service data."""
     if type(register.get("schema_version")) is not int or register["schema_version"] != 1:
-        raise ValueError("Unsupported register schema")
+        raise RegisterError("Unsupported register schema")
     services = register.get("services")
     if not isinstance(services, list) or not services:
-        raise ValueError("Register must contain services")
+        raise RegisterError("Register must contain services")
     groups: dict[tuple[str, str], set[str]] = defaultdict(set)
     seen: set[str] = set()
     warnings = []
@@ -183,7 +190,8 @@ def main() -> int:
         register, _ = load_record(args.register)
         warnings = findings(register)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
-        print(f"Invalid ICT register ({type(exc).__name__})", file=sys.stderr)
+        diagnostic = str(exc)[:200] if isinstance(exc, RegisterError) else type(exc).__name__
+        print(f"Invalid ICT register: {diagnostic}", file=sys.stderr)
         return 1
     for message in warnings:
         print("::warning::" + message.replace("%", "%25"))

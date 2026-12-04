@@ -244,7 +244,7 @@ Control-plane identifiers are shared independently of vendor group.
 A tested exit requires `evidence: {"path": "<repository-relative JSON receipt>",
 "sha256": "<full receipt file hash>"}`. The receipt contains `service_id`,
 `result: "passed"`, an aware nonfuture `executed_at` timestamp, and
-`procedure_sha256`, the SHA-256 of the UTF-8 alternative, a newline, and steps.
+`procedure_sha256`, the SHA-256 of the UTF-8 encoding of the `alternative` value, a newline, and the `steps` value.
 Use redacted receipts; keep sensitive supporting artifacts protected. This
 binding proves consistency of recorded evidence, not independent attestation
 that an exercise occurred. Pending exits require no new execution in this PR.
