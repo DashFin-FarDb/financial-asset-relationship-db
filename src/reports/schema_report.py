@@ -250,7 +250,17 @@ def _density_recommendation_line(density: float) -> str:
     return "Sparse connections - consider adding more relationships"
 
 
-def _business_rules_lines() -> list[str]:
+def _resolve_report_max_sector_peers(graph: Any, settings_default: int | None) -> int | None:
+    """Resolve an active positive integer sector-peer cap from the graph or runtime settings."""
+    raw_cap = getattr(graph, "max_sector_peers", settings_default)
+    if raw_cap is None:
+        return None
+    if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 1:
+        return raw_cap
+    return settings_default
+
+
+def _business_rules_lines(max_sector_peers: int | None) -> list[str]:
     """
     Provide static markdown lines describing business rules, constraints, and how events and relationships are modeled.
 
@@ -260,15 +270,23 @@ def _business_rules_lines() -> list[str]:
     from src.config.settings import get_settings  # pylint: disable=import-outside-toplevel
 
     settings = get_settings()
+    effective_cap = max_sector_peers
+    if effective_cap is None:
+        sector_rule = (
+            "- **Sector Affinity**: Assets in the same sector are linked with "
+            f"strength {settings.same_sector_strength:.2f} (bidirectional)"
+        )
+    else:
+        sector_rule = (
+            f"- **Sector Affinity**: Assets in the same sector link directionally to up to {effective_cap} "
+            f"top sector peers by market cap (strength {settings.same_sector_strength:.2f})"
+        )
     return [
         "",
         "## Business Rules & Constraints",
         "",
         "### Cross-Asset Rules",
-        (
-            "- **Sector Affinity**: Assets in the same sector are linked with "
-            f"strength {settings.same_sector_strength:.2f} (bidirectional)"
-        ),
+        sector_rule,
         (
             "- **Corporate Bond Linkage**: A bond whose issuer_id matches "
             f"another asset creates a directional link (strength {settings.corporate_bond_strength:.2f})"
@@ -312,7 +330,7 @@ def _schema_optimization_lines(
     ]
 
 
-def _implementation_notes_lines() -> list[str]:
+def _implementation_notes_lines(max_sector_peers: int | None = None) -> list[str]:
     """Provide static markdown lines for the "Implementation Notes" section.
 
     This describes formatting and normalization conventions (timestamp format,
@@ -321,16 +339,23 @@ def _implementation_notes_lines() -> list[str]:
     Returns:
         lines (list[str]): A list of markdown strings forming the Implementation Notes section.
     """
+    if max_sector_peers is None:
+        directionality_note = (
+            "- Relationship directionality: some types are bidirectional "
+            "(e.g., same_sector, income_comparison); others are directional"
+        )
+    else:
+        directionality_note = (
+            "- Relationship directionality: some types are bidirectional "
+            f"(e.g., income_comparison); same_sector is directional in bounded top-{max_sector_peers} mode"
+        )
     return [
         "",
         "## Implementation Notes",
         "- All timestamps in ISO 8601 format",
         "- Relationship strengths normalized to 0-1 range",
         "- Impact scores on -1 to +1 scale for comparability",
-        (
-            "- Relationship directionality: some types are bidirectional "
-            "(e.g., same_sector, income_comparison); others are directional"
-        ),
+        directionality_note,
     ]
 
 
@@ -373,12 +398,15 @@ def generate_schema_report(graph: GraphLike) -> str:
 
     lines.extend(_relationship_type_lines(metrics))
 
+    from src.config.settings import get_settings  # pylint: disable=import-outside-toplevel
+
+    max_sector_peers = _resolve_report_max_sector_peers(graph, get_settings().max_sector_peers)
     stats_lines, density = _network_statistics_lines(metrics)
     lines.extend(stats_lines)
     lines.extend(_asset_class_lines(metrics))
     lines.extend(_top_relationship_lines(metrics))
-    lines.extend(_business_rules_lines())
+    lines.extend(_business_rules_lines(max_sector_peers=max_sector_peers))
     lines.extend(_schema_optimization_lines(metrics, density))
-    lines.extend(_implementation_notes_lines())
+    lines.extend(_implementation_notes_lines(max_sector_peers=max_sector_peers))
 
     return "\n".join(lines)
