@@ -6,7 +6,7 @@ This is the Next.js frontend for the Financial Asset Relationship Database.
 
 ### Prerequisites
 
-- Node.js 18 or higher
+- Node.js 22 LTS (22.13.0 or later within the 22.x release line)
 - npm or yarn
 
 ### Installation

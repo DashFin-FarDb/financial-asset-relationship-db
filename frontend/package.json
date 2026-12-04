@@ -15,7 +15,7 @@
     "test:ci": "jest --silent --ci --coverage --testResultsProcessor=\"jest-junit\""
   },
   "engines": {
-    "node": "^20.19.0 || ^22.13.0 || >=24",
+    "node": "^22.13.0",
     "npm": ">=8.0.0"
   },
   "dependencies": {
@@ -33,7 +33,7 @@
     "@microsoft/eslint-formatter-sarif": "^3.1.0",
     "@next/eslint-plugin-next": "16.3.5",
     "@tailwindcss/postcss": "^4.3.5",
-    "@testing-library/jest-dom": "^7.0.1",
+    "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.10",
     "@types/jest": "^30.0.0",
@@ -57,7 +57,7 @@
     "semver": "7.8.6",
     "tailwindcss": "^4.3.2",
     "typescript": "~5.9.3",
-    "typescript-eslint": "^8.72.1"
+    "typescript-eslint": "^8.73.0"
   },
   "overrides": {
     "minimatch": "^11.0.1",

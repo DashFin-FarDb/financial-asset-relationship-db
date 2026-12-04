@@ -981,7 +981,7 @@ class TestPrAgentWorkflowAdvanced:
 
     def test_pr_agent_node_version_actual(self, pr_agent_workflow: dict[str, Any]):
         """
-        Ensure that every actions/setup-node step in the "pr-agent-action" job specifies Node.js version 18.
+        Ensure that every actions/setup-node step in the "pr-agent-action" job specifies Node.js version 22.
 
         Parameters:
             pr_agent_workflow (Dict[str, Any]): Parsed YAML mapping for the PR Agent workflow fixture.
@@ -993,7 +993,7 @@ class TestPrAgentWorkflowAdvanced:
 
         for step in node_steps:
             step_with = step.get("with", {})
-            assert step_with.get("node-version") == "18", "Node.js version should be 18 (current configuration)"
+            assert step_with.get("node-version") == "22", "Node.js version should match the supported Node 22 baseline"
 
     def test_auto_merge_check_is_disabled(self, pr_agent_workflow: dict[str, Any]):
         """The compatibility job cannot make automatic readiness claims."""

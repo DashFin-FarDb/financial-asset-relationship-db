@@ -1,8 +1,12 @@
 # Enterprise Readiness Remediation Roadmap
 
+> Historical planning record. Use the [enterprise readiness index](../enterprise-readiness-index.md)
+> for current status and issue closures. Use the [completion checklist](../roadmap/enterprise-readiness-completion-checklist.md)
+> for gate criteria.
+
 For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 For per-item completion criteria and non-negotiable boundaries, see the
-[Enterprise Readiness Completion Checklist](enterprise-readiness-completion-checklist.md).
+[Enterprise Readiness Completion Checklist](../roadmap/enterprise-readiness-completion-checklist.md).
 
 **Publication date:** 2026-06-25
 **Last updated:** 2026-11-21
@@ -18,7 +22,7 @@ The release evidence pack also exists and governs release-proof capture.
 
 The remaining roadmap is about release execution: attaching target-environment evidence, rehearsing restore, and closing bounded follow-up seams without reopening the architecture.
 
-## Current execution checkpoint — 2026-11-21
+## Historical execution checkpoint — 2026-11-21
 
 The named human ratifier selected the existing production FarDb Supabase project as the single CQ-03D-02 target on
 2026-11-20 and approved a separate bounded read-only evidence-collection stage on 2026-11-21. No separate project or
@@ -104,13 +108,13 @@ These items turn repository-level readiness into operational confidence.
 
 These items are valid but should not be bundled into the release-evidence reconciliation PR.
 
-| Item                                        | Status                 | Why later                                                                                                                                                                                                                                                                                                                              | Dependencies                                                                                                                                             |
-| ------------------------------------------- | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `RebuildJobListResponse` truncation signal  | Satisfied - automated  | Rebuild job-list responses expose `total` and `hasMore`; tests cover default cap, explicit pagination, and status-filtered truncation semantics                                                                                                                                                                                        | None                                                                                                                                                     |
-| Strict stale-owner restart composition test | Satisfied - automated  | The dedicated restart/recovery integration test now covers owner death, lock expiry, RecoveryGate reset, persisted restart load, and stale-owner fencing                                                                                                                                                                               | Existing restart/recovery helpers, distributed lock test fixtures                                                                                        |
-| Production-scale validation                 | Satisfied - automated       | PostgreSQL 18.6 `SCALE10K` (10,000 assets / 50,000 relationships) baseline recorded in `docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md` (`save: 21.881s`, `load: 1.614s`, `25/25` lock refreshes median `3.986ms`, peak RSS `429.7 MiB`)                                                                     | Stable dataset, agreed budget, observability dashboards, PostgreSQL workload                                                                             |
-| Continuous operational drills               | Satisfied - manual evidence | All 5 representative incident drills (failed graph load, lock loss, stale owner, degraded DB, failed durable smoke) have been executed against safe targets and captured in the execution-record register                                                                                                                        | Observability stack, runbooks, named operators                                                                                                           |
-| Multi-region / advanced hosting strategy    | Satisfied - documented      | Accepted `ADR 0012` (`docs/adr/0012-multi-region-and-advanced-hosting-strategy.md`) defines single-writer topology, RPO/RTO implications, and provider cost/HA model; implementation remains deferred until single-region hosted proof is complete                                                                               | Release evidence, DR evidence, cost and provider model                                                                                                   |
+| Item                                        | Status                      | Why later                                                                                                                                                                                                                                                    | Dependencies                                                                 |
+| ------------------------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| `RebuildJobListResponse` truncation signal  | Satisfied - automated       | Rebuild job-list responses expose `total` and `hasMore`; tests cover default cap, explicit pagination, and status-filtered truncation semantics                                                                                                              | None                                                                         |
+| Strict stale-owner restart composition test | Satisfied - automated       | The dedicated restart/recovery integration test now covers owner death, lock expiry, RecoveryGate reset, persisted restart load, and stale-owner fencing                                                                                                     | Existing restart/recovery helpers, distributed lock test fixtures            |
+| Production-scale validation                 | Satisfied - automated       | PostgreSQL 18.6 `SCALE10K` (10,000 assets / 50,000 relationships) baseline recorded in `docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md` (`save: 21.881s`, `load: 1.614s`, `25/25` lock refreshes median `3.986ms`, peak RSS `429.7 MiB`) | Stable dataset, agreed budget, observability dashboards, PostgreSQL workload |
+| Continuous operational drills               | Satisfied - manual evidence | All 5 representative incident drills (failed graph load, lock loss, stale owner, degraded DB, failed durable smoke) have been executed against safe targets and captured in the execution-record register                                                    | Observability stack, runbooks, named operators                               |
+| Multi-region / advanced hosting strategy    | Satisfied - documented      | Accepted `ADR 0012` (`docs/adr/0012-multi-region-and-advanced-hosting-strategy.md`) defines single-writer topology, RPO/RTO implications, and provider cost/HA model; implementation remains deferred until single-region hosted proof is complete           | Release evidence, DR evidence, cost and provider model                       |
 
 ## Key Dependencies
 

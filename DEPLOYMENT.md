@@ -1,12 +1,12 @@
 # Deployment Guide - Production Architecture
 
 > **Note:** These docs use the defaults `FRONTEND_PORT=3000`, `BACKEND_PORT=8000`, and `GRADIO_SERVER_PORT=7860` for simplicity. You can override them via environment variables. Example:
+>
 > ```bash
 > export FRONTEND_PORT=3000
 > export BACKEND_PORT=8000
 > export GRADIO_SERVER_PORT=7860
 > ```
-
 
 **Production Architecture:** FastAPI backend + Next.js frontend
 
@@ -87,7 +87,7 @@ The API database layer supports both **SQLite** (local/dev) and **PostgreSQL** (
 ### Prerequisites
 
 - Python 3.10+ (3.12+ recommended)
-- Node.js 22 LTS (minimum `>=20.19.0`) and npm
+- Node.js 22 LTS (minimum `22.13.0`) and npm
 - Virtual environment (recommended for Python)
 
 ### Backend Setup (FastAPI - Production)

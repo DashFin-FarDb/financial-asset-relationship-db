@@ -3,7 +3,7 @@
 For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Date:** 2026-06-18
-**Purpose:** Convert the readiness roadmap into a sequenced implementation plan with concrete PR boundaries
+**Purpose:** Preserve the original implementation plan and PR boundaries. The [readiness index](../enterprise-readiness-index.md) records current delivery status.
 
 ## Plan Principles
 
@@ -232,8 +232,8 @@ For the broader enterprise-readiness index, see [docs/enterprise-readiness-index
 - `tests/integration/test_graph_persistence_scale_validation.py`
 - `tests/helpers/graph_scale_factory.py`
 - `docs/testing/failure-mode-and-scale-validation.md`
-- `docs/roadmap/enterprise-readiness-pr-board.md`
-- `docs/roadmap/enterprise-readiness-pr-plan.md`
+- `docs/archive/enterprise-readiness-pr-board.md`
+- `docs/archive/enterprise-readiness-pr-plan.md`
 - `docs/audits/enterprise-readiness-audit.md`
 
 **Validation**
@@ -274,8 +274,8 @@ For the broader enterprise-readiness index, see [docs/enterprise-readiness-index
 - `tests/unit/test_auth_router_audit_logging.py`
 - `tests/unit/test_loki_recording_rules.py`
 - `docs/audits/enterprise-readiness-audit.md`
-- `docs/roadmap/enterprise-readiness-pr-board.md`
-- `docs/roadmap/enterprise-readiness-pr-plan.md`
+- `docs/archive/enterprise-readiness-pr-board.md`
+- `docs/archive/enterprise-readiness-pr-plan.md`
 
 **Validation**
 
