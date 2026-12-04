@@ -233,10 +233,13 @@ class TestWorkflowConsistency:
         self,
         all_workflows: list[tuple[Path, Workflow]],
     ) -> None:
-        """Ensure permissions are declared in workflows."""
+        """Validate declared permissions, including explicit deny-all defaults."""
         for _path, workflow in all_workflows:
             perms = workflow.get("permissions")
             if perms is not None:
                 assert isinstance(perms, (dict, str))
                 if isinstance(perms, dict):
-                    assert perms
+                    assert all(
+                        isinstance(scope, str) and access in {"read", "write", "none"}
+                        for scope, access in perms.items()
+                    )

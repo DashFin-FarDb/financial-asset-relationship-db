@@ -6,7 +6,7 @@
 **Repository baseline:** `main` at `2afe77212fba06b6556d38696a5323e55f04a35a`
 
 > This page preserves the state assessed at the baseline above. For current capability claims, begin with the
-> [strategy index](README.md); for coding work, use the [agent task entry route](../agent-task-entry.md) and the exact
+> [strategy index](../strategy/README.md); for coding work, use the [agent task entry route](../agent-task-entry.md) and the exact
 > task brief supplied for the current work item.
 
 ## Executive statement

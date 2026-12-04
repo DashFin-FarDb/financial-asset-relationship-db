@@ -9,11 +9,13 @@
 
 - **CQ-03:** CQ-03B-R1, CQ-03B-R2, CQ-03C, CQ-03D-00, and CQ-03D-01 are merged.
 - **GNC:** Phases 1 and 2 are complete; Phase 3 remains unauthorised.
-- **Hosted preflight:** the named human ratifier selected the existing production FarDb Supabase project for CQ-03D-02
+- **Historical hosted preflight checkpoint (2026-11-21):** the named human ratifier selected the existing production FarDb Supabase project for CQ-03D-02
   on 2026-11-20 and approved a separate bounded read-only evidence-collection stage on 2026-11-21. No separate project
   or branch is designated as FarDb staging. The reviewed collection-only invocation is not available, so no production
   connection is authorized; collection results, the single-use permit, and hosted preflight remain pending.
-  The record confirms that no CQ-03D-02 hosted preflight has been executed.
+  At that checkpoint no hosted preflight had been executed.
+- **Current status:** See the [enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status)
+  for the later CQ-03D closures and open release gates. The ledger below preserves dated decisions and their evidence.
 
 **Cutoff scope:** The 2026-09-01 broad repository review and its source list describe `main` at
 `0984f6225cc0f42ff02a9f7eda7b314566d759d0`. Later dated entries are PR-specific post-cutoff addenda; they do
@@ -124,7 +126,7 @@ Primary authorities:
 
 - [Enterprise Readiness Index](../enterprise-readiness-index.md)
 - [Agent Task Entry Route](../agent-task-entry.md)
-- [Historical Current State of FarDB](current-state.md)
+- [Historical Current State of FarDB](../archive/current-state.md)
 - [Claims and Truth Policy](claims-and-truth-policy.md)
 - [Release Evidence Pack](../release-evidence-pack.md)
 - [State Machine and Operating Authority](../governance/state-machine-and-operating-authority.md)
@@ -135,7 +137,17 @@ Primary authorities:
 - [GRAC v1 exact-SHA staging evidence and sign-off](../governance/grac-v1-exact-sha-evidence-signoff.md)
 - [The Big Read](the-big-read.md)
 
-## Active commitments
+## Commitments at their recorded checkpoints
+
+The statuses in this section describe each entry’s update date. The
+[enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status) records later closures.
+
+### FPC-2026-12-01-AIRLOCK — Implement standalone ingestion staging
+
+- **Status:** NEXT. [ADR 0014](../adr/0014-ingestion-airlock-staging-boundary.md) defines the architecture.
+- **Owner:** FarDb maintainer.
+- **Completion evidence:** Implementation refs and staging results for schema parity, vault custody,
+  reviewer-bound signing and replay-safe outbox delivery into the frozen GRAC v1 contract.
 
 ### FPC-2026-11-21-01 — Ratify staged CQ-03D-02 evidence collection
 
@@ -541,7 +553,7 @@ Primary authorities:
   handling, and prove graph save/load fidelity including stale-row removal and legacy relationship expansion.
 - **Repository scope:** PRs #1096, #1100, #1103, #1107, #1108, #1114, and #1119.
 - **Evidence and provenance:** [Enterprise Readiness Index](../enterprise-readiness-index.md),
-  [roadmap](../roadmap/enterprise-readiness-roadmap.md),
+  [roadmap](../archive/enterprise-readiness-roadmap.md),
   [audit](../audits/enterprise-readiness-audit.md), repository tests, and merged history.
 - **Last updated:** 2026-07-21
 
@@ -579,8 +591,8 @@ Primary authorities:
 - **Rationale and constraints:** Durable persistence gates restart, promotion, and DR; one PR equals one decision.
 - **Evidence and provenance:** [Enterprise Readiness Index](../enterprise-readiness-index.md),
   [audit](../audits/enterprise-readiness-audit.md),
-  [roadmap](../roadmap/enterprise-readiness-roadmap.md),
-  [PR board](../roadmap/enterprise-readiness-pr-board.md), and merged implementation.
+  [roadmap](../archive/enterprise-readiness-roadmap.md),
+  [PR board](../archive/enterprise-readiness-pr-board.md), and merged implementation.
 - **Last updated:** 2026-07-21
 
 ### FPC-2026-06-27-01 — Release evidence became a canonical operating discipline
@@ -704,7 +716,10 @@ Primary authorities:
 
 ## Agent-ready handoff
 
-### Current verified state
+Start with the [current issue and evidence status](../enterprise-readiness-index.md#current-issue-and-evidence-status).
+The cutoff material below preserves the historical handoff.
+
+### Verified state at the historical cutoff
 
 - Production path: FastAPI plus Next.js; Gradio non-production.
 - Hosted durability: PostgreSQL; SQLite retained locally.
@@ -739,20 +754,12 @@ Primary authorities:
 - Current claims require dated evidence; future strategy must remain labelled.
 - Never expose credentials, live topology, raw provider findings, or restricted authorization evidence.
 
-### Next highest-value action
+### Current navigation
 
-The database lane under **FPC-2026-08-13-01** remains externally gated. The supported IPv4 port-5432 session route
-does not require IPv6 or a generic support response when its documented TLS and trust-root requirements are met.
-Execution still requires one selected and approved target and a protected single-use permit binding that target to the
-exact reviewed repository SHA. Only after those conditions are met may the bounded read-only hosted preflight collect
-evidence. Do not authorize the later migration-history marker in this step.
-Do not replay or reconstruct SQL under historical timestamps, run `supabase db pull` against hosted state, retain
-provider link state, apply DDL, or select `hosted-legacy-v1` as adopted before the separate history-action decision.
-Issue #1623 remains a small P2 follow-up and does not displace the CQ-03 programme. In parallel with the provider
-wait, keep the completed Phase 2 advisory non-blocking. The earlier Depfu PRs #1741, #1743, and #1744 and Dependabot
-PRs #1745, #1746, and #1747 were reconciled and closed unmerged; they are not an active merge queue. New automated
-dependency work must be assessed from its live package, manifest, lockfile, workflow, and transitive scope. Release
-repeatability (**FPC-2026-07-21-02**) remains active.
+Use the [agent task entry route](../agent-task-entry.md) to select work and the
+[enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status)
+to identify outstanding evidence. Use the [database migration authority runbook](../runbooks/database-migration-authority.md)
+for the bounded procedure if a future target-specific action is separately authorized.
 
 ### Completion test
 
@@ -768,7 +775,7 @@ credential-bootstrap authority.
 - **Hosted `H-P2-03` migration (PR #1976):** Applied `20261127030000_enforce_single_running_rebuild_job.sql` to hosted Supabase with SHA-bound verification (`docs/evidence-records/hp203-single-running-index-migration-48a36108.md`).
 - **Operational drills, scale validation, ADR 0012, and operator sign-off (PRs #1982–#1985):** Closed `#1919` (all 5 operational drills passed), `#1918` (PostgreSQL 18.6 `SCALE10K` 10,000-asset / 50,000-relationship baseline), `#1920` (`docs/adr/0012-multi-region-and-advanced-hosting-strategy.md`), and `#1914` (`docs/evidence-records/operator-signoff-bf624469-2026-11-27.md`).
 - **Repository documentation cleanup (PRs #1986–#1990):** Archived 118 historical root and `docs/` files locally with SHA-256 manifests and refreshed core developer docs (`TESTING.md`, `DATABASE.md`, `QUICK_START.md`, `DOCKER.md`, `DEPLOYMENT.md`, `ARCHITECTURE.md`, `README.md`).
-- **Remaining blocker:** Open enterprise-readiness issues (`#1909`, `#1912`, `#1913`, `#1915`, `#1917` workflow wiring, `#1923`) await GitHub Actions billing restoration to execute `release-evidence-verify.yml` and `post-recovery-readiness.yml`.
+- **Release evidence:** See the [current issue and evidence status](../enterprise-readiness-index.md#current-issue-and-evidence-status).
 
 ## Backfill coverage and gaps
 

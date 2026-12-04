@@ -30,10 +30,12 @@ monitoring/
 
 ## Quick Start (Docker Compose)
 
-Start Prometheus (`:9090`), Alertmanager (`:9093`), and Grafana (`:3001`) with all three FarDB dashboards auto-provisioned:
+Before starting, prepare the [protected legal/compliance webhook file](#legalcompliance-notification-prerequisite).
+Then start Prometheus (`:9090`), Alertmanager (`:9093`), and Grafana (`:3001`):
 
 ```bash
 export GF_SECURITY_ADMIN_PASSWORD="replace-with-a-strong-password"
+export LEGAL_COMPLIANCE_WEBHOOK_URL_FILE=/absolute/path/to/protected-webhook-url
 docker compose -f docker-compose.observability.yml up -d
 ```
 
@@ -98,3 +100,16 @@ All dashboards and alerts rely on the **Phase 3 Observability Layer**:
 - **Readiness (`GET /api/ready`):** Strict readiness probe returning `200` only when both the published graph and database are healthy (`503` otherwise), distinct from `GET /api/health` liveness.
 - **Logs (Loki `{job="fardb_fastapi"}`):** Structured JSON logs emitted via `src/observability/events.py` and `src/observability/logging.py`. Set `LOG_FILE_PATH` to tee JSON logs to a file for Grafana Alloy `loki.source.file` tailing.
 - **Traces (Tempo OTLP):** Optional OpenTelemetry HTTP trace export in `src/observability/tracing.py` (no-op unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; service name via `OTEL_SERVICE_NAME`, default `fardb-api`), emitting HTTP request spans and `db.graph.stage_snapshot` child spans.
+
+### Legal/compliance notification prerequisite
+
+Before starting the observability Compose stack, create a protected file readable by Alertmanager (container UID/GID 65534)
+containing the approved authenticated HTTPS webhook URL. Set
+`LEGAL_COMPLIANCE_WEBHOOK_URL_FILE` to its absolute path; Compose mounts it as
+`/run/secrets/legal_compliance_webhook_url` in Alertmanager. Keep credentials out
+of tracked files. Verify recipient delivery in an operational drill before use.
+
+For file-based Compose secrets, host ownership and permissions are preserved.
+Grant read access to Alertmanager's container UID/GID `65534:65534` (for example,
+an administrator can assign that ownership and mode `0400`), while restricting
+host access. An operator-owned `0600` file will not be readable by the container.
