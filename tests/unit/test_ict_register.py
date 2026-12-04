@@ -72,6 +72,10 @@ def test_receipt_binds_service_procedure_and_hash(tmp_path, monkeypatch):
     plan.update(verification="tested", evidence=dict(path="receipt.json", sha256=hashlib.sha256(content).hexdigest()))
     monkeypatch.setattr(checker, "ROOT", tmp_path)
     checker.findings(data)
+    plan["evidence"]["path"] = str(tmp_path / "receipt.json")
+    with pytest.raises(ValueError, match="repository-relative"):
+        checker.findings(data)
+    plan["evidence"]["path"] = "receipt.json"
     plan["steps"] += " changed"
     with pytest.raises(ValueError, match="scope"):
         checker.findings(data)
