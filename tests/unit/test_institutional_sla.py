@@ -245,3 +245,13 @@ def test_nested_json_is_invalid_evidence_not_a_failed_scrape(tmp_path):
     path.write_bytes(b'{"a":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}")
     metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
     assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in metrics
+
+
+def test_legacy_runtime_symlink_loop_is_incomplete_evidence(tmp_path, monkeypatch):
+    """Normalize the RuntimeError emitted by Path.resolve on Python 3.10-3.12."""
+    from unittest.mock import Mock
+
+    inventory, _, _ = evidence(tmp_path)
+    monkeypatch.setattr("api.sla_store.Path.resolve", Mock(side_effect=RuntimeError("Symlink loop")))
+    metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
+    assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in metrics

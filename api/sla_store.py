@@ -40,8 +40,11 @@ def read_inventory(path: str) -> SLAInventory:
 
 def read_report(root: str, inventory: SLAInventory, window: SLAWindow) -> MonthlySLAReport:
     """Check containment, full-file integrity and tenant/month/deployment binding."""
-    base = Path(root).resolve()
-    path = (base / window.tenant / f"{window.month}-{window.sha256}.json").resolve()
+    try:
+        base = Path(root).resolve()
+        path = (base / window.tenant / f"{window.month}-{window.sha256}.json").resolve()
+    except RuntimeError:
+        raise ValueError("Invalid SLA report filesystem evidence") from None
     if not path.is_relative_to(base):
         raise ValueError("Report path outside configured directory")
     value, content = _read_json(path, limit=8192)
