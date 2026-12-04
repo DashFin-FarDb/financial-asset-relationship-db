@@ -61,9 +61,9 @@ pip install -r requirements-dev.txt
 
 The requirement files differ by target — pick the one that matches the work:
 
-- `requirements.txt` — full local/dev set (adds Gradio, yfinance, pandas, plotly, MCP).
-- `requirements-api.txt` — slim runtime set used by the production API image (`Dockerfile.api`).
-- `api/requirements.txt` — slimmer set for the Vercel serverless deployment.
+- `requirements.txt` — full local application/runtime set, including Gradio; development tooling remains separate.
+- `requirements-api.txt` — production API image dependency manifest (`Dockerfile.api`).
+- `api/requirements.txt` — Vercel serverless deployment dependency manifest.
 
 (If you have GNU Make available, see “Makefile shortcuts” below.)
 
@@ -83,8 +83,10 @@ Minimum env vars for startup (see `api/auth.py` and `api/database.py`):
 
 Auth settings (`SECRET_KEY`, `ADMIN_*`) are now centralized in `src/config/settings.py` (PR #1059).
 
-Startup also needs a graph source: with a file or Postgres `DATABASE_URL` the API answers 503 on graph endpoints until
-a graph is published (see "Data sources / graph construction").
+Before starting a durable deployment, configure `ASSET_GRAPH_DATABASE_URL` and run
+`python -m scripts.migrate_database` with the documented operator settings (see `DOCKER.md`).
+Graph publication also requires an approved cache or real-data source. Verified clean installations
+can start degraded, with graph endpoints returning 503 until publication; other startup failures stop startup.
 
 Start the API:
 
@@ -239,8 +241,8 @@ Run `make help` for the full target list with descriptions.
 
 - `scripts/validate_manifest.py` — Validate `.elastic-copilot/memory/systemManifest.md`
   for duplicate level-2 headings (markdownlint MD024).
-- `scripts/deduplicate_manifest.py` — Deduplicate level-2 sections in `.elastic-copilot/memory/systemManifest.md`
-  (keeps the last occurrence of each heading; `--path` selects the file).
+- `scripts/deduplicate_manifest.py` — Intended to deduplicate level-2 manifest sections.
+  Its CLI still stops after path validation; complete its read/deduplicate/write flow before relying on it.
 
 ### Docker (Production stack)
 
@@ -324,14 +326,14 @@ FastAPI startup graph selection lives in `api/graph_lifecycle.py` (`initialize_g
 `api/graph_lifecycle_providers.py`. Precedence:
 
 1. an explicit `set_graph_factory(...)` override (used by tests);
-2. the persisted graph in the durable database, when a non-in-memory `ASSET_GRAPH_DATABASE_URL` / `DATABASE_URL` is
-   configured — a clean installation remains degraded until initial publication;
+2. the persisted graph when `ASSET_GRAPH_DATABASE_URL` is configured. `DATABASE_URL` is a graph-store fallback only
+   in hosted preview/staging. A verified clean installation remains degraded until initial publication;
 3. otherwise, `GRAPH_CACHE_PATH` (a `RealDataFetcher` cache file), then `USE_REAL_DATA_FETCHER` (truthy string) with
    `REAL_DATA_CACHE_PATH`.
 
 If no source yields a graph, graph availability fails closed with `AuthoritativeGraphUnavailableError` and graph endpoints return
 HTTP 503 ("Graph not yet published; awaiting initial rebuild"). There is **no sample-data fallback** on this path —
-`create_sample_database()` is only used by the Gradio app and scripts. Publish a graph with
+the FastAPI runtime does not use `create_sample_database()` as a fallback. Publish a graph with
 `POST /api/graph/rebuild` as an authorized operator/admin.
 
 ### Gradio UI (Non-Production)
@@ -434,7 +436,8 @@ startup/update process, so you normally only need to start services and run chec
   ```
   Avoid pasting generated secrets into shared logs/history; prefer a local uncommitted `.env`.
 - **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public graph dashboard routes (visualization/metrics/assets) need no login. Governed assertions, audit, user and operator APIs require authenticated access; role checks also apply where configured. Obtain a JWT through `/token`.
-- **Graph endpoints need a published graph.** With a file or Postgres `DATABASE_URL`, a clean installation remains degraded
+- **Graph endpoints need a published graph.** Configure `ASSET_GRAPH_DATABASE_URL` for durable graph storage;
+  `DATABASE_URL` alone is a graph-store fallback only in hosted preview/staging. A verified clean installation can remain degraded
   (`AuthoritativeGraphUnavailableError`, HTTP 503 on graph endpoints) until a graph is published. Configure an approved complete `GRAPH_CACHE_PATH` or real-data source, then publish with
   `POST /api/graph/rebuild` as an operator/admin. With in-memory SQLite, startup can use a configured cache directly. Do not expect sample data from the FastAPI backend.
 - **Venv package note:** this image uses Python 3.12 and normally has venv support preinstalled. If that changes or setup is skipped, install the versioned package (`python3.12-venv`) manually (for example: `sudo apt-get install python3.12-venv`).
