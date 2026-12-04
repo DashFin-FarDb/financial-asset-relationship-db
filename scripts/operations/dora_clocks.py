@@ -45,9 +45,15 @@ def parse_milestones(body: str, now: datetime) -> dict[str, datetime | None]:
         if not separator or key not in FIELDS or key in milestones:
             raise ValueError("Unexpected or repeated milestone")
         value = value.strip()
-        if value and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value):
+        if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value, flags=re.ASCII):
             raise ValueError("Milestones must be UTC timestamps")
         milestones[key] = datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+    validate_sequence(milestones, now)
+    return milestones
+
+
+def validate_sequence(milestones: dict[str, datetime | None], now: datetime) -> None:
+    """Require known predecessors and chronological observations."""
     actual = [timestamp for key in FIELDS if (timestamp := milestones.get(key)) is not None]
     if actual != sorted(actual) or any(value > now for value in actual):
         raise ValueError("Milestones are out of order or in the future")
@@ -61,7 +67,6 @@ def parse_milestones(body: str, now: datetime) -> dict[str, datetime | None]:
     ):
         if milestones.get(field) is not None and milestones.get(predecessor) is None:
             raise ValueError("A required predecessor milestone is missing")
-    return milestones
 
 
 def deadlines(body: str, *, now: datetime | None = None) -> str:
@@ -89,13 +94,17 @@ def deadlines(body: str, *, now: datetime | None = None) -> str:
         year, month = (anchor.year + 1, 1) if anchor.month == 12 else (anchor.year, anchor.month + 1)
         due = anchor.replace(year=year, month=month, day=min(anchor.day, calendar.monthrange(year, month)[1]))
         checks.append(("Final report and RCA", due, final))
-    for name, due, submitted in checks:
-        if submitted:
-            status = "submitted on time" if submitted <= due else "submitted late"
-        else:
-            status = "OVERDUE" if now >= due else "pending"
-        lines.append(f"{name} — {due.isoformat()} — **{status}**")
+    lines.extend(format_deadline(name, due, submitted, now) for name, due, submitted in checks)
     return "\n".join(lines)
+
+
+def format_deadline(name: str, due: datetime, submitted: datetime | None, now: datetime) -> str:
+    """Keep historic lateness visible while distinguishing pending work."""
+    if submitted:
+        status = "submitted on time" if submitted <= due else "submitted late"
+    else:
+        status = "OVERDUE" if now >= due else "pending"
+    return f"{name} — {due.isoformat()} — **{status}**"
 
 
 def gh(*args: str, stdin: str | None = None) -> str:
