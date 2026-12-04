@@ -79,3 +79,8 @@ def test_receipt_binds_service_procedure_and_hash(tmp_path, monkeypatch):
     plan["steps"] += " changed"
     with pytest.raises(ValueError, match="scope"):
         checker.findings(data)
+
+    plan["steps"] = plan["steps"].removesuffix(" changed")
+    (tmp_path / "receipt.json").write_bytes(content + b"\n")
+    with pytest.raises(ValueError, match="hash mismatch"):
+        checker.findings(data)
