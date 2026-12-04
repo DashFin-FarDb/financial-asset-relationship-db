@@ -6,7 +6,14 @@ import shutil
 import subprocess
 import sys
 
-from scripts.operations.dora_deadlines import deadlines
+if __package__:
+    from scripts.operations import dora_deadlines as _package_deadlines
+
+    deadlines = _package_deadlines.deadlines
+else:
+    import dora_deadlines as _script_deadlines
+
+    deadlines = _script_deadlines.deadlines
 
 MARKER = "<!-- fardb-dora-clock -->"
 

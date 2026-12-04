@@ -2,7 +2,9 @@
 
 import json
 import subprocess
+import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -165,3 +167,19 @@ def test_inventory_mode_does_not_write_comments(monkeypatch, capsys):
     monkeypatch.setattr(clocks, "gh", lambda *args: '[[{"number": 1}, {"number": 2, "pull_request": {}}]]')
     assert clocks.main() == 0
     assert json.loads(capsys.readouterr().out) == [1]
+
+
+@pytest.mark.parametrize("arguments", [["scripts/operations/dora_clocks.py"], ["-m", "scripts.operations.dora_clocks"]])
+def test_entrypoints_reach_configuration_validation(arguments, monkeypatch):
+    """Both supported CLI forms import successfully before checking configuration."""
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    result = subprocess.run(
+        [sys.executable, *arguments],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert result.stdout == ""
