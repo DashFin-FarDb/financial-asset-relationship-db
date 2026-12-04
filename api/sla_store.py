@@ -17,11 +17,11 @@ def _unique_object(pairs: list[tuple]) -> dict:
     return result
 
 
-def _read_json(path: Path) -> tuple[dict, bytes]:
+def _read_json(path: Path, limit: int = 1_048_576) -> tuple[dict, bytes]:
     """Bound report reads before parsing operator-owned evidence."""
     with path.open("rb") as stream:
-        content = stream.read(1_048_577)
-    if len(content) > 1_048_576:
+        content = stream.read(limit + 1)
+    if len(content) > limit:
         raise ValueError("SLA evidence exceeds size limit")
     value = json.loads(content, object_pairs_hook=_unique_object)
     if not isinstance(value, dict):
@@ -41,7 +41,7 @@ def read_report(root: str, inventory: SLAInventory, window: SLAWindow) -> Monthl
     path = (base / window.tenant / f"{window.month}-{window.sha256}.json").resolve()
     if not path.is_relative_to(base):
         raise ValueError("Report path outside configured directory")
-    value, content = _read_json(path)
+    value, content = _read_json(path, limit=8192)
     if hashlib.sha256(content).hexdigest() != window.sha256:
         raise ValueError("Report integrity mismatch")
     report = MonthlySLAReport.model_validate(value)

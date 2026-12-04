@@ -45,7 +45,7 @@ class SLAInventory(BaseModel):
     model_config = ConfigDict(extra="forbid")
     schema_version: Annotated[StrictInt, Field(ge=1, le=1)]
     deployment: Identifier
-    windows: list[SLAWindow] = Field(max_length=10_000)
+    windows: list[SLAWindow] = Field(max_length=256)
 
     @model_validator(mode="after")
     def unique_windows(self) -> "SLAInventory":

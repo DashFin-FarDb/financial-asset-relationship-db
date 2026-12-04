@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from prometheus_client import generate_latest
+from prometheus_client import REGISTRY, generate_latest
 
 from api.routers.sla import router
 from api.sla_metrics import render_sla_metrics
@@ -136,15 +136,15 @@ def test_integrity_binding_and_private_metrics(tmp_path):
     assert read_report(str(tmp_path), inventory, inventory.windows[0]).tenant == "institution"
     metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
     assert 'fardb_sla_availability_percent{deployment="staging",month="2026-11",tenant="institution"}' in metrics
-    assert b"fardb_sla_report_complete" not in generate_latest()
+    assert b"fardb_sla_report_complete" not in generate_latest(REGISTRY)
     path.write_bytes(path.read_bytes() + b"\n")
     incomplete = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
     assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in incomplete
     assert "fardb_sla_availability_percent{" not in incomplete
 
 
-def test_duplicate_inventory_and_path_escape_rejected(tmp_path):
-    """Registry ambiguity and symlink traversal cannot disclose outside files."""
+def test_duplicate_inventory_rejected(tmp_path):
+    """Reject duplicate JSON keys and ambiguous tenant/month enrollment."""
     path = tmp_path / "bad.json"
     path.write_text('{"schema_version":1,"schema_version":1}', encoding="utf-8")
     with pytest.raises(ValueError):
@@ -154,7 +154,7 @@ def test_duplicate_inventory_and_path_escape_rejected(tmp_path):
         SLAInventory(schema_version=1, deployment="staging", windows=inventory.windows * 2)
 
 
-def test_authenticated_summary_and_dedicated_scrape_token(tmp_path):
+def test_authenticated_summary_and_dedicated_scrape_token(tmp_path, monkeypatch):
     """Tenant summaries and cross-tenant metric exports use separate credentials."""
     import secrets
 
@@ -163,6 +163,9 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path):
     settings = Settings(
         sla_inventory_path=str(inventory_path), sla_reports_directory=str(tmp_path), sla_metrics_token=token
     )
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("api.routers.sla.datetime", Mock(now=lambda tz: NOW))
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: settings
@@ -174,7 +177,9 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path):
     result = client.get("/api/sla/summary?month=2026-11")
     assert result.status_code == 200
     assert result.json()["proposed_credit_percent"] == 10
-    assert client.get("/api/sla/metrics").status_code == 401
+    challenge = client.get("/api/sla/metrics")
+    assert challenge.status_code == 401
+    assert challenge.headers["WWW-Authenticate"] == 'Bearer realm="sla-monitoring"'
     assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer user-jwt"}).status_code == 401
     assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer " + token}).status_code == 200
 
@@ -198,7 +203,7 @@ def test_report_symlink_cannot_escape_configured_directory(tmp_path):
         read_report(str(root), inventory, inventory.windows[0])
 
 
-def test_real_tenant_header_guard_cannot_select_another_report(tmp_path):
+def test_real_tenant_header_guard_cannot_select_another_report(tmp_path, monkeypatch):
     """Use the existing verified-user boundary instead of trusting a tenant header."""
     from types import SimpleNamespace
 
@@ -208,6 +213,9 @@ def test_real_tenant_header_guard_cannot_select_another_report(tmp_path):
     settings = Settings(
         sla_inventory_path=str(path), sla_reports_directory=str(tmp_path), tenant_isolation_enforced=True
     )
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("api.routers.sla.datetime", Mock(now=lambda tz: NOW))
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: settings
@@ -218,3 +226,14 @@ def test_real_tenant_header_guard_cannot_select_another_report(tmp_path):
     assert client.get("/api/sla/summary?month=2026-11", headers={"X-Tenant-ID": "other"}).status_code == 403
     assert client.get("/api/sla/summary?month=2026-11").status_code == 200
     assert client.get("/api/sla/summary?month=9999-12").status_code == 422
+
+
+def test_report_and_inventory_read_budget(tmp_path):
+    """Bound one scrape without adding a stale evidence cache."""
+    inventory, _, path = evidence(tmp_path)
+    path.write_bytes(b" " * 8193)
+    with pytest.raises(ValueError, match="size limit"):
+        read_report(str(tmp_path), inventory, inventory.windows[0])
+    windows = [SLAWindow(tenant=f"tenant-{index}", month="2026-11", sha256="a" * 64) for index in range(257)]
+    with pytest.raises(ValueError):
+        SLAInventory(schema_version=1, deployment="staging", windows=windows)

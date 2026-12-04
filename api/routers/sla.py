@@ -59,7 +59,11 @@ def sla_metrics(request: Request, settings: Annotated[Settings, Depends(get_sett
         raise HTTPException(status_code=503, detail="SLA monitoring is not configured")
     scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode(), expected.encode()):
-        raise HTTPException(status_code=401, detail="Monitoring credential required")
+        raise HTTPException(
+            status_code=401,
+            detail="Monitoring credential required",
+            headers={"WWW-Authenticate": 'Bearer realm="sla-monitoring"'},
+        )
     inventory = _inventory(settings)
     content = render_sla_metrics(inventory, settings.sla_reports_directory, datetime.now(timezone.utc))
     return Response(content=content, media_type=CONTENT_TYPE_LATEST)

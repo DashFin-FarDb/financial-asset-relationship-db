@@ -47,21 +47,8 @@ export default function InstitutionalSLAPanel() {
       if (!controller.signal.aborted) setReport(nextReport);
     } catch (failure) {
       if (!controller.signal.aborted) {
-        const status = axios.isAxiosError(failure)
-          ? failure.response?.status
-          : undefined;
-        if (status === 401 || status === 403) {
-          setToken(null);
-          setError(
-            "Sign-in was not accepted. Check your details and try again.",
-          );
-        } else {
-          setError(
-            status === 404
-              ? "No service report is available for this account and window."
-              : "Service reporting is temporarily unavailable.",
-          );
-        }
+        if (authenticationFailed(failure)) setToken(null);
+        setError(reportError(failure));
       }
     } finally {
       busy.current = false;
@@ -141,11 +128,7 @@ export default function InstitutionalSLAPanel() {
           disabled={loading}
           className="rounded bg-blue-700 px-4 py-2 text-white disabled:opacity-50"
         >
-          {loading
-            ? "Loading report…"
-            : token
-              ? "Refresh report"
-              : "Sign in for service report"}
+          {submitLabel(loading, Boolean(token))}
         </button>
         {token && (
           <button
@@ -168,48 +151,76 @@ export default function InstitutionalSLAPanel() {
           {error}
         </p>
       )}
-      {report && (
-        <div className="mt-4 space-y-2 text-sm">
-          <p>
-            {report.month} · observed through {report.observed_through}
-          </p>
-          <p>
-            {report.coverage_complete
-              ? "Complete observed coverage"
-              : "Incomplete coverage — no compliance conclusion"}
-            {report.month_closed
-              ? " · closed month"
-              : " · provisional month-to-date"}
-          </p>
-          <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div>
-              <dt>Availability</dt>
-              <dd>
-                {report.availability_percent === null
-                  ? "Unknown"
-                  : `${report.availability_percent.toFixed(3)}%`}
-              </dd>
-            </div>
-            <div>
-              <dt>Query p95 / p99</dt>
-              <dd>
-                {report.latency_p95_seconds === null ||
-                report.latency_p99_seconds === null
-                  ? "Unknown"
-                  : `${(report.latency_p95_seconds * 1000).toFixed(1)} / ${(report.latency_p99_seconds * 1000).toFixed(1)} ms`}
-              </dd>
-            </div>
-            <div>
-              <dt>Indicative availability credit</dt>
-              <dd>
-                {report.proposed_credit_percent === null
-                  ? "Not determinable"
-                  : `${report.proposed_credit_percent}%`}
-              </dd>
-            </div>
-          </dl>
-        </div>
-      )}
+      {report && <ReportDetails report={report} />}
     </section>
   );
+}
+
+/** Render the allowlisted report without handling credentials. */
+function ReportDetails({ report }: { report: InstitutionalSLAReport }) {
+  return (
+    <div className="mt-4 space-y-2 text-sm">
+      <p>
+        {report.month} · observed through {report.observed_through}
+      </p>
+      <p>
+        {report.coverage_complete
+          ? "Complete observed coverage"
+          : "Incomplete coverage — no compliance conclusion"}
+        {report.month_closed
+          ? " · closed month"
+          : " · provisional month-to-date"}
+      </p>
+      <dl className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <div>
+          <dt>Availability</dt>
+          <dd>
+            {report.availability_percent === null
+              ? "Unknown"
+              : `${report.availability_percent.toFixed(3)}%`}
+          </dd>
+        </div>
+        <div>
+          <dt>Query p95 / p99</dt>
+          <dd>
+            {report.latency_p95_seconds === null ||
+            report.latency_p99_seconds === null
+              ? "Unknown"
+              : `${(report.latency_p95_seconds * 1000).toFixed(1)} / ${(report.latency_p99_seconds * 1000).toFixed(1)} ms`}
+          </dd>
+        </div>
+        <div>
+          <dt>Indicative availability credit</dt>
+          <dd>
+            {report.proposed_credit_percent === null
+              ? "Not determinable"
+              : `${report.proposed_credit_percent}%`}
+          </dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
+
+/** Read only the HTTP status; never disclose server payloads. */
+function responseStatus(failure: unknown) {
+  return axios.isAxiosError(failure) ? failure.response?.status : undefined;
+}
+
+function authenticationFailed(failure: unknown) {
+  const status = responseStatus(failure);
+  return status === 401 || status === 403;
+}
+
+function reportError(failure: unknown) {
+  if (authenticationFailed(failure))
+    return "Sign-in was not accepted. Check your details and try again.";
+  if (responseStatus(failure) === 404)
+    return "No service report is available for this account and window.";
+  return "Service reporting is temporarily unavailable.";
+}
+
+function submitLabel(loading: boolean, signedIn: boolean) {
+  if (loading) return "Loading report…";
+  return signedIn ? "Refresh report" : "Sign in for service report";
 }

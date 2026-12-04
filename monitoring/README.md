@@ -130,7 +130,10 @@ zero enrolled windows. Missing or invalid inventory is unavailable, not zero.
 Reports live at `<directory>/<tenant>/<month>-<sha256>.json`. Publish each complete
 content-addressed file before atomically replacing the inventory. Keep files
 outside the source tree, accessible only to authorized operators and the API.
-Full-file digest, tenant, month and deployment must match enrollment.
+Full-file digest, tenant, month and deployment must match enrollment. Each report
+is limited to 8 KiB and enrollment to 256 windows, bounding report input reads to
+2 MiB per scrape; inventory input is separately limited to 1 MiB. Archive older
+windows outside active enrollment.
 
 Generate the exact required schemas before producing new reports:
 
