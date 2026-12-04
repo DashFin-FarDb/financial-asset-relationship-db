@@ -13,7 +13,7 @@ This guide will get you up and running with the new Next.js frontend in under 5 
 ## Prerequisites
 
 - Python 3.10+ (3.12+ recommended)
-- Node.js 22 LTS (minimum `>=20.19.0`)
+- Node.js 22 LTS (minimum `22.13.0`)
 - Git
 
 ## Option 1: Automated Setup (Recommended)
