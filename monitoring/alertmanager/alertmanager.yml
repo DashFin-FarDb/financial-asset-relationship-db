@@ -9,6 +9,13 @@ route:
   receiver: default-webhook
   routes:
     - matchers:
+        - priority = "P0"
+        - compliance_triage = "dora"
+      receiver: legal-compliance
+      group_wait: 10s
+      repeat_interval: 15m
+      continue: true
+    - matchers:
         - severity = "critical"
       receiver: critical-paging
       group_wait: 10s
@@ -41,3 +48,8 @@ receivers:
     webhook_configs:
       - url: "http://127.0.0.1:5001/alerts/warning"
         send_resolved: true
+
+  - name: legal-compliance
+    webhook_configs:
+      - url_file: /run/secrets/legal_compliance_webhook_url
+        send_resolved: false
