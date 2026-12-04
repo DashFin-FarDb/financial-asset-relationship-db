@@ -438,6 +438,7 @@ async def test_lock_ttl_behavioral_contract(test_client: httpx.AsyncClient, sess
     mock_lock.refresh.return_value = True
     mock_lock.check_state.return_value = LockState.VALID
     mock_lock.holder_id = "test_worker"
+    mock_lock.fencing_token = 17
 
     @contextmanager
     def mock_orchestrate_ctx(*args, **kwargs):
@@ -449,6 +450,10 @@ async def test_lock_ttl_behavioral_contract(test_client: httpx.AsyncClient, sess
         patch("api.routers.graph_admin._orchestrate_heartbeat", side_effect=mock_orchestrate_ctx) as mock_heartbeat,
         patch("api.routers.graph_admin.build_rebuild_graph", return_value=(AssetRelationshipGraph(), "real_data")),
         patch("api.routers.graph_admin.CoordinationLockRepository.renew_owned_lock", return_value=True) as mock_renew,
+        patch(
+            "api.routers.graph_admin.CoordinationLockRepository.get_lock_state",
+            side_effect=[MagicMock(fencing_token=token) for token in (18, 19, 20)],
+        ),
     ):
         response = await test_client.post("/api/graph/rebuild")
         assert response.status_code == 200
@@ -461,7 +466,10 @@ async def test_lock_ttl_behavioral_contract(test_client: httpx.AsyncClient, sess
         passed_lock_ttl = args[4]
         assert passed_lock_ttl == 30
         assert mock_renew.call_count == 3
-        mock_renew.assert_called_with(lock_name="graph_rebuild", holder_id="test_worker", ttl_seconds=30)
+        for renewal, token in zip(mock_renew.call_args_list, (17, 18, 19), strict=True):
+            assert renewal.kwargs == dict(
+                lock_name="graph_rebuild", holder_id="test_worker", ttl_seconds=30, expected_fencing_token=token
+            )
 
 
 # --- Resilience Guardrail Enforcements ---

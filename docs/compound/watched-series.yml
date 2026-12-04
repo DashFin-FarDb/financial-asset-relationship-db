@@ -7,7 +7,7 @@ labels:
   - enterprise-readiness
 path_globs:
   - docs/release-evidence-pack.md
-  - docs/roadmap/enterprise-readiness-pr-board.md
+  - docs/archive/enterprise-readiness-pr-board.md
   - docs/runbooks/backup-restore-dr.md
   - docs/ci-required-checks-policy.md
   - .github/workflows/release-evidence-verify.yml

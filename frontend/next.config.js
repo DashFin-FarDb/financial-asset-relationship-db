@@ -1,4 +1,5 @@
 /** @type {import('next').NextConfig} */
+const isContainerBuild = process.env.FARDB_CONTAINER_BUILD === '1'
 const isVercelBuild = process.env.VERCEL === '1'
 const rawApiBaseUrl = isVercelBuild
   ? ''
@@ -33,7 +34,7 @@ if (process.env.NETLIFY) {
 }
 
 const nextConfig = {
-  ...(isVercelBuild ? {} : { output: 'export' }),
+  ...(isVercelBuild || isContainerBuild ? {} : { output: 'export' }),
   reactStrictMode: true,
   typescript: {
     tsconfigPath: 'tsconfig.typecheck.json'

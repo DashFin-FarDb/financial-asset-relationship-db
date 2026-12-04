@@ -1,6 +1,10 @@
 # FarDb staging and hosting credential control
 
-Proposed for review under [#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907) (canonical tracking issue for review/approvals and links to redacted execution receipts). Adoption requires review and verification. This document does not authorize live connections, credential changes, or hosted preflight.
+The access revocation deadlines below are recorded in [PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044). The original proposal and bounded preflight closure are recorded in
+[#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907#issuecomment-7201350568).
+Credential changes require approval for the reviewed inventory, action, target and window.
+This runbook grants no live authority. Stage 1 requires a one-use collection authorization and hosted preflight
+requires a separate permit under the [migration authority procedure](database-migration-authority.md).
 
 ## Definitions
 
@@ -87,3 +91,54 @@ Capture the collector CLI's complete stdout report only in protected operator st
 ## Merge verification during the billing lock
 
 For this runbook PR, record the verified head, changed paths, substitute checks and results, and identify any required Actions check skipped specifically because of billing. Reference a dated project-owner approval outside this runbook before applying any exception, and identify the exact checks it covers in the PR. Review requirements, actual check failures and operational permits retain their usual effect. Revisit automated CI/CD after Actions billing is restored.
+
+## Access revocation service levels
+
+These deadlines apply to staging and hosting access. The custodian tracks elapsed time in UTC. The approval and execution
+order above governs credential changes throughout the response.
+
+| Trigger                            | Clock starts                                        | Deadline for effective removal                        |
+| ---------------------------------- | --------------------------------------------------- | ----------------------------------------------------- |
+| Scheduled departure or role change | Approved effective time                             | At the effective time. Prepare the change in advance. |
+| Unscheduled loss of entitlement    | Receipt of authorized removal notice                | Within 4 elapsed hours                                |
+| Suspected credential compromise    | First report to the custodian or incident responder | Within 1 elapsed hour                                 |
+
+If compromise is reported during a pending removal, apply the earlier of the
+existing deadline and one hour from the first compromise report. Whoever receives
+the first report immediately alerts the custodian and ratifier with its original
+UTC time. Record receipt and hand-off in the protected incident record.
+
+The four-hour limit covers every unscheduled removal unless an earlier deadline
+applies. For credential containment, use a
+standing emergency authorization if the ratifier has issued one in advance.
+It must identify the custodian and backup, affected environment and identity,
+permitted containment actions, activation trigger, validity window and receipt
+location. On a matching report, the named responder may disable the affected
+grant and invalidate its sessions within that scope immediately, notify the
+ratifier, and record the actions for review. Shared credential rotation still
+follows the approved consumer and recovery plan. Without a matching authorization,
+seek incident-specific approval. If the ratifier is unavailable, escalate to
+the incident owner to obtain authorization. Any rebuild, recovery or graph
+state transition requires its own [operating authority](../governance/state-machine-and-operating-authority.md).
+Waiting for approval does not pause the clock.
+
+Under the applicable authorization, the custodian:
+
+1. Identifies the affected identities, grants, credentials, sessions and consumer
+   bindings. Removes the affected grants and disables new access through the
+   compromised identity or credential.
+2. Uses the rotation and consumer verification procedure above for shared staging
+   access through `fardb_login_auth`. For other shared credentials, obtains the
+   provider owner's approved removal or rotation procedure for that credential
+   and environment. Production changes require separate approval.
+3. Revokes applicable provider sessions and refresh tokens. For database access,
+   terminates affected existing connections, including pooled connections. Checks
+   the provider's grant and session inventory for residual access and records
+   redacted evidence of the effective change.
+4. Stops the clock when provider evidence confirms effective removal. If authority,
+   provider capability or dependencies prevent completion, escalates immediately,
+   keeps the removal open and records any missed deadline.
+
+The ratifier reviews the protected record of trigger time, effective removal
+time, scope, outcome and redacted provider receipt references. Link only the
+redacted receipt from the tracking issue.

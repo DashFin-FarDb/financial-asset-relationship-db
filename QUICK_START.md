@@ -1,19 +1,19 @@
 # Quick Start Guide - Next.js + FastAPI Integration
 
 > **Note:** These docs use the defaults `FRONTEND_PORT=3000`, `BACKEND_PORT=8000`, and `GRADIO_SERVER_PORT=7860` for simplicity. You can override them via environment variables. Example:
+>
 > ```bash
 > export FRONTEND_PORT=3000
 > export BACKEND_PORT=8000
 > export GRADIO_SERVER_PORT=7860
 > ```
 
-
 This guide will get you up and running with the new Next.js frontend in under 5 minutes.
 
 ## Prerequisites
 
 - Python 3.10+ (3.12+ recommended)
-- Node.js 22 LTS (minimum `>=20.19.0`)
+- Node.js 22 LTS (minimum `22.13.0`)
 - Git
 
 ## Option 1: Automated Setup (Recommended)
