@@ -32,7 +32,7 @@ jobs:
           python-version: "3.12"
       - id: inventory
         run: |
-          issues=$(python3 scripts/operations/dora_clocks.py)
+          issues=$(python3 -m scripts.operations.dora_clocks)
           echo "issues=$issues" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,7 +63,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
-      - run: python3 scripts/operations/dora_clocks.py
+      - run: python3 -m scripts.operations.dora_clocks
         env:
           GH_TOKEN: ${{ github.token }}
           DORA_EVENT_ISSUE: ${{ matrix.issue }}

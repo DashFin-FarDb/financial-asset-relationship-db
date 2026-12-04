@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from scripts.operations import dora_clocks as clocks
+from scripts.operations.dora_deadlines import FIELDS
 
 pytestmark = pytest.mark.unit
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
@@ -14,7 +15,7 @@ NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
 
 def block(**values):
     """Build a milestone block with empty pending fields."""
-    return "```dora-clock\n" + "\n".join(f"{key}: {values.get(key, '')}" for key in clocks.FIELDS) + "\n```"
+    return "```dora-clock\n" + "\n".join(f"{key}: {values.get(key, '')}" for key in FIELDS) + "\n```"
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
