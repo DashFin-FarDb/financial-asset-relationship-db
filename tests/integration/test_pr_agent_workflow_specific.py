@@ -232,13 +232,13 @@ class TestPRAgentWorkflowSetupSteps:
                 version = step.get("with", {}).get("python-version")
                 assert version == "3.11", f"Expected Python version '3.11', got '{version}'"
 
-    def test_nodejs_version_is_18(self, pr_agent_job: dict[str, Any]):
-        """Test that Node.js 18 is specified."""
+    def test_nodejs_version_is_22(self, pr_agent_job: dict[str, Any]):
+        """Test that the supported Node.js 22 baseline is specified."""
         steps = pr_agent_job.get("steps", [])
         for step in steps:
             if step.get("name") == "Setup Node.js":
                 version = step.get("with", {}).get("node-version")
-                assert version == "18", f"Expected Node.js version '18', got '{version}'"
+                assert version == "22", f"Expected Node.js version '22', got '{version}'"
 
     def test_setup_order_correct(self, pr_agent_job: dict[str, Any]):
         """
