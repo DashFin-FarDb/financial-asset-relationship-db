@@ -133,6 +133,29 @@ def validate_service(service: dict, seen: set[str]) -> tuple[str, str, str, list
     return service_id, vendor, plane, declared_countries(service, service_id)
 
 
+def service_findings(service: dict, seen: set[str], groups: dict) -> list[str]:
+    """Collect one service's readiness gaps and declared shared dependencies."""
+    warnings = []
+    service_id, vendor, plane, countries = validate_service(service, seen)
+    if not countries or not service["countries_verified"]:
+        warnings.append(f"{service_id}: deployment and data-location countries unverified")
+    if not service["upstream_verified"]:
+        warnings.append(f"{service_id}: upstream providers unverified")
+    if service["critical"] or "exit" in service:
+        warning = exit_warning(service, service_id)
+        if warning:
+            warnings.append(warning)
+    if not service["critical"]:
+        return warnings
+    groups["vendor group", vendor].add(service_id)
+    groups["control plane", plane].add(service_id)
+    for group in service["upstream_vendor_groups"]:
+        groups["vendor group", group.strip().casefold()].add(service_id)
+    for country in countries:
+        groups["country", country].add(service_id)
+    return warnings
+
+
 def findings(register: dict) -> list[str]:
     """Fail malformed inventory and flag risks using declared service data."""
     if type(register.get("schema_version")) is not int or register["schema_version"] != 1:
@@ -144,23 +167,7 @@ def findings(register: dict) -> list[str]:
     seen: set[str] = set()
     warnings = []
     for service in services:
-        service_id, vendor, plane, countries = validate_service(service, seen)
-        if not countries or not service["countries_verified"]:
-            warnings.append(f"{service_id}: deployment and data-location countries unverified")
-        if not service["upstream_verified"]:
-            warnings.append(f"{service_id}: upstream providers unverified")
-        if service["critical"] or "exit" in service:
-            warning = exit_warning(service, service_id)
-            if warning:
-                warnings.append(warning)
-        if not service["critical"]:
-            continue
-        groups["vendor group", vendor].add(service_id)
-        groups["control plane", plane].add(service_id)
-        for group in service["upstream_vendor_groups"]:
-            groups["vendor group", group.strip().casefold()].add(service_id)
-        for country in countries:
-            groups["country", country].add(service_id)
+        warnings.extend(service_findings(service, seen, groups))
     for (dimension, value), members in sorted(groups.items()):
         if len(members) >= 2:
             warnings.append(f"Concentration by {dimension} {value}: {', '.join(sorted(members))}")
