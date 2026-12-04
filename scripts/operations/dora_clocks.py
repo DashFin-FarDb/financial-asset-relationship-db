@@ -124,6 +124,17 @@ def gh(*args: str, stdin: str | None = None) -> str:
     ).stdout
 
 
+def clock_comments(pages: list[list[dict]]) -> list[dict]:
+    """Select only bot-owned DORA comments, including duplicates."""
+    return [
+        item
+        for page in pages
+        for item in page
+        if (item.get("user") or {}).get("login") == "github-actions[bot]"
+        and (item.get("body") or "").startswith(MARKER)
+    ]
+
+
 def update_issue(repo: str, issue: dict) -> bool:
     """Reconcile one enrolled issue, preserving prior reports after submission."""
     number = issue["number"]
@@ -139,13 +150,7 @@ def update_issue(repo: str, issue: dict) -> bool:
     body = f"{MARKER}\n### DORA reporting clocks\n\n{result}"
     endpoint = f"repos/{repo}/issues/{number}/comments"
     pages = json.loads(gh("--paginate", "--slurp", f"{endpoint}?per_page=100"))
-    matches = [
-        item
-        for page in pages
-        for item in page
-        if (item.get("user") or {}).get("login") == "github-actions[bot]"
-        and (item.get("body") or "").startswith(MARKER)
-    ]
+    matches = clock_comments(pages)
     current = matches[0] if matches else None
     if current is None:
         gh("--method", "POST", endpoint, "--input", "-", stdin=json.dumps({"body": body}))
@@ -164,16 +169,13 @@ def update_issue(repo: str, issue: dict) -> bool:
 
 
 def issue_pages(repo: str) -> list[list[dict]]:
-    """Include a closing event issue outside the scheduled open inventory."""
-    pages = json.loads(gh("--paginate", "--slurp", f"repos/{repo}/issues?state=open&labels=dora-incident&per_page=100"))
+    """Read one event issue or the scheduled open inventory."""
     event_number = os.environ.get("DORA_EVENT_ISSUE", "")
     if event_number:
         if not event_number.isascii() or not event_number.isdecimal():
             raise ValueError("Invalid event issue number")
-        event_issue = json.loads(gh(f"repos/{repo}/issues/{event_number}"))
-        pages = [[item for item in page if item["number"] != int(event_number)] for page in pages]
-        pages.append([event_issue])
-    return pages
+        return [[json.loads(gh(f"repos/{repo}/issues/{event_number}"))]]
+    return json.loads(gh("--paginate", "--slurp", f"repos/{repo}/issues?state=open&labels=dora-incident&per_page=100"))
 
 
 def main() -> int:
@@ -187,6 +189,9 @@ def main() -> int:
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Issue inventory: {type(exc).__name__}", file=sys.stderr)
         return 2
+    if os.environ.get("DORA_LIST_ISSUES") == "true":
+        print(json.dumps([issue["number"] for page in pages for issue in page if "pull_request" not in issue]))
+        return 0
     failed = False
     for page in pages:
         for issue in page:

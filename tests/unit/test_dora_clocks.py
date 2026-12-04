@@ -154,3 +154,13 @@ def test_unenrollment_replaces_stale_clock(monkeypatch):
     monkeypatch.setattr(clocks, "gh", fake)
     assert clocks.update_issue("org/repo", {"number": 1, "body": "", "labels": []}) is False
     assert "Tracking stopped" in bodies[0]
+
+
+def test_inventory_mode_does_not_write_comments(monkeypatch, capsys):
+    """The workflow fans out issue IDs before serialized per-issue writes."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("DORA_LIST_ISSUES", "true")
+    monkeypatch.delenv("DORA_EVENT_ISSUE", raising=False)
+    monkeypatch.setattr(clocks, "gh", lambda *args: '[[{"number": 1}, {"number": 2, "pull_request": {}}]]')
+    assert clocks.main() == 0
+    assert json.loads(capsys.readouterr().out) == [1]
