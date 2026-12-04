@@ -1,12 +1,12 @@
 # Deployment Guide - Production Architecture
 
 > **Note:** These docs use the defaults `FRONTEND_PORT=3000`, `BACKEND_PORT=8000`, and `GRADIO_SERVER_PORT=7860` for simplicity. You can override them via environment variables. Example:
+>
 > ```bash
 > export FRONTEND_PORT=3000
 > export BACKEND_PORT=8000
 > export GRADIO_SERVER_PORT=7860
 > ```
-
 
 **Production Architecture:** FastAPI backend + Next.js frontend
 
