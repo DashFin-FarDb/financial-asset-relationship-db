@@ -148,7 +148,7 @@ services:
       - /tmp
     environment:
       ENV: production
-      ALLOW_BOOT_ADMIN_UPSERT: "true"
+      ALLOW_BOOT_ADMIN_UPSERT: "false"
       ADMIN_PASSWORD: ${TLPT_ADMIN_PASSWORD:-}
       SECRET_KEY: ${TLPT_SECRET_KEY:-}
       ADMIN_USERNAME: ${TLPT_ADMIN_USERNAME:-}

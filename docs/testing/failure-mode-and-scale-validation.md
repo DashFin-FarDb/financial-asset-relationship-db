@@ -89,8 +89,9 @@ frontend and API origins. Provision TLS ingress forwarding those origins to
 loopback ports 13000 and 18000 respectively. Production-mode CORS requires HTTPS. The `.invalid` origin defaults are inert
 placeholders; replace both before building. Missing exercise secrets fail runtime
 validation. TLPT variables remain optional during production-only Compose rendering.
-Only the migration service receives the exercise admin password and explicit
-bootstrap permission; the API receives an empty password.
+Only the migration service receives the exercise admin password; the API receives
+an empty password. Initial credential bootstrap is an explicit one-shot opt-in,
+so later dependency-driven migrations preserve rotated or disabled accounts.
 
 Also set `SECRET_KEY`, `ADMIN_USERNAME` and `NEXT_PUBLIC_API_URL` to exercise-only
 values in that file because Compose interpolates the full production model.
@@ -98,7 +99,7 @@ Use project name `fardb-tlpt` consistently and explicit service names:
 
 ```bash
 docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt build tlpt-api tlpt-migrate tlpt-frontend
-docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm tlpt-migrate
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm -e ALLOW_BOOT_ADMIN_UPSERT=true tlpt-migrate
 ```
 
 A new volume has no published graph. Before starting the API, load the approved
@@ -106,8 +107,10 @@ complete graph-cache fixture into the exercise volume. Set `TLPT_GRAPH_CACHE_FIL
 as an exported shell variable (not only an entry in `.env.tlpt`), pointing
 to its absolute host path, and ensure it is readable by the migration container's
 `appuser`. Record its hash and provenance in engagement evidence. The fixture must
-satisfy the existing real-data cache completeness checks; partial or arbitrary
-sample data is rejected. This command copies it without enabling network fetching:
+satisfy the existing cache checks for canonical asset IDs/count and deprecated
+event IDs. Verify provenance, values and relationships independently: structural
+completeness does not establish authenticity or relationship completeness. This
+command copies the approved fixture without enabling network fetching:
 
 ```bash
 export TLPT_GRAPH_CACHE_FILE=/absolute/path/to/approved-graph.json
