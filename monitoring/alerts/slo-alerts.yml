@@ -50,6 +50,26 @@ groups:
   # process-lifetime counters. Missing coverage cannot trigger a credit tier.
   - name: institutional-sla
     rules:
+      - alert: SLAInventoryUnavailable
+        expr: absent(fardb_sla_inventory_expected_reports)
+        for: 3m
+        labels:
+          severity: warning
+          component: sla
+        annotations:
+          summary: "SLA enrollment inventory unavailable"
+          description: "The independent enrollment inventory is absent; SLA coverage cannot be established."
+
+      - alert: SLAInventoryIncomplete
+        expr: (count by (deployment) (fardb_sla_report_expected == 1) or on (deployment) (fardb_sla_inventory_expected_reports * 0)) != on (deployment) fardb_sla_inventory_expected_reports
+        for: 3m
+        labels:
+          severity: warning
+          component: sla
+        annotations:
+          summary: "SLA enrollment series incomplete"
+          description: "Expected-report series disagree with the independent enrollment count; do not infer coverage."
+
       - alert: SLACoverageIncomplete
         expr: (fardb_sla_report_complete == 0) or (fardb_sla_report_expected == 1 unless on (tenant, month, deployment) fardb_sla_report_complete)
         for: 3m

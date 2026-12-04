@@ -89,8 +89,22 @@ at 50%, not added together, and are informational until a commercial agreement
 adopts this profile. These targets do not change the advisory classification or
 measured hardware scope of the retained PG18 baseline.
 
-The Prometheus rules require monthly gauges with identical tenant, month and deployment labels.
+The Prometheus rules join monthly gauges on the identity labels `tenant`, `month`, and
+`deployment`; additional exporter labels do not change that identity. A complete report
+means coverage is complete through its observation cutoff, including month-to-date
+reports. It does not mean the month is closed or credits can be settled. Latency alerts
+therefore operate during a month when observed coverage is complete.
 The enrollment inventory supplies an independent expected-report gauge for each active window.
 Alert evaluation requires deployment of both the inventory and the report producer. Loki
 can carry private operational evidence but is not an independent settlement
 calculator; it must use the same report/window when routing an SLA notification.
+
+The independent enrollment source also publishes
+`fardb_sla_inventory_expected_reports{deployment}`: the number of enrolled report
+windows expected for that deployment, including an explicit zero when none are
+enrolled. Its absence raises `SLAInventoryUnavailable`; disagreement with the
+number of `fardb_sla_report_expected == 1` series raises `SLAInventoryIncomplete`.
+These detect a missing inventory or missing expected-window series rather than
+silently interpreting them as no SLA obligations. Monitor the enrollment source's
+scrape health per deployment as well; global absence alone cannot identify a
+single missing deployment when other inventory sources remain available.
