@@ -84,7 +84,9 @@ Minimum env vars for startup (see `api/auth.py` and `api/database.py`):
 Auth settings (`SECRET_KEY`, `ADMIN_*`) are now centralized in `src/config/settings.py` (PR #1059).
 
 Before starting a durable deployment, configure `ASSET_GRAPH_DATABASE_URL` and run
-`python -m scripts.migrate_database` with the documented operator settings (see `DOCKER.md`).
+`python -m scripts.migrate_database` with the documented operator settings. PostgreSQL requires
+the target-binding preflight and `FARDB_POSTGRES_TARGET_BINDINGS_FILE` described in
+[database migration authority](docs/runbooks/database-migration-authority.md); `DOCKER.md` covers container invocation.
 Graph publication also requires an approved cache or real-data source. Verified clean installations
 can start degraded, with graph endpoints returning 503 until publication; other startup failures stop startup.
 
@@ -203,8 +205,8 @@ isort src/ tests/ app.py
 mypy src/ --ignore-missing-imports
 ```
 
-CI (`.github/workflows/ci.yml`) also runs, over the whole tree: `ruff check .` (use the Ruff pins in
-`requirements-dev.txt` and pre-commit), `black --check --diff .`, `isort --check-only --diff .`, and
+CI (`.github/workflows/ci.yml`) also runs, over the whole tree: `ruff check .` (CI uses `requirements-dev.txt`, currently Ruff `0.17.6`;
+pre-commit currently uses `v0.17.5`, so their tool environments are not identical), `black --check --diff .`, `isort --check-only --diff .`, and
 `pylint src/ --fail-under=7.0`.
 
 ### Makefile shortcuts (if `make` is available)
@@ -435,7 +437,7 @@ startup/update process, so you normally only need to start services and run chec
   PY
   ```
   Avoid pasting generated secrets into shared logs/history; prefer a local uncommitted `.env`.
-- **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public graph dashboard routes (visualization/metrics/assets) need no login. Governed assertions, audit, user and operator APIs require authenticated access; role checks also apply where configured. Obtain a JWT through `/token`.
+- **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public graph dashboards and assertion explanation/history reads follow their public route policies. User/operator APIs use JWTs obtained through `/token`; GNC audit reads instead require the dedicated `GNC_AUDIT_REVIEWER_TOKEN` bearer credential.
 - **Graph endpoints need a published graph.** Configure `ASSET_GRAPH_DATABASE_URL` for durable graph storage;
   `DATABASE_URL` alone is a graph-store fallback only in hosted preview/staging. A verified clean installation can remain degraded
   (`AuthoritativeGraphUnavailableError`, HTTP 503 on graph endpoints) until a graph is published. Configure an approved complete `GRAPH_CACHE_PATH` or real-data source, then publish with
