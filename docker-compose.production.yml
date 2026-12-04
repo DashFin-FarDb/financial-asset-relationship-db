@@ -109,6 +109,8 @@ services:
       - /tmp
     environment:
       ENV: production
+      USE_REAL_DATA_FETCHER: "false"
+      GRAPH_CACHE_PATH: /data/approved-graph.json
       SECRET_KEY: ${TLPT_SECRET_KEY:-}
       ADMIN_USERNAME: ${TLPT_ADMIN_USERNAME:-}
       DATABASE_URL: sqlite:////data/fardb.db

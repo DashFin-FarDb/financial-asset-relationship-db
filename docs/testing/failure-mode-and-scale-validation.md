@@ -99,7 +99,29 @@ Use project name `fardb-tlpt` consistently and explicit service names:
 ```bash
 docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt build tlpt-api tlpt-migrate tlpt-frontend
 docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm tlpt-migrate
-docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt up -d tlpt-api tlpt-frontend
+```
+
+A new volume has no published graph. Before starting the API, load the approved
+complete graph-cache fixture into the exercise volume. Set `TLPT_GRAPH_CACHE_FILE`
+to its absolute host path and ensure it is readable by the migration container's
+`appuser`. Record its hash and provenance in engagement evidence. The fixture must
+satisfy the existing real-data cache completeness checks; partial or arbitrary
+sample data is rejected. This command copies it without enabling network fetching:
+
+```bash
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt run --rm --volume "${TLPT_GRAPH_CACHE_FILE:?Set the approved complete fixture path}:/approved-graph.json:ro" --entrypoint python tlpt-migrate -c "from pathlib import Path; Path('/data/approved-graph.json').write_bytes(Path('/approved-graph.json').read_bytes())"
+```
+
+Start `tlpt-api` with the same Compose command prefix and `up -d tlpt-api`.
+Confirm API liveness, obtain an exercise operator token through `/token`, and
+invoke authenticated `POST /api/graph/rebuild` before starting the frontend.
+`USE_REAL_DATA_FETCHER=false` prevents live data acquisition; the API reads only
+`/data/approved-graph.json` when rebuilding.
+Do not bypass graph publication or change readiness to accept an empty graph.
+Once `/api/ready` returns 200, start the dependent frontend:
+
+```bash
+docker compose --env-file .env.tlpt -p fardb-tlpt -f docker-compose.production.yml --profile tlpt up -d tlpt-frontend
 ```
 
 Verify readiness at localhost:18000/api/ready and browser operation through the
