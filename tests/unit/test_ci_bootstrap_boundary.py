@@ -78,7 +78,7 @@ def _explicit_bootstrap_installs(content: str) -> list[tuple[int, str]]:
 
 @pytest.mark.unit
 def test_inventory_records_runtime_pip_identity() -> None:
-    """All 18 reconciled bootstrap sites retain the canonical evidence probe."""
+    """All declared bootstrap sites retain the canonical evidence probe."""
     actual: dict[str, int] = {}
     for path in _ci_install_surfaces():
         count = path.read_text(encoding="utf-8").count(PROBE)
@@ -86,7 +86,6 @@ def test_inventory_records_runtime_pip_identity() -> None:
             actual[path.relative_to(PROJECT_ROOT).as_posix()] = count
 
     assert actual == EXPECTED_PROBES
-    assert sum(actual.values()) == 18
 
 
 @pytest.mark.unit
