@@ -21,7 +21,8 @@ def test_shared_control_plane_and_unknown_noncritical_locations():
     """Shared planes cross vendor boundaries and all location gaps are visible."""
     data = register()
     data["services"][1]["vendor_group"] = "independent"
-    noncritical = next(service for service in data["services"] if service["id"] == "netlify")
+    noncritical = next((service for service in data["services"] if service["id"] == "netlify"), None)
+    assert noncritical is not None
     noncritical.update(countries=[], countries_verified=False)
     warnings = checker.findings(data)
     assert any("Concentration by control plane source-control" in w for w in warnings)

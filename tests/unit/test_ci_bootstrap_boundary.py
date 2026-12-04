@@ -15,7 +15,7 @@ EXPECTED_PROBES = {
     ".github/workflows/codecov.yaml": 1,
     ".github/workflows/codeflash.yaml": 1,
     ".github/workflows/codspeed.yml": 1,
-    ".github/workflows/dependency-check.yml": 3,
+    ".github/workflows/dependency-check.yml": 4,
     ".github/workflows/mcp-check.yml": 1,
     ".github/workflows/pylint.yml": 1,
     ".github/workflows/pyre.yml": 1,
