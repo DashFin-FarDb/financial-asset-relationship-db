@@ -256,7 +256,9 @@ tests:
           rights after settled review.
 - name: missing inventory
   interval: 1m
-  input_series: []
+  input_series:
+  - series: up{job="fardb-sla"}
+    values: 0+0x6
   alert_rule_test:
   - eval_time: 4m
     alertname: SLAInventoryUnavailable
@@ -391,4 +393,12 @@ tests:
   alert_rule_test:
   - eval_time: 4m
     alertname: SLALatencyTargetBreach
+    exp_alerts: []
+
+- name: SLA monitoring is opt-in
+  interval: 1m
+  input_series: []
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryUnavailable
     exp_alerts: []

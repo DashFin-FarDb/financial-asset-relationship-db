@@ -51,7 +51,7 @@ groups:
   - name: institutional-sla
     rules:
       - alert: SLAInventoryUnavailable
-        expr: absent(fardb_sla_inventory_expected_reports)
+        expr: absent(fardb_sla_inventory_expected_reports) and on () (up{job="fardb-sla"} >= 0)
         for: 3m
         labels:
           severity: warning
