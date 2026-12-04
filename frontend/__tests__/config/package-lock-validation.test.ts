@@ -294,7 +294,9 @@ describe("Package-lock.json Validation", () => {
 
       expect(nextLock?.dependencies?.postcss).toBe("8.5.23");
       expect(nestedPostcss?.version).toBe("8.5.23");
-      expect(satisfies(hoistedPostcss?.version ?? "0.0.0", "^8.5.33")).toBe(true);
+      expect(satisfies(hoistedPostcss?.version ?? "0.0.0", "^8.5.33")).toBe(
+        true,
+      );
     });
 
     it("resolves the optional Sharp runtime to 0.35.5", () => {
