@@ -56,7 +56,7 @@ docker build -f Dockerfile.api --target runtime -t fardb-api:local .
 # FastAPI migration image
 docker build -f Dockerfile.api --target migration -t fardb-migrate:local .
 
-# Next.js frontend image (node:20.19.0-slim)
+# Next.js frontend image (Node.js 22 Bookworm slim, pinned by digest)
 docker build -f Dockerfile.frontend -t fardb-frontend:local .
 ```
 

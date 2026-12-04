@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from src.logic.relationship_parser import parse_relationship_args
+from src.logic.sector_peer_builder import build_bounded_relationships, resolve_max_sector_peers
 from src.models.financial_models import Asset, Bond, RegulatoryEvent
 
 Relationship = tuple[str, str, float]
@@ -21,6 +22,7 @@ class AssetRelationshipGraph:
         database_url: str | None = None,
         same_sector_strength: float | None = None,
         corporate_bond_strength: float | None = None,
+        max_sector_peers: int | None = None,
     ) -> None:
         """
         Initialize the AssetRelationshipGraph with empty internal stores.
@@ -33,6 +35,9 @@ class AssetRelationshipGraph:
                 assets in the same sector (must be in range [-1.0, 1.0]). Defaults to settings.
             corporate_bond_strength (float | None): The default connection strength from
                 a corporate bond to its issuer (must be in range [-1.0, 1.0]). Defaults to settings.
+            max_sector_peers (int | None): Optional cap on outgoing `same_sector` peer edges
+                per asset (links each asset to up to the top-K sector leaders by market cap).
+                Defaults to `settings.max_sector_peers` (`None` preserves all-pairs behavior).
 
         Attributes created:
             assets (dict[str, Asset]): Mapping of asset ID to Asset.
@@ -62,6 +67,10 @@ class AssetRelationshipGraph:
 
         self.same_sector_strength = same_sector_strength
         self.corporate_bond_strength = corporate_bond_strength
+        self.max_sector_peers = resolve_max_sector_peers(
+            max_sector_peers,
+            getattr(settings, "max_sector_peers", None),
+        )
 
     def add_asset(self, asset: Asset) -> None:
         """
@@ -82,14 +91,27 @@ class AssetRelationshipGraph:
         Rebuild the internal relationships mapping based on asset metrics.
 
         This clears the existing relationships and repopulates them by:
-        - Adding a bidirectional "same_sector" relationship between
-          assets that share a meaningful sector.
-        - Adding a unidirectional "corporate_link" from a bond to
-          its issuer when an issuer relationship exists.
-        After pairwise processing, applies regulatory event impacts as
+        - When `max_sector_peers` is `None` (default), adding bidirectional
+          `"same_sector"` edges between all pairs sharing a non-`"Unknown"` sector.
+        - When `max_sector_peers` is set to `K >= 1`, adding directional
+          `"same_sector"` edges from each asset to up to `K` top sector leaders
+          ranked by market cap (excluding self).
+        - Adding a unidirectional `"corporate_link"` from a bond to its issuer
+          when an issuer relationship exists.
+        After sector and bond processing, applies regulatory event impacts as
         event-driven relationships.
         """
         self.relationships = {}
+
+        if self.max_sector_peers is not None:
+            self.relationships = build_bounded_relationships(
+                self.assets,
+                self.max_sector_peers,
+                self.same_sector_strength,
+                self.corporate_bond_strength,
+            )
+            self._apply_event_impacts()
+            return
 
         asset_ids = list(self.assets.keys())
         for idx, source_id in enumerate(asset_ids):
