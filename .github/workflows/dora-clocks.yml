@@ -2,7 +2,7 @@ name: DORA reporting clocks
 
 on:
   issues:
-    types: [opened, edited, labeled, reopened, closed]
+    types: [opened, edited, labeled, reopened, closed, unlabeled]
   schedule:
     - cron: "3,18,33,48 * * * *"
   workflow_dispatch:
@@ -12,14 +12,15 @@ permissions:
   issues: write
 
 concurrency:
-  group: dora-reporting-clocks
+  group: dora-reporting-clocks-${{ github.event.issue.number || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
   reconcile:
     if: >-
       github.ref == 'refs/heads/main' &&
-      (github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'dora-incident'))
+      (github.event_name != 'issues' || contains(github.event.issue.labels.*.name, 'dora-incident') ||
+      github.event.label.name == 'dora-incident')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

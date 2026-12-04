@@ -4,6 +4,7 @@ import calendar
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -44,12 +45,18 @@ def parse_milestones(body: str, now: datetime) -> dict[str, datetime | None]:
         key = key.strip()
         if not separator or key not in FIELDS or key in milestones:
             raise ValueError("Unexpected or repeated milestone")
-        value = value.strip()
-        if value and not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value, flags=re.ASCII):
-            raise ValueError("Milestones must be UTC timestamps")
-        milestones[key] = datetime.fromisoformat(value.replace("Z", "+00:00")) if value else None
+        milestones[key] = parse_timestamp(value.strip())
     validate_sequence(milestones, now)
     return milestones
+
+
+def parse_timestamp(value: str) -> datetime | None:
+    """Parse an optional canonical UTC timestamp."""
+    if not value:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value, flags=re.ASCII):
+        raise ValueError("Milestones must be UTC timestamps")
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def validate_sequence(milestones: dict[str, datetime | None], now: datetime) -> None:
@@ -109,8 +116,11 @@ def format_deadline(name: str, due: datetime, submitted: datetime | None, now: d
 
 def gh(*args: str, stdin: str | None = None) -> str:
     """Run the GitHub CLI without evaluating issue content as shell code."""
+    executable = shutil.which("gh")
+    if executable is None:
+        raise FileNotFoundError("GitHub CLI unavailable")
     return subprocess.run(
-        ["gh", "api", *args], input=stdin, text=True, capture_output=True, check=True, timeout=15
+        [executable, "api", *args], input=stdin, text=True, capture_output=True, check=True, timeout=15
     ).stdout
 
 
@@ -123,6 +133,9 @@ def update_issue(repo: str, issue: dict) -> bool:
     except (ValueError, OverflowError):
         result = "**Milestones need correction.** Check the UTC milestone block and dependencies."
         invalid = True
+    if "labels" in issue and not any(label.get("name") == "dora-incident" for label in issue["labels"]):
+        result = "Tracking stopped: this issue is no longer enrolled. Retain incident evidence in protected storage."
+        invalid = False
     body = f"{MARKER}\n### DORA reporting clocks\n\n{result}"
     endpoint = f"repos/{repo}/issues/{number}/comments"
     pages = json.loads(gh("--paginate", "--slurp", f"{endpoint}?per_page=100"))
@@ -171,7 +184,7 @@ def main() -> int:
         return 2
     try:
         pages = issue_pages(repo)
-    except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Issue inventory: {type(exc).__name__}", file=sys.stderr)
         return 2
     failed = False
@@ -182,7 +195,7 @@ def main() -> int:
             try:
                 issue_failed = update_issue(repo, issue)
                 failed = failed or issue_failed
-            except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError) as exc:
                 print(f"Issue {issue.get('number')}: {type(exc).__name__}", file=sys.stderr)
                 failed = True
     return int(failed)

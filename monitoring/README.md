@@ -101,8 +101,13 @@ All dashboards and alerts rely on the **Phase 3 Observability Layer**:
 
 ### Legal/compliance notification prerequisite
 
-Before starting the observability Compose stack, create an owner-readable file
+Before starting the observability Compose stack, create a protected file readable by Alertmanager (container UID/GID 65534)
 containing the approved authenticated HTTPS webhook URL. Set
 `LEGAL_COMPLIANCE_WEBHOOK_URL_FILE` to its absolute path; Compose mounts it as
 `/run/secrets/legal_compliance_webhook_url` in Alertmanager. Keep credentials out
 of tracked files. Verify recipient delivery in an operational drill before use.
+
+For file-based Compose secrets, host ownership and permissions are preserved.
+Grant read access to Alertmanager's container UID/GID `65534:65534` (for example,
+an administrator can assign that ownership and mode `0400`), while restricting
+host access. An operator-owned `0600` file will not be readable by the container.

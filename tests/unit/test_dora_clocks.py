@@ -109,6 +109,7 @@ def test_duplicate_comments_are_removed(monkeypatch):
     comments = [{"id": n, "user": {"login": "github-actions[bot]"}, "body": clocks.MARKER} for n in (1, 2)]
 
     def fake(*args, stdin=None):
+        """Return duplicates and capture deletion calls."""
         calls.append(args)
         return json.dumps([comments]) if "--paginate" in args else "{}"
 
@@ -133,7 +134,23 @@ def test_inventory_timeout_has_bounded_failure(monkeypatch):
     monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
 
     def timeout(*args):
+        """Simulate a stalled inventory request."""
         raise subprocess.TimeoutExpired("gh", 15)
 
     monkeypatch.setattr(clocks, "gh", timeout)
     assert clocks.main() == 2
+
+
+def test_unenrollment_replaces_stale_clock(monkeypatch):
+    """Removing the label explicitly ends tracking instead of leaving stale deadlines."""
+    bodies = []
+
+    def fake(*args, stdin=None):
+        """Capture the updated clock body."""
+        if stdin:
+            bodies.append(json.loads(stdin)["body"])
+        return "[]" if "--paginate" in args else "{}"
+
+    monkeypatch.setattr(clocks, "gh", fake)
+    assert clocks.update_issue("org/repo", {"number": 1, "body": "", "labels": []}) is False
+    assert "Tracking stopped" in bodies[0]
