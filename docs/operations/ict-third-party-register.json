@@ -16,7 +16,11 @@
         "steps": "Mirror Git refs and export issue and release records; restore permissions and verify a signed release.",
         "verification": "pending",
         "evidence": null
-      }
+      },
+      "countries_verified": false,
+      "upstream_vendor_groups": [],
+      "upstream_verified": false,
+      "deployment_status": "repository-configured; hosted scope requires operator verification"
     },
     {
       "id": "github-actions",
@@ -33,14 +37,18 @@
         "steps": "Port required jobs and artifact retention; replay a release candidate and verify evidence against its commit.",
         "verification": "pending",
         "evidence": null
-      }
+      },
+      "countries_verified": false,
+      "upstream_vendor_groups": [],
+      "upstream_verified": false,
+      "deployment_status": "repository-configured; hosted scope requires operator verification"
     },
     {
       "id": "supabase-postgres",
       "vendor_group": "supabase",
       "control_plane": "database",
       "function": "durable relational data",
-      "source": "docs/enterprise-deployment-operating-model.md",
+      "source": "docs/runbooks/hosted-ui-api-and-supabase-data-path.md",
       "critical": true,
       "commercial": true,
       "countries": [],
@@ -50,7 +58,11 @@
         "steps": "Restore an export, verify ledger and grants, replay smoke checks, then switch consumers after cutover approval.",
         "verification": "pending",
         "evidence": null
-      }
+      },
+      "countries_verified": false,
+      "upstream_vendor_groups": [],
+      "upstream_verified": false,
+      "deployment_status": "repository-configured; hosted scope requires operator verification"
     },
     {
       "id": "vercel-hosting",
@@ -65,6 +77,52 @@
       "exit": {
         "alternative": "Independent container and Next.js hosting",
         "steps": "Build the API image and frontend, restore environment bindings and test preview parity before DNS cutover.",
+        "verification": "pending",
+        "evidence": null
+      },
+      "countries_verified": false,
+      "upstream_vendor_groups": [],
+      "upstream_verified": false,
+      "deployment_status": "repository-configured; hosted scope requires operator verification"
+    },
+    {
+      "id": "circleci",
+      "vendor_group": "circleci",
+      "control_plane": "circleci",
+      "function": "continuous verification",
+      "source": ".circleci/config.yml",
+      "critical": true,
+      "commercial": true,
+      "countries": [],
+      "owner": "platform-operations",
+      "countries_verified": false,
+      "upstream_vendor_groups": [],
+      "upstream_verified": false,
+      "deployment_status": "repository-configured; hosted scope requires operator verification",
+      "exit": {
+        "alternative": "Independent self-hosted equivalent",
+        "steps": "Export configuration and evidence; restore in an isolated environment and validate operational parity before approved cutover.",
+        "verification": "pending",
+        "evidence": null
+      }
+    },
+    {
+      "id": "netlify",
+      "vendor_group": "netlify",
+      "control_plane": "netlify",
+      "function": "preview frontend hosting",
+      "source": "netlify.toml",
+      "critical": false,
+      "commercial": true,
+      "countries": [],
+      "owner": "platform-operations",
+      "countries_verified": false,
+      "upstream_vendor_groups": [],
+      "upstream_verified": false,
+      "deployment_status": "repository-configured; hosted scope requires operator verification",
+      "exit": {
+        "alternative": "Independent self-hosted equivalent",
+        "steps": "Export configuration and evidence; restore in an isolated environment and validate operational parity before approved cutover.",
         "verification": "pending",
         "evidence": null
       }

@@ -232,3 +232,19 @@ This internal inventory supports DORA Articles 28 and 29. Regulated entities
 maintain their contractual register in the applicable regulatory format.
 [Regulation (EU) 2022/2554](https://eur-lex.europa.eu/eli/reg/2022/2554/oj) ·
 [Implementing Regulation (EU) 2024/2956](https://eur-lex.europa.eu/eli/reg_impl/2024/2956/oj/eng)
+
+Location syntax alone does not verify residency: `countries_verified` must be
+true before a nonempty list stops producing a location-gap warning. Country
+codes must be assigned ISO 3166-1 alpha-2 identifiers; operator attestation
+is still required to verify a provider's actual location.
+`upstream_vendor_groups` records shared subcontractors, participates in vendor
+concentration, and `upstream_verified` distinguishes incomplete discovery.
+Control-plane identifiers are shared independently of vendor group.
+
+A tested exit requires `evidence: {"path": "<repository-relative JSON receipt>",
+"sha256": "<full receipt file hash>"}`. The receipt contains `service_id`,
+`result: "passed"`, an aware nonfuture `executed_at` timestamp, and
+`procedure_sha256`, the SHA-256 of the UTF-8 alternative, a newline, and steps.
+Use redacted receipts; keep sensitive supporting artifacts protected. This
+binding proves consistency of recorded evidence, not independent attestation
+that an exercise occurred. Pending exits require no new execution in this PR.
