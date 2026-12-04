@@ -109,7 +109,9 @@ def format_deadline(name: str, due: datetime, submitted: datetime | None, now: d
 
 def gh(*args: str, stdin: str | None = None) -> str:
     """Run the GitHub CLI without evaluating issue content as shell code."""
-    return subprocess.run(["gh", "api", *args], input=stdin, text=True, capture_output=True, check=True).stdout
+    return subprocess.run(
+        ["gh", "api", *args], input=stdin, text=True, capture_output=True, check=True, timeout=15
+    ).stdout
 
 
 def update_issue(repo: str, issue: dict) -> bool:
@@ -124,16 +126,14 @@ def update_issue(repo: str, issue: dict) -> bool:
     body = f"{MARKER}\n### DORA reporting clocks\n\n{result}"
     endpoint = f"repos/{repo}/issues/{number}/comments"
     pages = json.loads(gh("--paginate", "--slurp", f"{endpoint}?per_page=100"))
-    current = next(
-        (
-            item
-            for page in pages
-            for item in page
-            if (item.get("user") or {}).get("login") == "github-actions[bot]"
-            and (item.get("body") or "").startswith(MARKER)
-        ),
-        None,
-    )
+    matches = [
+        item
+        for page in pages
+        for item in page
+        if (item.get("user") or {}).get("login") == "github-actions[bot]"
+        and (item.get("body") or "").startswith(MARKER)
+    ]
+    current = matches[0] if matches else None
     if current is None:
         gh("--method", "POST", endpoint, "--input", "-", stdin=json.dumps({"body": body}))
     elif current["body"] != body:
@@ -145,22 +145,40 @@ def update_issue(repo: str, issue: dict) -> bool:
             "-",
             stdin=json.dumps({"body": body}),
         )
+    for duplicate in matches[1:]:
+        gh("--method", "DELETE", f"repos/{repo}/issues/comments/{duplicate['id']}")
     return invalid or "**OVERDUE**" in result
 
 
 def main() -> int:
     """Process every enrolled issue even if one API operation fails."""
-    repo = os.environ["GITHUB_REPOSITORY"]
-    issues = gh("--paginate", "--slurp", f"repos/{repo}/issues?state=open&labels=dora-incident&per_page=100")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not repo:
+        print("Missing repository configuration", file=sys.stderr)
+        return 2
+    try:
+        pages = json.loads(
+            gh("--paginate", "--slurp", f"repos/{repo}/issues?state=open&labels=dora-incident&per_page=100")
+        )
+        event_number = os.environ.get("DORA_EVENT_ISSUE", "")
+        if event_number:
+            if not event_number.isascii() or not event_number.isdecimal():
+                raise ValueError("Invalid event issue number")
+            event_issue = json.loads(gh(f"repos/{repo}/issues/{event_number}"))
+            pages = [[item for item in page if item["number"] != int(event_number)] for page in pages]
+            pages.append([event_issue])
+    except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+        print(f"Issue inventory: {type(exc).__name__}", file=sys.stderr)
+        return 2
     failed = False
-    for page in json.loads(issues):
+    for page in pages:
         for issue in page:
             if "pull_request" in issue:
                 continue
             try:
                 issue_failed = update_issue(repo, issue)
                 failed = failed or issue_failed
-            except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as exc:
+            except (subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
                 print(f"Issue {issue.get('number')}: {type(exc).__name__}", file=sys.stderr)
                 failed = True
     return int(failed)

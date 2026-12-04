@@ -21,7 +21,8 @@ This framework applies to:
 - bounded scale-validation evidence;
 - review and approval of evidence artifacts.
 
-It does not define runtime behavior, tests, CI workflows, alert rules, dashboards, issue templates, or release gates.
+It defines DORA reporting evidence and its operational capture requirements below. Runtime behavior, tests, CI
+workflows, alert rules, dashboards, issue templates, and release gates remain defined in their linked source files.
 
 ## Evidence Hierarchy
 
@@ -307,7 +308,9 @@ calendar reminders for live incidents and verify webhook receipt during drills.
 
 [Commission Delegated Regulation (EU) 2025/301, Articles 4 and 5](https://eur-lex.europa.eu/eli/reg_del/2025/301/oj/eng)
 
-For hosted legal/compliance notification, mount a protected file at
+For Compose deployments, set `LEGAL_COMPLIANCE_WEBHOOK_URL_FILE` to the absolute
+path of an owner-readable file; Compose mounts this secret in Alertmanager.
+For other hosted legal/compliance deployments, mount a protected file at
 `/run/secrets/legal_compliance_webhook_url` containing the approved HTTPS recipient
 webhook URL. Validate the route and recipient delivery during the operational drill.
 The configuration requires this endpoint before enabling the legal/compliance route.

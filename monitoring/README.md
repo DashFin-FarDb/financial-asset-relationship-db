@@ -98,3 +98,11 @@ All dashboards and alerts rely on the **Phase 3 Observability Layer**:
 - **Readiness (`GET /api/ready`):** Strict readiness probe returning `200` only when both the published graph and database are healthy (`503` otherwise), distinct from `GET /api/health` liveness.
 - **Logs (Loki `{job="fardb_fastapi"}`):** Structured JSON logs emitted via `src/observability/events.py` and `src/observability/logging.py`. Set `LOG_FILE_PATH` to tee JSON logs to a file for Grafana Alloy `loki.source.file` tailing.
 - **Traces (Tempo OTLP):** Optional OpenTelemetry HTTP trace export in `src/observability/tracing.py` (no-op unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; service name via `OTEL_SERVICE_NAME`, default `fardb-api`), emitting HTTP request spans and `db.graph.stage_snapshot` child spans.
+
+### Legal/compliance notification prerequisite
+
+Before starting the observability Compose stack, create an owner-readable file
+containing the approved authenticated HTTPS webhook URL. Set
+`LEGAL_COMPLIANCE_WEBHOOK_URL_FILE` to its absolute path; Compose mounts it as
+`/run/secrets/legal_compliance_webhook_url` in Alertmanager. Keep credentials out
+of tracked files. Verify recipient delivery in an operational drill before use.

@@ -101,3 +101,39 @@ def test_api_failure_does_not_skip_later_issues(monkeypatch):
     monkeypatch.setattr(clocks, "update_issue", update)
     assert clocks.main() == 1
     assert visited == [1, 2]
+
+
+def test_duplicate_comments_are_removed(monkeypatch):
+    """Reconciliation leaves a single current bot clock comment."""
+    calls = []
+    comments = [{"id": n, "user": {"login": "github-actions[bot]"}, "body": clocks.MARKER} for n in (1, 2)]
+
+    def fake(*args, stdin=None):
+        calls.append(args)
+        return json.dumps([comments]) if "--paginate" in args else "{}"
+
+    monkeypatch.setattr(clocks, "gh", fake)
+    clocks.update_issue("org/repo", {"number": 1, "body": block(aware="2026-01-01T00:00:00Z")})
+    assert ("--method", "DELETE", "repos/org/repo/issues/comments/2") in calls
+
+
+def test_closed_event_is_reconciled(monkeypatch):
+    """A close event includes its issue even after it leaves the open inventory."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("DORA_EVENT_ISSUE", "4")
+    monkeypatch.setattr(clocks, "gh", lambda *args: '{"number": 4}' if args[0].endswith("/4") else "[]")
+    visited = []
+    monkeypatch.setattr(clocks, "update_issue", lambda repo, issue: visited.append(issue["number"]) or False)
+    assert clocks.main() == 0
+    assert visited == [4]
+
+
+def test_inventory_timeout_has_bounded_failure(monkeypatch):
+    """Inventory transport failures return a sanitized configuration failure."""
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+
+    def timeout(*args):
+        raise subprocess.TimeoutExpired("gh", 15)
+
+    monkeypatch.setattr(clocks, "gh", timeout)
+    assert clocks.main() == 2

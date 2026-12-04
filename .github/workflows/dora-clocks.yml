@@ -2,7 +2,7 @@ name: DORA reporting clocks
 
 on:
   issues:
-    types: [opened, edited, labeled, reopened]
+    types: [opened, edited, labeled, reopened, closed]
   schedule:
     - cron: "3,18,33,48 * * * *"
   workflow_dispatch:
@@ -27,6 +27,10 @@ jobs:
         with:
           persist-credentials: false
           ref: refs/heads/main
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
       - run: python3 scripts/operations/dora_clocks.py
         env:
+          DORA_EVENT_ISSUE: ${{ github.event.issue.number }}
           GH_TOKEN: ${{ github.token }}
