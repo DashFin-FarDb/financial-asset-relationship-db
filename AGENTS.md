@@ -433,7 +433,7 @@ startup/update process, so you normally only need to start services and run chec
   PY
   ```
   Avoid pasting generated secrets into shared logs/history; prefer a local uncommitted `.env`.
-- **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public dashboard routes (visualization/metrics/assets) need no login; JWT is only needed for `/api/users/me` and rebuild-admin endpoints (use `/token` to obtain a JWT).
+- **Frontend → backend wiring:** start the frontend with `NEXT_PUBLIC_API_URL=http://localhost:8000` (defaults to that anyway). Public graph dashboard routes (visualization/metrics/assets) need no login. Governed assertions, audit, user and operator APIs require authenticated access; role checks also apply where configured. Obtain a JWT through `/token`.
 - **Graph endpoints need a published graph.** With a file or Postgres `DATABASE_URL`, a clean installation remains degraded
   (`AuthoritativeGraphUnavailableError`, HTTP 503 on graph endpoints) until a graph is published. Configure an approved complete `GRAPH_CACHE_PATH` or real-data source, then publish with
   `POST /api/graph/rebuild` as an operator/admin. With in-memory SQLite, startup can use a configured cache directly. Do not expect sample data from the FastAPI backend.
