@@ -308,15 +308,7 @@ calendar reminders for live incidents and verify webhook receipt during drills.
 
 [Commission Delegated Regulation (EU) 2025/301, Articles 4 and 5](https://eur-lex.europa.eu/eli/reg_del/2025/301/oj/eng)
 
-For Compose deployments, set `LEGAL_COMPLIANCE_WEBHOOK_URL_FILE` to the absolute
-path of a protected file readable by Alertmanager (container UID/GID 65534); Compose mounts this secret in Alertmanager.
-For other hosted legal/compliance deployments, mount a protected file at
-`/run/secrets/legal_compliance_webhook_url` containing the approved HTTPS recipient
-webhook URL. Validate the route and recipient delivery during the operational drill.
-The configuration requires this endpoint before enabling the legal/compliance route.
-Keep incident evidence and recipient secrets in protected storage.
-
-For file-based Compose secrets, host ownership and permissions are preserved.
-Grant read access to Alertmanager's container UID/GID `65534:65534` (for example,
-an administrator can assign that ownership and mode `0400`), while restricting
-host access. An operator-owned `0600` file will not be readable by the container.
+Configure the authenticated HTTPS recipient using the
+[monitoring deployment prerequisite](../../monitoring/README.md#legalcompliance-notification-prerequisite).
+Retain route-validation and recipient-delivery receipts from the operational drill
+in protected evidence storage.
