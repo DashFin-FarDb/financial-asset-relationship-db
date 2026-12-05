@@ -7,11 +7,14 @@ executors:
   python-test-executor:
     docker:
       - image: cimg/python:3.12
+      - image: redis:7.2-alpine@sha256:2f66de68111e64c3927859f158f8e666066dae2b97d9f82770a6f37a5aa1c335
+        command: [redis-server, --save, "", --appendonly, "no"]
     resource_class: medium
     environment:
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUNBUFFERED: "1"
+      TEST_TENANT_QUOTA_REDIS_URL: "redis://127.0.0.1:6379/15"
 
 commands:
   dummy-step:
