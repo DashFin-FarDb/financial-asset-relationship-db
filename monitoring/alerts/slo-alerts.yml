@@ -51,7 +51,7 @@ groups:
   - name: institutional-sla
     rules:
       - alert: SLAInventoryUnavailable
-        expr: absent(fardb_sla_inventory_expected_reports) and on () (up{job="fardb-sla"} >= 0)
+        expr: (up{job="fardb-sla"} >= 0) unless on (job, instance) fardb_sla_inventory_expected_reports
         for: 3m
         labels:
           severity: warning
@@ -61,7 +61,7 @@ groups:
           description: "The independent enrollment inventory is absent; SLA coverage cannot be established."
 
       - alert: SLAInventoryIncomplete
-        expr: (count by (deployment) (fardb_sla_report_expected == 1) or on (deployment) (fardb_sla_inventory_expected_reports * 0)) != on (deployment) fardb_sla_inventory_expected_reports
+        expr: (count by (job, instance, deployment) (fardb_sla_report_expected == 1) or on (job, instance, deployment) (fardb_sla_inventory_expected_reports * 0)) != on (job, instance, deployment) fardb_sla_inventory_expected_reports
         for: 3m
         labels:
           severity: warning
@@ -71,7 +71,7 @@ groups:
           description: "Expected-report series disagree with the independent enrollment count; do not infer coverage."
 
       - alert: SLACoverageIncomplete
-        expr: (fardb_sla_report_complete == 0) or (fardb_sla_report_expected == 1 unless on (tenant, month, deployment) fardb_sla_report_complete)
+        expr: (fardb_sla_report_complete == 0) or (fardb_sla_report_expected == 1 unless on (job, instance, tenant, month, deployment) fardb_sla_report_complete)
         for: 3m
         labels:
           severity: warning
@@ -81,7 +81,7 @@ groups:
           description: "Monthly SLA coverage is incomplete; do not infer compliance or settle credits."
 
       - alert: SLAAvailabilityCredit10
-        expr: (fardb_sla_availability_percent < 99.9) and (fardb_sla_availability_percent >= 99) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
+        expr: (fardb_sla_availability_percent < 99.9) and (fardb_sla_availability_percent >= 99) and on (job, instance, tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: warning
           component: sla
@@ -91,7 +91,7 @@ groups:
           description: "Availability is below 99.9% and at least 99%; month-to-date values remain provisional."
 
       - alert: SLAAvailabilityCredit25
-        expr: (fardb_sla_availability_percent < 99) and (fardb_sla_availability_percent >= 95) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
+        expr: (fardb_sla_availability_percent < 99) and (fardb_sla_availability_percent >= 95) and on (job, instance, tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: critical
           component: sla
@@ -101,7 +101,7 @@ groups:
           description: "Availability is below 99% and at least 95%; month-to-date values remain provisional."
 
       - alert: SLAAvailabilityCredit50
-        expr: (fardb_sla_availability_percent < 95) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
+        expr: (fardb_sla_availability_percent < 95) and on (job, instance, tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: critical
           component: sla
@@ -111,7 +111,7 @@ groups:
           description: "Availability is below 95%; proposed terms include client termination rights after settled review."
 
       - alert: SLALatencyTargetBreach
-        expr: ((fardb_sla_latency_p95_seconds >= 0.25) or (fardb_sla_latency_p99_seconds >= 0.5)) and on (tenant, month, deployment) (fardb_sla_report_complete == 1)
+        expr: ((fardb_sla_latency_p95_seconds >= 0.25) or (fardb_sla_latency_p99_seconds >= 0.5)) and on (job, instance, tenant, month, deployment) (fardb_sla_report_complete == 1)
         labels:
           severity: warning
           component: sla
