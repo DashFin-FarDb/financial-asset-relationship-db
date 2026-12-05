@@ -112,7 +112,7 @@ def test_month_to_date_is_observed_but_not_settleable():
     window = SLAWindow(tenant="institution", month="2026-11", sha256="a" * 64)
     current = report_summary(report, window, datetime(2026, 11, 1, 0, 2, tzinfo=timezone.utc))
     assert current["coverage_complete"] is True
-    assert current["latency_p95_seconds"] == 0.24
+    assert current["latency_p95_seconds"] == pytest.approx(0.24)
     assert current["settlement_eligible"] is False
     stale = report_summary(report, window, datetime(2026, 11, 1, 0, 7, tzinfo=timezone.utc))
     assert stale["coverage_complete"] is False
