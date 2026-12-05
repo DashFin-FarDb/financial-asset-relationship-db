@@ -21,9 +21,9 @@ from fastapi.responses import JSONResponse
 # pylint: disable=import-error
 from slowapi import _rate_limit_exceeded_handler  # type: ignore[import-not-found]
 from slowapi.errors import RateLimitExceeded  # type: ignore[import-not-found]
-from slowapi.middleware import SlowAPIMiddleware  # type: ignore[import-not-found]
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.config.settings import get_settings
 from src.data.database import SchemaCompatibilityError
 from src.observability.context import async_trace_context, get_span_id, get_trace_id, trace_context
 from src.observability.events import APPLICATION_STARTUP_FAILED_EVENT, ObservabilityEvent
@@ -47,6 +47,7 @@ from .graph_lifecycle_providers import (
 )
 from .middleware.correlation import CorrelationMiddleware
 from .middleware.request_metrics import RequestMetricsMiddleware
+from .middleware.tenant_quota import InstitutionalIPLimitMiddleware, TenantQuotaMiddleware
 from .rate_limit import limiter
 from .routers.assertions import router as assertions_router
 from .routers.assets import router as assets_router
@@ -1030,7 +1031,8 @@ def create_app() -> FastAPI:
 
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
-    app.add_middleware(SlowAPIMiddleware)
+    app.add_middleware(InstitutionalIPLimitMiddleware)
+    app.add_middleware(TenantQuotaMiddleware, settings=get_settings())
 
     @app.exception_handler(AuthoritativeGraphUnavailableError)
     async def _graph_unavailable_handler(_request: Request, _exc: AuthoritativeGraphUnavailableError) -> JSONResponse:

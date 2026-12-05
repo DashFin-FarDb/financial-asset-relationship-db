@@ -8,13 +8,15 @@ database URL resolution.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, field_validator, model_validator
 
 _POSTGRES_REQUEST_STATEMENT_TIMEOUT_FIELD = "postgres_request_statement_timeout_milliseconds"
 _POSTGRES_REQUEST_STATEMENT_TIMEOUT_MAXIMUM = 2_147_483_647
@@ -99,6 +101,16 @@ class DeploymentEnvironment(str, Enum):
     PRODUCTION = "production"
 
 
+def _unique_quota_fields(pairs: list[tuple]) -> dict:
+    """Reject contradictory quota policy keys without echoing tenant identifiers."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate quota policy field")
+        result[key] = value
+    return result
+
+
 class Settings(BaseModel):
     """Runtime configuration settings."""
 
@@ -137,6 +149,50 @@ class Settings(BaseModel):
     # Multi-tenant isolation configuration
     tenant_isolation_enforced: bool = Field(default=False)
     default_tenant_id: str = Field(default="default")
+
+    # Optional shared institutional admission; public/IP defaults remain separate.
+    tenant_quota_enabled: bool = False
+    tenant_quota_redis_url: str = Field(default="", max_length=4096, repr=False, exclude=True)
+    tenant_quota_namespace: str = Field(default="fardb", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    tenant_quota_limits: dict[
+        Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")],
+        Annotated[StrictInt, Field(ge=1, le=1_000_000)],
+    ] = Field(default_factory=dict, max_length=256, repr=False, exclude=True)
+
+    @field_validator("tenant_quota_limits", mode="before")
+    @classmethod
+    def parse_tenant_quota_limits(cls, value: Any) -> Any:
+        """Accept a bounded explicit policy object and reject duplicate JSON keys."""
+        if not isinstance(value, str):
+            return value
+        if len(value) > 65_536:
+            raise ValueError("Tenant quota policy exceeds size limit")
+        try:
+            return json.loads(value, object_pairs_hook=_unique_quota_fields)
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid tenant quota policy JSON") from None
+
+    @model_validator(mode="after")
+    def validate_tenant_quota_authority(self) -> "Settings":
+        """Require an explicit shared authority for enabled institutional quotas."""
+        if not self.tenant_quota_enabled:
+            return self
+        from urllib.parse import urlsplit
+
+        try:
+            uri = urlsplit(self.tenant_quota_redis_url)
+            valid_port = uri.port is None or 1 <= uri.port <= 65535
+            valid_path = not uri.path or re.fullmatch(r"/[0-9]*", uri.path)
+            valid = uri.scheme in {"redis", "rediss"} and uri.hostname and valid_port and valid_path
+            if uri.scheme == "redis" and uri.hostname not in {"localhost", "127.0.0.1", "::1"}:
+                valid = False
+            if not valid or uri.query or uri.fragment or not self.tenant_quota_limits:
+                raise ValueError
+        except ValueError:
+            raise ValueError(
+                "Enabled tenant quota needs enrolled limits and a Redis URI; TLS is required outside loopback"
+            ) from None
+        return self
 
     # Graph data source configuration
     graph_cache_path: str | None = Field(default=None)
@@ -336,6 +392,10 @@ def load_settings() -> Settings:
         gnc_audit_reviewer_token=os.getenv("GNC_AUDIT_REVIEWER_TOKEN", "").strip(),
         gnc_audit_bucket=os.getenv("GNC_AUDIT_BUCKET", "").strip(),
         gnc_audit_owner=os.getenv("GNC_AUDIT_OWNER", "").strip(),
+        tenant_quota_enabled=os.getenv("TENANT_QUOTA_ENABLED", "false"),
+        tenant_quota_redis_url=os.getenv("TENANT_QUOTA_REDIS_URL", "").strip(),
+        tenant_quota_namespace=os.getenv("TENANT_QUOTA_NAMESPACE", "fardb").strip(),
+        tenant_quota_limits=os.getenv("TENANT_QUOTA_LIMITS", "{}"),
         sla_inventory_path=os.getenv("SLA_INVENTORY_PATH", "").strip(),
         sla_reports_directory=os.getenv("SLA_REPORTS_DIRECTORY", "").strip(),
         sla_metrics_token=_sla_metrics_token(),

@@ -1,0 +1,91 @@
+"""Atomic shared institutional quotas with one Redis-authoritative rolling second."""
+
+import hashlib
+from dataclasses import dataclass
+from uuid import uuid4
+
+from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
+
+# An accepted member must be new even if the generated request identifier collides.
+# No application clock, caller identifier, or automatic retry controls admission.
+SLIDING_WINDOW_LUA = """
+local stamp = redis.call('TIME')
+local now = tonumber(stamp[1]) * 1000 + math.floor(tonumber(stamp[2]) / 1000)
+local limit = tonumber(ARGV[1])
+local configured = redis.call('GET', KEYS[2])
+if configured and tonumber(configured) ~= limit then
+    return {-2, 0, now}
+end
+if not configured then
+    if redis.call('EXISTS', KEYS[1]) == 1 then return {-2, 0, now} end
+    redis.call('PSETEX', KEYS[2], 1000, limit)
+end
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 1000)
+if redis.call('ZCARD', KEYS[1]) >= limit then
+    local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+    return {0, math.max(1, tonumber(oldest[2]) + 1000 - now), now}
+end
+if redis.call('ZADD', KEYS[1], 'NX', now, ARGV[2]) ~= 1 then
+    return {-1, 0, now}
+end
+redis.call('PEXPIRE', KEYS[1], 1000)
+redis.call('PEXPIRE', KEYS[2], 1000)
+return {1, 0, now}
+"""
+
+
+class QuotaUnavailable(Exception):
+    """Admission could not be established; this is not quota exhaustion."""
+
+
+@dataclass(frozen=True)
+class QuotaDecision:
+    """One authoritative decision and its bounded retry interval."""
+
+    allowed: bool
+    retry_after_ms: int
+    observed_at_ms: int = 0
+
+
+class RedisTenantQuota:
+    """Share the same tenant budget across routes, accounts and worker processes."""
+
+    def __init__(self, url: str, namespace: str) -> None:
+        """Create a bounded synchronous pool without opening a connection yet."""
+        self.namespace = namespace
+        tls = {"ssl_cert_reqs": "required", "ssl_check_hostname": True} if url.startswith("rediss://") else {}
+        self.client = Redis.from_url(
+            url,
+            socket_connect_timeout=0.25,
+            socket_timeout=0.25,
+            max_connections=32,
+            retry=Retry(NoBackoff(), 0),
+            retry_on_timeout=False,
+            **tls,
+        )
+
+    def admit(self, tenant: str, limit: int) -> QuotaDecision:
+        """Atomically charge one request or fail closed without exposing credentials."""
+        if type(limit) is not int or not 1 <= limit <= 1_000_000:
+            raise QuotaUnavailable
+        digest = hashlib.sha256(tenant.encode("utf-8")).hexdigest()
+        root = f"fardb:tenant-quota:{{{self.namespace}:{digest}}}"
+        try:
+            result = self.client.eval(SLIDING_WINDOW_LUA, 2, root + ":requests", root + ":policy", limit, uuid4().hex)
+        except (RedisError, OSError, ValueError):
+            raise QuotaUnavailable from None
+        if not isinstance(result, list) or len(result) != 3 or any(type(value) is not int for value in result):
+            raise QuotaUnavailable
+        allowed, retry_ms, observed_at_ms = result
+        if allowed not in (0, 1) or not 0 <= retry_ms <= 60_000 or not 0 <= observed_at_ms < 2**53:
+            raise QuotaUnavailable
+        if (allowed == 1 and retry_ms != 0) or (allowed == 0 and retry_ms < 1):
+            raise QuotaUnavailable
+        return QuotaDecision(allowed=allowed == 1, retry_after_ms=retry_ms, observed_at_ms=observed_at_ms)
+
+    def close(self) -> None:
+        """Release only this worker's pool; quota state lives in the shared server."""
+        self.client.close()

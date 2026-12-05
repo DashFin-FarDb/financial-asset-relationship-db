@@ -1,0 +1,140 @@
+"""Institutional admission before graph work, preserving public and explicit limits."""
+
+import logging
+import math
+from typing import Callable, Protocol
+
+from fastapi import HTTPException, Request
+from fastapi.routing import iter_route_contexts
+from slowapi.middleware import SlowAPIMiddleware, _should_exempt, sync_check_limits
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Match
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from src.config.settings import Settings
+
+from .. import auth
+from ..tenant_quota_identity import resolve_institutional_identity
+from ..tenant_quota_store import QuotaDecision, QuotaUnavailable, RedisTenantQuota
+
+logger = logging.getLogger(__name__)
+_ADMITTED = "fardb.institutional_admitted"
+_CORE_MODULES = frozenset(
+    f"api.routers.{name}" for name in ("assets", "relationships", "metrics", "visualization", "assertions")
+)
+
+
+class QuotaBackend(Protocol):
+    """The worker-local client of a shared authoritative budget."""
+
+    def admit(self, tenant: str, limit: int) -> QuotaDecision:
+        """Charge a request or raise QuotaUnavailable."""
+        ...
+
+    def close(self) -> None:
+        """Release worker-local resources."""
+        ...
+
+
+def _route_handler(request: Request) -> Callable | None:
+    """Resolve included FastAPI routers using their effective path prefixes."""
+    for context in iter_route_contexts(request.app.routes):
+        match, _ = context.matches(request.scope)
+        if match == Match.FULL:
+            return context.endpoint
+    return None
+
+
+def _is_core_operation(request: Request) -> bool:
+    """Exclude auth, reporting, admin and unmatched paths from tenant admission."""
+    return getattr(_route_handler(request), "__module__", "") in _CORE_MODULES
+
+
+class InstitutionalIPLimitMiddleware(SlowAPIMiddleware):
+    """Resolve lazy FastAPI routers and skip the default IP gate after admission."""
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        """Preserve SlowAPI exemptions, explicit decorators and response headers."""
+        limiter = request.app.state.limiter
+        if request.scope.get(_ADMITTED) is True or not limiter.enabled:
+            return await call_next(request)
+        handler = _route_handler(request)
+        if _should_exempt(limiter, handler):
+            return await call_next(request)
+        error_response, inject_headers = sync_check_limits(limiter, request, handler, request.app)
+        if error_response is not None:
+            return error_response
+        response = await call_next(request)
+        if inject_headers:
+            response = limiter._inject_headers(response, request.state.view_rate_limit)
+        return response
+
+
+class TenantQuotaMiddleware:
+    """Verify entitlement and shared admission without reading the request body."""
+
+    def __init__(self, app: ASGIApp, settings: Settings, store: QuotaBackend | None = None) -> None:
+        """Snapshot configured policy; a disabled feature opens no Redis connections."""
+        self.app = app
+        self.settings = settings
+        self.limits = dict(settings.tenant_quota_limits)
+        self.store = store
+        if settings.tenant_quota_enabled and store is None:
+            self.store = RedisTenantQuota(settings.tenant_quota_redis_url, settings.tenant_quota_namespace)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Apply admission only to enrolled authenticated core requests."""
+        if scope["type"] == "lifespan":
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                if self.store is not None:
+                    await run_in_threadpool(self.store.close)
+            return
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        scope.pop(_ADMITTED, None)
+        request = Request(scope, receive=receive)
+        if not self.settings.tenant_quota_enabled or not _is_core_operation(request):
+            await self.app(scope, receive, send)
+            return
+        try:
+            response = await self._admission_response(request)
+        except HTTPException as exc:
+            response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+        if response is not None:
+            response.headers["Cache-Control"] = "no-store"
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    async def _admission_response(self, request: Request) -> Response | None:
+        """Reject exhaustion or authority failure before user lookup or graph work."""
+        identity = resolve_institutional_identity(request, self.limits)
+        if identity is None:
+            return None
+        try:
+            if self.store is None:
+                raise QuotaUnavailable
+            decision = await run_in_threadpool(self.store.admit, identity.tenant, self.limits[identity.tenant])
+        except QuotaUnavailable:
+            logger.warning("Institutional quota authority unavailable")
+            return JSONResponse({"detail": "Institutional quota verification unavailable"}, status_code=503)
+        if not decision.allowed:
+            return JSONResponse(
+                {"detail": "Institutional tenant quota exceeded"},
+                status_code=429,
+                headers={"Retry-After": str(max(1, math.ceil(decision.retry_after_ms / 1000)))},
+            )
+        user = await run_in_threadpool(auth.get_user, identity.actor)
+        if user is None or auth.is_token_revoked(identity.jti):
+            raise HTTPException(
+                401, "Institutional credential is no longer active", headers={"WWW-Authenticate": "Bearer"}
+            )
+        await auth.get_current_active_user(current_user=user, request=request)
+        request.scope[_ADMITTED] = True
+        request.state.institutional_tenant = identity.tenant
+        return None
