@@ -46,6 +46,28 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+/** Exercise the same stale-response boundary for either independently loaded resource. */
+async function verifyStaleResponseIgnored<T>(
+  request: { mockReturnValueOnce(value: Promise<T>): unknown },
+  value: T,
+  tab: string,
+) {
+  const first = deferred<T>();
+  const second = deferred<T>();
+  request.mockReturnValueOnce(first.promise);
+  request.mockReturnValueOnce(second.promise);
+  render(
+    <React.StrictMode>
+      <Home />
+    </React.StrictMode>,
+  );
+  fireEvent.click(screen.getByText(tab));
+  await act(async () => first.resolve(value));
+  expect(screen.getByText("Loading data...")).toBeInTheDocument();
+  await act(async () => second.resolve(value));
+  expect(screen.queryByText("Loading data...")).not.toBeInTheDocument();
+}
+
 beforeEach(() => {
   jest.clearAllMocks();
   mockedApi.getMetrics.mockResolvedValue(mockMetrics);
@@ -873,39 +895,19 @@ describe("Independent resource loading and retries", () => {
   });
 
   it("ignores stale Metrics responses after a second mount effect", async () => {
-    const first = deferred<Metrics>();
-    const second = deferred<Metrics>();
-    mockedApi.getMetrics
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise);
-    render(
-      <React.StrictMode>
-        <Home />
-      </React.StrictMode>,
+    await verifyStaleResponseIgnored(
+      mockedApi.getMetrics,
+      mockMetrics,
+      "Metrics & Analytics",
     );
-    fireEvent.click(screen.getByText("Metrics & Analytics"));
-    await act(async () => first.resolve(mockMetrics));
-    expect(screen.getByText("Loading data...")).toBeInTheDocument();
-    await act(async () => second.resolve(mockMetrics));
-    expect(screen.queryByText("Loading data...")).not.toBeInTheDocument();
   });
 
   it("ignores stale VisualizationData responses after a second mount effect", async () => {
-    const first = deferred<VisualizationData>();
-    const second = deferred<VisualizationData>();
-    mockedApi.getVisualizationData
-      .mockReturnValueOnce(first.promise)
-      .mockReturnValueOnce(second.promise);
-    render(
-      <React.StrictMode>
-        <Home />
-      </React.StrictMode>,
+    await verifyStaleResponseIgnored(
+      mockedApi.getVisualizationData,
+      mockVisualizationData,
+      "3D Visualization",
     );
-    fireEvent.click(screen.getByText("3D Visualization"));
-    await act(async () => first.resolve(mockVisualizationData));
-    expect(screen.getByText("Loading data...")).toBeInTheDocument();
-    await act(async () => second.resolve(mockVisualizationData));
-    expect(screen.queryByText("Loading data...")).not.toBeInTheDocument();
   });
 });
 

@@ -1,6 +1,7 @@
 """Tenant-bound SLA summaries and independently authenticated private metrics."""
 
 import hmac
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Annotated
@@ -12,11 +13,12 @@ from src.config.settings import Settings, get_settings
 
 from ..rate_limit import limiter
 from ..sla_metrics import render_sla_metrics
-from ..sla_models import month_bounds, report_summary
+from ..sla_models import SLASummary, month_bounds, report_summary
 from ..sla_store import read_inventory, read_report
 from ..tenant_context import TenantContext, get_tenant_context
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _inventory(settings: Settings):
@@ -26,11 +28,13 @@ def _inventory(settings: Settings):
     try:
         return read_inventory(settings.sla_inventory_path)
     except (OSError, ValueError):
+        logger.warning("SLA inventory evidence unavailable")
         raise HTTPException(status_code=503, detail="SLA enrollment evidence unavailable") from None
 
 
 @router.get(
     "/api/sla/summary",
+    response_model=SLASummary,
     responses={
         401: {"description": "Authentication required"},
         403: {"description": "Explicit current tenant binding required"},
@@ -71,6 +75,7 @@ def sla_summary(
         report = read_report(settings.sla_reports_directory, inventory, windows[0])
         return report_summary(report, windows[0], now)
     except (OSError, ValueError, OverflowError):
+        logger.warning("SLA report evidence unavailable")
         raise HTTPException(status_code=503, detail="SLA report evidence unavailable") from None
 
 

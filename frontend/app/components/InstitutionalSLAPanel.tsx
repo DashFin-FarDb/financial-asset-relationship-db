@@ -218,6 +218,14 @@ function ReportDetails({
   return (
     <div className="mt-4 space-y-2 text-sm">
       <p>
+        Profile: {report.profile} · deployment: {report.deployment}
+      </p>
+      <p>
+        {report.settlement_eligible
+          ? "Eligible for proposed settlement review"
+          : "Not eligible for settlement review"}
+      </p>
+      <p>
         Proposed targets: {report.availability_target_percent}% monthly
         availability, p95 below {report.latency_p95_target_seconds * 1000} ms
         and p99 below {report.latency_p99_target_seconds * 1000} ms.

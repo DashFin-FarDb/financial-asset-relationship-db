@@ -107,6 +107,30 @@ class MonthlySLAReport(BaseModel):
         return self
 
 
+class SLASummary(BaseModel):
+    """The sole tenant-facing disclosure contract, excluding all source evidence."""
+
+    model_config = ConfigDict(extra="forbid")
+    profile: Literal["proposed-institutional-v1"]
+    month: str
+    deployment: Identifier
+    observed_through: datetime
+    coverage_complete: bool
+    month_closed: bool
+    settlement_eligible: bool
+    eligible_minutes: Count
+    unknown_minutes: Count
+    excluded_minutes: Count
+    availability_percent: Annotated[FiniteFloat, Field(ge=0, le=100)] | None
+    latency_p95_seconds: Annotated[FiniteFloat, Field(ge=0)] | None
+    latency_p99_seconds: Annotated[FiniteFloat, Field(ge=0)] | None
+    proposed_credit_percent: Literal[0, 10, 25, 50] | None
+    rps_target: Annotated[StrictInt, Field(ge=1)]
+    availability_target_percent: Annotated[FiniteFloat, Field(ge=0, le=100)]
+    latency_p95_target_seconds: Annotated[FiniteFloat, Field(ge=0)]
+    latency_p99_target_seconds: Annotated[FiniteFloat, Field(ge=0)]
+
+
 def proposed_credit(availability: float | None) -> int | None:
     """Return one non-additive informational availability tier."""
     if availability is None:
