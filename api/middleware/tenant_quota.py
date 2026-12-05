@@ -117,16 +117,23 @@ class TenantQuotaMiddleware:
         except HTTPException as exc:
             response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
         if response is not None:
-            if response.status_code != 429:
-                handler = _route_handler(request)
-                limiter = request.app.state.limiter
-                if limiter.enabled and not _should_exempt(limiter, handler):
-                    limited, _ = sync_check_limits(limiter, request, handler, request.app)
-                    response = limited if limited is not None else response
+            response = self._limit_failure(request, response)
             response.headers["Cache-Control"] = "no-store"
             await response(scope, receive, send)
             return
         await self.app(scope, receive, send)
+
+    @staticmethod
+    def _limit_failure(request: Request, response: Response) -> Response:
+        """Charge early failures to the IP budget while preserving tenant exhaustion."""
+        if response.status_code == 429:
+            return response
+        handler = _route_handler(request)
+        limiter = request.app.state.limiter
+        if not limiter.enabled or _should_exempt(limiter, handler):
+            return response
+        limited, _ = sync_check_limits(limiter, request, handler, request.app)
+        return limited if limited is not None else response
 
     async def _run_isolated(self, slots: Semaphore, threads: CapacityLimiter, function, *args):
         """Bound concurrent work and reject overload without queuing on other pools."""
