@@ -45,3 +45,79 @@ groups:
         annotations:
           summary: "Elevated Error Budget Burn Rate (Slow)"
           description: "Error budget is being consumed at a rate that will exhaust the 30-day budget in 10 days."
+
+  # Proposed institutional SLA v1. Monthly values are validated reports, not
+  # process-lifetime counters. Missing coverage cannot trigger a credit tier.
+  - name: institutional-sla
+    rules:
+      - record: fardb_sla_inventory_consistent
+        expr: (count by (job, instance, deployment) (max by (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1)) or on (job, instance, deployment) (max by (job, instance, deployment) (fardb_sla_inventory_expected_reports) * 0)) == bool on (job, instance, deployment) max by (job, instance, deployment) (fardb_sla_inventory_expected_reports)
+
+      - alert: SLAInventoryUnavailable
+        expr: (up{job="fardb-sla"} >= 0) unless on (job, instance) fardb_sla_inventory_expected_reports
+        for: 3m
+        labels:
+          severity: warning
+          component: sla
+        annotations:
+          summary: "SLA enrollment inventory unavailable"
+          description: "The independent enrollment inventory is absent; SLA coverage cannot be established."
+
+      - alert: SLAInventoryIncomplete
+        expr: (count by (job, instance, deployment) (max by (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1)) or on (job, instance, deployment) (max by (job, instance, deployment) (fardb_sla_inventory_expected_reports) * 0)) != on (job, instance, deployment) max by (job, instance, deployment) (fardb_sla_inventory_expected_reports) or (count by (job, instance, deployment) (max by (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1)) unless on (job, instance, deployment) max by (job, instance, deployment) (fardb_sla_inventory_expected_reports))
+        for: 3m
+        labels:
+          severity: warning
+          component: sla
+        annotations:
+          summary: "SLA enrollment series incomplete"
+          description: "Expected-report series disagree with the independent enrollment count; do not infer coverage."
+
+      - alert: SLACoverageIncomplete
+        expr: (fardb_sla_report_complete == 0) or (fardb_sla_report_expected == 1 unless on (job, instance, tenant, month, deployment) fardb_sla_report_complete)
+        for: 3m
+        labels:
+          severity: warning
+          component: sla
+        annotations:
+          summary: "SLA evidence incomplete"
+          description: "Monthly SLA coverage is incomplete; do not infer compliance or settle credits."
+
+      - alert: SLAAvailabilityCredit10
+        expr: (fardb_sla_availability_percent < 99.9) and (fardb_sla_availability_percent >= 99) and on (job, instance, tenant, month, deployment) (min by (job, instance, tenant, month, deployment) (fardb_sla_report_complete) == 1) and on (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1) and on (job, instance, deployment) (fardb_sla_inventory_consistent == 1)
+        labels:
+          severity: warning
+          component: sla
+          proposed_credit_percent: "10"
+        annotations:
+          summary: "Proposed SLA 10% credit tier"
+          description: "Availability is below 99.9% and at least 99%; month-to-date values remain provisional."
+
+      - alert: SLAAvailabilityCredit25
+        expr: (fardb_sla_availability_percent < 99) and (fardb_sla_availability_percent >= 95) and on (job, instance, tenant, month, deployment) (min by (job, instance, tenant, month, deployment) (fardb_sla_report_complete) == 1) and on (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1) and on (job, instance, deployment) (fardb_sla_inventory_consistent == 1)
+        labels:
+          severity: critical
+          component: sla
+          proposed_credit_percent: "25"
+        annotations:
+          summary: "Proposed SLA 25% credit tier"
+          description: "Availability is below 99% and at least 95%; month-to-date values remain provisional."
+
+      - alert: SLAAvailabilityCredit50
+        expr: (fardb_sla_availability_percent < 95) and on (job, instance, tenant, month, deployment) (min by (job, instance, tenant, month, deployment) (fardb_sla_report_complete) == 1) and on (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1) and on (job, instance, deployment) (fardb_sla_inventory_consistent == 1)
+        labels:
+          severity: critical
+          component: sla
+          proposed_credit_percent: "50"
+        annotations:
+          summary: "Proposed SLA 50% credit tier"
+          description: "Availability is below 95%; proposed terms include client termination rights after settled review."
+
+      - alert: SLALatencyTargetBreach
+        expr: ((fardb_sla_latency_p95_seconds >= 0.25) or (fardb_sla_latency_p99_seconds >= 0.5)) and on (job, instance, tenant, month, deployment) (min by (job, instance, tenant, month, deployment) (fardb_sla_report_complete) == 1) and on (job, instance, tenant, month, deployment) (fardb_sla_report_expected == 1) and on (job, instance, deployment) (fardb_sla_inventory_consistent == 1)
+        labels:
+          severity: warning
+          component: sla
+        annotations:
+          summary: "Institutional query latency target breached"
+          description: "Eligible standard-query latency reached p95 250ms or p99 500ms. Availability credit tiers do not apply to latency."
