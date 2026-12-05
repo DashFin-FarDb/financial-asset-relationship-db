@@ -17,7 +17,6 @@ export default function InstitutionalSLAPanel() {
   const controllerRef = useRef<AbortController | null>(null);
   const busy = useRef(false);
   useEffect(() => {
-    setMonth(new Date().toISOString().slice(0, 7));
     const active = new AbortController();
     controllerRef.current = active;
     return () => active.abort();
@@ -44,10 +43,10 @@ export default function InstitutionalSLAPanel() {
         month,
       );
       if (!controller.signal.aborted) setReport(nextReport);
-    } catch (failure) {
+    } catch (error_) {
       if (!controller.signal.aborted) {
-        if (authenticationFailed(failure)) setToken(null);
-        setError(reportError(failure));
+        if (authenticationFailed(error_)) setToken(null);
+        setError(reportError(error_));
       }
     } finally {
       busy.current = false;
@@ -78,7 +77,7 @@ export default function InstitutionalSLAPanel() {
         className="mt-4 flex flex-wrap items-end gap-3"
       >
         <label className="text-sm">
-          Reporting month (UTC)
+          <span>Reporting month (UTC)</span>
           <input
             aria-label="Service reporting month"
             type="month"
@@ -96,7 +95,7 @@ export default function InstitutionalSLAPanel() {
         {!token && (
           <>
             <label className="text-sm">
-              Username
+              <span>Username</span>
               <input
                 aria-label="Service report username"
                 autoComplete="username"
@@ -111,7 +110,7 @@ export default function InstitutionalSLAPanel() {
               />
             </label>
             <label className="text-sm">
-              Password
+              <span>Password</span>
               <input
                 aria-label="Service report password"
                 type="password"
@@ -170,7 +169,9 @@ export default function InstitutionalSLAPanel() {
 }
 
 /** Render the allowlisted report without handling credentials. */
-function ReportDetails({ report }: { report: InstitutionalSLAReport }) {
+function ReportDetails({
+  report,
+}: Readonly<{ report: InstitutionalSLAReport }>) {
   return (
     <div className="mt-4 space-y-2 text-sm">
       <p>

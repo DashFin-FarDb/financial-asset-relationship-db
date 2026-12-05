@@ -38,6 +38,9 @@ const report: InstitutionalSLAReport = {
 };
 
 function submitCredentials() {
+  fireEvent.change(screen.getByLabelText("Service reporting month"), {
+    target: { value: "2026-11" },
+  });
   fireEvent.change(screen.getByLabelText("Service report username"), {
     target: { value: "reader" },
   });

@@ -84,8 +84,10 @@ def test_closed_report_uses_minutes_and_allowlisted_fields():
     assert summary["availability_percent"] == pytest.approx(100 * (43200 - 44) / 43200)
     assert summary["proposed_credit_percent"] == 10
     assert summary["settlement_eligible"] is True
-    assert "tenant" not in summary and "sha256" not in summary
-    assert "probe_model" not in summary and "latency_population" not in summary
+    assert "tenant" not in summary
+    assert "sha256" not in summary
+    assert "probe_model" not in summary
+    assert "latency_population" not in summary
 
 
 def test_missing_coverage_and_zero_eligible_minutes_never_claim_uptime():

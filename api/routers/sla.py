@@ -29,7 +29,17 @@ def _inventory(settings: Settings):
         raise HTTPException(status_code=503, detail="SLA enrollment evidence unavailable") from None
 
 
-@router.get("/api/sla/summary")
+@router.get(
+    "/api/sla/summary",
+    responses={
+        401: {"description": "Authentication required"},
+        403: {"description": "Explicit current tenant binding required"},
+        404: {"description": "No enrolled reporting window"},
+        422: {"description": "Invalid reporting month"},
+        429: {"description": "Request limit exceeded"},
+        503: {"description": "Reporting evidence unavailable"},
+    },
+)
 @limiter.limit("30/minute")
 def sla_summary(
     request: Request,
@@ -64,7 +74,14 @@ def sla_summary(
         raise HTTPException(status_code=503, detail="SLA report evidence unavailable") from None
 
 
-@router.get("/api/sla/metrics")
+@router.get(
+    "/api/sla/metrics",
+    responses={
+        401: {"description": "Dedicated monitoring credential required"},
+        429: {"description": "Request limit exceeded"},
+        503: {"description": "Monitoring configuration or inventory unavailable"},
+    },
+)
 @limiter.limit("30/minute")
 def sla_metrics(request: Request, settings: Annotated[Settings, Depends(get_settings)]) -> Response:
     """Require the dedicated monitoring credential for cross-tenant series."""
