@@ -602,3 +602,23 @@ tests:
       exp_annotations:
         summary: SLA enrollment series incomplete
         description: Expected-report series disagree with the independent enrollment count; do not infer coverage.
+- name: contradictory inventory cannot authorize credit or latency
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.5+0x6
+  - series: fardb_sla_latency_p95_seconds{tenant="institution",month="2026-12",deployment="staging"}
+    values: 0.3+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  - series: fardb_sla_report_expected{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  - series: fardb_sla_inventory_expected_reports{deployment="staging"}
+    values: 2+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts: []
+  - eval_time: 4m
+    alertname: SLALatencyTargetBreach
+    exp_alerts: []
