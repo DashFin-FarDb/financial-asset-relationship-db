@@ -125,7 +125,7 @@ def report_summary(report: MonthlySLAReport, window: SLAWindow, now: datetime) -
         raise ValueError("Observation cutoff is in the future")
     closed = now >= end
     fresh = cutoff == end if closed else now - cutoff <= timedelta(minutes=5)
-    complete = cutoff > start and report.unknown_minutes == 0 and fresh
+    complete = cutoff > start and report.unknown_minutes == 0 and report.excluded_minutes == 0 and fresh
     availability = None
     if complete and report.eligible_minutes:
         availability = 100 * (report.eligible_minutes - report.downtime_minutes) / report.eligible_minutes

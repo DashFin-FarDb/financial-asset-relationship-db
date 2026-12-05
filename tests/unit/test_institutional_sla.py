@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY, generate_latest
 
+from api.rate_limit import limiter
 from api.routers.sla import router
 from api.sla_metrics import render_sla_metrics
 from api.sla_models import MonthlySLAReport, SLAInventory, SLAWindow, proposed_credit, report_summary
@@ -18,6 +19,15 @@ from src.config.settings import Settings, get_settings
 
 pytestmark = pytest.mark.unit
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sla_authority(monkeypatch):
+    """Bind test accounts explicitly and avoid limiter state shared with other tests."""
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "viewer:institution,reader:institution,other-user:other")
+    limiter.reset()
+    yield
+    limiter.reset()
 
 
 def report_data():
@@ -137,7 +147,11 @@ def test_integrity_binding_and_private_metrics(tmp_path):
     metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
     assert 'fardb_sla_availability_percent{deployment="staging",month="2026-11",tenant="institution"}' in metrics
     assert b"fardb_sla_report_complete" not in generate_latest(REGISTRY)
-    path.write_bytes(path.read_bytes() + b"\n")
+    original = path.read_bytes()
+    path.unlink()
+    missing = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
+    assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in missing
+    path.write_bytes(original + b"\n")
     incomplete = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
     assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in incomplete
     assert "fardb_sla_availability_percent{" not in incomplete
@@ -167,6 +181,7 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path, monkeypatch)
 
     monkeypatch.setattr("api.routers.sla.datetime", Mock(now=lambda tz: NOW))
     app = FastAPI()
+    app.state.limiter = limiter
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: settings
     client = TestClient(app)
@@ -176,7 +191,13 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path, monkeypatch)
     app.dependency_overrides[get_tenant_context] = lambda: TenantContext("institution", "viewer", True)
     result = client.get("/api/sla/summary?month=2026-11")
     assert result.status_code == 200
+    assert result.headers["Cache-Control"] == "no-store"
+    assert result.headers["Vary"] == "Authorization"
     assert result.json()["proposed_credit_percent"] == 10
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "viewer:another")
+    assert client.get("/api/sla/summary?month=2026-11").status_code == 403
+    monkeypatch.delenv("TENANT_USER_BINDINGS")
+    assert client.get("/api/sla/summary?month=2026-11").status_code == 403
     challenge = client.get("/api/sla/metrics")
     assert challenge.status_code == 401
     assert challenge.headers["WWW-Authenticate"] == 'Bearer realm="sla-monitoring"'
@@ -217,6 +238,7 @@ def test_real_tenant_header_guard_cannot_select_another_report(tmp_path, monkeyp
 
     monkeypatch.setattr("api.routers.sla.datetime", Mock(now=lambda tz: NOW))
     app = FastAPI()
+    app.state.limiter = limiter
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: settings
     app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
@@ -255,3 +277,46 @@ def test_legacy_runtime_symlink_loop_is_incomplete_evidence(tmp_path, monkeypatc
     monkeypatch.setattr("api.sla_store.Path.resolve", Mock(side_effect=RuntimeError("Symlink loop")))
     metrics = render_sla_metrics(inventory, str(tmp_path), NOW).decode()
     assert 'fardb_sla_report_complete{deployment="staging",month="2026-11",tenant="institution"} 0.0' in metrics
+
+
+def test_unapproved_exclusions_suppress_compliance():
+    """A declared exclusion cannot create settlement eligibility without receipts."""
+    data = report_data()
+    data.update(eligible_minutes=43199, excluded_minutes=1)
+    summary = report_summary(
+        MonthlySLAReport.model_validate(data), SLAWindow(tenant="institution", month="2026-11", sha256="a" * 64), NOW
+    )
+    assert summary["coverage_complete"] is False
+    assert summary["availability_percent"] is None
+    assert summary["settlement_eligible"] is False
+
+
+@pytest.mark.parametrize("field,value", [("tenant", "other"), ("deployment", "other"), ("month", "2026-10")])
+def test_report_identity_mismatch_with_valid_hash_rejected(tmp_path, field, value):
+    """A valid content hash cannot substitute a different enrolled identity."""
+    data = report_data()
+    data[field] = value
+    content = json.dumps(data).encode()
+    digest = hashlib.sha256(content).hexdigest()
+    directory = tmp_path / "institution"
+    directory.mkdir()
+    (directory / f"2026-11-{digest}.json").write_bytes(content)
+    window = SLAWindow(tenant="institution", month="2026-11", sha256=digest)
+    inventory = SLAInventory(schema_version=1, deployment="staging", windows=[window])
+    with pytest.raises(ValueError):
+        read_report(str(tmp_path), inventory, window)
+
+
+def test_mounted_monitoring_secret_precedence(tmp_path, monkeypatch):
+    """An invalid explicit secret file must never fall back to the environment."""
+    from src.config.settings import load_settings
+
+    token = "t" * 40
+    path = tmp_path / "token"
+    path.write_text(token)
+    monkeypatch.setenv("SLA_METRICS_TOKEN_FILE", str(path))
+    monkeypatch.setenv("SLA_METRICS_TOKEN", "e" * 40)
+    assert load_settings().sla_metrics_token == token
+    path.unlink()
+    with pytest.raises(ValueError, match="secret file unavailable"):
+        load_settings()

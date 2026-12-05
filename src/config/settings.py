@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from enum import Enum
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationInfo, field_validator
@@ -290,6 +291,21 @@ class Settings(BaseModel):
         return parsed
 
 
+def _sla_metrics_token() -> str:
+    """Read a mounted SLA secret with explicit file precedence and bounded size."""
+    path = os.getenv("SLA_METRICS_TOKEN_FILE", "").strip()
+    if not path:
+        return os.getenv("SLA_METRICS_TOKEN", "").strip()
+    try:
+        with Path(path).open("r", encoding="utf-8") as stream:
+            token = stream.read(4097)
+    except (OSError, UnicodeError):
+        raise ValueError("SLA monitoring secret file unavailable") from None
+    if len(token) > 4096 or len(token.strip()) < 32:
+        raise ValueError("Invalid SLA monitoring secret file")
+    return token.strip()
+
+
 def load_settings() -> Settings:
     """
     Load runtime settings from environment variables and return a configured Settings instance.
@@ -322,7 +338,7 @@ def load_settings() -> Settings:
         gnc_audit_owner=os.getenv("GNC_AUDIT_OWNER", "").strip(),
         sla_inventory_path=os.getenv("SLA_INVENTORY_PATH", "").strip(),
         sla_reports_directory=os.getenv("SLA_REPORTS_DIRECTORY", "").strip(),
-        sla_metrics_token=os.getenv("SLA_METRICS_TOKEN", "").strip(),
+        sla_metrics_token=_sla_metrics_token(),
         secret_key=os.getenv("SECRET_KEY"),
         jwt_key_id=(os.getenv("JWT_KEY_ID") or "primary").strip() or "primary",
         jwt_previous_secret_keys_raw=os.getenv("JWT_PREVIOUS_SECRET_KEYS", ""),

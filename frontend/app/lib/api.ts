@@ -94,6 +94,14 @@ export const api = {
     return response.data;
   },
 
+  /** Revoke this report session using the existing logout endpoint. */
+  signOutForSLA: async (token: string, signal?: AbortSignal): Promise<void> => {
+    await apiClient.post("/api/auth/logout", undefined, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
+  },
+
   /** Fetch only the caller's service report without changing public request headers. */
   getSLAReport: (
     token: string,

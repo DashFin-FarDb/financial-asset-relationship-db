@@ -38,7 +38,8 @@ services:
       - LOG_FILE_PATH=${LOG_FILE_PATH:-}
       - SLA_INVENTORY_PATH=${SLA_INVENTORY_PATH:-}
       - SLA_REPORTS_DIRECTORY=${SLA_REPORTS_DIRECTORY:-}
-      - SLA_METRICS_TOKEN=${SLA_METRICS_TOKEN:-}
+      - SLA_METRICS_TOKEN_FILE=${SLA_API_METRICS_TOKEN_FILE:-}
+      - TENANT_USER_BINDINGS=${TENANT_USER_BINDINGS:-}
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/api/ready"]
       interval: 30s

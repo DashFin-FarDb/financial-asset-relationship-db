@@ -2,6 +2,8 @@ services:
   sla-prometheus:
     image: prom/prometheus:v3.2.1
     profiles: [sla]
+    restart: unless-stopped
+    depends_on: [alertmanager]
     command:
       - --config.file=/etc/prometheus/sla.yml
       - --storage.tsdb.path=/prometheus

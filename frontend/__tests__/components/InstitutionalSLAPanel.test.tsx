@@ -8,11 +8,25 @@ import { api } from "../../app/lib/api";
 import type { InstitutionalSLAReport } from "../../app/types/api";
 
 jest.mock("../../app/lib/api", () => ({
-  api: { signInForSLA: jest.fn(), getSLAReport: jest.fn() },
+  api: {
+    signInForSLA: jest.fn(),
+    getSLAReport: jest.fn(),
+    signOutForSLA: jest.fn(),
+  },
 }));
 const signIn = jest.mocked(api.signInForSLA);
 const getReport = jest.mocked(api.getSLAReport);
-const report = {
+const report: InstitutionalSLAReport = {
+  profile: "proposed-institutional-v1",
+  deployment: "staging",
+  settlement_eligible: true,
+  eligible_minutes: 43200,
+  unknown_minutes: 0,
+  excluded_minutes: 0,
+  rps_target: 50,
+  availability_target_percent: 99.9,
+  latency_p95_target_seconds: 0.25,
+  latency_p99_target_seconds: 0.5,
   month: "2026-11",
   observed_through: "2026-12-01T00:00:00+00:00",
   coverage_complete: true,
@@ -21,7 +35,7 @@ const report = {
   latency_p95_seconds: 0.24,
   latency_p99_seconds: 0.49,
   proposed_credit_percent: 10,
-} as InstitutionalSLAReport;
+};
 
 function submitCredentials() {
   fireEvent.change(screen.getByLabelText("Service report username"), {
@@ -39,6 +53,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   signIn.mockResolvedValue({ access_token: "tenant-session" });
   getReport.mockResolvedValue(report);
+  jest.mocked(api.signOutForSLA).mockResolvedValue(undefined);
 });
 
 test("StrictMode uses a live request signal and keeps credentials out of browser storage", async () => {
@@ -74,7 +89,13 @@ test("StrictMode uses a live request signal and keeps credentials out of browser
     expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-  expect(screen.queryByText("99.800%")).not.toBeInTheDocument();
+  await waitFor(() =>
+    expect(screen.queryByText("99.800%")).not.toBeInTheDocument(),
+  );
+  expect(api.signOutForSLA).toHaveBeenCalledWith(
+    "tenant-session",
+    expect.any(AbortSignal),
+  );
   expect(screen.getByLabelText("Service report password")).toHaveValue("");
   store.mockRestore();
 });
@@ -110,4 +131,44 @@ test("aborts pending work on unmount", async () => {
   view.unmount();
   expect(signal?.aborted).toBe(true);
   expect(getReport).not.toHaveBeenCalled();
+});
+
+test("failed login clears the password and editing inputs clears its stale error", async () => {
+  signIn.mockRejectedValue({ isAxiosError: true, response: { status: 401 } });
+  render(<InstitutionalSLAPanel />);
+  submitCredentials();
+  await screen.findByRole("alert");
+  expect(getReport).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("Service report password")).toHaveValue("");
+  fireEvent.change(screen.getByLabelText("Service report password"), {
+    target: { value: "changed" },
+  });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+test("month changes clear old window errors and forbidden reports retain the valid session", async () => {
+  getReport.mockRejectedValue({
+    isAxiosError: true,
+    response: { status: 403 },
+  });
+  render(<InstitutionalSLAPanel />);
+  submitCredentials();
+  expect(await screen.findByRole("alert")).toHaveTextContent("not authorized");
+  expect(screen.getByRole("button", { name: "Refresh report" })).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("Service reporting month"), {
+    target: { value: "2026-10" },
+  });
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+test("failed revocation retains the session and offers a retry", async () => {
+  jest.mocked(api.signOutForSLA).mockRejectedValue(new Error("unavailable"));
+  render(<InstitutionalSLAPanel />);
+  submitCredentials();
+  await screen.findByText("99.800%");
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Sign-out could not be confirmed",
+  );
+  expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
 });

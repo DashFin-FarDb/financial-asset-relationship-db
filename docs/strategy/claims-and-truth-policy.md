@@ -164,10 +164,14 @@ If any test fails, the material is not ready to publish.
 
 ## Client SLA telemetry boundary
 
-Client service reports disclose only the authenticated tenant's reporting window,
+**PROPOSED — evidence date 5 December 2026; implementation:** [SLA router](../../api/routers/sla.py)
+and [report schema](../../api/sla_models.py), tracked in PR #2057. Deployment is unverified.
+
+Client service reports disclose only the explicitly bound tenant's reporting window/status summary
+(including profile/deployment identity, observation cutoff, coverage/month status and settlement eligibility),
 coverage counts, availability, eligible-query percentiles, proposed targets and
 indicative availability-credit tier. Audit payloads, source report hashes, graph
-contents, GRAC evidence and proprietary AGC implementation details are excluded.
+contents, GRAC evidence and proprietary Algebraic Graph Certificate (AGC) implementation details are excluded.
 Cross-tenant monitoring series require a separate monitoring credential, including
 outside production; user JWTs do not authorize that export. The service-report widget does not persist passwords or bearer tokens in
 browser storage or application logs. The profile remains proposed until adopted by an

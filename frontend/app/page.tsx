@@ -92,12 +92,15 @@ function HomeContent({
   onRetryVisualization,
   onRetryAll,
 }: HomeContentProps) {
-  const tabPanelProps = {
-    role: "tabpanel" as const,
-    id: `tabpanel-${activeTab}`,
-    "aria-labelledby": `tab-${activeTab}`,
-    tabIndex: 0,
-  };
+  const tabPanelProps =
+    activeTab === "metrics"
+      ? {}
+      : {
+          role: "tabpanel" as const,
+          id: `tabpanel-${activeTab}`,
+          "aria-labelledby": `tab-${activeTab}`,
+          tabIndex: 0,
+        };
 
   if (activeTab === "demonstrator") {
     return (
@@ -544,19 +547,30 @@ export default function Home() {
 
       {/* Content */}
       <div className="container mx-auto px-4 py-8">
-        {activeTab === "metrics" && <InstitutionalSLAPanel />}
-        <HomeContent
-          activeTab={activeTab}
-          vizData={vizData}
-          metrics={metrics}
-          metricsLoading={metricsLoading}
-          visualizationLoading={visualizationLoading}
-          metricsError={metricsError}
-          visualizationError={visualizationError}
-          onRetryMetrics={onRetryMetrics}
-          onRetryVisualization={onRetryVisualization}
-          onRetryAll={onRetryAll}
-        />
+        <div
+          {...(activeTab === "metrics"
+            ? {
+                role: "tabpanel",
+                id: "tabpanel-metrics",
+                "aria-labelledby": "tab-metrics",
+                tabIndex: 0,
+              }
+            : {})}
+        >
+          {activeTab === "metrics" && <InstitutionalSLAPanel />}
+          <HomeContent
+            activeTab={activeTab}
+            vizData={vizData}
+            metrics={metrics}
+            metricsLoading={metricsLoading}
+            visualizationLoading={visualizationLoading}
+            metricsError={metricsError}
+            visualizationError={visualizationError}
+            onRetryMetrics={onRetryMetrics}
+            onRetryVisualization={onRetryVisualization}
+            onRetryAll={onRetryAll}
+          />
+        </div>
       </div>
 
       {/* Footer */}

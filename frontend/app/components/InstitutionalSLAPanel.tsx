@@ -8,9 +8,7 @@ import type { InstitutionalSLAReport } from "../types/api";
 /** Show only the signed-in tenant's report; credentials remain in component memory. */
 export default function InstitutionalSLAPanel() {
   const [username, setUsername] = useState("");
-  const [month, setMonth] = useState(() =>
-    new Date().toISOString().slice(0, 7),
-  );
+  const [month, setMonth] = useState("");
   const [password, setPassword] = useState("");
   const [token, setToken] = useState<string | null>(null);
   const [report, setReport] = useState<InstitutionalSLAReport | null>(null);
@@ -19,6 +17,7 @@ export default function InstitutionalSLAPanel() {
   const controllerRef = useRef<AbortController | null>(null);
   const busy = useRef(false);
   useEffect(() => {
+    setMonth(new Date().toISOString().slice(0, 7));
     const active = new AbortController();
     controllerRef.current = active;
     return () => active.abort();
@@ -71,9 +70,8 @@ export default function InstitutionalSLAPanel() {
         Service levels
       </h2>
       <p className="mt-2 text-sm text-gray-600">
-        Proposed targets: 99.9% monthly availability, p95 below 250 ms and p99
-        below 500 ms. Reports inform proposed service credits; they do not
-        establish a commercial agreement.
+        Reports describe a proposed service profile and indicative credits; they
+        do not establish a commercial agreement.
       </p>
       <form
         onSubmit={loadReport}
@@ -88,6 +86,7 @@ export default function InstitutionalSLAPanel() {
             onChange={(event) => {
               setMonth(event.target.value);
               setReport(null);
+              setError("");
             }}
             required
             disabled={loading}
@@ -102,7 +101,10 @@ export default function InstitutionalSLAPanel() {
                 aria-label="Service report username"
                 autoComplete="username"
                 value={username}
-                onChange={(event) => setUsername(event.target.value)}
+                onChange={(event) => {
+                  setUsername(event.target.value);
+                  setError("");
+                }}
                 disabled={loading}
                 required
                 className="block rounded border p-2"
@@ -115,7 +117,10 @@ export default function InstitutionalSLAPanel() {
                 type="password"
                 autoComplete="current-password"
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setError("");
+                }}
                 disabled={loading}
                 required
                 className="block rounded border p-2"
@@ -135,11 +140,19 @@ export default function InstitutionalSLAPanel() {
             type="button"
             disabled={loading}
             className="rounded border px-4 py-2"
-            onClick={() => {
-              setToken(null);
-              setReport(null);
-              setUsername("");
+            onClick={async () => {
+              setLoading(true);
               setError("");
+              try {
+                await api.signOutForSLA(token, controllerRef.current?.signal);
+                setToken(null);
+                setReport(null);
+                setUsername("");
+              } catch {
+                setError("Sign-out could not be confirmed. Please retry.");
+              } finally {
+                setLoading(false);
+              }
             }}
           >
             Sign out
@@ -160,6 +173,11 @@ export default function InstitutionalSLAPanel() {
 function ReportDetails({ report }: { report: InstitutionalSLAReport }) {
   return (
     <div className="mt-4 space-y-2 text-sm">
+      <p>
+        Proposed targets: {report.availability_target_percent}% monthly
+        availability, p95 below {report.latency_p95_target_seconds * 1000} ms
+        and p99 below {report.latency_p99_target_seconds * 1000} ms.
+      </p>
       <p>
         {report.month} · observed through {report.observed_through}
       </p>
@@ -209,12 +227,14 @@ function responseStatus(failure: unknown) {
 
 function authenticationFailed(failure: unknown) {
   const status = responseStatus(failure);
-  return status === 401 || status === 403;
+  return status === 401;
 }
 
 function reportError(failure: unknown) {
   if (authenticationFailed(failure))
     return "Sign-in was not accepted. Check your details and try again.";
+  if (responseStatus(failure) === 403)
+    return "This account is not authorized for the requested tenant report.";
   if (responseStatus(failure) === 404)
     return "No service report is available for this account and window.";
   return "Service reporting is temporarily unavailable.";
