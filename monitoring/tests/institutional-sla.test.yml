@@ -344,7 +344,7 @@ tests:
 - name: extra exporter labels preserve identity
   interval: 1m
   input_series:
-  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging",instance="reporter"}
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging",exporter="reporter"}
     values: 99.5+0x6
   - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
     values: 1+0x6
@@ -360,7 +360,7 @@ tests:
         tenant: institution
         month: 2026-12
         deployment: staging
-        instance: reporter
+        exporter: reporter
       exp_annotations: *id001
 - name: complete month-to-date latency boundary
   interval: 1m
@@ -441,3 +441,17 @@ tests:
       exp_annotations:
         summary: SLA enrollment inventory unavailable
         description: The independent enrollment inventory is absent; SLA coverage cannot be established.
+
+- name: another target cannot license incomplete availability
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{job="fardb-sla",instance="api-a",tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.5+0x6
+  - series: fardb_sla_report_complete{job="fardb-sla",instance="api-a",tenant="institution",month="2026-12",deployment="staging"}
+    values: 0+0x6
+  - series: fardb_sla_report_complete{job="fardb-sla",instance="api-b",tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts: []
