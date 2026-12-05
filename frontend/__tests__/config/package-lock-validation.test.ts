@@ -241,16 +241,16 @@ describe("Package-lock.json Validation", () => {
       expect(axiosLock).toBeDefined();
     });
 
-    it("should have axios version 1.21.1", () => {
+    it("should have axios version 1.22.0", () => {
       const axiosLock = packageLock.packages?.["node_modules/axios"];
-      expect(axiosLock?.version).toBe("1.21.1");
+      expect(axiosLock?.version).toBe("1.22.0");
     });
 
     it("axios should have resolved URL pointing to registry", () => {
       const axiosLock = packageLock.packages?.["node_modules/axios"];
       expect(axiosLock?.resolved).toBeDefined();
       expect(axiosLock?.resolved).toContain("registry.npmjs.org");
-      expect(axiosLock?.resolved).toContain("axios-1.21.1.tgz");
+      expect(axiosLock?.resolved).toContain("axios-1.22.0.tgz");
     });
 
     it("axios should have integrity hash", () => {
@@ -1005,7 +1005,7 @@ describe("Package-lock.json Validation", () => {
 
       // Should only have one version of axios
       expect(axiosVersions.size).toBe(1);
-      expect(axiosVersions.has("1.21.1")).toBeTruthy();
+      expect(axiosVersions.has("1.22.0")).toBeTruthy();
     });
 
     it("axios dependencies should be compatible versions", () => {
@@ -1027,7 +1027,7 @@ describe("Package-lock.json Validation", () => {
       const axiosLock = packageLock.packages?.["node_modules/axios"];
       const version = axiosLock?.version;
 
-      expect(version).toBe("1.21.1");
+      expect(version).toBe("1.22.0");
 
       // Major version should be 1 for backward compatibility
       if (version == null) {
