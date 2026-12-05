@@ -137,10 +137,7 @@ export type EvidencePolarity = "supporting" | "opposing" | "contextual";
 export type ConfidenceStatus = "assessed" | "not_assessed";
 
 export type EvidenceVisibility =
-  | "public"
-  | "internal"
-  | "restricted"
-  | "confidential";
+  "public" | "internal" | "restricted" | "confidential";
 
 /** Redacted evidence metadata: bodies and restricted references are never included. */
 export interface AssertionEvidence {
@@ -251,4 +248,26 @@ export interface PublishedEdgeExplanationResponse {
   publication: PublishedProjectionContextResponse;
   edge: PublishedProjectionEdgeResponse;
   assertion: PublishedAssertionBundleResponse;
+}
+
+/** Approved client disclosure fields for the proposed institutional SLA profile. */
+export interface InstitutionalSLAReport {
+  profile: "proposed-institutional-v1";
+  month: string;
+  deployment: string;
+  observed_through: string;
+  coverage_complete: boolean;
+  month_closed: boolean;
+  settlement_eligible: boolean;
+  eligible_minutes: number;
+  unknown_minutes: number;
+  excluded_minutes: number;
+  availability_percent: number | null;
+  latency_p95_seconds: number | null;
+  latency_p99_seconds: number | null;
+  proposed_credit_percent: number | null;
+  rps_target: number;
+  availability_target_percent: number;
+  latency_p95_target_seconds: number;
+  latency_p99_target_seconds: number;
 }

@@ -10,6 +10,7 @@ import type {
   Metrics,
   VisualizationData,
   PublishedEdgeExplanationResponse,
+  InstitutionalSLAReport,
 } from "../types/api";
 
 const envUrl = process.env.NEXT_PUBLIC_API_URL;
@@ -76,6 +77,42 @@ function makeAssertionFetcher<T>(resourcePath: "" | "/history") {
 }
 
 export const api = {
+  /** Obtain a short-lived in-memory user credential for a tenant service report. */
+  signInForSLA: async (
+    username: string,
+    password: string,
+    signal?: AbortSignal,
+  ): Promise<{ access_token: string }> => {
+    const response = await apiClient.post(
+      "/token",
+      new URLSearchParams({ username, password }),
+      {
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        signal,
+      },
+    );
+    return response.data;
+  },
+
+  /** Revoke this report session using the existing logout endpoint. */
+  signOutForSLA: async (token: string, signal?: AbortSignal): Promise<void> => {
+    await apiClient.post("/api/auth/logout", undefined, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    });
+  },
+
+  /** Fetch only the caller's service report without changing public request headers. */
+  getSLAReport: (
+    token: string,
+    signal?: AbortSignal,
+    month?: string,
+  ): Promise<InstitutionalSLAReport> =>
+    getData<InstitutionalSLAReport>("/api/sla/summary", {
+      params: month ? { month } : undefined,
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    }),
   // Health check
   healthCheck: () => {
     return getData("/api/health");
