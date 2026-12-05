@@ -182,7 +182,7 @@ class Settings(BaseModel):
         try:
             uri = urlsplit(self.tenant_quota_redis_url)
             valid_port = uri.port is None or 1 <= uri.port <= 65535
-            valid_path = not uri.path or re.fullmatch(r"/[0-9]*", uri.path)
+            valid_path = not uri.path or re.fullmatch(r"/\d*", uri.path, flags=re.ASCII)
             valid = uri.scheme in {"redis", "rediss"} and uri.hostname and valid_port and valid_path
             if uri.scheme == "redis" and uri.hostname not in {"localhost", "127.0.0.1", "::1"}:
                 valid = False
@@ -381,6 +381,9 @@ def load_settings() -> Settings:
     postgres_url = os.getenv("POSTGRES_URL")
     postgres_request_statement_timeout_milliseconds: Any = os.getenv("POSTGRES_REQUEST_STATEMENT_TIMEOUT_MILLISECONDS")
 
+    tenant_quota_enabled: Any = os.getenv("TENANT_QUOTA_ENABLED", "false")
+    tenant_quota_limits: Any = os.getenv("TENANT_QUOTA_LIMITS", "{}")
+
     return Settings(
         env=os.getenv("ENV", "development").strip().lower(),  # type: ignore[arg-type]
         vercel_env=os.getenv("VERCEL_ENV"),  # type: ignore[arg-type]
@@ -392,10 +395,10 @@ def load_settings() -> Settings:
         gnc_audit_reviewer_token=os.getenv("GNC_AUDIT_REVIEWER_TOKEN", "").strip(),
         gnc_audit_bucket=os.getenv("GNC_AUDIT_BUCKET", "").strip(),
         gnc_audit_owner=os.getenv("GNC_AUDIT_OWNER", "").strip(),
-        tenant_quota_enabled=os.getenv("TENANT_QUOTA_ENABLED", "false"),
+        tenant_quota_enabled=tenant_quota_enabled,
         tenant_quota_redis_url=os.getenv("TENANT_QUOTA_REDIS_URL", "").strip(),
         tenant_quota_namespace=os.getenv("TENANT_QUOTA_NAMESPACE", "fardb").strip(),
-        tenant_quota_limits=os.getenv("TENANT_QUOTA_LIMITS", "{}"),
+        tenant_quota_limits=tenant_quota_limits,
         sla_inventory_path=os.getenv("SLA_INVENTORY_PATH", "").strip(),
         sla_reports_directory=os.getenv("SLA_REPORTS_DIRECTORY", "").strip(),
         sla_metrics_token=_sla_metrics_token(),

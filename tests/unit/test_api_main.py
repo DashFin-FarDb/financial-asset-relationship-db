@@ -1446,12 +1446,14 @@ class TestEndpointStressTests:
         Returns:
             TestClient: A TestClient instance for the FastAPI app with the sample graph loaded.
         """
+        app.state.limiter.reset()
         api_main.set_graph(create_sample_database())
         client = TestClient(app)
         try:
             yield client
         finally:
             api_main.reset_graph()
+            app.state.limiter.reset()
 
     def test_rapid_successive_requests(self, client):
         """Stress: Handle many rapid successive requests."""

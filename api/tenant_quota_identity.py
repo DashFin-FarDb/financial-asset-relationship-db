@@ -25,46 +25,55 @@ def _unauthorized() -> HTTPException:
     return HTTPException(401, "Valid institutional bearer credential required", headers={"WWW-Authenticate": "Bearer"})
 
 
-def resolve_institutional_identity(request: Request, limits: Mapping[str, int]) -> InstitutionalIdentity | None:
-    """Leave anonymous/non-enrolled traffic on IP limits; never trust tenant headers."""
-    headers = request.headers.getlist("authorization")
-    if not headers:
-        return None
-    if len(headers) != 1:
+def _required_claim(payload: dict, name: str) -> str:
+    """Require an explicit nonempty string claim before using its value."""
+    value = payload.get(name)
+    if not isinstance(value, str) or not value:
         raise _unauthorized()
-    scheme, _, token = headers[0].strip().partition(" ")
-    if scheme.lower() != "bearer" or not token.strip():
-        raise _unauthorized()
+    return value
+
+
+def _verified_identity(token: str) -> InstitutionalIdentity | None:
+    """Resolve usable signed claims without upgrading unusable public credentials."""
     try:
-        payload = _decode_jwt_payload(token.strip())
-        actor, tenant, jti = (payload.get(name) for name in ("sub", "tenant_id", "jti"))
-        if (
-            not isinstance(actor, str)
-            or not actor
-            or not isinstance(tenant, str)
-            or not tenant
-            or not isinstance(jti, str)
-            or not jti
-            or "exp" not in payload
-        ):
+        payload = _decode_jwt_payload(token)
+        actor, tenant, jti = (_required_claim(payload, name) for name in ("sub", "tenant_id", "jti"))
+        if "exp" not in payload:
             raise _unauthorized()
         tenant = normalize_tenant_id(tenant)
         if is_token_revoked(jti):
             raise _unauthorized()
-    except (InvalidTokenError, ValueError, RecursionError):
-        raise _unauthorized() from None
-    if tenant not in limits:
+        return InstitutionalIdentity(actor=actor, tenant=tenant, jti=jti)
+    except (InvalidTokenError, ValueError, RecursionError, HTTPException):
         return None
+
+
+def _enforce_current_binding(request: Request, identity: InstitutionalIdentity) -> None:
+    """Reject stale bindings and tenant-header overrides of an enrolled identity."""
     bindings = [entry.split(":", 1) for entry in os.getenv("TENANT_USER_BINDINGS", "").split(",") if ":" in entry]
-    current = [value.strip().lower() for user, value in bindings if user.strip() == actor]
+    current = [value.strip().lower() for user, value in bindings if user.strip() == identity.actor]
     tenant_headers = request.headers.getlist("x-tenant-id")
-    if current != [tenant] or len(tenant_headers) > 1:
+    if current != [identity.tenant] or len(tenant_headers) > 1:
         raise HTTPException(403, "Current institutional tenant binding required")
     if tenant_headers:
         try:
             requested = normalize_tenant_id(tenant_headers[0])
         except ValueError:
             raise HTTPException(400, "Invalid tenant header") from None
-        if requested != tenant:
+        if requested != identity.tenant:
             raise HTTPException(403, "Cross-tenant access denied")
-    return InstitutionalIdentity(actor=actor, tenant=tenant, jti=jti)
+
+
+def resolve_institutional_identity(request: Request, limits: Mapping[str, int]) -> InstitutionalIdentity | None:
+    """Leave public traffic on IP limits and require current bindings for enrollment."""
+    headers = request.headers.getlist("authorization")
+    if len(headers) != 1:
+        return None
+    scheme, _, token = headers[0].strip().partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    identity = _verified_identity(token.strip())
+    if identity is None or identity.tenant not in limits:
+        return None
+    _enforce_current_binding(request, identity)
+    return identity

@@ -29,6 +29,14 @@ class FakeQuota:
         self.unavailable = False
         self.closed = False
 
+    def check(self, tenant, limit):
+        """Check exhaustion without charging an account."""
+        if self.unavailable:
+            raise QuotaUnavailable
+        if self.counts.get(tenant, 0) >= limit:
+            return QuotaDecision(False, 700)
+        return QuotaDecision(True, 0)
+
     def admit(self, tenant, limit):
         """Simulate the store contract without using the wall clock."""
         if self.unavailable:
@@ -45,12 +53,12 @@ class FakeQuota:
 
 
 @pytest.fixture
-def admission_app(monkeypatch):
+def admission_app(monkeypatch, request):
     """Use actual public graph routers and actual JWT validation with a fake account store."""
     monkeypatch.setenv("TENANT_USER_BINDINGS", "alice:institution,bob:institution,carol:other")
     auth._TOKEN_REVOCATION_STORE.clear()
     settings = Settings(
-        tenant_quota_enabled=True,
+        tenant_quota_enabled=getattr(request, "param", True),
         tenant_quota_redis_url="redis://127.0.0.1:6379/15",
         tenant_quota_limits={"institution": 50, "other": 50},
     )
@@ -120,16 +128,12 @@ def test_quota_failure_is_503_without_lookup_or_graph_work(admission_app):
     graph.assert_not_called()
 
 
-@pytest.mark.parametrize("kind,status", [("forged", 401), ("revoked", 401), ("stale", 403), ("header", 403)])
+@pytest.mark.parametrize("kind,status", [("stale", 403), ("header", 403)])
 def test_invalid_identity_never_charges_another_tenant(admission_app, monkeypatch, kind, status):
     """Only current issuer-verified identities can select a shared quota key."""
     app, store, lookup, graph = admission_app
     headers = bearer()
-    if kind == "forged":
-        headers["Authorization"] += "tampered"
-    elif kind == "revoked":
-        auth.revoke_access_token(headers["Authorization"].split(" ", 1)[1])
-    elif kind == "stale":
+    if kind == "stale":
         monkeypatch.setenv("TENANT_USER_BINDINGS", "alice:other")
     else:
         headers["X-Tenant-ID"] = "other"
@@ -142,12 +146,13 @@ def test_invalid_identity_never_charges_another_tenant(admission_app, monkeypatc
 
 def test_inactive_user_still_denied_after_admission(admission_app):
     """The throughput entitlement cannot bypass active-account checks."""
-    app, _, lookup, graph = admission_app
+    app, store, lookup, graph = admission_app
     lookup.side_effect = None
     lookup.return_value = UserInDB(username="alice", hashed_password="unused", disabled=True)
     with TestClient(app) as client:
         assert client.get("/api/assets", headers=bearer()).status_code == 400
     graph.assert_not_called()
+    assert not store.counts
 
 
 @pytest.mark.parametrize("policy", ['{"a":50,"a":60}', '{"a":true}', '{"a":0}', '{"A":50}', "[]"])
@@ -179,10 +184,10 @@ def test_store_decisions_are_bounded_and_collision_fails_closed(reply):
             store.admit("institution", 50)
 
 
+@pytest.mark.parametrize("admission_app", [False], indirect=True)
 def test_disabled_feature_keeps_public_ip_gate_without_store(admission_app):
     """Disabling enrollment leaves ordinary reads and their IP limit intact."""
     app, store, lookup, _ = admission_app
-    app.user_middleware[0].kwargs["settings"] = Settings()
     with TestClient(app) as client:
         for expected in (200, 200, 429):
             assert client.get("/api/assets", headers=bearer()).status_code == expected
@@ -205,6 +210,7 @@ def test_explicit_route_limit_survives_institutional_admission(admission_app):
     app, store, _, _ = admission_app
 
     async def endpoint(request: Request):
+        """Return a successful explicitly limited core response."""
         return {"ok": True}
 
     endpoint.__module__ = "api.routers.assets"
@@ -222,6 +228,7 @@ async def test_rejected_post_does_not_consume_body(admission_app):
     store.counts["institution"] = 50
 
     async def endpoint(request: Request):
+        """Fail if the rejected write reaches application work."""
         raise AssertionError("Rejected request reached endpoint")
 
     endpoint.__module__ = "api.routers.assets"
@@ -229,9 +236,11 @@ async def test_rejected_post_does_not_consume_body(admission_app):
     messages = []
 
     async def receive():
+        """Fail if admission consumes the rejected body."""
         raise AssertionError("Rejected request consumed body")
 
     async def send(message):
+        """Collect the rejection response."""
         messages.append(message)
 
     headers = [(b"authorization", bearer()["Authorization"].encode())]
@@ -261,3 +270,100 @@ async def test_rejected_post_does_not_consume_body(admission_app):
     )
     await gate(scope, receive, send)
     assert messages[0]["status"] == 429
+
+
+@pytest.mark.parametrize("scheme", ["rediss", "REDISS", "ReDiSs"])
+def test_tls_scheme_normalized_with_required_verification(scheme, monkeypatch):
+    """Accept URI scheme casing without weakening certificate or hostname checks."""
+    factory = Mock()
+    monkeypatch.setattr("api.tenant_quota_store.Redis.from_url", factory)
+    RedisTenantQuota(scheme + "://cache.internal:6379/0", "unit")
+    assert factory.call_args.args[0] == "rediss://cache.internal:6379/0"
+    assert factory.call_args.kwargs["ssl_cert_reqs"] == "required"
+    assert factory.call_args.kwargs["ssl_check_hostname"] is True
+
+
+@pytest.mark.parametrize("kind", ["forged", "revoked", "expired"])
+def test_unverifiable_identity_keeps_public_access_and_ip_limit(admission_app, kind):
+    """Unusable credentials grant no entitlement and cannot remove public throttling."""
+    app, store, lookup, _ = admission_app
+    headers = bearer()
+    if kind == "forged":
+        headers["Authorization"] += "tampered"
+    elif kind == "revoked":
+        auth.revoke_access_token(headers["Authorization"].split(" ", 1)[1])
+    else:
+        from datetime import timedelta
+
+        headers = {
+            "Authorization": "Bearer "
+            + auth.create_access_token(
+                {"sub": "alice", "tenant_id": "institution"}, expires_delta=timedelta(seconds=-1)
+            )
+        }
+    with TestClient(app) as client:
+        for expected in (200, 200, 429):
+            assert client.get("/api/assets", headers=headers).status_code == expected
+    assert not store.counts
+    lookup.assert_not_called()
+
+
+def test_early_authority_failure_still_charges_ip_budget(admission_app):
+    """A failed Redis authority cannot remove IP protection from early responses."""
+    app, store, _, _ = admission_app
+    store.unavailable = True
+    with TestClient(app) as client:
+        for expected in (503, 503, 429):
+            assert client.get("/api/assets", headers=bearer()).status_code == expected
+
+
+@pytest.mark.asyncio
+async def test_admission_independent_of_default_thread_capacity(admission_app):
+    """Exhaustion stays responsive when all default worker tokens are borrowed."""
+    from anyio import fail_after, to_thread
+
+    app, store, lookup, _ = admission_app
+    store.counts["institution"] = 50
+    gate = TenantQuotaMiddleware(
+        app,
+        Settings(
+            tenant_quota_enabled=True,
+            tenant_quota_redis_url="redis://127.0.0.1:6379",
+            tenant_quota_limits={"institution": 50},
+        ),
+        store,
+    )
+    request = Request({"type": "http", "app": app, "headers": [(b"authorization", bearer()["Authorization"].encode())]})
+    default = to_thread.current_default_thread_limiter()
+    previous = default.total_tokens
+    default.total_tokens = 1
+    await default.acquire()
+    try:
+        with fail_after(1):
+            response = await gate._admission_response(request)
+        assert response.status_code == 429
+        lookup.assert_not_called()
+    finally:
+        default.release()
+        default.total_tokens = previous
+
+
+@pytest.mark.parametrize("failure", [429, 503])
+def test_rejections_keep_cors_and_correlation_headers(admission_app, failure):
+    """Outer response middleware also wraps admission failures."""
+    from fastapi.middleware.cors import CORSMiddleware
+
+    from api.middleware.correlation import CorrelationMiddleware
+
+    app, store, _, _ = admission_app
+    if failure == 429:
+        store.counts["institution"] = 50
+    else:
+        store.unavailable = True
+    app.add_middleware(CORSMiddleware, allow_origins=["https://client.example"])
+    app.add_middleware(CorrelationMiddleware)
+    with TestClient(app) as client:
+        response = client.get("/api/assets", headers={**bearer(), "Origin": "https://client.example"})
+    assert response.status_code == failure
+    assert response.headers["access-control-allow-origin"] == "https://client.example"
+    assert response.headers["x-correlation-id"]

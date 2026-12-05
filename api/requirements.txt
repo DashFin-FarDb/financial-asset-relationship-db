@@ -19,7 +19,7 @@ sqlalchemy>=2.0.0,<2.1.0
 # Auth / rate-limiting dependencies
 PyJWT>=2.13.0
 passlib[bcrypt]>=1.7.4
-slowapi==0.1.10
+slowapi==0.1.10  # Pin the tested FastAPI included-router rate-limit adapter helpers.
 redis==7.4.1  # Shared tenant admission; Python 3.10-compatible, MIT licensed.
 
 # Observability dependencies

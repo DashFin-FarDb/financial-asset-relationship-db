@@ -2,6 +2,7 @@
 
 import hashlib
 from dataclasses import dataclass
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from redis import Redis
@@ -21,13 +22,14 @@ if configured and tonumber(configured) ~= limit then
 end
 if not configured then
     if redis.call('EXISTS', KEYS[1]) == 1 then return {-2, 0, now} end
-    redis.call('PSETEX', KEYS[2], 1000, limit)
 end
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - 1000)
 if redis.call('ZCARD', KEYS[1]) >= limit then
     local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
     return {0, math.max(1, tonumber(oldest[2]) + 1000 - now), now}
 end
+if ARGV[3] == 'check' then return {1, 0, now} end
+if not configured then redis.call('PSETEX', KEYS[2], 1000, limit) end
 if redis.call('ZADD', KEYS[1], 'NX', now, ARGV[2]) ~= 1 then
     return {-1, 0, now}
 end
@@ -56,6 +58,8 @@ class RedisTenantQuota:
     def __init__(self, url: str, namespace: str) -> None:
         """Create a bounded synchronous pool without opening a connection yet."""
         self.namespace = namespace
+        parsed = urlsplit(url)
+        url = urlunsplit(parsed._replace(scheme=parsed.scheme.lower()))
         tls = {"ssl_cert_reqs": "required", "ssl_check_hostname": True} if url.startswith("rediss://") else {}
         self.client = Redis.from_url(
             url,
@@ -67,14 +71,30 @@ class RedisTenantQuota:
             **tls,
         )
 
+    def check(self, tenant: str, limit: int) -> QuotaDecision:
+        """Reject an exhausted budget before account work without reserving capacity."""
+        return self._evaluate(tenant, limit, charge=False)
+
     def admit(self, tenant: str, limit: int) -> QuotaDecision:
-        """Atomically charge one request or fail closed without exposing credentials."""
+        """Atomically charge after account verification, rechecking shared capacity."""
+        return self._evaluate(tenant, limit, charge=True)
+
+    def _evaluate(self, tenant: str, limit: int, *, charge: bool) -> QuotaDecision:
+        """Evaluate the server-time window without exposing credentials."""
         if type(limit) is not int or not 1 <= limit <= 1_000_000:
             raise QuotaUnavailable
         digest = hashlib.sha256(tenant.encode("utf-8")).hexdigest()
         root = f"fardb:tenant-quota:{{{self.namespace}:{digest}}}"
         try:
-            result = self.client.eval(SLIDING_WINDOW_LUA, 2, root + ":requests", root + ":policy", limit, uuid4().hex)
+            result = self.client.eval(
+                SLIDING_WINDOW_LUA,
+                2,
+                root + ":requests",
+                root + ":policy",
+                limit,
+                uuid4().hex if charge else "",
+                "charge" if charge else "check",
+            )
         except (RedisError, OSError, ValueError):
             raise QuotaUnavailable from None
         if not isinstance(result, list) or len(result) != 3 or any(type(value) is not int for value in result):

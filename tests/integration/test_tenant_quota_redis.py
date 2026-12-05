@@ -30,7 +30,7 @@ def stores():
         try:
             clients[0].client.ping()
         except RedisError:
-            pytest.fail("Local Redis integration service is unavailable", pytrace=False)
+            raise RuntimeError("Local Redis integration service is unavailable") from None
         yield clients
     finally:
         for client in clients:
@@ -41,6 +41,7 @@ def test_concurrent_clients_share_one_rolling_budget(stores):
     """Every half-open server-time second admits at most the configured quota."""
 
     def attempt(index):
+        """Submit one request through alternating independent worker clients."""
         return stores[index % 2].admit("institution", 50)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -83,3 +84,11 @@ def test_duplicate_internal_member_fails_closed(stores, monkeypatch):
     assert stores[0].admit("institution", 50).allowed
     with pytest.raises(QuotaUnavailable):
         stores[1].admit("institution", 50)
+
+
+def test_capacity_check_does_not_charge_or_reserve(stores):
+    """Account verification can reject without consuming the institution's budget."""
+    for _ in range(5):
+        assert stores[0].check("institution", 1).allowed
+    assert stores[1].admit("institution", 1).allowed
+    assert not stores[0].check("institution", 1).allowed

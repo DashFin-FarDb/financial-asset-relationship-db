@@ -228,10 +228,16 @@ This is a throughput quota, not an in-flight concurrency guarantee or a proven
 production capacity envelope. The existing per-endpoint login/report limits
 remain independent; institutional admission replaces only the default IP cap.
 
-Exhaustion returns `429` with `Retry-After` before account database lookup, graph
-work or request-body consumption. Authority failure or inconsistent live policy
-returns `503`, with no local-memory fallback. Active-account validation still
-follows successful admission. Existing token revocation remains worker-local;
+An initial capacity check returns `429` with `Retry-After` for an already
+exhausted budget before account lookup or body consumption. Capacity is checked
+again and atomically charged after active-account validation; a concurrent fill
+can therefore reject after that lookup, always before graph work. Disabled or
+deleted accounts do not consume quota. Invalid/stale credentials retain ordinary
+public access under the IP gate; protected routers retain their auth dependencies.
+Other early admission failures also consume the default IP budget. Authority failure or inconsistent live policy
+returns `503`, with no local-memory fallback. Redis checks and account lookups use separate bounded worker pools (16 each);
+full admission/account slots return `503` without queuing or borrowing the
+default worker pool. Existing token revocation remains worker-local;
 this feature does not provide distributed revocation.
 
 Redis must retain quota state without eviction for this guarantee. Closing an
