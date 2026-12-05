@@ -1,0 +1,404 @@
+rule_files:
+- ../alerts/slo-alerts.yml
+evaluation_interval: 1m
+tests:
+- name: availability 99.9 tier 10
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.9+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts: []
+- name: availability 99.9 tier 25
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.9+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit25
+    exp_alerts: []
+- name: availability 99.9 tier 50
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.9+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: availability 99.899 tier 10
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.899+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAAvailabilityCredit10
+        severity: warning
+        component: sla
+        proposed_credit_percent: '10'
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations: &id001
+        summary: Proposed SLA 10% credit tier
+        description: Availability is below 99.9% and at least 99%; month-to-date values
+          remain provisional.
+- name: availability 99.899 tier 25
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.899+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit25
+    exp_alerts: []
+- name: availability 99.899 tier 50
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99.899+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: availability 99 tier 10
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAAvailabilityCredit10
+        severity: warning
+        component: sla
+        proposed_credit_percent: '10'
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations: *id001
+- name: availability 99 tier 25
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit25
+    exp_alerts: []
+- name: availability 99 tier 50
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 99+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: availability 98.999 tier 10
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 98.999+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts: []
+- name: availability 98.999 tier 25
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 98.999+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit25
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAAvailabilityCredit25
+        severity: critical
+        component: sla
+        proposed_credit_percent: '25'
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations: &id002
+        summary: Proposed SLA 25% credit tier
+        description: Availability is below 99% and at least 95%; month-to-date values
+          remain provisional.
+- name: availability 98.999 tier 50
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 98.999+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: availability 95 tier 10
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 95+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts: []
+- name: availability 95 tier 25
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 95+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit25
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAAvailabilityCredit25
+        severity: critical
+        component: sla
+        proposed_credit_percent: '25'
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations: *id002
+- name: availability 95 tier 50
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 95+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: availability 94.999 tier 10
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 94.999+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts: []
+- name: availability 94.999 tier 25
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 94.999+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit25
+    exp_alerts: []
+- name: availability 94.999 tier 50
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 94.999+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAAvailabilityCredit50
+        severity: critical
+        component: sla
+        proposed_credit_percent: '50'
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations:
+        summary: Proposed SLA 50% credit tier
+        description: Availability is below 95%; proposed terms include client termination
+          rights after settled review.
+- name: missing inventory
+  interval: 1m
+  input_series:
+  - series: up{job="fardb-sla"}
+    values: 0+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryUnavailable
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAInventoryUnavailable
+        severity: warning
+        component: sla
+      exp_annotations:
+        summary: SLA enrollment inventory unavailable
+        description: The independent enrollment inventory is absent; SLA coverage
+          cannot be established.
+- name: zero enrollment is explicit
+  interval: 1m
+  input_series:
+  - series: fardb_sla_inventory_expected_reports{deployment="staging"}
+    values: 0+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryIncomplete
+    exp_alerts: []
+- name: missing expected windows
+  interval: 1m
+  input_series:
+  - series: fardb_sla_inventory_expected_reports{deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryIncomplete
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAInventoryIncomplete
+        severity: warning
+        component: sla
+        deployment: staging
+      exp_annotations:
+        summary: SLA enrollment series incomplete
+        description: Expected-report series disagree with the independent enrollment
+          count; do not infer coverage.
+- name: missing report
+  interval: 1m
+  input_series:
+  - series: fardb_sla_report_expected{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLACoverageIncomplete
+    exp_alerts:
+    - exp_labels:
+        alertname: SLACoverageIncomplete
+        severity: warning
+        component: sla
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations:
+        summary: SLA evidence incomplete
+        description: Monthly SLA coverage is incomplete; do not infer compliance or
+          settle credits.
+- name: incomplete report cannot credit
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 90+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 0+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: wrong month cannot authorize credit
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging"}
+    values: 90+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-11",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit50
+    exp_alerts: []
+- name: extra exporter labels preserve identity
+  interval: 1m
+  input_series:
+  - series: fardb_sla_availability_percent{tenant="institution",month="2026-12",deployment="staging",instance="reporter"}
+    values: 99.5+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAAvailabilityCredit10
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAAvailabilityCredit10
+        severity: warning
+        component: sla
+        proposed_credit_percent: '10'
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+        instance: reporter
+      exp_annotations: *id001
+- name: complete month-to-date latency boundary
+  interval: 1m
+  input_series:
+  - series: fardb_sla_latency_p95_seconds{tenant="institution",month="2026-12",deployment="staging"}
+    values: 0.25+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLALatencyTargetBreach
+    exp_alerts:
+    - exp_labels:
+        alertname: SLALatencyTargetBreach
+        severity: warning
+        component: sla
+        tenant: institution
+        month: 2026-12
+        deployment: staging
+      exp_annotations:
+        summary: Institutional query latency target breached
+        description: Eligible standard-query latency reached p95 250ms or p99 500ms.
+          Availability credit tiers do not apply to latency.
+- name: incomplete latency report
+  interval: 1m
+  input_series:
+  - series: fardb_sla_latency_p99_seconds{tenant="institution",month="2026-12",deployment="staging"}
+    values: 0.5+0x6
+  - series: fardb_sla_report_complete{tenant="institution",month="2026-12",deployment="staging"}
+    values: 0+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLALatencyTargetBreach
+    exp_alerts: []
+
+- name: SLA monitoring is opt-in
+  interval: 1m
+  input_series: []
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryUnavailable
+    exp_alerts: []
