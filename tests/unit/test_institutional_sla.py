@@ -298,6 +298,9 @@ def test_report_identity_mismatch_with_valid_hash_rejected(tmp_path, field, valu
     """A valid content hash cannot substitute a different enrolled identity."""
     data = report_data()
     data[field] = value
+    if field == "month":
+        data.update(observed_through="2026-11-01T00:00:00Z", eligible_minutes=44640)
+    MonthlySLAReport.model_validate(data)
     content = json.dumps(data).encode()
     digest = hashlib.sha256(content).hexdigest()
     directory = tmp_path / "institution"
@@ -305,7 +308,7 @@ def test_report_identity_mismatch_with_valid_hash_rejected(tmp_path, field, valu
     (directory / f"2026-11-{digest}.json").write_bytes(content)
     window = SLAWindow(tenant="institution", month="2026-11", sha256=digest)
     inventory = SLAInventory(schema_version=1, deployment="staging", windows=[window])
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="identity mismatch"):
         read_report(str(tmp_path), inventory, window)
 
 
