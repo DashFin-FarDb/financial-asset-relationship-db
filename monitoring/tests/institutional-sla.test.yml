@@ -265,6 +265,7 @@ tests:
     exp_alerts:
     - exp_labels:
         alertname: SLAInventoryUnavailable
+        job: fardb-sla
         severity: warning
         component: sla
       exp_annotations:
@@ -402,3 +403,41 @@ tests:
   - eval_time: 4m
     alertname: SLAInventoryUnavailable
     exp_alerts: []
+
+- name: independent replicated scrape inventories do not double count
+  interval: 1m
+  input_series:
+  - series: fardb_sla_inventory_expected_reports{job="fardb-sla",instance="api-a",deployment="staging"}
+    values: 1+0x6
+  - series: fardb_sla_inventory_expected_reports{job="fardb-sla",instance="api-b",deployment="staging"}
+    values: 1+0x6
+  - series: fardb_sla_report_expected{job="fardb-sla",instance="api-a",deployment="staging",tenant="institution",month="2026-12"}
+    values: 1+0x6
+  - series: fardb_sla_report_expected{job="fardb-sla",instance="api-b",deployment="staging",tenant="institution",month="2026-12"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryIncomplete
+    exp_alerts: []
+- name: healthy target cannot mask another missing inventory
+  interval: 1m
+  input_series:
+  - series: up{job="fardb-sla",instance="api-a"}
+    values: 1+0x6
+  - series: up{job="fardb-sla",instance="api-b"}
+    values: 0+0x6
+  - series: fardb_sla_inventory_expected_reports{job="fardb-sla",instance="api-a",deployment="staging"}
+    values: 0+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: SLAInventoryUnavailable
+    exp_alerts:
+    - exp_labels:
+        alertname: SLAInventoryUnavailable
+        job: fardb-sla
+        instance: api-b
+        severity: warning
+        component: sla
+      exp_annotations:
+        summary: SLA enrollment inventory unavailable
+        description: The independent enrollment inventory is absent; SLA coverage cannot be established.
