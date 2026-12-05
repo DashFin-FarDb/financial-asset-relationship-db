@@ -113,3 +113,88 @@ For file-based Compose secrets, host ownership and permissions are preserved.
 Grant read access to Alertmanager's container UID/GID `65534:65534` (for example,
 an administrator can assign that ownership and mode `0400`), while restricting
 host access. An operator-owned `0600` file will not be readable by the container.
+
+## Institutional SLA report export
+
+FastAPI `/api/sla/summary` returns the authenticated tenant's allowlisted report.
+`/api/sla/metrics` exports all enrolled windows only to the dedicated
+`SLA_METRICS_TOKEN` (at least 32 characters); user JWTs cannot scrape it.
+These series use a separate registry and do not appear in `/api/metrics`.
+
+Set API `SLA_INVENTORY_PATH`, `SLA_REPORTS_DIRECTORY` and preferably
+`SLA_METRICS_TOKEN_FILE` (a protected readable secret file). An explicitly configured
+file takes precedence and fails closed if unreadable/invalid. Direct
+`SLA_METRICS_TOKEN` remains available for process-based deployments.
+User access additionally requires an explicit current `TENANT_USER_BINDINGS` entry
+(`username:tenant`, comma-separated). Missing, duplicate or stale bindings deny
+report access; the legacy default tenant fallback is insufficient.
+The operator-owned inventory contains `schema_version: 1`, a `deployment`
+identifier and `windows`, each with `tenant`, UTC `month`, full report `sha256`
+and optional proposed `rps_target` (default 50). An explicit empty list means
+zero enrolled windows. Missing or invalid inventory is unavailable, not zero.
+
+Reports live at `<directory>/<tenant>/<month>-<sha256>.json`. Publish each complete
+content-addressed file before atomically replacing the inventory. Keep files
+outside the source tree, accessible only to authorized operators and the API.
+Full-file digest, tenant, month and deployment must match enrollment. Each report
+is limited to 8 KiB and enrollment to 256 windows, bounding report input reads to
+2 MiB per scrape; inventory input is separately limited to 1 MiB. Archive older
+windows outside active enrollment.
+
+Generate the exact required schemas before producing new reports:
+
+```bash
+python3 -c 'import json; from api.sla_models import SLAInventory, MonthlySLAReport; print(json.dumps({"inventory": SLAInventory.model_json_schema(), "report": MonthlySLAReport.model_json_schema()}, indent=2))'
+```
+
+The report records an aligned UTC `observed_through` cutoff, independent read/write
+minute-probe model, eligible/downtime/excluded/unknown minute counts, eligible
+standard-query sample count and p95/p99 seconds. Counts must cover exactly the
+elapsed month; downtime cannot exceed eligible minutes. Missing either probe
+makes a minute unknown, including when the other probe failed. Only when both
+probes are present does failure of either make the minute eligible downtime.
+Exclusions require retained approval evidence: maintenance notice at least 48
+hours in advance, or approved force majeure. Owners retain those receipts and
+underlying filtered query observations privately. The exporter validates declared
+arithmetic, identity and scope; it does not collect probes, recompute percentiles
+from raw samples, verify approval receipts or attest that observations occurred.
+
+Until approval-receipt verification is implemented, any nonzero excluded-minute
+count makes coverage incomplete and suppresses availability, credit and settlement
+eligibility. An operator assertion alone cannot approve an exclusion.
+
+Zero samples have null percentiles. Latency excludes 4xx and over-quota requests
+and covers standard graph traversal and relationship-index queries. Current-month
+cutoffs more than five minutes old are incomplete. Closed-month coverage must
+reach month end. Unknown coverage suppresses numeric compliance/credit readings;
+zero eligible minutes never mean 100% availability. Month-to-date credits remain
+indicative. RPS targets do not enable enforcement; a shared tenant limiter is
+required before offering an active quota. Retained scale measurements keep their
+original scope and validity.
+
+The optional Compose file enables the independent authenticated scrape without
+adding a secret prerequisite to the ordinary observability stack:
+
+```bash
+export SLA_METRICS_TOKEN_FILE=/absolute/path/to/protected-sla-token
+# Match the API token; grant the Prometheus container UID 65534 read access.
+docker compose -f docker-compose.observability.yml -f docker-compose.sla-monitoring.yml --profile sla up -d sla-prometheus
+```
+
+Prepare the existing Grafana/webhook prerequisites above for the base Compose
+model. The optional file is itself an SLA-only override: including it requires
+the token file even if a profile is disabled. It starts its Alertmanager dependency
+and restarts unless explicitly stopped. SLA Prometheus binds loopback port 9091 and targets the API's private
+export. Verify scrape health and recipient delivery during deployment; repository
+configuration alone is not hosted execution evidence.
+
+For production Compose, the API sees its named `/data` volume, not host paths.
+Publish reports/inventory into that volume, or add explicit read-only bind mounts
+using a local operator override. For example, mount an operator-owned host report
+directory at `/run/sla-reports:ro` and the token file at `/run/secrets/sla-token:ro`;
+set `SLA_REPORTS_DIRECTORY=/run/sla-reports`, `SLA_INVENTORY_PATH` to the mounted
+inventory path and `SLA_API_METRICS_TOKEN_FILE=/run/secrets/sla-token`. The latter
+sets the API container's `SLA_METRICS_TOKEN_FILE`; the scraper's host-side
+`SLA_METRICS_TOKEN_FILE` points to the same protected token bytes. Grant only the
+required container identities read access. Do not put a token value in Compose
+`environment`. The report API responses use `Cache-Control: no-store`.
