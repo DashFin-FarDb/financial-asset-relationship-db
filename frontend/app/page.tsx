@@ -6,6 +6,7 @@ import NetworkVisualization from "./components/NetworkVisualization";
 import axios from "axios";
 import InstitutionalDemo from "./components/InstitutionalDemo";
 import MetricsDashboard from "./components/MetricsDashboard";
+import InstitutionalSLAPanel from "./components/InstitutionalSLAPanel";
 import AssetList from "./components/AssetList";
 import type { Metrics, VisualizationData } from "./types/api";
 
@@ -79,25 +80,20 @@ function getTabClassName(isActive: boolean): string {
  *
  * @returns The JSX element for the content area, or `null` if no content is applicable.
  */
-function HomeContent({
-  activeTab,
-  vizData,
-  metrics,
-  metricsLoading,
-  visualizationLoading,
-  metricsError,
-  visualizationError,
-  onRetryMetrics,
-  onRetryVisualization,
-  onRetryAll,
-}: HomeContentProps) {
+function HomeContent(props: HomeContentProps) {
+  const {
+    activeTab,
+    vizData,
+    visualizationLoading,
+    visualizationError,
+    onRetryVisualization,
+  } = props;
   const tabPanelProps = {
     role: "tabpanel" as const,
     id: `tabpanel-${activeTab}`,
     "aria-labelledby": `tab-${activeTab}`,
     tabIndex: 0,
   };
-
   if (activeTab === "demonstrator") {
     return (
       <div {...tabPanelProps}>
@@ -122,14 +118,36 @@ function HomeContent({
     );
   }
 
-  if (
-    !vizData &&
-    !metrics &&
-    !visualizationLoading &&
-    !metricsLoading &&
-    visualizationError &&
-    metricsError
-  ) {
+  return <GraphContent {...props} />;
+}
+
+/** Render graph resources independently from the enclosing service-report panel. */
+function GraphContent({
+  activeTab,
+  vizData,
+  metrics,
+  metricsLoading,
+  visualizationLoading,
+  metricsError,
+  visualizationError,
+  onRetryMetrics,
+  onRetryVisualization,
+  onRetryAll,
+}: HomeContentProps) {
+  const tabPanelProps =
+    activeTab === "metrics"
+      ? {}
+      : {
+          role: "tabpanel" as const,
+          id: `tabpanel-${activeTab}`,
+          "aria-labelledby": `tab-${activeTab}`,
+          tabIndex: 0,
+        };
+
+  const noGraphData = !vizData && !metrics;
+  const requestsFinished = !visualizationLoading && !metricsLoading;
+  const bothRequestsFailed = Boolean(visualizationError && metricsError);
+  if (noGraphData && requestsFinished && bothRequestsFailed) {
     return (
       <div
         {...tabPanelProps}
@@ -174,85 +192,81 @@ function HomeContent({
 
   if (activeTab === "visualization") {
     return (
-      <div {...tabPanelProps} className="bg-white rounded-lg shadow-lg p-6">
-        {vizData ? (
-          <>
-            {visualizationError && (
-              <div className="mb-4 flex items-center justify-between gap-4 rounded-md border border-amber-200 bg-amber-50 p-4">
-                <output className="block text-sm text-amber-700">
-                  The latest refresh failed — showing the last successfully
-                  loaded graph.
-                </output>
-                <button
-                  type="button"
-                  onClick={onRetryVisualization}
-                  className="px-3 py-1 text-xs font-medium bg-amber-600 text-white rounded hover:bg-amber-700 transition-colors"
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            <NetworkVisualization data={vizData} />
-          </>
-        ) : (
-          <div className="text-center py-12 text-gray-600" role="alert">
-            <p>{visualizationError ?? "Visualization data is unavailable."}</p>
-            <div>
+      <GraphResourcePanel
+        panelProps={tabPanelProps}
+        content={vizData ? <NetworkVisualization data={vizData} /> : null}
+        error={visualizationError}
+        resource="graph"
+        unavailable="Visualization data is unavailable."
+        onRetry={onRetryVisualization}
+      />
+    );
+  }
+  return (
+    <GraphResourcePanel
+      panelProps={tabPanelProps}
+      content={metrics ? <MetricsDashboard metrics={metrics} /> : null}
+      error={metricsError}
+      resource="metrics"
+      unavailable="Metrics data is unavailable."
+      onRetry={onRetryMetrics}
+    />
+  );
+}
+
+/** Share resource refresh/error presentation without coupling the two requests. */
+function GraphResourcePanel({
+  panelProps,
+  content,
+  error,
+  resource,
+  unavailable,
+  onRetry,
+}: Readonly<{
+  panelProps: React.HTMLAttributes<HTMLDivElement>;
+  content: React.ReactNode;
+  error: string | null;
+  resource: "graph" | "metrics";
+  unavailable: string;
+  onRetry: () => void;
+}>) {
+  return (
+    <div {...panelProps} className="bg-white rounded-lg shadow-lg p-6">
+      {content ? (
+        <>
+          {error && (
+            <div className="mb-4 flex items-center justify-between gap-4 rounded-md border border-amber-200 bg-amber-50 p-4">
+              <output className="block text-sm text-amber-700">
+                The latest refresh failed — showing the last successfully loaded{" "}
+                {resource}.
+              </output>
               <button
                 type="button"
-                onClick={onRetryVisualization}
-                className="mt-4 px-4 py-2 bg-gray-800 text-white rounded-md hover:bg-gray-900 transition-colors"
+                onClick={onRetry}
+                className="px-3 py-1 text-xs font-medium bg-amber-600 text-white rounded hover:bg-amber-700 transition-colors"
               >
                 Retry
               </button>
             </div>
+          )}
+          {content}
+        </>
+      ) : (
+        <div className="text-center py-12 text-gray-600" role="alert">
+          <p>{error ?? unavailable}</p>
+          <div>
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-4 px-4 py-2 bg-gray-800 text-white rounded-md hover:bg-gray-900 transition-colors"
+            >
+              Retry
+            </button>
           </div>
-        )}
-      </div>
-    );
-  }
-
-  if (activeTab === "metrics") {
-    return (
-      <div {...tabPanelProps} className="bg-white rounded-lg shadow-lg p-6">
-        {metrics ? (
-          <>
-            {metricsError && (
-              <div className="mb-4 flex items-center justify-between gap-4 rounded-md border border-amber-200 bg-amber-50 p-4">
-                <output className="block text-sm text-amber-700">
-                  The latest refresh failed — showing the last successfully
-                  loaded metrics.
-                </output>
-                <button
-                  type="button"
-                  onClick={onRetryMetrics}
-                  className="px-3 py-1 text-xs font-medium bg-amber-600 text-white rounded hover:bg-amber-700 transition-colors"
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            <MetricsDashboard metrics={metrics} />
-          </>
-        ) : (
-          <div className="text-center py-12 text-gray-600" role="alert">
-            <p>{metricsError ?? "Metrics data is unavailable."}</p>
-            <div>
-              <button
-                type="button"
-                onClick={onRetryMetrics}
-                className="mt-4 px-4 py-2 bg-gray-800 text-white rounded-md hover:bg-gray-900 transition-colors"
-              >
-                Retry
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  return <div {...tabPanelProps} />;
+        </div>
+      )}
+    </div>
+  );
 }
 
 /**
@@ -543,18 +557,30 @@ export default function Home() {
 
       {/* Content */}
       <div className="container mx-auto px-4 py-8">
-        <HomeContent
-          activeTab={activeTab}
-          vizData={vizData}
-          metrics={metrics}
-          metricsLoading={metricsLoading}
-          visualizationLoading={visualizationLoading}
-          metricsError={metricsError}
-          visualizationError={visualizationError}
-          onRetryMetrics={onRetryMetrics}
-          onRetryVisualization={onRetryVisualization}
-          onRetryAll={onRetryAll}
-        />
+        <div
+          {...(activeTab === "metrics"
+            ? {
+                role: "tabpanel",
+                id: "tabpanel-metrics",
+                "aria-labelledby": "tab-metrics",
+                tabIndex: 0,
+              }
+            : {})}
+        >
+          {activeTab === "metrics" && <InstitutionalSLAPanel />}
+          <HomeContent
+            activeTab={activeTab}
+            vizData={vizData}
+            metrics={metrics}
+            metricsLoading={metricsLoading}
+            visualizationLoading={visualizationLoading}
+            metricsError={metricsError}
+            visualizationError={visualizationError}
+            onRetryMetrics={onRetryMetrics}
+            onRetryVisualization={onRetryVisualization}
+            onRetryAll={onRetryAll}
+          />
+        </div>
       </div>
 
       {/* Footer */}

@@ -69,9 +69,9 @@ name = "bandit"
 
 [[plugin]]
 name = "eslint"
-version = "8.57.0"
+version = "9.39.5"
 package_file = "frontend/package.json"
-package_filters = ["eslint", "jest"]
+package_filters = ["eslint", "jest", "typescript-eslint", "globals"]
 
 [[plugin]]
 name = "flake8"
