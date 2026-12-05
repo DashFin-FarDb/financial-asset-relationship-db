@@ -175,3 +175,19 @@ test("failed revocation retains the session and offers a retry", async () => {
   );
   expect(screen.getByRole("button", { name: "Sign out" })).toBeEnabled();
 });
+
+test("an already invalid report token can leave the local session", async () => {
+  jest
+    .mocked(api.signOutForSLA)
+    .mockRejectedValue({ isAxiosError: true, response: { status: 401 } });
+  render(<InstitutionalSLAPanel />);
+  submitCredentials();
+  await screen.findByText("99.800%");
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  await waitFor(() =>
+    expect(
+      screen.getByLabelText("Service report username"),
+    ).toBeInTheDocument(),
+  );
+  expect(screen.queryByText("99.800%")).not.toBeInTheDocument();
+});

@@ -6,7 +6,7 @@ import { api } from "../lib/api";
 import type { InstitutionalSLAReport } from "../types/api";
 
 /** Show only the signed-in tenant's report; credentials remain in component memory. */
-export default function InstitutionalSLAPanel() {
+function useSLAReportState() {
   const [username, setUsername] = useState("");
   const [month, setMonth] = useState("");
   const [password, setPassword] = useState("");
@@ -31,18 +31,15 @@ export default function InstitutionalSLAPanel() {
     setError("");
     setReport(null);
     try {
-      const accessToken =
-        token ??
-        (await api.signInForSLA(username, password, controller.signal))
-          .access_token;
-      if (controller.signal.aborted) return;
-      setToken(accessToken);
-      const nextReport = await api.getSLAReport(
-        accessToken,
-        controller.signal,
+      await fetchTenantReport({
+        token,
+        username,
+        password,
         month,
-      );
-      if (!controller.signal.aborted) setReport(nextReport);
+        signal: controller.signal,
+        onToken: setToken,
+        onReport: setReport,
+      });
     } catch (error_) {
       if (!controller.signal.aborted) {
         if (authenticationFailed(error_)) setToken(null);
@@ -56,6 +53,53 @@ export default function InstitutionalSLAPanel() {
       }
     }
   }
+
+  function clearSession() {
+    setToken(null);
+    setReport(null);
+    setUsername("");
+  }
+
+  return {
+    username,
+    setUsername,
+    month,
+    setMonth,
+    password,
+    setPassword,
+    token,
+    report,
+    setReport,
+    error,
+    setError,
+    loading,
+    setLoading,
+    controllerRef,
+    loadReport,
+    clearSession,
+  };
+}
+
+/** Show only the signed-in tenant's report; credentials remain in component memory. */
+export default function InstitutionalSLAPanel() {
+  const {
+    username,
+    setUsername,
+    month,
+    setMonth,
+    password,
+    setPassword,
+    token,
+    report,
+    setReport,
+    error,
+    setError,
+    loading,
+    setLoading,
+    controllerRef,
+    loadReport,
+    clearSession,
+  } = useSLAReportState();
 
   return (
     <section
@@ -144,11 +188,10 @@ export default function InstitutionalSLAPanel() {
               setError("");
               try {
                 await api.signOutForSLA(token, controllerRef.current?.signal);
-                setToken(null);
-                setReport(null);
-                setUsername("");
-              } catch {
-                setError("Sign-out could not be confirmed. Please retry.");
+                clearSession();
+              } catch (error_) {
+                if (authenticationFailed(error_)) clearSession();
+                else setError("Sign-out could not be confirmed. Please retry.");
               } finally {
                 setLoading(false);
               }
@@ -244,4 +287,30 @@ function reportError(failure: unknown) {
 function submitLabel(loading: boolean, signedIn: boolean) {
   if (loading) return "Loading report…";
   return signedIn ? "Refresh report" : "Sign in for service report";
+}
+
+/** Authenticate and fetch while guarding state updates after cancellation. */
+async function fetchTenantReport(
+  request: Readonly<{
+    token: string | null;
+    username: string;
+    password: string;
+    month: string;
+    signal: AbortSignal;
+    onToken: (token: string) => void;
+    onReport: (report: InstitutionalSLAReport) => void;
+  }>,
+) {
+  const accessToken =
+    request.token ??
+    (await api.signInForSLA(request.username, request.password, request.signal))
+      .access_token;
+  if (request.signal.aborted) return;
+  request.onToken(accessToken);
+  const report = await api.getSLAReport(
+    accessToken,
+    request.signal,
+    request.month,
+  );
+  if (!request.signal.aborted) request.onReport(report);
 }
