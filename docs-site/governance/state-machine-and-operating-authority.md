@@ -16,13 +16,13 @@ ADRs remain historical decision records. They explain why decisions were made at
 
 This document consolidates the current interpretation of:
 
-- `RebuildJobStatus` and rebuild-job fields in [`src/data/db_models.py`](../../src/data/db_models.py)
-- atomic rebuild-job update rules in [`src/data/repository.py`](../../src/data/repository.py)
-- runtime graph lifecycle states and transitions in [`api/graph_lifecycle.py`](../../api/graph_lifecycle.py)
-- distributed lock states, lifecycle states, fencing tokens, and TTL cap in [`src/data/distributed_lock.py`](../../src/data/distributed_lock.py)
-- rebuild heartbeat, checkpoint, cancellation, and persistence guards in [`api/routers/graph_admin.py`](../../api/routers/graph_admin.py)
-- stale-owner and inconsistency detection in [`src/logic/rebuild_failure_detection.py`](../../src/logic/rebuild_failure_detection.py)
-- RecoveryGate and reconciliation safety handling in [`src/logic/recovery_gate.py`](../../src/logic/recovery_gate.py)
+- `RebuildJobStatus` and rebuild-job fields in [`src/data/db_models.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/src/data/db_models.py)
+- atomic rebuild-job update rules in [`src/data/repository.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/src/data/repository.py)
+- runtime graph lifecycle states and transitions in [`api/graph_lifecycle.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/api/graph_lifecycle.py)
+- distributed lock states, lifecycle states, fencing tokens, and TTL cap in [`src/data/distributed_lock.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/src/data/distributed_lock.py)
+- rebuild heartbeat, checkpoint, cancellation, and persistence guards in [`api/routers/graph_admin.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/api/routers/graph_admin.py)
+- stale-owner and inconsistency detection in [`src/logic/rebuild_failure_detection.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/src/logic/rebuild_failure_detection.py)
+- RecoveryGate and reconciliation safety handling in [`src/logic/recovery_gate.py`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/src/logic/recovery_gate.py)
 - distributed-hosting validation targets in [`docs/testing/distributed-hosting-invariants.md`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/testing/distributed-hosting-invariants.md)
 
 ## Authority boundaries

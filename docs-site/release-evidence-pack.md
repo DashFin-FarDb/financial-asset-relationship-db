@@ -74,7 +74,7 @@ Required proof:
 Evidence sources:
 
 - [ADR 0001: Production Architecture](./adr/0001-production-architecture.md)
-- [Automation Scope Policy](../.github/AUTOMATION_SCOPE_POLICY.md)
+- [Automation Scope Policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/AUTOMATION_SCOPE_POLICY.md)
 - [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md)
 
 Manual release attachment:
@@ -286,7 +286,7 @@ Evidence sources:
 - [Governance Policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/GOVERNANCE.md)
 - [Enterprise Release Checklist](./release-checklist.md)
 - [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md)
-- [Automation Scope Policy](../.github/AUTOMATION_SCOPE_POLICY.md)
+- [Automation Scope Policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/AUTOMATION_SCOPE_POLICY.md)
 
 Manual release attachment:
 
@@ -396,7 +396,7 @@ treated as RC proof.
 ## Release Evidence Attachment Checklist
 
 Open one release-candidate evidence issue per release candidate using the
-[Release candidate evidence capture template](../.github/ISSUE_TEMPLATE/release_candidate_evidence.md). The issue is
+[Release candidate evidence capture template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/release_candidate_evidence.md). The issue is
 the operational record for hosted evidence, scanner review, operator sign-off, and DR rehearsal proof. For capture and
 classification details, operators should use the [Hosted Readiness Evidence Guide](./operations/hosted-readiness-evidence-guide.md).
 

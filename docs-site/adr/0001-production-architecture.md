@@ -142,9 +142,9 @@ The following are **explicitly out of scope** for this ADR and may be addressed 
 
 ## References
 
-- [ARCHITECTURE.md](../../ARCHITECTURE.md): System architecture diagrams
-- [DEPLOYMENT.md](../../DEPLOYMENT.md): Deployment procedures
-- [README.md](../../README.md): Project overview and quick start
+- [ARCHITECTURE.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/ARCHITECTURE.md): System architecture diagrams
+- [DEPLOYMENT.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/DEPLOYMENT.md): Deployment procedures
+- [README.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/README.md): Project overview and quick start
 - [docs/PR_SCOPE_GUARDRAILS.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/PR_SCOPE_GUARDRAILS.md): PR scope policy
 
 ## Authors

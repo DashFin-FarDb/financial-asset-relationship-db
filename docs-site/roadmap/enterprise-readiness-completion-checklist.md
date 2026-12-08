@@ -32,7 +32,7 @@ Sources for gate criteria and historical context:
 - [Enterprise Readiness Index](../enterprise-readiness-index.md)
 - [Enterprise Deployment Operating Model](../enterprise-deployment-operating-model.md)
 - [Enterprise Release Checklist](../release-checklist.md)
-- [Roadmap Status](../../ROADMAP_STATUS.md) (historical snapshot; used only for the Phase 1.4 item list)
+- [Roadmap Status](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/ROADMAP_STATUS.md) (historical snapshot; used only for the Phase 1.4 item list)
 
 Supporting detail is linked from each item. When this checklist and a source authority disagree, the source authority
 wins and this checklist must be corrected in its own PR. Checking a box here is not evidence; the linked evidence record
@@ -318,7 +318,7 @@ mutated to stage the drill.
 **Status:** Implementation closed in [#1916](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1916).
 The dated implementation and audit notes below preserve the delivery history.
 
-**Sources:** [ROADMAP_STATUS.md — Phase 1.4](../../ROADMAP_STATUS.md#phase-14---observability-enhancements-to-be-done),
+**Sources:** [ROADMAP_STATUS.md — Phase 1.4](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/ROADMAP_STATUS.md#phase-14---observability-enhancements-to-be-done),
 [Release checklist — Recovery / Rebuild Gate](../release-checklist.md#6-recovery--rebuild-gate).
 
 ### Completion criteria

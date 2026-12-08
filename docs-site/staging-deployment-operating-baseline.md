@@ -56,7 +56,7 @@ If any of these records are missing, staging promotion is blocked.
 ## Vercel Environment Mapping
 
 The selected deployment platform is Vercel. The repository is configured for a monorepo deployment in
-[`vercel.json`](../vercel.json):
+[`vercel.json`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/vercel.json):
 
 - requests under `/api/*` route to `api/main.py`;
 - all other requests route to the Next.js frontend under `frontend/`;
@@ -142,7 +142,7 @@ or production durable graph evidence.
 ## Staging Promotion Checklist
 
 Open one release-candidate evidence issue using the
-[Release candidate evidence capture template](../.github/ISSUE_TEMPLATE/release_candidate_evidence.md), then attach or
+[Release candidate evidence capture template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/release_candidate_evidence.md), then attach or
 link the following evidence:
 
 - [ ] Release commit SHA and full CI run.
@@ -210,5 +210,5 @@ promotion record.
 - [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md)
 - [Release Evidence Pack](./release-evidence-pack.md)
 - [Enterprise Release Checklist](./release-checklist.md)
-- [Release candidate evidence capture template](../.github/ISSUE_TEMPLATE/release_candidate_evidence.md)
+- [Release candidate evidence capture template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/release_candidate_evidence.md)
 - [State Machine and Operating Authority](./governance/state-machine-and-operating-authority.md)
