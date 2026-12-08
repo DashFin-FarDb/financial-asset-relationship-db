@@ -92,6 +92,11 @@ These alerts use both a short window (to detect spikes) and a long window (to en
 - `SLO_API_LATENCY_AVG_SECONDS` (default `0.1`): average request latency threshold.
 - `SLO_API_LATENCY_MIN_REQUESTS` (default `20`): the latency SLO is reported compliant until this many requests have been observed, so cold-start-dominated samples on new serverless instances do not raise breaches. During that warm-up `/api/slo/status` may show a negative margin while compliant. Set to `0` to disable the gate.
 
+The separate `slo_data_available{slo_name}` gauge reports whether the process had sufficient samples at its
+last evaluation. It starts at `0` before the first evaluation. Latency requires at least one observation and
+must meet the configured minimum; rebuild duration and error rate each require a nonzero observation count.
+This does not change the compliance verdict or indicate scrape health or recent traffic.
+
 ## Canonical Schema Usage
 
 All dashboards and alerts rely on the **Phase 3 Observability Layer**:
