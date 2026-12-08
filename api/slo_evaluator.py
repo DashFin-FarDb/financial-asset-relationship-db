@@ -96,21 +96,15 @@ class SLOEvaluator:
         is_compliant = not has_min_sample or current_avg <= threshold
         margin = threshold - current_avg
 
-        self._record_and_log(
-            slo_name="api_latency",
-            data_available=total_requests > 0 and has_min_sample,
-            is_compliant=is_compliant,
-            current_value=current_avg,
-            threshold=threshold,
-        )
-
-        return SLOEvaluationResult(
+        result = SLOEvaluationResult(
             slo_name="api_latency",
             is_compliant=is_compliant,
             current_value=current_avg,
             threshold=threshold,
             margin=margin,
         )
+        self._record_and_log(result, data_available=total_requests > 0 and has_min_sample)
+        return result
 
     def _check_rebuild_breach(self, threshold: float) -> bool:
         """Check histogram buckets for any rebuild exceeding threshold."""
@@ -157,21 +151,15 @@ class SLOEvaluator:
         # However, for lifetime reporting, we'll keep the average but ensure is_compliant is correct.
         margin = threshold - current_avg
 
-        self._record_and_log(
-            slo_name="rebuild_duration",
-            data_available=total_rebuilds > 0,
-            is_compliant=is_compliant,
-            current_value=current_avg,
-            threshold=threshold,
-        )
-
-        return SLOEvaluationResult(
+        result = SLOEvaluationResult(
             slo_name="rebuild_duration",
             is_compliant=is_compliant,
             current_value=current_avg,
             threshold=threshold,
             margin=margin,
         )
+        self._record_and_log(result, data_available=total_rebuilds > 0)
+        return result
 
     def evaluate_error_rate(self, metrics: dict[str, float]) -> SLOEvaluationResult:
         """Evaluate the overall API HTTP error rate against the error rate threshold."""
@@ -184,21 +172,15 @@ class SLOEvaluator:
         is_compliant = current_error_rate <= threshold
         margin = threshold - current_error_rate
 
-        self._record_and_log(
-            slo_name="error_rate",
-            data_available=total_requests > 0,
-            is_compliant=is_compliant,
-            current_value=current_error_rate,
-            threshold=threshold,
-        )
-
-        return SLOEvaluationResult(
+        result = SLOEvaluationResult(
             slo_name="error_rate",
             is_compliant=is_compliant,
             current_value=current_error_rate,
             threshold=threshold,
             margin=margin,
         )
+        self._record_and_log(result, data_available=total_requests > 0)
+        return result
 
     def evaluate_all(self, trigger_side_effects: bool = True) -> list[SLOEvaluationResult]:
         """Run all SLO evaluations and return the results.
@@ -215,19 +197,15 @@ class SLOEvaluator:
             self.evaluate_error_rate(metrics),
         ]
 
-    def _record_and_log(
-        self,
-        slo_name: str,
-        is_compliant: bool,
-        current_value: float,
-        threshold: float,
-        *,
-        data_available: bool,
-    ) -> None:
+    def _record_and_log(self, result: SLOEvaluationResult, *, data_available: bool) -> None:
         """Update both gauges and log compliance transitions."""
         if not self._trigger_side_effects:
             return
 
+        slo_name = result.slo_name
+        is_compliant = result.is_compliant
+        current_value = result.current_value
+        threshold = result.threshold
         update_slo_compliance_status(slo_name, is_compliant)
         update_slo_data_available(slo_name, data_available)
 

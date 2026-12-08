@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
-from api.slo_evaluator import SLOEvaluator
+from api.slo_evaluator import SLOEvaluationResult, SLOEvaluator
 from src.config.settings import Settings
 
 pytestmark = pytest.mark.unit
@@ -192,25 +192,28 @@ def test_transition_safe_logging(mock_settings: Settings, monkeypatch: pytest.Mo
     monkeypatch.setattr("api.slo_evaluator.update_slo_compliance_status", MagicMock())
     monkeypatch.setattr("api.slo_evaluator.update_slo_data_available", MagicMock())
 
+    breached = SLOEvaluationResult("api_latency", False, 0.5, 0.1, -0.4)
+    compliant = SLOEvaluationResult("api_latency", True, 0.05, 0.1, 0.05)
+
     # 1. First run - Breached. Should log.
-    evaluator._record_and_log("api_latency", is_compliant=False, current_value=0.5, threshold=0.1, data_available=True)
+    evaluator._record_and_log(breached, data_available=True)
     assert mock_log.call_count == 1
     assert mock_log.call_args[0][2].event == "slo_breach_detected"
 
     # 2. Second run - Still Breached. Should NOT log again.
     mock_log.reset_mock()
-    evaluator._record_and_log("api_latency", is_compliant=False, current_value=0.5, threshold=0.1, data_available=True)
+    evaluator._record_and_log(breached, data_available=True)
     assert mock_log.call_count == 0
 
     # 3. Third run - Recovered. Should log recovery.
     mock_log.reset_mock()
-    evaluator._record_and_log("api_latency", is_compliant=True, current_value=0.05, threshold=0.1, data_available=True)
+    evaluator._record_and_log(compliant, data_available=True)
     assert mock_log.call_count == 1
     assert mock_log.call_args[0][2].event == "slo_recovery_detected"
 
     # 4. Fourth run - Still Compliant. Should NOT log.
     mock_log.reset_mock()
-    evaluator._record_and_log("api_latency", is_compliant=True, current_value=0.05, threshold=0.1, data_available=True)
+    evaluator._record_and_log(compliant, data_available=True)
     assert mock_log.call_count == 0
 
 
