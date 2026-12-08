@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
-import subprocess
-import sys
 from dataclasses import dataclass
+from functools import partial
+from importlib.util import find_spec, module_from_spec
 from unittest.mock import MagicMock
 
+import prometheus_client
 import pytest
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
@@ -237,38 +238,37 @@ def test_api_latency_breach_not_logged_below_min_sample(
     assert mock_log.call_args[0][1] == logging.ERROR
 
 
-def test_slo_availability_starts_zero_without_initializing_verdicts() -> None:
-    """A fresh exporter surfaces all three availability series before it evaluates."""
-    source = """
-from api import metrics
-from prometheus_client import REGISTRY
-for name in ("api_latency", "rebuild_duration", "error_rate"):
-    labels = {"slo_name": name}
-    assert REGISTRY.get_sample_value("slo_data_available", labels) == 0
-    assert REGISTRY.get_sample_value("slo_compliance_status", labels) is None
-"""
-    subprocess.run([sys.executable, "-c", source], check=True, timeout=15)
+def test_slo_availability_starts_zero_without_initializing_verdicts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load a fresh metrics module with an isolated registry, as at startup."""
+    registry = CollectorRegistry()
+    for metric_type in (Counter, Gauge, Histogram):
+        monkeypatch.setattr(prometheus_client, metric_type.__name__, partial(metric_type, registry=registry))
+    spec = find_spec("api.metrics")
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(module_from_spec(spec))
+
+    for name in ("api_latency", "rebuild_duration", "error_rate"):
+        labels = {"slo_name": name}
+        assert registry.get_sample_value("slo_data_available", labels) == 0
+        assert registry.get_sample_value("slo_compliance_status", labels) is None
 
 
 @pytest.mark.parametrize(
-    ("minimum", "latency_count", "rebuild_count", "request_count", "expected_availability", "expected_verdicts"),
+    ("minimum", "sample_counts", "expected"),
     [
-        (10, 0, 0, 0, (0, 0, 0), (1, 1, 1)),
-        (10, 9, 1, 1, (0, 1, 1), (1, 1, 1)),
-        (10, 10, 1, 1, (1, 1, 1), (0, 1, 1)),
-        (0, 0, 0, 0, (0, 0, 0), (1, 1, 1)),
-        (0, 1, 0, 0, (1, 0, 0), (0, 1, 1)),
+        pytest.param(10, (0, 0, 0), ((0, 0, 0), (1, 1, 1)), id="no-samples"),
+        pytest.param(10, (9, 1, 1), ((0, 1, 1), (1, 1, 1)), id="below-latency-minimum"),
+        pytest.param(10, (10, 1, 1), ((1, 1, 1), (0, 1, 1)), id="at-latency-minimum"),
+        pytest.param(0, (0, 0, 0), ((0, 0, 0), (1, 1, 1)), id="zero-minimum-no-samples"),
+        pytest.param(0, (1, 0, 0), ((1, 0, 0), (0, 1, 1)), id="zero-minimum-one-sample"),
     ],
 )
 def test_data_availability_and_verdict_are_independent(
     mock_settings: Settings,
     monkeypatch: pytest.MonkeyPatch,
     minimum: int,
-    latency_count: int,
-    rebuild_count: int,
-    request_count: int,
-    expected_availability: tuple[int, int, int],
-    expected_verdicts: tuple[int, int, int],
+    sample_counts: tuple[int, int, int],
+    expected: tuple[tuple[int, int, int], tuple[int, int, int]],
 ) -> None:
     """Check published gauges without mutating the shared test registry."""
     registry = CollectorRegistry()
@@ -283,6 +283,7 @@ def test_data_availability_and_verdict_are_independent(
     latency = Histogram("http_request_duration_seconds", "test", registry=registry)
     rebuilds = Histogram("graph_rebuild_duration_seconds", "test", registry=registry, buckets=(300,))
     requests = Counter("http_requests", "test", registry=registry)
+    latency_count, rebuild_count, request_count = sample_counts
     for _ in range(latency_count):
         latency.observe(0.2)
     for _ in range(rebuild_count):
@@ -291,6 +292,7 @@ def test_data_availability_and_verdict_are_independent(
     settings = mock_settings.model_copy(update={"slo_api_latency_min_requests": minimum})
     results = SLOEvaluator(settings=settings).evaluate_all()
 
+    expected_availability, expected_verdicts = expected
     for result, available, verdict in zip(results, expected_availability, expected_verdicts, strict=True):
         labels = {"slo_name": result.slo_name}
         assert registry.get_sample_value("slo_data_available", labels) == available
