@@ -1,11 +1,15 @@
+---
+title: AI System Specification
+---
+
 # AI System Specification
 
 **Status:** current baseline for release-evidence docs readiness
 **Applies to:** Financial Asset Relationship Database (FarDB) production path
 **Audience:** operators, reviewers, and release-evidence runs
-**Related:** [Claims and truth policy](strategy/claims-and-truth-policy.md),
-[ADR 0001](adr/0001-production-architecture.md),
-[Release Evidence Pack](release-evidence-pack.md)
+**Related:** [Claims and truth policy](../docs/strategy/claims-and-truth-policy.md),
+[ADR 0001](../docs/adr/0001-production-architecture.md),
+[Release Evidence Pack](../docs/release-evidence-pack.md)
 
 This document supports transparency and human-oversight expectations analogous to
 EU AI Act Article 13 (transparency) and Article 14 (human oversight) for FarDB’s
@@ -33,7 +37,7 @@ general-purpose generative AI assistant or automated investment advisor.
 - Rebuild, recovery, and promotion workflows run under GitHub Environments with
   documented secrets and manual gates where required.
 - Release evidence is captured from workflow outputs and attached redacted
-  artefacts (see [Release Evidence Pack](release-evidence-pack.md)).
+  artefacts (see [Release Evidence Pack](../docs/release-evidence-pack.md)).
 
 **Not intended:**
 
@@ -48,15 +52,15 @@ general-purpose generative AI assistant or automated investment advisor.
 Operators and reviewers can determine system behaviour from:
 
 1. **Architecture declaration** — FastAPI + Next.js is production; Gradio is not
-   ([ADR 0001](adr/0001-production-architecture.md)).
+   ([ADR 0001](../docs/adr/0001-production-architecture.md)).
 2. **Public API surface** — OpenAPI from the FastAPI app; dashboard routes load
    graph/metrics data from documented endpoints.
 3. **Authorization boundary** — Hosted database deny-by-default for provider
    untrusted roles (`anon` / `authenticated`) per
-   [ADR 0007](adr/0007-database-authorization-boundary.md); FastAPI remains the
+   [ADR 0007](../docs/adr/0007-database-authorization-boundary.md); FastAPI remains the
    product ingress.
 4. **Claims discipline** — Statements about capability must follow
-   [claims and truth policy](strategy/claims-and-truth-policy.md) (CURRENT / NEXT /
+   [claims and truth policy](../docs/strategy/claims-and-truth-policy.md) (CURRENT / NEXT /
    RESEARCH / AMBITION).
 5. **Promotion logging** — Staging and production promotion workflows record
    promotion decisions for auditability.
