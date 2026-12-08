@@ -41,6 +41,30 @@ docker compose -f docker-compose.observability.yml up -d
 
 Grafana opens directly to `api-overview.json`, with `rebuild-operations.json` and `slo-compliance.json` provisioned under the **FarDB** folder. To route alerts to Slack or PagerDuty in hosted environments, mount secret files into `monitoring/alertmanager/alertmanager.yml` (`api_url_file` / `routing_key_file`).
 
+### Prometheus image and volume ownership
+
+Both Prometheus services (`prometheus` and the optional `sla-prometheus`) and the CI promtool check pin the same
+image: `prom/prometheus:v3.13.6-distroless`, by digest. 3.13 is the Prometheus LTS release, supported until
+2027-07-31 (see the [release cycle](https://prometheus.io/docs/introduction/release-cycle/)). Upgrade all three pins
+together.
+
+The distroless image runs as UID/GID 65532. Earlier releases (`v3.2.1`) ran as 65534 (`nobody`), so a
+`prometheus_data` or `sla-prometheus-data` volume they created is not writable by the new image and Prometheus fails
+with `open /prometheus/queries.active: permission denied`. The TSDB format is compatible; only file ownership changes.
+Fresh volumes need no action. For each existing volume, stop its service and run this once as an operator:
+
+```bash
+# Find the Compose-prefixed name, for example <project>_prometheus_data or <project>_sla-prometheus-data.
+docker volume ls --filter name=prometheus
+docker run --rm --user 0:0 --network none --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE \
+  --security-opt no-new-privileges --entrypoint chown --volume <volume>:/prometheus \
+  prom/prometheus:v3.2.1@sha256:6927e0919a144aa7616fd0137d4816816d42f6b816de3af269ab065250859a62 \
+  -R 65532:65532 /prometheus
+```
+
+The helper is the previous, digest-pinned Prometheus image, used only for its `chown`. Do not add it to Compose
+start-up.
+
 ## Setup Instructions
 
 ### 1. Prometheus Configuration
@@ -177,7 +201,7 @@ adding a secret prerequisite to the ordinary observability stack:
 
 ```bash
 export SLA_METRICS_TOKEN_FILE=/absolute/path/to/protected-sla-token
-# Match the API token; grant the Prometheus container UID 65534 read access.
+# Match the API token; grant the Prometheus container UID 65532 read access.
 docker compose -f docker-compose.observability.yml -f docker-compose.sla-monitoring.yml --profile sla up -d sla-prometheus
 ```
 

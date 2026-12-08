@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import yaml
@@ -94,4 +95,18 @@ def test_observability_compose_mounts_dashboards_and_pins_images() -> None:
     assert (
         "GF_INSTALL_PLUGINS=grafana-vercel-datasource,grafana-netlify-datasource,grafana-sentry-datasource"
         in grafana_env
+    )
+
+
+def test_prometheus_services_and_ci_promtool_share_one_digest_pinned_image() -> None:
+    """Both Prometheus services and the CI promtool validator pin the same image by digest."""
+    observability = yaml.safe_load((REPO_ROOT / "docker-compose.observability.yml").read_text(encoding="utf-8"))
+    sla = yaml.safe_load((REPO_ROOT / "docker-compose.sla-monitoring.yml").read_text(encoding="utf-8"))
+    image = observability["services"]["prometheus"]["image"]
+
+    assert re.fullmatch(r"prom/prometheus:v\d+\.\d+\.\d+(-distroless)?@sha256:[0-9a-f]{64}", image)
+    assert sla["services"]["sla-prometheus"]["image"] == image
+    ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert f'--entrypoint promtool --volume "$PWD/monitoring:/monitoring:ro" \\\n            {image} test rules' in (
+        ci_workflow
     )
