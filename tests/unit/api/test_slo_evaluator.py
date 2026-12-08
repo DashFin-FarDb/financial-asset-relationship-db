@@ -244,7 +244,8 @@ def test_slo_availability_starts_zero_without_initializing_verdicts(monkeypatch:
     for metric_type in (Counter, Gauge, Histogram):
         monkeypatch.setattr(prometheus_client, metric_type.__name__, partial(metric_type, registry=registry))
     spec = find_spec("api.metrics")
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     spec.loader.exec_module(module_from_spec(spec))
 
     for name in ("api_latency", "rebuild_duration", "error_rate"):
