@@ -12,12 +12,12 @@ title: Enterprise Readiness Index
 
 | Task                                         | Document                                                                                                                                                                              |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Check completion criteria for a tracked item | [Enterprise readiness checklist](../docs/roadmap/enterprise-readiness-completion-checklist.md)                                                                                        |
-| Qualify a release or collect its evidence    | [Release checklist](../docs/release-checklist.md) and [release evidence pack](../docs/release-evidence-pack.md)                                                                       |
-| Understand promotion, rollback, and recovery | [Deployment operating model](../docs/enterprise-deployment-operating-model.md) and [backup and restore runbook](../docs/runbooks/backup-restore-dr.md)                                |
-| Change a rebuild or recovery path            | [State machine and operating authority](../docs/governance/state-machine-and-operating-authority.md)                                                                                  |
-| Verify database authorization                | [ADR 0007](../docs/adr/0007-database-authorization-boundary.md) and [database authorization runbook](../docs/runbooks/database-authorization-closure.md)                              |
-| Capture evidence or run an operational drill | [Evidence capture framework](../docs/operations/operational-evidence-capture-framework.md) and [drill and scale pack](../docs/testing/operational-drill-and-scale-validation-pack.md) |
+| Check completion criteria for a tracked item | [Enterprise readiness checklist](./roadmap/enterprise-readiness-completion-checklist.md)                                                                                        |
+| Qualify a release or collect its evidence    | [Release checklist](./release-checklist.md) and [release evidence pack](./release-evidence-pack.md)                                                                       |
+| Understand promotion, rollback, and recovery | [Deployment operating model](./enterprise-deployment-operating-model.md) and [backup and restore runbook](./runbooks/backup-restore-dr.md)                                |
+| Change a rebuild or recovery path            | [State machine and operating authority](./governance/state-machine-and-operating-authority.md)                                                                                  |
+| Verify database authorization                | [ADR 0007](./adr/0007-database-authorization-boundary.md) and [database authorization runbook](./runbooks/database-authorization-closure.md)                              |
+| Capture evidence or run an operational drill | [Evidence capture framework](./operations/operational-evidence-capture-framework.md) and [drill and scale pack](./testing/operational-drill-and-scale-validation-pack.md) |
 
 ## Executive Summary
 
@@ -28,8 +28,8 @@ validation, security/governance documentation, DR documentation, and release evi
 part of the repository baseline.
 
 Boundary hardening follow-ups are tracked as stable IDs **H-P0-\*** … **H-P3-\*** in
-[Release Evidence Pack — Hardening backlog](../docs/release-evidence-pack.md#hardening-backlog-p0p3)
-and mirrored on the [enterprise-readiness PR board](../docs/archive/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
+[Release Evidence Pack — Hardening backlog](./release-evidence-pack.md#hardening-backlog-p0p3)
+and mirrored on the [enterprise-readiness PR board](./archive/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
 RC dispatch defaults to `hardening_tier=P0` (strict hosted readiness). Soft rehearsal uses `hardening_tier=none`.
 Cumulative tiers `P1`, `P2`, and `P3` are wired in `.github/workflows/release-evidence-verify.yml` (PR #2010) and validated by `tests/unit/test_hardening_tier_workflow.py`.
 
@@ -47,7 +47,7 @@ The remaining work is no longer primarily architectural. It is concentrated in l
 - deployment-specific scale or drill evidence when the release profile requires it. The November PG18 baseline
   and five completed scratch drills remain the evidence for their recorded scopes (#1983 and #1982).
 
-The DR documentation gap is closed at the strategy and runbook level through [ADR 0005](../docs/adr/0005-backup-restore-dr-strategy.md) and the [backup/restore/DR runbook](../docs/runbooks/backup-restore-dr.md). Final enterprise release readiness still requires operators to rehearse restore at least once and record the evidence in the release process.
+The DR documentation gap is closed at the strategy and runbook level through [ADR 0005](./adr/0005-backup-restore-dr-strategy.md) and the [backup/restore/DR runbook](./runbooks/backup-restore-dr.md). Final enterprise release readiness still requires operators to rehearse restore at least once and record the evidence in the release process.
 
 ### Dated evidence update — 2026-11-19
 
@@ -57,7 +57,7 @@ scale and functionality observations plus an operator-reported host-attested Pos
 proof. These results improve coverage of the project’s persistence and analysis behavior but do not establish a
 production-scale asset-graph workload or hosted staging. The PostgreSQL run’s exact source SHA and manifest SHA were
 not captured. See the
-[production-scale checklist item](../docs/roadmap/enterprise-readiness-completion-checklist.md#12-production-scale-validation)
+[production-scale checklist item](./roadmap/enterprise-readiness-completion-checklist.md#12-production-scale-validation)
 for the evidence boundary and remaining criteria.
 
 ### Dated evidence update — 2026-11-27
@@ -87,14 +87,14 @@ Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Action
 | Release and hosted evidence | [#1909](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1909), [#1912](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1912), [#1913](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1913), [#1915](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1915), and [#1923](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1923) remain open. GitHub Actions billing restoration enables dispatch. Closure still requires applicable exact-candidate checks, evidence and sign-off. |
 | Scratch drill records       | #1977–#1981 remain open as evidence records for passed scratch drills under closed parent #1919.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
-The [release evidence pack](../docs/release-evidence-pack.md) defines the release proof. The
-[completion checklist](../docs/roadmap/enterprise-readiness-completion-checklist.md) applies those criteria to each tracked item.
+The [release evidence pack](./release-evidence-pack.md) defines the release proof. The
+[completion checklist](./roadmap/enterprise-readiness-completion-checklist.md) applies those criteria to each tracked item.
 [PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044) landed the CircleCI repair for developer
 tracing dependencies and auth/rebuild regression coverage. Rebuild-job tenant ownership still needs disposition.
 
 ## Roadmap Status Snapshot
 
-Status legend follows the [Release Evidence Pack](../docs/release-evidence-pack.md): **Satisfied - automated**, **Satisfied - documented**, **Satisfied - manual evidence required**, **Partially satisfied**, and **Blocked**.
+Status legend follows the [Release Evidence Pack](./release-evidence-pack.md): **Satisfied - automated**, **Satisfied - documented**, **Satisfied - manual evidence required**, **Partially satisfied**, and **Blocked**.
 
 | Status                               | Current items                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -106,10 +106,10 @@ Status legend follows the [Release Evidence Pack](../docs/release-evidence-pack.
 
 ## Historical records
 
-The [readiness audit](../docs/audits/enterprise-readiness-audit.md) and [original roadmap](../docs/archive/enterprise-readiness-roadmap.md)
-explain the delivery sequence. The [PR plan](../docs/archive/enterprise-readiness-pr-plan.md),
-[PR board](../docs/archive/enterprise-readiness-pr-board.md), and [strategy snapshot](../docs/archive/current-state.md)
-retain earlier checkpoints. The [continuity ledger](../docs/strategy/fardb-project-continuity.md) traces decisions to their evidence.
+The [readiness audit](./audits/enterprise-readiness-audit.md) and [original roadmap](./archive/enterprise-readiness-roadmap.md)
+explain the delivery sequence. The [PR plan](./archive/enterprise-readiness-pr-plan.md),
+[PR board](./archive/enterprise-readiness-pr-board.md), and [strategy snapshot](./archive/current-state.md)
+retain earlier checkpoints. The [continuity ledger](./strategy/fardb-project-continuity.md) traces decisions to their evidence.
 
 ## Operational Rule
 

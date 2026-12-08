@@ -167,12 +167,12 @@ The release-blocking authorization gate closes only when:
 
 ## References
 
-- [ADR 0001: Production architecture](../../docs/adr/0001-production-architecture.md)
-- [ADR 0002: Hosted deployment and persistence](../../docs/adr/0002-hosted-deployment-and-persistence.md)
-- [State machine and operating authority](../../docs/governance/state-machine-and-operating-authority.md)
-- [Database authorization closure runbook](../../docs/runbooks/database-authorization-closure.md)
-- [Public redacted pass template](../../docs/evidence-records/templates/db-authz-public-redacted-pass.md)
-- [Restricted closure worksheet](../../docs/evidence-records/templates/db-authz-restricted-closure.md)
+- [ADR 0001: Production architecture](./0001-production-architecture.md)
+- [ADR 0002: Hosted deployment and persistence](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md)
+- [State machine and operating authority](../governance/state-machine-and-operating-authority.md)
+- [Database authorization closure runbook](../runbooks/database-authorization-closure.md)
+- [Public redacted pass template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/templates/db-authz-public-redacted-pass.md)
+- [Restricted closure worksheet](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/templates/db-authz-restricted-closure.md)
 - [Supabase: Securing the Data API](https://supabase.com/docs/guides/api/securing-your-api)
 - [Supabase: Row Level Security](https://supabase.com/docs/guides/database/postgres/row-level-security)
 - [PostgreSQL: Row security policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)

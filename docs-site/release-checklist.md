@@ -23,7 +23,7 @@ executing automated gate evidence and generating the release-evidence artifact +
 commit.
 
 For the auditable evidence matrix, targeted validation commands, workflow evidence, and manual artifacts for these
-gates, see the [Release Evidence Pack](../docs/release-evidence-pack.md).
+gates, see the [Release Evidence Pack](./release-evidence-pack.md).
 
 ### 1. Architecture Gate
 
@@ -57,7 +57,7 @@ gates, see the [Release Evidence Pack](../docs/release-evidence-pack.md).
 - Hosted readiness proves more than bounded health; it must prove durable graph evidence for staging and production.
 - Promotion requires an explicit durable graph-persistence smoke procedure.
 - A basic health check alone is not accepted as production proof.
-- Staging promotion follows the [Staging Deployment Operating Baseline](../docs/staging-deployment-operating-baseline.md).
+- Staging promotion follows the [Staging Deployment Operating Baseline](./staging-deployment-operating-baseline.md).
 
 ### 5. API Contract Gate
 
@@ -71,7 +71,7 @@ gates, see the [Release Evidence Pack](../docs/release-evidence-pack.md).
 
 **Exit criteria**
 
-- RecoveryGate behavior is fully aligned with the canonical state-machine and operating authority in [docs/governance/state-machine-and-operating-authority.md](../docs/governance/state-machine-and-operating-authority.md), or any intentional deferral is explicitly documented.
+- RecoveryGate behavior is fully aligned with the canonical state-machine and operating authority in [docs/governance/state-machine-and-operating-authority.md](./governance/state-machine-and-operating-authority.md), or any intentional deferral is explicitly documented.
 - Rebuild cancellation, lock-loss, and stale-owner paths are tested.
 - No stale owner can mutate rebuild state after a restart or lock loss.
 
@@ -88,7 +88,7 @@ gates, see the [Release Evidence Pack](../docs/release-evidence-pack.md).
 
 **Exit criteria**
 
-- State-machine and recovery invariants are documented in the current authoritative spec: [docs/governance/state-machine-and-operating-authority.md](../docs/governance/state-machine-and-operating-authority.md).
+- State-machine and recovery invariants are documented in the current authoritative spec: [docs/governance/state-machine-and-operating-authority.md](./governance/state-machine-and-operating-authority.md).
 - Operator ownership for deploy, rollback, restore, and persistence verification is explicit.
 - Exception handling and manual override paths are documented.
 - PR scope guardrails are followed for release-bound changes.
@@ -97,9 +97,9 @@ gates, see the [Release Evidence Pack](../docs/release-evidence-pack.md).
 
 **Exit criteria**
 
-- Backup and restore procedure exists: satisfied by [docs/runbooks/backup-restore-dr.md](../docs/runbooks/backup-restore-dr.md).
-- RPO and RTO are defined: satisfied by [ADR 0005](../docs/adr/0005-backup-restore-dr-strategy.md).
-- Rollback is distinguished from data restore: satisfied by the [Enterprise Deployment Operating Model](../docs/enterprise-deployment-operating-model.md#disaster-recovery).
+- Backup and restore procedure exists: satisfied by [docs/runbooks/backup-restore-dr.md](./runbooks/backup-restore-dr.md).
+- RPO and RTO are defined: satisfied by [ADR 0005](./adr/0005-backup-restore-dr-strategy.md).
+- Rollback is distinguished from data restore: satisfied by the [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md#disaster-recovery).
 - Restore has been rehearsed at least once: manual operator verification required before final enterprise release sign-off.
 
 ## Release Exit Criteria Summary

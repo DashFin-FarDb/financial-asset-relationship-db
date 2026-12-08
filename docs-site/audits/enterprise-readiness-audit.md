@@ -4,7 +4,7 @@ title: "Enterprise Production and Deployment Readiness Audit"
 
 # Enterprise Production and Deployment Readiness Audit
 
-> **Historical Point-in-Time Record (Superseded for Current Status):** This audit was authored on `2026-06-25` and is preserved for historical traceability. For current enterprise-readiness status, merged PRs through `#2011`, and active release gates, use [docs/enterprise-readiness-index.md](../../docs/enterprise-readiness-index.md).
+> **Historical Point-in-Time Record (Superseded for Current Status):** This audit was authored on `2026-06-25` and is preserved for historical traceability. For current enterprise-readiness status, merged PRs through `#2011`, and active release gates, use [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Date:** 2026-06-25
 **Last reconciled:** 2026-11-27 (superseded for current status by `docs/enterprise-readiness-index.md` at `main@02be2e729`; all H-P1–H-P3 hardenings, observability/OTLP/RBAC/Dependabot remediations, operational drills, PG18 `SCALE10K` baseline, ADR 0012, and operator sign-off have landed)

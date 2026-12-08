@@ -5,9 +5,9 @@ title: "Database Authorization Closure Runbook (ADR 0007 / H-P0-04)"
 # Database Authorization Closure Runbook (ADR 0007 / H-P0-04)
 
 **Status:** Staging closure Satisfied (`db_authz: PASS|run-30002002715` / #1525). Production twin still requires its own SHA-bound evidence when promoted.
-**Authorities:** [ADR 0007](../../docs/adr/0007-database-authorization-boundary.md),
-[Release Evidence Pack](../../docs/release-evidence-pack.md) (H-P0-04),
-[FPC-2026-07-21-01](../../docs/strategy/fardb-project-continuity.md).
+**Authorities:** [ADR 0007](../adr/0007-database-authorization-boundary.md),
+[Release Evidence Pack](../release-evidence-pack.md) (H-P0-04),
+[FPC-2026-07-21-01](../strategy/fardb-project-continuity.md).
 
 This runbook sets up and executes the ADR 0007 remediation sequence. It does **not** mutate databases by itself
 and does **not** publish restricted topology. Fill the restricted worksheet offline; attach only redacted pass/fail
@@ -58,7 +58,7 @@ Configure these as GitHub Environment **secrets** (not Environment variables—w
 `production-manual-gate`, `release-evidence` as applicable). Record **presence only** in public evidence—never paste
 values.
 
-See also [Staging Deployment Operating Baseline](../../docs/staging-deployment-operating-baseline.md).
+See also [Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md).
 
 ## Local dry-run (optional, non-CI)
 
@@ -93,9 +93,9 @@ Track progress with the
 [Database authorization closure](../../.github/ISSUE_TEMPLATE/database_authorization_closure.md) issue template.
 Use the worksheets:
 
-- Restricted: [db-authz-restricted-closure.md](../../docs/evidence-records/templates/db-authz-restricted-closure.md)
+- Restricted: [db-authz-restricted-closure.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/templates/db-authz-restricted-closure.md)
   (do **not** commit filled copies with live topology)
-- Public: [db-authz-public-redacted-pass.md](../../docs/evidence-records/templates/db-authz-public-redacted-pass.md)
+- Public: [db-authz-public-redacted-pass.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/templates/db-authz-public-redacted-pass.md)
 
 | Step | Action                                                                              | Evidence home                               |
 | ---- | ----------------------------------------------------------------------------------- | ------------------------------------------- |
@@ -154,8 +154,8 @@ still requires its own SHA-bound marker when that target is under promotion.
 
 ## Related documents
 
-- [ADR 0007](../../docs/adr/0007-database-authorization-boundary.md)
-- [Release Evidence Pack — hardening markers](../../docs/release-evidence-pack.md#hardening-evidence-markers)
-- [Operational Evidence Capture Framework](../../docs/operations/operational-evidence-capture-framework.md)
-- [Hosted Readiness Evidence Guide](../../docs/operations/hosted-readiness-evidence-guide.md)
-- [Staging Deployment Operating Baseline](../../docs/staging-deployment-operating-baseline.md)
+- [ADR 0007](../adr/0007-database-authorization-boundary.md)
+- [Release Evidence Pack — hardening markers](../release-evidence-pack.md#hardening-evidence-markers)
+- [Operational Evidence Capture Framework](../operations/operational-evidence-capture-framework.md)
+- [Hosted Readiness Evidence Guide](../operations/hosted-readiness-evidence-guide.md)
+- [Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md)

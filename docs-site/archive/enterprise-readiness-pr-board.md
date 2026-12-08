@@ -4,11 +4,11 @@ title: "Enterprise Readiness PR Board"
 
 # Enterprise Readiness PR Board
 
-> Historical planning record. Use the [enterprise readiness index](../../docs/enterprise-readiness-index.md)
-> for current status and issue closures. Use the [completion checklist](../../docs/roadmap/enterprise-readiness-completion-checklist.md)
+> Historical planning record. Use the [enterprise readiness index](../enterprise-readiness-index.md)
+> for current status and issue closures. Use the [completion checklist](../roadmap/enterprise-readiness-completion-checklist.md)
 > for gate criteria.
 
-For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../../docs/enterprise-readiness-index.md).
+For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Date:** 2026-11-19
 **Format:** Release evidence board
@@ -38,7 +38,7 @@ and an exact-SHA/target protected single-use permit. Its current routing conditi
 above. The earlier automated dependency cohort in
 PRs #1741 and #1743-#1747 is closed and is no longer an active merge queue.
 
-Status legend follows the [Release Evidence Pack](../../docs/release-evidence-pack.md): **Satisfied - automated**, **Satisfied - documented**, **Satisfied - manual evidence required**, **Partially satisfied**, and **Blocked**.
+Status legend follows the [Release Evidence Pack](../release-evidence-pack.md): **Satisfied - automated**, **Satisfied - documented**, **Satisfied - manual evidence required**, **Partially satisfied**, and **Blocked**.
 
 ## Implemented / Evidence-Backed Baseline
 
@@ -74,7 +74,7 @@ These are not stale roadmap items; they are bounded follow-up objectives.
 ## Hardening backlog (P0–P3)
 
 Canon IDs and automation mapping live in
-[Release Evidence Pack — Hardening backlog](../../docs/release-evidence-pack.md#hardening-backlog-p0p3).
+[Release Evidence Pack — Hardening backlog](../release-evidence-pack.md#hardening-backlog-p0p3).
 Do not reopen closed PR1–9 rows; track hardening here and in the evidence pack only.
 
 | ID                | Status                               | Exit criteria (short)                                                                                                    | Do not bundle with                       |

@@ -23,7 +23,7 @@ This document consolidates the current interpretation of:
 - rebuild heartbeat, checkpoint, cancellation, and persistence guards in [`api/routers/graph_admin.py`](../../api/routers/graph_admin.py)
 - stale-owner and inconsistency detection in [`src/logic/rebuild_failure_detection.py`](../../src/logic/rebuild_failure_detection.py)
 - RecoveryGate and reconciliation safety handling in [`src/logic/recovery_gate.py`](../../src/logic/recovery_gate.py)
-- distributed-hosting validation targets in [`docs/testing/distributed-hosting-invariants.md`](../../docs/testing/distributed-hosting-invariants.md)
+- distributed-hosting validation targets in [`docs/testing/distributed-hosting-invariants.md`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/testing/distributed-hosting-invariants.md)
 
 ## Authority boundaries
 
@@ -34,7 +34,7 @@ This specification governs operational interpretation. It does not replace:
 - ADR 0004 for the historical distributed-hosting semantics decision;
 - ADR 0005 or the DR runbook for backup schedule, retention, RPO/RTO, or restore procedure details.
 
-Disaster-recovery procedure details live in [ADR 0005](../../docs/adr/0005-backup-restore-dr-strategy.md) and the [backup/restore/DR runbook](../../docs/runbooks/backup-restore-dr.md). This document only defines the state-machine and authority rules that operators must respect before, during, and after those procedures.
+Disaster-recovery procedure details live in [ADR 0005](../adr/0005-backup-restore-dr-strategy.md) and the [backup/restore/DR runbook](../runbooks/backup-restore-dr.md). This document only defines the state-machine and authority rules that operators must respect before, during, and after those procedures.
 
 ## Rebuild job state machine
 
@@ -282,7 +282,7 @@ The following invariants are the current review and operating contract:
 
 ## Operator ownership and handoff boundaries
 
-Role names align with [`docs/enterprise-deployment-operating-model.md`](../../docs/enterprise-deployment-operating-model.md).
+Role names align with [`docs/enterprise-deployment-operating-model.md`](../enterprise-deployment-operating-model.md).
 
 ### Database migration and runtime authority
 
@@ -321,7 +321,7 @@ One person may hold multiple roles, but the active responsibility must be explic
 
 ## Exception authority and handling paths
 
-Exception handling must follow the CI-gate exception model in [`docs/GOVERNANCE.md`](../../docs/GOVERNANCE.md): an exception must state the affected gate or invariant, reason, risk assessment, expiry or follow-up issue, and explicit maintainer approval. Exceptions must be narrow, time-bound, and visible in the PR, release, or incident record. Permanent policy changes require a normal reviewed PR.
+Exception handling must follow the CI-gate exception model in [`docs/GOVERNANCE.md`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/GOVERNANCE.md): an exception must state the affected gate or invariant, reason, risk assessment, expiry or follow-up issue, and explicit maintainer approval. Exceptions must be narrow, time-bound, and visible in the PR, release, or incident record. Permanent policy changes require a normal reviewed PR.
 
 | Exception condition                     | Required action                                                                                                                       | Approval / authority                                                                                    | Manual-intervention rule                                                                                               |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |

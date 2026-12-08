@@ -18,7 +18,7 @@ title: "FarDB Project Continuity Ledger"
   or branch is designated as FarDb staging. The reviewed collection-only invocation is not available, so no production
   connection is authorized; collection results, the single-use permit, and hosted preflight remain pending.
   At that checkpoint no hosted preflight had been executed.
-- **Current status:** See the [enterprise readiness index](../../docs/enterprise-readiness-index.md#current-issue-and-evidence-status)
+- **Current status:** See the [enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status)
   for the later CQ-03D closures and open release gates. The ledger below preserves dated decisions and their evidence.
 
 **Cutoff scope:** The 2026-09-01 broad repository review and its source list describe `main` at
@@ -70,9 +70,9 @@ At the evidence cutoff:
   `e4fd4afdcced98a5857f9b9a9add3b7356e0835a6c8ada2df956120dcb4efe24`. PR #1770 was closed unmerged and issue
   [#1739](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1739) was closed as complete.
 - Phase 1 authority and completion evidence are recorded by
-  [ADR 0011](../../docs/adr/0011-governance-and-compliance-agent.md). Phase 2 implementation and completion evidence are
+  [ADR 0011](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0011-governance-and-compliance-agent.md). Phase 2 implementation and completion evidence are
   recorded by [FPC-2026-08-27-01](#fpc-2026-08-27-01--govern-gnc-after-phase-2-completion) and
-  [the dedicated Phase 2 governance document](../../docs/governance/gnc-phase-2-deterministic-advisory.md).
+  [the dedicated Phase 2 governance document](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/governance/gnc-phase-2-deterministic-advisory.md).
 - Capability boundary: Phase 2 adds a trusted-target, deterministic, non-blocking exact-head advisory. It adds no
   semantic model call, required check, ruleset, provider mutation, PR-code execution, auto-action, or merge
   enforcement. Phase 3 and every later phase require a new child contract and explicit ratification under
@@ -128,27 +128,27 @@ At the evidence cutoff:
 
 Primary authorities:
 
-- [Enterprise Readiness Index](../../docs/enterprise-readiness-index.md)
-- [Agent Task Entry Route](../../docs/agent-task-entry.md)
-- [Historical Current State of FarDB](../../docs/archive/current-state.md)
-- [Claims and Truth Policy](../../docs/strategy/claims-and-truth-policy.md)
-- [Release Evidence Pack](../../docs/release-evidence-pack.md)
-- [State Machine and Operating Authority](../../docs/governance/state-machine-and-operating-authority.md)
-- [PostgreSQL migration ledger and drift contract](../../docs/adr/0009-postgresql-migration-ledger-and-drift-contract.md)
-- [Historical receipt evidence and target-ledger profiles](../../docs/adr/0010-historical-receipt-evidence-and-target-ledger-profiles.md)
-- [Governance and Compliance agent](../../docs/adr/0011-governance-and-compliance-agent.md)
-- [Governed Relationship Assertion Contract v1](../../docs/governance/governed-relationship-assertion-contract-v1.md)
-- [GRAC v1 exact-SHA staging evidence and sign-off](../../docs/governance/grac-v1-exact-sha-evidence-signoff.md)
-- [The Big Read](../../docs/strategy/the-big-read.md)
+- [Enterprise Readiness Index](../enterprise-readiness-index.md)
+- [Agent Task Entry Route](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/agent-task-entry.md)
+- [Historical Current State of FarDB](../archive/current-state.md)
+- [Claims and Truth Policy](./claims-and-truth-policy.md)
+- [Release Evidence Pack](../release-evidence-pack.md)
+- [State Machine and Operating Authority](../governance/state-machine-and-operating-authority.md)
+- [PostgreSQL migration ledger and drift contract](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0009-postgresql-migration-ledger-and-drift-contract.md)
+- [Historical receipt evidence and target-ledger profiles](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0010-historical-receipt-evidence-and-target-ledger-profiles.md)
+- [Governance and Compliance agent](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0011-governance-and-compliance-agent.md)
+- [Governed Relationship Assertion Contract v1](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/governance/governed-relationship-assertion-contract-v1.md)
+- [GRAC v1 exact-SHA staging evidence and sign-off](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/governance/grac-v1-exact-sha-evidence-signoff.md)
+- [The Big Read](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/strategy/the-big-read.md)
 
 ## Commitments at their recorded checkpoints
 
 The statuses in this section describe each entry’s update date. The
-[enterprise readiness index](../../docs/enterprise-readiness-index.md#current-issue-and-evidence-status) records later closures.
+[enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status) records later closures.
 
 ### FPC-2026-12-01-AIRLOCK — Implement standalone ingestion staging
 
-- **Status:** NEXT. [ADR 0014](../../docs/adr/0014-ingestion-airlock-staging-boundary.md) defines the architecture.
+- **Status:** NEXT. [ADR 0014](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0014-ingestion-airlock-staging-boundary.md) defines the architecture.
 - **Owner:** FarDb maintainer.
 - **Completion evidence:** Implementation refs and staging results for schema parity, vault custody,
   reviewer-bound signing and replay-safe outbox delivery into the frozen GRAC v1 contract.
@@ -175,8 +175,8 @@ The statuses in this section describe each entry’s update date. The
 - **Next action and completion test:** Provide and validate the collection-only invocation against the approved
   procedure; then collect and review all required evidence without exposing raw provider output. Issue the permit only
   after every required result passes and actual/expected catalog digests match. Keep CQ-03D-02 on hold until then.
-- **Evidence:** [Database migration authority runbook](../../docs/runbooks/database-migration-authority.md#stage-1--bounded-read-only-evidence-collection),
-  [completion checklist item 1](../../docs/roadmap/enterprise-readiness-completion-checklist.md#1-cq-03d-02-hosted-read-only-preflight),
+- **Evidence:** [Database migration authority runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md#stage-1--bounded-read-only-evidence-collection),
+  [completion checklist item 1](../roadmap/enterprise-readiness-completion-checklist.md#1-cq-03d-02-hosted-read-only-preflight),
   and [issue #1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907).
 - **Last updated:** 2026-11-21
 
@@ -235,7 +235,7 @@ The statuses in this section describe each entry’s update date. The
   - `Codacy Security Scan`
   - `pysa`
 
-  `Security checks` was skipped because its Python matrix dependencies did not run. Exact-head local validation covered Python 3.10/3.11/3.12, Safety and Bandit security checks, and a production-container build/smoke; it did not run Codacy or Pysa analysis. CircleCI `python-test` and Sonar passed. CircleCI `python-lint`, `python-security`, `frontend-lint`, `frontend-build` and `docker-build` are compatibility-only dummy jobs, per [CI policy](../../docs/ci-required-checks-policy.md#platform-deduplication). DeepSource retained 12 baseline findings and lacked a coverage submission; Aikido SAST/IaC analysis was incomplete. The public PR records the exception and check history. Owner-held sanitized evidence is at `~/.local/share/fardb/evidence/pr1885-042df88`; `validation-summary.md` SHA-256 is `6bc940008265fa0205ed9912f8b2c22505016f0882311a4f3188ed231c13f892` and `logs.sha256` SHA-256 is `fbf80ef1bc0849658797cb0bd6a8bea093fc09c34deefe407db35458de4c6726`.
+  `Security checks` was skipped because its Python matrix dependencies did not run. Exact-head local validation covered Python 3.10/3.11/3.12, Safety and Bandit security checks, and a production-container build/smoke; it did not run Codacy or Pysa analysis. CircleCI `python-test` and Sonar passed. CircleCI `python-lint`, `python-security`, `frontend-lint`, `frontend-build` and `docker-build` are compatibility-only dummy jobs, per [CI policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/ci-required-checks-policy.md#platform-deduplication). DeepSource retained 12 baseline findings and lacked a coverage submission; Aikido SAST/IaC analysis was incomplete. The public PR records the exception and check history. Owner-held sanitized evidence is at `~/.local/share/fardb/evidence/pr1885-042df88`; `validation-summary.md` SHA-256 is `6bc940008265fa0205ed9912f8b2c22505016f0882311a4f3188ed231c13f892` and `logs.sha256` SHA-256 is `fbf80ef1bc0849658797cb0bd6a8bea093fc09c34deefe407db35458de4c6726`.
 
 - **Dependencies or blockers:** Before commercial deployment, run applicable hosted checks and obtain current analyzer and coverage evidence tied to the exact promoted commit and immutable artifact digest. Local substitutes are not passing GitHub Actions statuses. No hosted database operation or deployment was part of the exception.
 - **Last updated:** 2026-11-05
@@ -508,9 +508,9 @@ The statuses in this section describe each entry’s update date. The
   `5e45753705c10c2c4f50e0e9bc4d07b823d752ab`; reviewed implementation baseline
   `0a72dfee67aae4ef7cc44041347474a6a6e234cd`; tracker epic #1530 / children #1531–#1540; completed delivery
   sequence and exact-SHA sign-off in PR #1598; ADR 0008 Accepted; frozen contract
-  [governed-relationship-assertion-contract-v1.md](../../docs/governance/governed-relationship-assertion-contract-v1.md).
+  [governed-relationship-assertion-contract-v1.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/governance/governed-relationship-assertion-contract-v1.md).
 - **Evidence boundary:** The
-  [exact-SHA sign-off record](../../docs/governance/grac-v1-exact-sha-evidence-signoff.md) proves only
+  [exact-SHA sign-off record](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/governance/grac-v1-exact-sha-evidence-signoff.md) proves only
   `financial.bond.issuer_reference@1::financial_graph_current_view` in the recorded staging scope at `16d0a69c`.
 - **Next action:** Close runtime/migration authority before a new exact production qualification candidate is selected.
 - **Completion test:** A new candidate preserves the evidenced GRAC invariants while satisfying the separate
@@ -535,7 +535,7 @@ The statuses in this section describe each entry’s update date. The
 - **Decision or objective:** Treat FastAPI plus Next.js as the production product path and Gradio as non-production.
 - **Rationale and constraints:** Prevent prototype and demonstration surfaces from acquiring production authority or
   diverting enterprise-readiness work.
-- **Evidence and provenance:** [ADR 0001](../../docs/adr/0001-production-architecture.md), accepted 2026-04-17; reinforced by
+- **Evidence and provenance:** [ADR 0001](../adr/0001-production-architecture.md), accepted 2026-04-17; reinforced by
   `AGENTS.md` and repository automation policy.
 - **Last updated:** 2026-07-21
 
@@ -546,7 +546,7 @@ The statuses in this section describe each entry’s update date. The
 - **Decision or objective:** Use PostgreSQL for hosted durable state while preserving SQLite compatibility for local
   development and tests.
 - **Rationale and constraints:** Hosted graph truth cannot depend on process memory or an ephemeral filesystem.
-- **Evidence and provenance:** [ADR 0002](../../docs/adr/0002-hosted-deployment-and-persistence.md), adopted 2026-04-30.
+- **Evidence and provenance:** [ADR 0002](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md), adopted 2026-04-30.
 - **Last updated:** 2026-07-21
 
 ### FPC-2026-05-01-01 — Hosted readiness and durable graph round-trip foundations
@@ -556,9 +556,9 @@ The statuses in this section describe each entry’s update date. The
 - **Decision or objective:** Separate liveness from readiness, add hosted smoke checking, support PostgreSQL URL
   handling, and prove graph save/load fidelity including stale-row removal and legacy relationship expansion.
 - **Repository scope:** PRs #1096, #1100, #1103, #1107, #1108, #1114, and #1119.
-- **Evidence and provenance:** [Enterprise Readiness Index](../../docs/enterprise-readiness-index.md),
-  [roadmap](../../docs/archive/enterprise-readiness-roadmap.md),
-  [audit](../../docs/audits/enterprise-readiness-audit.md), repository tests, and merged history.
+- **Evidence and provenance:** [Enterprise Readiness Index](../enterprise-readiness-index.md),
+  [roadmap](../archive/enterprise-readiness-roadmap.md),
+  [audit](../audits/enterprise-readiness-audit.md), repository tests, and merged history.
 - **Last updated:** 2026-07-21
 
 ### FPC-2026-05-15-01 — Rebuild and recovery control plane made explicit
@@ -593,10 +593,10 @@ The statuses in this section describe each entry’s update date. The
   security/governance documentation, DR documentation, and release evidence.
 - **Repository scope:** PRs #1287 through #1301 and their canonical audit, roadmap, board, checklist, and evidence pack.
 - **Rationale and constraints:** Durable persistence gates restart, promotion, and DR; one PR equals one decision.
-- **Evidence and provenance:** [Enterprise Readiness Index](../../docs/enterprise-readiness-index.md),
-  [audit](../../docs/audits/enterprise-readiness-audit.md),
-  [roadmap](../../docs/archive/enterprise-readiness-roadmap.md),
-  [PR board](../../docs/archive/enterprise-readiness-pr-board.md), and merged implementation.
+- **Evidence and provenance:** [Enterprise Readiness Index](../enterprise-readiness-index.md),
+  [audit](../audits/enterprise-readiness-audit.md),
+  [roadmap](../archive/enterprise-readiness-roadmap.md),
+  [PR board](../archive/enterprise-readiness-pr-board.md), and merged implementation.
 - **Last updated:** 2026-07-21
 
 ### FPC-2026-06-27-01 — Release evidence became a canonical operating discipline
@@ -627,7 +627,7 @@ The statuses in this section describe each entry’s update date. The
 - **Type:** Release milestone
 - **Status:** Verified
 - **Decision or objective:** Capture an auditable release record for RC1 / Objective 2 follow-up.
-- **Evidence and provenance:** [RC1 evidence record](../../docs/evidence-records/rc1-objective-2-follow-up.md) identifies release
+- **Evidence and provenance:** [RC1 evidence record](../evidence-records/rc1-objective-2-follow-up.md) identifies release
   commit `c54323552e44032c79f99d377b0881a1ddaf6368`, reports CI success, persisted hosted startup with 19 assets and
   73 relationships, scanner review, named operators, and a passed restore rehearsal. The record marks the candidate
   approved.
@@ -654,7 +654,7 @@ The statuses in this section describe each entry’s update date. The
 - **Decision or objective:** Make FastAPI the only product ingress to canonical database state; revoke unintended
   untrusted provider-role authority; separate application, migration, recovery, and administrative authority; and
   verify the boundary with bounded tooling and restricted evidence.
-- **Evidence and provenance:** [ADR 0007](../../docs/adr/0007-database-authorization-boundary.md) and
+- **Evidence and provenance:** [ADR 0007](../adr/0007-database-authorization-boundary.md) and
   `scripts/check_database_authorization.py`, merged through PR #1482 on 2026-07-19.
 - **Constraints:** The contract and checker are implemented, but live target-environment closure is not verified by the
   public repository evidence reviewed for this ledger.
@@ -708,19 +708,19 @@ The statuses in this section describe each entry’s update date. The
    artefact is under promotion.
 2. **Current-release identity:** RC1 is approved for its June 2026 SHA. No later SHA inherits that approval. Select the
    next immutable candidate before claiming a current enterprise release.
-3. **Documentation freshness:** The [Enterprise Readiness Index](../../docs/enterprise-readiness-index.md) dated 2026-07-15
+3. **Documentation freshness:** The [Enterprise Readiness Index](../enterprise-readiness-index.md) dated 2026-07-15
    predates PR #1482 and the 2026-07-20 through 2026-07-21 hardening sequence. Reconcile its implementation inventory
    when the next release record is prepared.
 4. **Tracker vs ledger:** Active commitments in this ledger may outlive or precede open GitHub issues/PRs. Empty or
    sparse trackers are not evidence that release gates are satisfied.
 5. **GRAC claim boundary:** ADR 0008 and the frozen contract define semantics. The
-   [exact-SHA sign-off](../../docs/governance/grac-v1-exact-sha-evidence-signoff.md) supersedes earlier all-`NEXT` wording only
+   [exact-SHA sign-off](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/governance/grac-v1-exact-sha-evidence-signoff.md) supersedes earlier all-`NEXT` wording only
    for `financial.bond.issuer_reference@1::financial_graph_current_view` in the recorded staging scope. Production,
    capacity, second-predicate, and broader-domain claims remain `NEXT`.
 
 ## Agent-ready handoff
 
-Start with the [current issue and evidence status](../../docs/enterprise-readiness-index.md#current-issue-and-evidence-status).
+Start with the [current issue and evidence status](../enterprise-readiness-index.md#current-issue-and-evidence-status).
 The cutoff material below preserves the historical handoff.
 
 ### Verified state at the historical cutoff
@@ -760,9 +760,9 @@ The cutoff material below preserves the historical handoff.
 
 ### Current navigation
 
-Use the [agent task entry route](../../docs/agent-task-entry.md) to select work and the
-[enterprise readiness index](../../docs/enterprise-readiness-index.md#current-issue-and-evidence-status)
-to identify outstanding evidence. Use the [database migration authority runbook](../../docs/runbooks/database-migration-authority.md)
+Use the [agent task entry route](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/agent-task-entry.md) to select work and the
+[enterprise readiness index](../enterprise-readiness-index.md#current-issue-and-evidence-status)
+to identify outstanding evidence. Use the [database migration authority runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md)
 for the bounded procedure if a future target-specific action is separately authorized.
 
 ### Completion test
@@ -779,7 +779,7 @@ credential-bootstrap authority.
 - **Hosted `H-P2-03` migration (PR #1976):** Applied `20261127030000_enforce_single_running_rebuild_job.sql` to hosted Supabase with SHA-bound verification (`docs/evidence-records/hp203-single-running-index-migration-48a36108.md`).
 - **Operational drills, scale validation, ADR 0012, and operator sign-off (PRs #1982–#1985):** Closed `#1919` (all 5 operational drills passed), `#1918` (PostgreSQL 18.6 `SCALE10K` 10,000-asset / 50,000-relationship baseline), `#1920` (`docs/adr/0012-multi-region-and-advanced-hosting-strategy.md`), and `#1914` (`docs/evidence-records/operator-signoff-bf624469-2026-11-27.md`).
 - **Repository documentation cleanup (PRs #1986–#1990):** Archived 118 historical root and `docs/` files locally with SHA-256 manifests and refreshed core developer docs (`TESTING.md`, `DATABASE.md`, `QUICK_START.md`, `DOCKER.md`, `DEPLOYMENT.md`, `ARCHITECTURE.md`, `README.md`).
-- **Release evidence:** See the [current issue and evidence status](../../docs/enterprise-readiness-index.md#current-issue-and-evidence-status).
+- **Release evidence:** See the [current issue and evidence status](../enterprise-readiness-index.md#current-issue-and-evidence-status).
 
 ## Backfill coverage and gaps
 

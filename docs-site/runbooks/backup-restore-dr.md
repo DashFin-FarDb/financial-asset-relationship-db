@@ -4,7 +4,7 @@ title: "Backup, Restore, and Disaster Recovery Runbook"
 
 # Backup, Restore, and Disaster Recovery Runbook
 
-For strategy, recovery objectives, and data classification, see [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](../../docs/adr/0005-backup-restore-dr-strategy.md).
+For strategy, recovery objectives, and data classification, see [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](../adr/0005-backup-restore-dr-strategy.md).
 
 ## Preamble
 
@@ -316,10 +316,11 @@ If a future schema renames `sanitized_failure_category` to `failure_category`, u
 
 For hosted PostgreSQL restores, the restored schema should come from PITR or the `pg_restore` dump. Do not run `migrations/001_initial.sql` through `psql`; the repository SQL migration files are SQLite-oriented, and a full PostgreSQL restore already contains schema and data.
 
-If the restore point predates repository compatibility migrations, first point `DATABASE_URL`,
-`ASSET_GRAPH_DATABASE_URL`, and `COORDINATION_DATABASE_URL` at their intended restored Auth, Asset Graph, and
-Coordination targets. Verify each target identity using the provider project/reference and database name without
-printing credentials. Only then run the explicit database migration command, before restarting live traffic.
+If the restore point predates repository compatibility migrations, keep live traffic stopped. Verify the restored
+Auth, Asset Graph, and Coordination target identities without printing credentials, then follow the
+[database migration authority runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md)
+for the applicable profile and approval gates before restarting traffic. The local migration command below rejects
+hosted targets and must not be used to modify a hosted restore.
 
 Current operator migration behavior (evidence: `scripts/migrate_database.py`, `scripts/postgresql_ledger.py`,
 `src/data/database.py` `init_db`, `src/data/migrations.py`, and `src/data/db_models.py`
@@ -342,7 +343,7 @@ Current operator migration behavior (evidence: `scripts/migrate_database.py`, `s
 For local SQLite validation only (**landed**), use `src.data.migrations.apply_migrations(db_path)` (`src/data/migrations.py`).
 
 FastAPI startup calls the read-only compatibility verifier and fails closed; it does not run any of the migration
-steps above. Follow [the database migration authority runbook](../../docs/runbooks/database-migration-authority.md) and run:
+steps above. For a disposable or validated loopback target only, follow the database migration authority runbook and run:
 
 ```bash
 python -m scripts.migrate_database

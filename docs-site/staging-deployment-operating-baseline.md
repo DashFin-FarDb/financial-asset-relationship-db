@@ -15,7 +15,7 @@ required provider boundaries, Vercel environment mapping, environment-variable e
 and staging promotion evidence path.
 
 For the operator procedure that distinguishes frontend API routing from Supabase Data API and database persistence,
-see the [Hosted UI, API, and Supabase Data Path runbook](../docs/runbooks/hosted-ui-api-and-supabase-data-path.md).
+see the [Hosted UI, API, and Supabase Data Path runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/hosted-ui-api-and-supabase-data-path.md).
 
 This document does not contain secret values, raw connection strings, access tokens, provider credentials, or full
 deployment logs.
@@ -124,7 +124,7 @@ global/default for its URL. The global secret is not required when every boundar
 `public` only. First confirm the named GitHub Environments exist (`staging`, `staging-manual-gate`,
 `release-evidence`, and production twins as applicable), then configure these secrets on every Environment the
 selected workflow can enter (including `*-manual-gate`). Operator procedure:
-[Database authorization closure runbook](../docs/runbooks/database-authorization-closure.md).
+[Database authorization closure runbook](./runbooks/database-authorization-closure.md).
 
 Record only variable presence, provider labels, project labels, redacted URLs, and reviewer sign-off.
 
@@ -156,7 +156,7 @@ link the following evidence:
       absent.
 - [ ] H-P0-04 authz gate: GitHub Environment has asset-graph, auth/app (or postgres fallback), **and**
       `COORDINATION_DATABASE_URL` pointing at the effective coordination boundary (required by the workflow even when
-      topology uses a documented shared-boundary fallback; see [closure runbook](../docs/runbooks/database-authorization-closure.md)).
+      topology uses a documented shared-boundary fallback; see [closure runbook](./runbooks/database-authorization-closure.md)).
 - [ ] Preview durability label for any preview evidence used.
 - [ ] Hosted readiness with durable persistence required:
 
@@ -205,10 +205,10 @@ promotion record.
 
 ## Related Documents
 
-- [Hosted Readiness Evidence Guide](../docs/operations/hosted-readiness-evidence-guide.md)
-- [Database authorization closure runbook](../docs/runbooks/database-authorization-closure.md)
-- [Enterprise Deployment Operating Model](../docs/enterprise-deployment-operating-model.md)
-- [Release Evidence Pack](../docs/release-evidence-pack.md)
-- [Enterprise Release Checklist](../docs/release-checklist.md)
+- [Hosted Readiness Evidence Guide](./operations/hosted-readiness-evidence-guide.md)
+- [Database authorization closure runbook](./runbooks/database-authorization-closure.md)
+- [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md)
+- [Release Evidence Pack](./release-evidence-pack.md)
+- [Enterprise Release Checklist](./release-checklist.md)
 - [Release candidate evidence capture template](../.github/ISSUE_TEMPLATE/release_candidate_evidence.md)
-- [State Machine and Operating Authority](../docs/governance/state-machine-and-operating-authority.md)
+- [State Machine and Operating Authority](./governance/state-machine-and-operating-authority.md)

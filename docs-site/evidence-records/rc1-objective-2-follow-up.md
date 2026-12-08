@@ -6,7 +6,7 @@ title: "RC1 / Objective 2 Follow-up Evidence Record"
 
 **Status:** Satisfied
 **Live issue record:** [#1330](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1330)
-**Canonical framework:** [Operational Evidence Capture Framework](../../docs/operations/operational-evidence-capture-framework.md)
+**Canonical framework:** [Operational Evidence Capture Framework](../operations/operational-evidence-capture-framework.md)
 
 ## Release Candidate
 
@@ -15,11 +15,11 @@ title: "RC1 / Objective 2 Follow-up Evidence Record"
 **Target environment:** Staging
 **Evidence owner:** mohavro
 **Capture date:** 2026-06-29
-**Canonical evidence framework/version:** [docs/operations/operational-evidence-capture-framework.md](../../docs/operations/operational-evidence-capture-framework.md)
+**Canonical evidence framework/version:** [docs/operations/operational-evidence-capture-framework.md](../operations/operational-evidence-capture-framework.md)
 **Related RC planning issue:** [#1304](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1304)
 **Live RC evidence issue:** [#1330](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1330)
 **Linked restore rehearsal evidence issue:** [#1310](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1310)
-**Linked operational drill evidence references:** [Operational Drill and Scale-Validation Pack](../../docs/testing/operational-drill-and-scale-validation-pack.md)
+**Linked operational drill evidence references:** [Operational Drill and Scale-Validation Pack](../testing/operational-drill-and-scale-validation-pack.md)
 
 ## Scope
 
@@ -68,7 +68,7 @@ Objective 2 follow-up. It is a committed companion record, not a substitute for 
 
 **Evidence tier:** hosted target evidence
 
-The staging topology is defined in [docs/staging-deployment-operating-baseline.md](../../docs/staging-deployment-operating-baseline.md).
+The staging topology is defined in [docs/staging-deployment-operating-baseline.md](../staging-deployment-operating-baseline.md).
 
 | Field                          | Value                                                                                                                                                                                                                 |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -4,7 +4,7 @@ title: "Enterprise Readiness Completion Checklist"
 
 # Enterprise Readiness Completion Checklist
 
-For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../../docs/enterprise-readiness-index.md).
+For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Publication date:** 2026-11-16
 **Status reconciliation:** 2026-11-29
@@ -16,22 +16,22 @@ operation, or replace the evidence authorities it summarizes.
 
 Each item below lists:
 
-- **Status** — recorded outcome or evidence still required. See the [current issue status](../../docs/enterprise-readiness-index.md#current-issue-and-evidence-status) for closure links.
+- **Status** — recorded outcome or evidence still required. See the [current issue status](../enterprise-readiness-index.md#current-issue-and-evidence-status) for closure links.
 - **Completion criteria** — every applicable unchecked requirement on an open item must be met before closure.
   A closed issue records an outcome within the scope of its linked evidence. Closure may record an accepted decision,
   documentation, or a verified execution. For an execution claim, use the linked run evidence for the exact target and
   candidate. Apply any relevant unchecked criteria again when qualifying a later target or candidate.
 - **Non-negotiable boundary** — what the item must never do, even when convenient.
 - **PR mapping** — each item maps to a single-decision PR (or, where stated, one PR per sub-item) under the
-  repository's one-decision-per-PR rule in [PR Scope Guardrails](../../docs/PR_SCOPE_GUARDRAILS.md). Evidence-only items close
+  repository's one-decision-per-PR rule in [PR Scope Guardrails](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/PR_SCOPE_GUARDRAILS.md). Evidence-only items close
   through an evidence record and its tracking issue; any repository change they need is still one decision per PR.
 
 Sources for gate criteria and historical context:
 
-- [Enterprise Readiness Remediation Roadmap](../../docs/archive/enterprise-readiness-roadmap.md)
-- [Enterprise Readiness Index](../../docs/enterprise-readiness-index.md)
-- [Enterprise Deployment Operating Model](../../docs/enterprise-deployment-operating-model.md)
-- [Enterprise Release Checklist](../../docs/release-checklist.md)
+- [Enterprise Readiness Remediation Roadmap](../archive/enterprise-readiness-roadmap.md)
+- [Enterprise Readiness Index](../enterprise-readiness-index.md)
+- [Enterprise Deployment Operating Model](../enterprise-deployment-operating-model.md)
+- [Enterprise Release Checklist](../release-checklist.md)
 - [Roadmap Status](../../ROADMAP_STATUS.md) (historical snapshot; used only for the Phase 1.4 item list)
 
 Supporting detail is linked from each item. When this checklist and a source authority disagree, the source authority
@@ -45,7 +45,7 @@ General rules that apply to every item:
   evidence record.
 - Evidence is SHA-bound. Approval for one release SHA or target is not inherited by a later SHA or target.
 - A PR that changes governed rebuild/recovery/persistence behaviour must update
-  [State Machine and Operating Authority](../../docs/governance/state-machine-and-operating-authority.md) or prove the canonical
+  [State Machine and Operating Authority](../governance/state-machine-and-operating-authority.md) or prove the canonical
   interpretation is unchanged.
 
 ## Summary
@@ -67,17 +67,17 @@ General rules that apply to every item:
 | 13  | Operational drills execution             | Closed — five scratch drills passed    | 4, 8       | [#1919](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1919) |
 | 14  | Multi-region / advanced hosting strategy | Closed — ADR 0012 strategy decision    | 3, 7, 12   | [#1920](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1920) |
 
-The [roadmap](../../docs/archive/enterprise-readiness-roadmap.md#proposed-delivery-order) records the original delivery order.
+The [roadmap](../archive/enterprise-readiness-roadmap.md#proposed-delivery-order) records the original delivery order.
 
 ## 1. CQ-03D-02 hosted read-only preflight
 
 **Status:** Closed with a hosted read-only PASS in [#1907](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1907#issuecomment-7201350568) on `24917b6fb911ea75af41228279c3d0bb871c8d74`. The
-[database migration authority runbook](../../docs/runbooks/database-migration-authority.md#cq-03d-approval-pack-and-read-only-preflight)
+[database migration authority runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md#cq-03d-approval-pack-and-read-only-preflight)
 owns the procedure for any newly authorized target.
 
-**Sources:** [Roadmap — CQ-03 programme](../../docs/archive/enterprise-readiness-roadmap.md#current-critical-path-programme--cq-03-postgresql-ledger-adoption),
-[Database migration authority runbook — CQ-03D](../../docs/runbooks/database-migration-authority.md#cq-03d-approval-pack-and-read-only-preflight),
-[Operating model — PostgreSQL migration authority](../../docs/enterprise-deployment-operating-model.md#postgresql-migration-authority).
+**Sources:** [Roadmap — CQ-03 programme](../archive/enterprise-readiness-roadmap.md#current-critical-path-programme--cq-03-postgresql-ledger-adoption),
+[Database migration authority runbook — CQ-03D](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md#cq-03d-approval-pack-and-read-only-preflight),
+[Operating model — PostgreSQL migration authority](../enterprise-deployment-operating-model.md#postgresql-migration-authority).
 
 ### Completion criteria
 
@@ -99,8 +99,8 @@ single-decision PR.
 [#1908](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1908#issuecomment-7201440599)
 on the same SHA. The closure records an unchanged catalog digest.
 
-**Sources:** [Roadmap — CQ-03 programme](../../docs/archive/enterprise-readiness-roadmap.md#current-critical-path-programme--cq-03-postgresql-ledger-adoption),
-[Database migration authority runbook — CQ-03D](../../docs/runbooks/database-migration-authority.md#cq-03d-approval-pack-and-read-only-preflight).
+**Sources:** [Roadmap — CQ-03 programme](../archive/enterprise-readiness-roadmap.md#current-critical-path-programme--cq-03-postgresql-ledger-adoption),
+[Database migration authority runbook — CQ-03D](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md#cq-03d-approval-pack-and-read-only-preflight).
 
 ### Completion criteria
 
@@ -119,10 +119,10 @@ schema change.
 **Status:** Open for current release evidence. RC1 is approved for its June 2026 SHA only; a later
 candidate needs its own record (H-P0-06).
 
-**Sources:** [Roadmap — Release Evidence Now](../../docs/archive/enterprise-readiness-roadmap.md#release-evidence-now),
-[Release checklist — Release Gates](../../docs/release-checklist.md#release-gates),
-[Release Evidence Pack — Attachment Checklist](../../docs/release-evidence-pack.md#release-evidence-attachment-checklist),
-[PR board — Remaining Dedicated Follow-ups](../../docs/archive/enterprise-readiness-pr-board.md#remaining-dedicated-follow-ups).
+**Sources:** [Roadmap — Release Evidence Now](../archive/enterprise-readiness-roadmap.md#release-evidence-now),
+[Release checklist — Release Gates](../release-checklist.md#release-gates),
+[Release Evidence Pack — Attachment Checklist](../release-evidence-pack.md#release-evidence-attachment-checklist),
+[PR board — Remaining Dedicated Follow-ups](../archive/enterprise-readiness-pr-board.md#remaining-dedicated-follow-ups).
 
 ### Completion criteria
 
@@ -150,12 +150,12 @@ repository tests alone.
 ## 4. Staging deployment operating baseline
 
 **Status:** Closed in [#1910](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1910).
-The [staging baseline evidence record](../../docs/evidence-records/staging-operating-baseline-2026-11-26.md)
+The [staging baseline evidence record](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/staging-operating-baseline-2026-11-26.md)
 captures the target mapping, named operators and report for that baseline.
 
-**Sources:** [Roadmap — Target-Environment Proof Next](../../docs/archive/enterprise-readiness-roadmap.md#target-environment-proof-next),
-[Staging Deployment Operating Baseline](../../docs/staging-deployment-operating-baseline.md#staging-promotion-checklist),
-[Operating model — Environment Separation](../../docs/enterprise-deployment-operating-model.md#environment-separation).
+**Sources:** [Roadmap — Target-Environment Proof Next](../archive/enterprise-readiness-roadmap.md#target-environment-proof-next),
+[Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md#staging-promotion-checklist),
+[Operating model — Environment Separation](../enterprise-deployment-operating-model.md#environment-separation).
 
 ### Completion criteria
 
@@ -182,9 +182,9 @@ graph evidence. Not bundled with DR restore implementation.
 **Status:** Closed in [#1911](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1911)
 for the recorded hosted smoke. Apply these criteria again for a later promotion.
 
-**Sources:** [Operating model — Verification and Smoke Testing](../../docs/enterprise-deployment-operating-model.md#verification-and-smoke-testing),
-[Operating model — Promotion Gates](../../docs/enterprise-deployment-operating-model.md#promotion-gates),
-[Release checklist — Promotion Gate](../../docs/release-checklist.md#4-promotion-gate).
+**Sources:** [Operating model — Verification and Smoke Testing](../enterprise-deployment-operating-model.md#verification-and-smoke-testing),
+[Operating model — Promotion Gates](../enterprise-deployment-operating-model.md#promotion-gates),
+[Release checklist — Promotion Gate](../release-checklist.md#4-promotion-gate).
 
 ### Completion criteria
 
@@ -210,10 +210,10 @@ connection strings, full graph dumps, or raw exception text in evidence.
 **Status:** Open for production. The recorded staging result is `db_authz: PASS|run-30002002715`. Production requires its own SHA-bound
 PASS when an artefact is promoted.
 
-**Sources:** [Index — Executive Summary](../../docs/enterprise-readiness-index.md#executive-summary),
-[ADR 0007](../../docs/adr/0007-database-authorization-boundary.md),
-[Database authorization closure runbook](../../docs/runbooks/database-authorization-closure.md),
-[Release Evidence Pack — Hardening evidence markers](../../docs/release-evidence-pack.md#hardening-evidence-markers).
+**Sources:** [Index — Executive Summary](../enterprise-readiness-index.md#executive-summary),
+[ADR 0007](../adr/0007-database-authorization-boundary.md),
+[Database authorization closure runbook](../runbooks/database-authorization-closure.md),
+[Release Evidence Pack — Hardening evidence markers](../release-evidence-pack.md#hardening-evidence-markers).
 
 ### Completion criteria
 
@@ -237,10 +237,10 @@ strings are published. The ADR 0007 authorization boundary is not changed by thi
 
 **Status:** Open for target-specific restore evidence.
 
-**Sources:** [Release checklist — Disaster Recovery Gate](../../docs/release-checklist.md#9-disaster-recovery-gate),
-[Operating model — Disaster Recovery](../../docs/enterprise-deployment-operating-model.md#disaster-recovery),
-[Backup/restore/DR runbook — Completion Criteria](../../docs/runbooks/backup-restore-dr.md#completion-criteria),
-[ADR 0005](../../docs/adr/0005-backup-restore-dr-strategy.md).
+**Sources:** [Release checklist — Disaster Recovery Gate](../release-checklist.md#9-disaster-recovery-gate),
+[Operating model — Disaster Recovery](../enterprise-deployment-operating-model.md#disaster-recovery),
+[Backup/restore/DR runbook — Completion Criteria](../runbooks/backup-restore-dr.md#completion-criteria),
+[ADR 0005](../adr/0005-backup-restore-dr-strategy.md).
 
 ### Completion criteria
 
@@ -269,11 +269,11 @@ rehearsal artefact is attached.
 ## 8. Operator sign-off
 
 **Status:** Closed in [#1914](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1914)
-with the [operator sign-off at `bf624469`](../../docs/evidence-records/operator-signoff-bf624469-2026-11-27.md).
+with the [operator sign-off at `bf624469`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/operator-signoff-bf624469-2026-11-27.md).
 
-**Sources:** [Operating model — Operator Responsibilities](../../docs/enterprise-deployment-operating-model.md#operator-responsibilities),
-[Release checklist — Governance Gate](../../docs/release-checklist.md#8-governance-gate),
-[Roadmap — Target-Environment Proof Next](../../docs/archive/enterprise-readiness-roadmap.md#target-environment-proof-next).
+**Sources:** [Operating model — Operator Responsibilities](../enterprise-deployment-operating-model.md#operator-responsibilities),
+[Release checklist — Governance Gate](../release-checklist.md#8-governance-gate),
+[Roadmap — Target-Environment Proof Next](../archive/enterprise-readiness-roadmap.md#target-environment-proof-next).
 
 ### Completion criteria
 
@@ -294,8 +294,8 @@ Sign-off is SHA-bound and is not inherited by a later candidate. Sign-off does n
 **Status:** Open for target execution. The automated mechanism is available (`post-recovery-readiness.yml`, H-P1-03); no
 post-rollback drill evidence is recorded in the source authorities.
 
-**Sources:** [Operating model — Post-Rollback Verification](../../docs/enterprise-deployment-operating-model.md#post-rollback-verification),
-[Hosted readiness evidence guide — Post-Rollback / Post-Restore Re-Smoke](../../docs/operations/hosted-readiness-evidence-guide.md).
+**Sources:** [Operating model — Post-Rollback Verification](../enterprise-deployment-operating-model.md#post-rollback-verification),
+[Hosted readiness evidence guide — Post-Rollback / Post-Restore Re-Smoke](../operations/hosted-readiness-evidence-guide.md).
 
 ### Completion criteria
 
@@ -319,7 +319,7 @@ mutated to stage the drill.
 The dated implementation and audit notes below preserve the delivery history.
 
 **Sources:** [ROADMAP_STATUS.md — Phase 1.4](../../ROADMAP_STATUS.md#phase-14---observability-enhancements-to-be-done),
-[Release checklist — Recovery / Rebuild Gate](../../docs/release-checklist.md#6-recovery--rebuild-gate).
+[Release checklist — Recovery / Rebuild Gate](../release-checklist.md#6-recovery--rebuild-gate).
 
 ### Completion criteria
 
@@ -384,11 +384,11 @@ secrets or identifiers that leak topology appear in labels. Not bundled with met
 ## 11. H-P1–H-P3 hardening backlog
 
 **Status:** Implementations and cumulative release workflow wiring are merged. [#1917](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1917)
-is closed. The [CI policy](../../docs/ci-required-checks-policy.md) describes the supported tiers.
+is closed. The [CI policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/ci-required-checks-policy.md) describes the supported tiers.
 
-**Sources:** [Index — Executive Summary](../../docs/enterprise-readiness-index.md#executive-summary),
-[Release Evidence Pack — Hardening backlog](../../docs/release-evidence-pack.md#hardening-backlog-p0p3),
-[PR board — Hardening backlog](../../docs/archive/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
+**Sources:** [Index — Executive Summary](../enterprise-readiness-index.md#executive-summary),
+[Release Evidence Pack — Hardening backlog](../release-evidence-pack.md#hardening-backlog-p0p3),
+[PR board — Hardening backlog](../archive/enterprise-readiness-pr-board.md#hardening-backlog-p0p3).
 
 ### Completion criteria
 
@@ -417,12 +417,12 @@ authorization changes update the canonical state-machine authority. SQLite compa
 ## 12. Production-scale validation
 
 **Status:** [#1918](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1918)
-closed with the [local PostgreSQL 18 SCALE10K baseline](../../docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md).
+closed with the [local PostgreSQL 18 SCALE10K baseline](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/production-scale-pg18-baseline-2026-11-27.md).
 The advisory budget and timings apply to the recorded disposable environment.
 
-**Sources:** [Roadmap — Follow-up Hardening Later](../../docs/archive/enterprise-readiness-roadmap.md#follow-up-hardening-later),
-[Index — Roadmap Status Snapshot](../../docs/enterprise-readiness-index.md#roadmap-status-snapshot),
-[Operational drill and scale-validation pack — Scale-Validation Guidance](../../docs/testing/operational-drill-and-scale-validation-pack.md#scale-validation-guidance).
+**Sources:** [Roadmap — Follow-up Hardening Later](../archive/enterprise-readiness-roadmap.md#follow-up-hardening-later),
+[Index — Roadmap Status Snapshot](../enterprise-readiness-index.md#roadmap-status-snapshot),
+[Operational drill and scale-validation pack — Scale-Validation Guidance](../testing/operational-drill-and-scale-validation-pack.md#scale-validation-guidance).
 
 ### Completion criteria
 
@@ -443,11 +443,11 @@ production data mutation.
 ## 13. Operational drills execution
 
 **Status:** [#1919](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1919)
-closed after all five scratch drills passed. See the [execution records](../../docs/testing/operational-drill-execution-records.md).
+closed after all five scratch drills passed. See the [execution records](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/testing/operational-drill-execution-records.md).
 
-**Sources:** [Roadmap — Follow-up Hardening Later](../../docs/archive/enterprise-readiness-roadmap.md#follow-up-hardening-later),
-[Operational drill and scale-validation pack](../../docs/testing/operational-drill-and-scale-validation-pack.md),
-[Operational evidence-capture framework](../../docs/operations/operational-evidence-capture-framework.md).
+**Sources:** [Roadmap — Follow-up Hardening Later](../archive/enterprise-readiness-roadmap.md#follow-up-hardening-later),
+[Operational drill and scale-validation pack](../testing/operational-drill-and-scale-validation-pack.md),
+[Operational evidence-capture framework](../operations/operational-evidence-capture-framework.md).
 
 ### Completion criteria
 
@@ -469,12 +469,12 @@ Drills run only against safe targets. They do not add a new CI surface. Gaps are
 ## 14. Multi-region / advanced hosting strategy
 
 **Status:** [#1920](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1920)
-closed with the accepted [active-passive, single-writer strategy](../../docs/adr/0012-multi-region-and-advanced-hosting-strategy.md).
+closed with the accepted [active-passive, single-writer strategy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0012-multi-region-and-advanced-hosting-strategy.md).
 Release and restore evidence remain tracked under items 3 and 7.
 
-**Sources:** [Roadmap — Follow-up Hardening Later](../../docs/archive/enterprise-readiness-roadmap.md#follow-up-hardening-later),
-[Operating model — Distributed Hosting Semantics](../../docs/enterprise-deployment-operating-model.md#distributed-hosting-semantics),
-[ADR 0004](../../docs/adr/0004-distributed-hosting-semantics.md).
+**Sources:** [Roadmap — Follow-up Hardening Later](../archive/enterprise-readiness-roadmap.md#follow-up-hardening-later),
+[Operating model — Distributed Hosting Semantics](../enterprise-deployment-operating-model.md#distributed-hosting-semantics),
+[ADR 0004](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0004-distributed-hosting-semantics.md).
 
 ### Completion criteria
 

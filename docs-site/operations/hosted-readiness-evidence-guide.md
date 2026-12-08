@@ -95,11 +95,11 @@ When `/api/health/detailed` returns JSON, capture the exact nested graph persist
 
 All four required fields together constitute durable graph proof. No single field is sufficient on its own.
 
-Refer to the [Operational Evidence Capture Framework](../../docs/operations/operational-evidence-capture-framework.md) for the canonical
+Refer to the [Operational Evidence Capture Framework](./operational-evidence-capture-framework.md) for the canonical
 evidence object grammar and false-positive controls.
 
-Refer to [ADR 0002: Hosted Deployment and Persistence](../../docs/adr/0002-hosted-deployment-and-persistence.md) and
-[ADR 0004: Distributed Hosting Semantics](../../docs/adr/0004-distributed-hosting-semantics.md) for the hosted and
+Refer to [ADR 0002: Hosted Deployment and Persistence](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md) and
+[ADR 0004: Distributed Hosting Semantics](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0004-distributed-hosting-semantics.md) for the hosted and
 distributed-persistence assumptions that make durable proof meaningful.
 
 ## Staging Boundary Evidence
@@ -110,7 +110,7 @@ Record the staging provider and boundary labels explicitly:
 - `ASSET_GRAPH_DATABASE_URL`
 - `COORDINATION_DATABASE_URL`
 
-Use the [Staging Deployment Operating Baseline](../../docs/staging-deployment-operating-baseline.md) for the full boundary
+Use the [Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md) for the full boundary
 table, Vercel mapping, and promotion checklist.
 
 ## Preview Durability Labels
@@ -136,7 +136,7 @@ If an approved sentinel baseline is used instead of a live asset row, record tha
 Hosted readiness should make the graph startup source explicit so operators can distinguish persistence from cache or
 sample-state startup.
 
-Use the [Enterprise Release Checklist](../../docs/release-checklist.md) and the distributed hosting ADRs to classify restart
+Use the [Enterprise Release Checklist](../release-checklist.md) and the distributed hosting ADRs to classify restart
 and redeploy evidence correctly.
 
 ## Redaction Rules
@@ -162,7 +162,7 @@ Preserve:
 
 Use `--base-url-label` when you need an operator-safe label for JSON output.
 
-Refer to the [Operational Evidence Capture Framework](../../docs/operations/operational-evidence-capture-framework.md) for the full redaction
+Refer to the [Operational Evidence Capture Framework](./operational-evidence-capture-framework.md) for the full redaction
 policy and false-positive controls.
 
 ## Evidence Attachment Checklist
@@ -207,14 +207,14 @@ the evidence structure.
 
 ## Related Documents
 
-- [Release Evidence Pack](../../docs/release-evidence-pack.md)
-- [Staging Deployment Operating Baseline](../../docs/staging-deployment-operating-baseline.md)
-- [Operational Evidence Capture Framework](../../docs/operations/operational-evidence-capture-framework.md)
-- [Enterprise Release Checklist](../../docs/release-checklist.md)
-- [Backup, Restore, and DR Runbook](../../docs/runbooks/backup-restore-dr.md)
+- [Release Evidence Pack](../release-evidence-pack.md)
+- [Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md)
+- [Operational Evidence Capture Framework](./operational-evidence-capture-framework.md)
+- [Enterprise Release Checklist](../release-checklist.md)
+- [Backup, Restore, and DR Runbook](../runbooks/backup-restore-dr.md)
 - [Release candidate evidence capture template](../../.github/ISSUE_TEMPLATE/release_candidate_evidence.md)
-- [RC1 / Objective 2 follow-up evidence record](../../docs/evidence-records/rc1-objective-2-follow-up.md)
-- [ADR 0002: Hosted Deployment and Persistence](../../docs/adr/0002-hosted-deployment-and-persistence.md)
-- [ADR 0003: Distributed Lock Refresh and Heartbeat Strategy](../../docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md)
-- [ADR 0004: Distributed Hosting Semantics](../../docs/adr/0004-distributed-hosting-semantics.md)
-- [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](../../docs/adr/0005-backup-restore-dr-strategy.md)
+- [RC1 / Objective 2 follow-up evidence record](../evidence-records/rc1-objective-2-follow-up.md)
+- [ADR 0002: Hosted Deployment and Persistence](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md)
+- [ADR 0003: Distributed Lock Refresh and Heartbeat Strategy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md)
+- [ADR 0004: Distributed Hosting Semantics](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0004-distributed-hosting-semantics.md)
+- [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](../adr/0005-backup-restore-dr-strategy.md)

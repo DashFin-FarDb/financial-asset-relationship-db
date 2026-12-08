@@ -4,10 +4,10 @@ title: "Enterprise Readiness PR Plan"
 
 # Enterprise Readiness PR Plan
 
-For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../../docs/enterprise-readiness-index.md).
+For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 **Date:** 2026-06-18
-**Purpose:** Preserve the original implementation plan and PR boundaries. The [readiness index](../../docs/enterprise-readiness-index.md) records current delivery status.
+**Purpose:** Preserve the original implementation plan and PR boundaries. The [readiness index](../enterprise-readiness-index.md) records current delivery status.
 
 ## Plan Principles
 

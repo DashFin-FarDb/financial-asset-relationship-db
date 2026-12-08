@@ -272,12 +272,12 @@ Over-redaction that removes required proof fields is ambiguous evidence.
 
 ## Related Documents
 
-- [Release Evidence Pack](../../docs/release-evidence-pack.md)
-- [Operational Drill and Scale-Validation Pack](../../docs/testing/operational-drill-and-scale-validation-pack.md)
-- [Enterprise Readiness Index](../../docs/enterprise-readiness-index.md)
-- [Staging Deployment Operating Baseline](../../docs/staging-deployment-operating-baseline.md)
-- [Backup, Restore, and DR Runbook](../../docs/runbooks/backup-restore-dr.md)
-- [Observability & SLO Master Specification](../../docs/OBSERVABILITY_MASTER_SPEC.md)
+- [Release Evidence Pack](../release-evidence-pack.md)
+- [Operational Drill and Scale-Validation Pack](../testing/operational-drill-and-scale-validation-pack.md)
+- [Enterprise Readiness Index](../enterprise-readiness-index.md)
+- [Staging Deployment Operating Baseline](../staging-deployment-operating-baseline.md)
+- [Backup, Restore, and DR Runbook](../runbooks/backup-restore-dr.md)
+- [Observability & SLO Master Specification](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/OBSERVABILITY_MASTER_SPEC.md)
 
 ## DORA major ICT incident reporting
 

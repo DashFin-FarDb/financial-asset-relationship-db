@@ -4,7 +4,7 @@ title: "Enterprise Deployment Operating Model"
 
 # Enterprise Deployment Operating Model
 
-For the enterprise-readiness audit, roadmap, PR plan, board, and release criteria, see [docs/enterprise-readiness-index.md](../docs/enterprise-readiness-index.md).
+For the enterprise-readiness audit, roadmap, PR plan, board, and release criteria, see [docs/enterprise-readiness-index.md](./enterprise-readiness-index.md).
 
 This document defines how the Financial Asset Relationship Database (FarDb) is deployed,
 promoted, verified, rolled back, and operated across environments. It distinguishes
@@ -12,12 +12,12 @@ between basic service readiness and the stronger durable graph-persistence verif
 required for staging and production promotion.
 
 For staging-specific provider boundaries, Vercel environment mapping, preview durability labelling, and promotion
-evidence capture, see the [Staging Deployment Operating Baseline](../docs/staging-deployment-operating-baseline.md).
+evidence capture, see the [Staging Deployment Operating Baseline](./staging-deployment-operating-baseline.md).
 
 For the operator procedure that maps the hosted UI, FastAPI API, Supabase Data API, and graph persistence settings, see
-the [Hosted UI, API, and Supabase Data Path runbook](../docs/runbooks/hosted-ui-api-and-supabase-data-path.md).
+the [Hosted UI, API, and Supabase Data Path runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/hosted-ui-api-and-supabase-data-path.md).
 
-For current rebuild/recovery/persistence state-machine semantics, ownership rules, and exception paths, see the canonical [State Machine and Operating Authority](../docs/governance/state-machine-and-operating-authority.md).
+For current rebuild/recovery/persistence state-machine semantics, ownership rules, and exception paths, see the canonical [State Machine and Operating Authority](./governance/state-machine-and-operating-authority.md).
 
 ## Operating Topology
 
@@ -37,14 +37,14 @@ The current selected initial topology is:
 
 - **Local**: Developer-owned runtime for development and testing. SQLite is allowed.
 - **Preview**: May be durable or non-durable. If non-durable, the deployment must be labeled accordingly and must not be treated as proof of production persistence behavior.
-- **Staging**: Durable pre-production verification environment. Must use the same persistence boundary class expected for production. The staging provider, Vercel project/deployment mapping, database boundaries, variable-presence checks, preview durability label, and promotion evidence are governed by the [Staging Deployment Operating Baseline](../docs/staging-deployment-operating-baseline.md).
+- **Staging**: Durable pre-production verification environment. Must use the same persistence boundary class expected for production. The staging provider, Vercel project/deployment mapping, database boundaries, variable-presence checks, preview durability label, and promotion evidence are governed by the [Staging Deployment Operating Baseline](./staging-deployment-operating-baseline.md).
 - **Production**: Durable authoritative environment.
 
 ### Rollback and Restore Ownership
 
 - **Deployment rollback owner**: Designated maintainer/operator with authority to promote a previous known-good Vercel deployment.
-- **Data restore owner**: Designated Restore Operator responsible for executing [the backup/restore/DR runbook](../docs/runbooks/backup-restore-dr.md) when database recovery is required.
-- **Backup/restore runbook status**: Backup, restore, and DR procedures are documented in [docs/runbooks/backup-restore-dr.md](../docs/runbooks/backup-restore-dr.md). Strategy and objectives are documented in [ADR 0005](../docs/adr/0005-backup-restore-dr-strategy.md).
+- **Data restore owner**: Designated Restore Operator responsible for executing [the backup/restore/DR runbook](./runbooks/backup-restore-dr.md) when database recovery is required.
+- **Backup/restore runbook status**: Backup, restore, and DR procedures are documented in [docs/runbooks/backup-restore-dr.md](./runbooks/backup-restore-dr.md). Strategy and objectives are documented in [ADR 0005](./adr/0005-backup-restore-dr-strategy.md).
 
 ## Deployment Ownership
 
@@ -92,21 +92,21 @@ explicit custom compatibility path for local and non-durable use.
 CQ-03B-R2 permits clean builds only for operator-attested `fresh-v1` disposable or loopback targets. It does not
 authorize hosted DDL or history adoption. `hosted-legacy-v1`, known hosted endpoints, link state, pull, repair, reset,
 and hosted push remain blocked. CQ-03D requires a separate human-approved, single-use adoption permit; it never
-applies DDL. See the [database migration authority runbook](../docs/runbooks/database-migration-authority.md) for profiles,
+applies DDL. See the [database migration authority runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md) for profiles,
 target bindings, and the fixed command barrier.
 
 ### Rebuild coordination (optional)
 
-- `REBUILD_LOCK_TTL_SECONDS`: Time-to-live for the graph rebuild distributed lock in seconds (default: 300). Must be a positive integer. Loaded via `src/config/settings.py` and propagated to graph rebuild orchestration. The heartbeat refresh interval is `max(1, rebuild_lock_ttl_seconds // 3)` per [ADR 0003](../docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md).
+- `REBUILD_LOCK_TTL_SECONDS`: Time-to-live for the graph rebuild distributed lock in seconds (default: 300). Must be a positive integer. Loaded via `src/config/settings.py` and propagated to graph rebuild orchestration. The heartbeat refresh interval is `max(1, rebuild_lock_ttl_seconds // 3)` per [ADR 0003](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md).
 - `COORDINATION_DATABASE_URL`: Optional PostgreSQL-compatible coordination database connection string for rebuild lock/job coordination. When unset, coordination uses the same boundary as the graph/application startup configuration for the active environment. All backend instances sharing one `ASSET_GRAPH_DATABASE_URL` must share the same coordination database boundary.
 
 ## Distributed Hosting Semantics
 
 For the historical decision record, see
-[ADR 0004: Distributed Hosting Semantics](../docs/adr/0004-distributed-hosting-semantics.md). For future multi-region
+[ADR 0004: Distributed Hosting Semantics](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0004-distributed-hosting-semantics.md). For future multi-region
 topology, RPO/RTO tiers, and provider cost modeling (single-writer primary region + multi-region read serving),
-see [ADR 0012: Multi-Region and Advanced Hosting Strategy](../docs/adr/0012-multi-region-and-advanced-hosting-strategy.md).
-For current state-machine, ownership, and exception authority, see the canonical [State Machine and Operating Authority](../docs/governance/state-machine-and-operating-authority.md).
+see [ADR 0012: Multi-Region and Advanced Hosting Strategy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0012-multi-region-and-advanced-hosting-strategy.md).
+For current state-machine, ownership, and exception authority, see the canonical [State Machine and Operating Authority](./governance/state-machine-and-operating-authority.md).
 
 FarDb supports backend scale-out for read serving using a single-writer /
 multi-reader model:
@@ -247,13 +247,13 @@ After rollback:
 
 ### Data Restore Boundary
 
-- Data restore is documented in [docs/runbooks/backup-restore-dr.md](../docs/runbooks/backup-restore-dr.md).
+- Data restore is documented in [docs/runbooks/backup-restore-dr.md](./runbooks/backup-restore-dr.md).
 - Rollback is not equivalent to database restore.
 - Operators must treat schema changes and destructive data operations as restore-sensitive changes and should take an ad-hoc backup before executing them.
 
 ## Disaster Recovery
 
-FarDb disaster recovery is governed by [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](../docs/adr/0005-backup-restore-dr-strategy.md) and executed through [the backup/restore/DR runbook](../docs/runbooks/backup-restore-dr.md).
+FarDb disaster recovery is governed by [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](./adr/0005-backup-restore-dr-strategy.md) and executed through [the backup/restore/DR runbook](./runbooks/backup-restore-dr.md).
 
 ADR 0005 defines the staging/production recovery objectives:
 
@@ -288,7 +288,7 @@ The operating model assumes named ownership for the following functions:
 - **Persistence-verification operator**: Executes and records the durable graph-persistence smoke procedure.
 - **Incident Commander**: Escalation point for restore failures, data loss events, and RTO/RPO risk.
 
-The canonical [State Machine and Operating Authority](../docs/governance/state-machine-and-operating-authority.md) defines the same operating roles plus explicit rebuild recovery, exception approval, and manual-intervention handoff boundaries.
+The canonical [State Machine and Operating Authority](./governance/state-machine-and-operating-authority.md) defines the same operating roles plus explicit rebuild recovery, exception approval, and manual-intervention handoff boundaries.
 
 One person may hold multiple roles, but the responsibilities must be explicit.
 

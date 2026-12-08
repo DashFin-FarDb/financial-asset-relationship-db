@@ -4,13 +4,13 @@ title: "ADR 0005: Backup, Restore, and Disaster Recovery Strategy"
 
 # ADR 0005: Backup, Restore, and Disaster Recovery Strategy
 
-For the broader enterprise-readiness audit and rollout plan, see [docs/enterprise-readiness-index.md](../../docs/enterprise-readiness-index.md).
+For the broader enterprise-readiness audit and rollout plan, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 
 ## Status
 
 Accepted
 
-**Current interpretation:** This ADR remains a historical decision record for backup, restore, and DR strategy. Current rebuild/recovery state-machine semantics, operator authority, rollback/restore handoff boundaries, and exception paths are governed by the canonical [State Machine and Operating Authority](../../docs/governance/state-machine-and-operating-authority.md).
+**Current interpretation:** This ADR remains a historical decision record for backup, restore, and DR strategy. Current rebuild/recovery state-machine semantics, operator authority, rollback/restore handoff boundaries, and exception paths are governed by the canonical [State Machine and Operating Authority](../governance/state-machine-and-operating-authority.md).
 
 ## Date
 
@@ -124,12 +124,12 @@ Restoration must distinguish deployment rollback from data restore. Vercel rollb
 
 ## References
 
-- [State Machine and Operating Authority](../../docs/governance/state-machine-and-operating-authority.md): current operational authority for rebuild/recovery state-machine semantics and operator handoff boundaries
-- [Backup, Restore, and DR Runbook](../../docs/runbooks/backup-restore-dr.md)
-- [ADR 0002: Hosted Deployment and Durable Persistence](../../docs/adr/0002-hosted-deployment-and-persistence.md)
-- [ADR 0003: Distributed Lock Refresh and Heartbeat Strategy](../../docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md)
-- [ADR 0004: Distributed Hosting Semantics](../../docs/adr/0004-distributed-hosting-semantics.md)
-- [Enterprise Deployment Operating Model](../../docs/enterprise-deployment-operating-model.md)
+- [State Machine and Operating Authority](../governance/state-machine-and-operating-authority.md): current operational authority for rebuild/recovery state-machine semantics and operator handoff boundaries
+- [Backup, Restore, and DR Runbook](../runbooks/backup-restore-dr.md)
+- [ADR 0002: Hosted Deployment and Durable Persistence](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md)
+- [ADR 0003: Distributed Lock Refresh and Heartbeat Strategy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md)
+- [ADR 0004: Distributed Hosting Semantics](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0004-distributed-hosting-semantics.md)
+- [Enterprise Deployment Operating Model](../enterprise-deployment-operating-model.md)
 
 ## Authors
 

@@ -4,20 +4,20 @@ title: "Enterprise Readiness Remediation Roadmap"
 
 # Enterprise Readiness Remediation Roadmap
 
-> Historical planning record. Use the [enterprise readiness index](../../docs/enterprise-readiness-index.md)
-> for current status and issue closures. Use the [completion checklist](../../docs/roadmap/enterprise-readiness-completion-checklist.md)
+> Historical planning record. Use the [enterprise readiness index](../enterprise-readiness-index.md)
+> for current status and issue closures. Use the [completion checklist](../roadmap/enterprise-readiness-completion-checklist.md)
 > for gate criteria.
 
-For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../../docs/enterprise-readiness-index.md).
+For the broader enterprise-readiness index, see [docs/enterprise-readiness-index.md](../enterprise-readiness-index.md).
 For per-item completion criteria and non-negotiable boundaries, see the
-[Enterprise Readiness Completion Checklist](../../docs/roadmap/enterprise-readiness-completion-checklist.md).
+[Enterprise Readiness Completion Checklist](../roadmap/enterprise-readiness-completion-checklist.md).
 
 **Publication date:** 2026-06-25
 **Last updated:** 2026-11-21
 **Format:** Release evidence / Target-environment proof / Follow-up hardening
 **Purpose:** Sequence the remaining work after the PR #1287-#1301 enterprise-readiness reconciliation point
 
-Status legend follows the [Release Evidence Pack](../../docs/release-evidence-pack.md): **Satisfied - automated**, **Satisfied - documented**, **Satisfied - manual evidence required**, **Partially satisfied**, and **Blocked**.
+Status legend follows the [Release Evidence Pack](../release-evidence-pack.md): **Satisfied - automated**, **Satisfied - documented**, **Satisfied - manual evidence required**, **Partially satisfied**, and **Blocked**.
 
 ## Summary
 
@@ -83,7 +83,7 @@ runtime authority. The current CQ-03D-01 command still requires a permit, so a r
 must be available and validated before any production connection; the stage has not run. Passing results must be
 reviewed before permit issuance. A permit-bound preflight does not authorize the later single migration-history
 marker, which remains a separate decision under issue #1908. See the
-[Stage 1 runbook](../../docs/runbooks/database-migration-authority.md#stage-1--bounded-read-only-evidence-collection).
+[Stage 1 runbook](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/runbooks/database-migration-authority.md#stage-1--bounded-read-only-evidence-collection).
 
 ## Release Evidence Now
 

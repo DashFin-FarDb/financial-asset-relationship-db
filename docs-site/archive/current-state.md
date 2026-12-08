@@ -10,7 +10,7 @@ title: "Historical current-state snapshot of FarDB"
 **Repository baseline:** `main` at `2afe77212fba06b6556d38696a5323e55f04a35a`
 
 > This page preserves the state assessed at the baseline above. For current capability claims, begin with the
-> [strategy index](../../docs/strategy/README.md); for coding work, use the [agent task entry route](../../docs/agent-task-entry.md) and the exact
+> [strategy index](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/strategy/README.md); for coding work, use the [agent task entry route](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/agent-task-entry.md) and the exact
 > task brief supplied for the current work item.
 
 ## Executive statement
@@ -37,9 +37,9 @@ are central next proofs.
 | Research and demo UI      | Gradio                                | Non-production runtime surface; shared dependency manifests still install it. |
 | Delivery gates            | GitHub Actions and evidence workflows | Repository proof and hosted proof remain distinct.                            |
 
-See [ADR 0001](../../docs/adr/0001-production-architecture.md),
-[ADR 0002](../../docs/adr/0002-hosted-deployment-and-persistence.md) and the
-[enterprise-readiness index](../../docs/enterprise-readiness-index.md).
+See [ADR 0001](../adr/0001-production-architecture.md),
+[ADR 0002](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md) and the
+[enterprise-readiness index](../enterprise-readiness-index.md).
 
 ## Implemented foundations
 
@@ -58,7 +58,7 @@ See [ADR 0001](../../docs/adr/0001-production-architecture.md),
   stale or unsafe rebuild writers before persistence commit or success marking.
 - RecoveryGate, reconciliation and fail-closed safety paths.
 
-The [state-machine and operating authority](../../docs/governance/state-machine-and-operating-authority.md) is canonical for
+The [state-machine and operating authority](../governance/state-machine-and-operating-authority.md) is canonical for
 these behaviours.
 
 ### Product and API boundaries
@@ -77,13 +77,13 @@ these behaviours.
 
 ## Evidence achieved for an identified earlier candidate
 
-The [RC1 evidence record](../../docs/evidence-records/rc1-objective-2-follow-up.md) reports a staging hosted-readiness pass,
+The [RC1 evidence record](../evidence-records/rc1-objective-2-follow-up.md) reports a staging hosted-readiness pass,
 persisted startup, 19 assets, 73 relationships, clean release-scanner outcomes, named approval and a passed restore
 rehearsal on 29 June 2026.
 
 This is meaningful operational evidence for that identified candidate. It is not a capacity certificate, independent
 assurance or proof for every later commit. The current
-[enterprise-readiness index](../../docs/enterprise-readiness-index.md) correctly preserves fresh-evidence requirements for
+[enterprise-readiness index](../enterprise-readiness-index.md) correctly preserves fresh-evidence requirements for
 subsequent release sign-off.
 
 ## What is not yet proven

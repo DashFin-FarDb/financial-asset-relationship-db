@@ -1,5 +1,6 @@
 ---
 title: "ADR 0001: Production Architecture - FastAPI Backend + Next.js Frontend"
+description: "Decision record for the production FastAPI backend and Next.js frontend."
 ---
 
 # ADR 0001: Production Architecture - FastAPI Backend + Next.js Frontend
@@ -144,7 +145,7 @@ The following are **explicitly out of scope** for this ADR and may be addressed 
 - [ARCHITECTURE.md](../../ARCHITECTURE.md): System architecture diagrams
 - [DEPLOYMENT.md](../../DEPLOYMENT.md): Deployment procedures
 - [README.md](../../README.md): Project overview and quick start
-- [docs/PR_SCOPE_GUARDRAILS.md](../../docs/PR_SCOPE_GUARDRAILS.md): PR scope policy
+- [docs/PR_SCOPE_GUARDRAILS.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/PR_SCOPE_GUARDRAILS.md): PR scope policy
 
 ## Authors
 

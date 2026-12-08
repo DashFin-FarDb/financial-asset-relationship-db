@@ -12,10 +12,10 @@ title: Release Evidence Pack
 
 This evidence pack maps each enterprise release gate to concrete automated evidence, CI or smoke commands, manual
 operator artifacts, and remaining work. It is the auditable companion to the
-[Enterprise Release Checklist](../docs/release-checklist.md).
+[Enterprise Release Checklist](./release-checklist.md).
 
 For the evidence formatting and review rules that keep artifacts from overstating or understating their claim, see
-[Operational Evidence Capture Framework](../docs/operations/operational-evidence-capture-framework.md).
+[Operational Evidence Capture Framework](./operations/operational-evidence-capture-framework.md).
 
 The manual **Release Evidence Verify** workflow run (`.github/workflows/release-evidence-verify.yml`) is the single
 reproducible mechanism for generating the JUnit/readiness artifacts and gate summary used by this pack's evidence
@@ -57,7 +57,7 @@ traces to release evidence.
 Current RC1 / Objective 2 follow-up live record:
 [issue #1330](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1330).
 The committed companion record is
-[docs/evidence-records/rc1-objective-2-follow-up.md](../docs/evidence-records/rc1-objective-2-follow-up.md).
+[docs/evidence-records/rc1-objective-2-follow-up.md](./evidence-records/rc1-objective-2-follow-up.md).
 The live record has been fully verified, executed, and approved for its objective-scope items;
 several release gates (DR, Promotion, Security) still require manual evidence per their respective
 blocking rules.
@@ -73,9 +73,9 @@ Required proof:
 
 Evidence sources:
 
-- [ADR 0001: Production Architecture](../docs/adr/0001-production-architecture.md)
+- [ADR 0001: Production Architecture](./adr/0001-production-architecture.md)
 - [Automation Scope Policy](../.github/AUTOMATION_SCOPE_POLICY.md)
-- [Enterprise Deployment Operating Model](../docs/enterprise-deployment-operating-model.md)
+- [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md)
 
 Manual release attachment:
 
@@ -167,10 +167,10 @@ Manual release attachment:
 
 - Staging/prod smoke output with secrets redacted.
 - Expected persisted graph counts or approved sentinel baseline evidence.
-- See the [Hosted Readiness Evidence Guide](../docs/operations/hosted-readiness-evidence-guide.md) for the canonical capture,
+- See the [Hosted Readiness Evidence Guide](./operations/hosted-readiness-evidence-guide.md) for the canonical capture,
   classification, and redaction rules.
 - For staging, attach the provider, boundary, Vercel mapping, and preview durability evidence required by the
-  [Staging Deployment Operating Baseline](../docs/staging-deployment-operating-baseline.md).
+  [Staging Deployment Operating Baseline](./staging-deployment-operating-baseline.md).
 
 Blocking rule:
 
@@ -270,7 +270,7 @@ Workflow evidence:
 Manual release attachment:
 
 - Scanner summary with non-blocking failures documented by reason, owner, and follow-up issue.
-- Any CI/security exception request and explicit maintainer approval, per [Governance Policy](../docs/GOVERNANCE.md).
+- Any CI/security exception request and explicit maintainer approval, per [Governance Policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/GOVERNANCE.md).
 
 ### 8. Governance Gate
 
@@ -282,10 +282,10 @@ Required proof:
 
 Evidence sources:
 
-- [State Machine and Operating Authority](../docs/governance/state-machine-and-operating-authority.md)
-- [Governance Policy](../docs/GOVERNANCE.md)
-- [Enterprise Release Checklist](../docs/release-checklist.md)
-- [Enterprise Deployment Operating Model](../docs/enterprise-deployment-operating-model.md)
+- [State Machine and Operating Authority](./governance/state-machine-and-operating-authority.md)
+- [Governance Policy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/GOVERNANCE.md)
+- [Enterprise Release Checklist](./release-checklist.md)
+- [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md)
 - [Automation Scope Policy](../.github/AUTOMATION_SCOPE_POLICY.md)
 
 Manual release attachment:
@@ -304,9 +304,9 @@ Required proof:
 
 Evidence sources:
 
-- [Backup, Restore, and DR Runbook](../docs/runbooks/backup-restore-dr.md)
-- [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](../docs/adr/0005-backup-restore-dr-strategy.md)
-- [Enterprise Deployment Operating Model](../docs/enterprise-deployment-operating-model.md#disaster-recovery)
+- [Backup, Restore, and DR Runbook](./runbooks/backup-restore-dr.md)
+- [ADR 0005: Backup, Restore, and Disaster Recovery Strategy](./adr/0005-backup-restore-dr-strategy.md)
+- [Enterprise Deployment Operating Model](./enterprise-deployment-operating-model.md#disaster-recovery)
 
 Manual release attachment:
 
@@ -316,7 +316,7 @@ Manual release attachment:
 - Scratch restore verification results.
 - Post-restore hosted readiness smoke output.
 - RPO/RTO observations and decision recorded using the
-  [restore rehearsal evidence record](../docs/runbooks/backup-restore-dr.md#restore-rehearsal-evidence-record).
+  [restore rehearsal evidence record](./runbooks/backup-restore-dr.md#restore-rehearsal-evidence-record).
 
 Blocking rule:
 
@@ -331,7 +331,7 @@ Stable IDs for boundary hardening follow-ups. Status legend matches this pack. A
 items require the machine-checkable evidence markers listed under
 [Hardening evidence markers](#hardening-evidence-markers).
 
-Current hardening status is tracked in the [enterprise readiness index](../docs/enterprise-readiness-index.md).
+Current hardening status is tracked in the [enterprise readiness index](./enterprise-readiness-index.md).
 
 | ID      | Priority | Work                                                                                                                 | Mapped gate                        | Automation                                       | Status                                                             |
 | ------- | -------- | -------------------------------------------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------ | ------------------------------------------------------------------ |
@@ -380,11 +380,11 @@ soft rehearsal. Do not embed connection strings, role inventories, or topology d
 authorization checker.
 
 **H-P0-04 Satisfied (staging):** public marker `db_authz: PASS|run-30002002715` is recorded in
-[`docs/evidence-records/hp004-db-authz-pass-29991d03.md`](../docs/evidence-records/hp004-db-authz-pass-29991d03.md)
+[`docs/evidence-records/hp004-db-authz-pass-29991d03.md`](./evidence-records/hp004-db-authz-pass-29991d03.md)
 (tracker [#1525](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1525), PRs #1528 / this
 closure). Restricted exit criteria, fixed-search-path review, credential/rollback review, and named operator
 sign-off are complete for staging per the
-[database authorization closure runbook](../docs/runbooks/database-authorization-closure.md)
+[database authorization closure runbook](./runbooks/database-authorization-closure.md)
 (ADR 0007 / FPC-2026-07-21-01). Production promotion still requires its own SHA-bound
 `db_authz: PASS|<opaque-ref>` when that artefact is cut.
 
@@ -398,7 +398,7 @@ treated as RC proof.
 Open one release-candidate evidence issue per release candidate using the
 [Release candidate evidence capture template](../.github/ISSUE_TEMPLATE/release_candidate_evidence.md). The issue is
 the operational record for hosted evidence, scanner review, operator sign-off, and DR rehearsal proof. For capture and
-classification details, operators should use the [Hosted Readiness Evidence Guide](../docs/operations/hosted-readiness-evidence-guide.md).
+classification details, operators should use the [Hosted Readiness Evidence Guide](./operations/hosted-readiness-evidence-guide.md).
 
 Before enterprise release sign-off, attach or link:
 

@@ -5,9 +5,9 @@ title: "Database Authorization Public Redacted Pass — staging (H-P0-04)"
 # Database Authorization Public Redacted Pass — staging (H-P0-04)
 
 **Evidence tier:** hosted target evidence (redacted)
-**Authorities:** [ADR 0007](../../docs/adr/0007-database-authorization-boundary.md),
-[Database authorization closure runbook](../../docs/runbooks/database-authorization-closure.md),
-[Public redacted pass template](../../docs/evidence-records/templates/db-authz-public-redacted-pass.md)
+**Authorities:** [ADR 0007](../adr/0007-database-authorization-boundary.md),
+[Database authorization closure runbook](../runbooks/database-authorization-closure.md),
+[Public redacted pass template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/templates/db-authz-public-redacted-pass.md)
 **Tracker:** [#1525](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/1525),
 [DAS-61](https://linear.app/dashfin/issue/DAS-61/db-authz-close-adr-0007-h-p0-04-for-staging)
 
