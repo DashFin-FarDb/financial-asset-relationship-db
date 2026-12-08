@@ -1,3 +1,7 @@
+---
+title: Observability readme
+---
+
 # Observability readme
 
 For the broader enterprise-readiness audit and rollout plan, see [docs/enterprise-readiness-index.md](./enterprise-readiness-index.md).
