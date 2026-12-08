@@ -10,12 +10,12 @@ title: Enterprise Readiness Index
 
 ## Where to start
 
-| Task                                         | Document                                                                                                                                                                              |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Check completion criteria for a tracked item | [Enterprise readiness checklist](./roadmap/enterprise-readiness-completion-checklist.md)                                                                                        |
+| Task                                         | Document                                                                                                                                                                  |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Check completion criteria for a tracked item | [Enterprise readiness checklist](./roadmap/enterprise-readiness-completion-checklist.md)                                                                                  |
 | Qualify a release or collect its evidence    | [Release checklist](./release-checklist.md) and [release evidence pack](./release-evidence-pack.md)                                                                       |
 | Understand promotion, rollback, and recovery | [Deployment operating model](./enterprise-deployment-operating-model.md) and [backup and restore runbook](./runbooks/backup-restore-dr.md)                                |
-| Change a rebuild or recovery path            | [State machine and operating authority](./governance/state-machine-and-operating-authority.md)                                                                                  |
+| Change a rebuild or recovery path            | [State machine and operating authority](./governance/state-machine-and-operating-authority.md)                                                                            |
 | Verify database authorization                | [ADR 0007](./adr/0007-database-authorization-boundary.md) and [database authorization runbook](./runbooks/database-authorization-closure.md)                              |
 | Capture evidence or run an operational drill | [Evidence capture framework](./operations/operational-evidence-capture-framework.md) and [drill and scale pack](./testing/operational-drill-and-scale-validation-pack.md) |
 
