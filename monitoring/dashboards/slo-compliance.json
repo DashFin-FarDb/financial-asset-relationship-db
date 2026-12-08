@@ -4,6 +4,7 @@
   "panels": [
     {
       "title": "Process-lifetime SLO verdict",
+      "id": 1,
       "type": "stat",
       "gridPos": { "h": 6, "w": 24, "x": 0, "y": 0 },
       "targets": [
@@ -22,6 +23,7 @@
     },
     {
       "title": "Error Budget Consumption (24h)",
+      "id": 2,
       "type": "gauge",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
       "targets": [
@@ -46,7 +48,7 @@
       }
     },
     {
-      "title": "SLO sample availability at last evaluation",
+      "title": "SLO sample availability at last background evaluation",
       "description": "Per scrape target. Startup or too few observations: Insufficient data. A configured FarDb API target with no availability series: Missing telemetry. This does not change the verdict or measure recent traffic.",
       "id": 4,
       "type": "stat",
@@ -54,21 +56,21 @@
       "options": { "colorMode": "value", "graphMode": "none" },
       "targets": [
         {
-          "expr": "slo_data_available{slo_name=\"api_latency\"} or on(job, instance, slo_name) label_replace(up{job=\"fardb-api\"} * 0 - 1, \"slo_name\", \"api_latency\", \"job\", \".+\")",
+          "expr": "slo_data_available{slo_name=\"api_latency\"} or on(job, instance, slo_name) label_replace(up{job=~\"fardb-api|fardb_fastapi\"} * 0 - 1, \"slo_name\", \"api_latency\", \"job\", \".+\")",
           "instant": true,
           "range": false,
           "legendFormat": "{{slo_name}} · {{job}} / {{instance}}",
           "refId": "A"
         },
         {
-          "expr": "slo_data_available{slo_name=\"rebuild_duration\"} or on(job, instance, slo_name) label_replace(up{job=\"fardb-api\"} * 0 - 1, \"slo_name\", \"rebuild_duration\", \"job\", \".+\")",
+          "expr": "slo_data_available{slo_name=\"rebuild_duration\"} or on(job, instance, slo_name) label_replace(up{job=~\"fardb-api|fardb_fastapi\"} * 0 - 1, \"slo_name\", \"rebuild_duration\", \"job\", \".+\")",
           "instant": true,
           "range": false,
           "legendFormat": "{{slo_name}} · {{job}} / {{instance}}",
           "refId": "B"
         },
         {
-          "expr": "slo_data_available{slo_name=\"error_rate\"} or on(job, instance, slo_name) label_replace(up{job=\"fardb-api\"} * 0 - 1, \"slo_name\", \"error_rate\", \"job\", \".+\")",
+          "expr": "slo_data_available{slo_name=\"error_rate\"} or on(job, instance, slo_name) label_replace(up{job=~\"fardb-api|fardb_fastapi\"} * 0 - 1, \"slo_name\", \"error_rate\", \"job\", \".+\")",
           "instant": true,
           "range": false,
           "legendFormat": "{{slo_name}} · {{job}} / {{instance}}",
@@ -86,6 +88,7 @@
     },
     {
       "title": "Process-lifetime SLO verdict over time",
+      "id": 3,
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 24, "x": 0, "y": 20 },
       "targets": [
