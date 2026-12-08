@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 
 import yaml
@@ -106,7 +107,15 @@ def test_prometheus_services_and_ci_promtool_share_one_digest_pinned_image() -> 
 
     assert re.fullmatch(r"prom/prometheus:v\d+\.\d+\.\d+(-distroless)?@sha256:[0-9a-f]{64}", image)
     assert sla["services"]["sla-prometheus"]["image"] == image
-    ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert f'--entrypoint promtool --volume "$PWD/monitoring:/monitoring:ro" \\\n            {image} test rules' in (
-        ci_workflow
-    )
+    ci_workflow = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    validators = [
+        step["run"]
+        for step in ci_workflow["jobs"]["test"]["steps"]
+        if step.get("name") == "Validate institutional SLA alert rules"
+    ]
+    assert len(validators) == 1, "Expected one institutional SLA rule validator"
+    command = shlex.split(validators[0].replace("\\\n", ""))
+    assert command[:2] == ["docker", "run"]
+    entrypoint = command.index("--entrypoint")
+    assert command[entrypoint + 1] == "promtool"
+    assert command[-4:] == [image, "test", "rules", "/monitoring/tests/institutional-sla.test.yml"]
