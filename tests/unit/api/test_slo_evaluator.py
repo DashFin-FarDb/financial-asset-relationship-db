@@ -101,9 +101,11 @@ def mock_settings() -> Settings:
         ),
     ],
 )
-def test_slo_evaluations(mock_settings: Settings, expectation: SLOExpectation) -> None:
+def test_slo_evaluations(mock_settings: Settings, expectation: SLOExpectation, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test various SLO evaluations via parametrization."""
     evaluator = SLOEvaluator(settings=mock_settings)
+    evaluator._trigger_side_effects = False
+    monkeypatch.setattr("api.slo_evaluator.REGISTRY", CollectorRegistry())
     eval_method = getattr(evaluator, expectation.method_name)
 
     result = eval_method(expectation.metrics)
