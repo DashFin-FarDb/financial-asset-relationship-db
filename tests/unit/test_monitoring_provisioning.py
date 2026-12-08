@@ -116,6 +116,10 @@ def test_prometheus_services_and_ci_promtool_share_one_digest_pinned_image() -> 
     assert len(validators) == 1, "Expected one institutional SLA rule validator"
     command = shlex.split(validators[0].replace("\\\n", ""))
     assert command[:2] == ["docker", "run"]
+    assert "--volume" in command
+    volume = command.index("--volume")
+    assert command[volume + 1] == "$PWD/monitoring:/monitoring:ro"
+    assert "--entrypoint" in command
     entrypoint = command.index("--entrypoint")
     assert command[entrypoint + 1] == "promtool"
     assert command[-4:] == [image, "test", "rules", "/monitoring/tests/institutional-sla.test.yml"]
