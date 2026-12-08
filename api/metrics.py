@@ -181,6 +181,15 @@ SLO_COMPLIANCE_STATUS = Gauge(
     ["slo_name"],
 )
 
+SLO_DATA_AVAILABLE = Gauge(
+    "slo_data_available",
+    "Sufficient process-local samples at the last SLO evaluation (1=yes, 0=no or not yet evaluated).",
+    ["slo_name"],
+)
+for _slo_name in ("api_latency", "rebuild_duration", "error_rate"):
+    SLO_DATA_AVAILABLE.labels(slo_name=_slo_name)
+
+
 # Security, Rate-Limiting, Idempotency & Ingestion Resilience metrics
 AUTH_LOGIN_TOTAL = Counter(
     "auth_login_total",
@@ -310,6 +319,11 @@ def record_ingestion_resilience_event(provider: str, outcome: str) -> None:
     safe_provider = (provider or "unknown").strip().lower()[:32] or "unknown"
     label = outcome if outcome in _KNOWN_INGESTION_OUTCOMES else "failure"
     INGESTION_RESILIENCE_EVENTS_TOTAL.labels(provider=safe_provider, outcome=label).inc()
+
+
+def update_slo_data_available(slo_name: str, data_available: bool) -> None:
+    """Publish sample sufficiency separately from the compliance verdict."""
+    SLO_DATA_AVAILABLE.labels(slo_name=slo_name).set(int(data_available))
 
 
 def update_slo_compliance_status(slo_name: str, is_compliant: bool) -> None:

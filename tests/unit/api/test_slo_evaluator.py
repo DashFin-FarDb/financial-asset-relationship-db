@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
+from importlib.util import find_spec, module_from_spec
 from unittest.mock import MagicMock
 
+import prometheus_client
 import pytest
-from prometheus_client import CollectorRegistry, Counter, Histogram
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 
-from api.slo_evaluator import SLOEvaluator
+from api.slo_evaluator import SLOEvaluationResult, SLOEvaluator
 from src.config.settings import Settings
 
 pytestmark = pytest.mark.unit
@@ -99,12 +102,13 @@ def mock_settings() -> Settings:
         ),
     ],
 )
-def test_slo_evaluations(mock_settings: Settings, expectation: SLOExpectation) -> None:
+def test_slo_evaluations(mock_settings: Settings, expectation: SLOExpectation, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test various SLO evaluations via parametrization."""
     evaluator = SLOEvaluator(settings=mock_settings)
+    evaluator._trigger_side_effects = False
+    monkeypatch.setattr("api.slo_evaluator.REGISTRY", CollectorRegistry())
     eval_method = getattr(evaluator, expectation.method_name)
 
-    # Disable side effects for pure logic tests
     result = eval_method(expectation.metrics)
 
     assert result.slo_name == expectation.slo_name
@@ -132,7 +136,14 @@ def test_evaluate_all(mock_settings: Settings, monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(evaluator, "_collect_metrics", mock_collect)
 
+    verdict = MagicMock()
+    availability = MagicMock()
+    monkeypatch.setattr("api.slo_evaluator.update_slo_compliance_status", verdict)
+    monkeypatch.setattr("api.slo_evaluator.update_slo_data_available", availability)
+
     results = evaluator.evaluate_all(trigger_side_effects=False)
+    verdict.assert_not_called()
+    availability.assert_not_called()
     assert len(results) == 3
     assert all(r.is_compliant for r in results)
 
@@ -180,26 +191,30 @@ def test_transition_safe_logging(mock_settings: Settings, monkeypatch: pytest.Mo
     mock_log = MagicMock()
     monkeypatch.setattr("api.slo_evaluator.log_event", mock_log)
     monkeypatch.setattr("api.slo_evaluator.update_slo_compliance_status", MagicMock())
+    monkeypatch.setattr("api.slo_evaluator.update_slo_data_available", MagicMock())
+
+    breached = SLOEvaluationResult("api_latency", False, 0.5, 0.1, -0.4)
+    compliant = SLOEvaluationResult("api_latency", True, 0.05, 0.1, 0.05)
 
     # 1. First run - Breached. Should log.
-    evaluator._record_and_log("api_latency", is_compliant=False, current_value=0.5, threshold=0.1)
+    evaluator._record_and_log(breached, data_available=True)
     assert mock_log.call_count == 1
     assert mock_log.call_args[0][2].event == "slo_breach_detected"
 
     # 2. Second run - Still Breached. Should NOT log again.
     mock_log.reset_mock()
-    evaluator._record_and_log("api_latency", is_compliant=False, current_value=0.5, threshold=0.1)
+    evaluator._record_and_log(breached, data_available=True)
     assert mock_log.call_count == 0
 
     # 3. Third run - Recovered. Should log recovery.
     mock_log.reset_mock()
-    evaluator._record_and_log("api_latency", is_compliant=True, current_value=0.05, threshold=0.1)
+    evaluator._record_and_log(compliant, data_available=True)
     assert mock_log.call_count == 1
     assert mock_log.call_args[0][2].event == "slo_recovery_detected"
 
     # 4. Fourth run - Still Compliant. Should NOT log.
     mock_log.reset_mock()
-    evaluator._record_and_log("api_latency", is_compliant=True, current_value=0.05, threshold=0.1)
+    evaluator._record_and_log(compliant, data_available=True)
     assert mock_log.call_count == 0
 
 
@@ -213,6 +228,7 @@ def test_api_latency_breach_not_logged_below_min_sample(
     mock_log = MagicMock()
     monkeypatch.setattr("api.slo_evaluator.log_event", mock_log)
     monkeypatch.setattr("api.slo_evaluator.update_slo_compliance_status", MagicMock())
+    monkeypatch.setattr("api.slo_evaluator.update_slo_data_available", MagicMock())
 
     evaluator.evaluate_api_latency({"http_duration_sum": 1.5, "http_duration_count": 9.0})
     assert mock_log.call_count == 0
@@ -220,3 +236,66 @@ def test_api_latency_breach_not_logged_below_min_sample(
     evaluator.evaluate_api_latency({"http_duration_sum": 1.6, "http_duration_count": 10.0})
     assert mock_log.call_count == 1
     assert mock_log.call_args[0][1] == logging.ERROR
+
+
+def test_slo_availability_starts_zero_without_initializing_verdicts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load a fresh metrics module with an isolated registry, as at startup."""
+    registry = CollectorRegistry()
+    for metric_type in (Counter, Gauge, Histogram):
+        monkeypatch.setattr(prometheus_client, metric_type.__name__, partial(metric_type, registry=registry))
+    spec = find_spec("api.metrics")
+    assert spec is not None
+    assert spec.loader is not None
+    spec.loader.exec_module(module_from_spec(spec))
+
+    for name in ("api_latency", "rebuild_duration", "error_rate"):
+        labels = {"slo_name": name}
+        assert registry.get_sample_value("slo_data_available", labels) == 0
+        assert registry.get_sample_value("slo_compliance_status", labels) is None
+
+
+@pytest.mark.parametrize(
+    ("minimum", "sample_counts", "expected"),
+    [
+        pytest.param(10, (0, 0, 0), ((0, 0, 0), (1, 1, 1)), id="no-samples"),
+        pytest.param(10, (9, 1, 1), ((0, 1, 1), (1, 1, 1)), id="below-latency-minimum"),
+        pytest.param(10, (10, 1, 1), ((1, 1, 1), (0, 1, 1)), id="at-latency-minimum"),
+        pytest.param(0, (0, 0, 0), ((0, 0, 0), (1, 1, 1)), id="zero-minimum-no-samples"),
+        pytest.param(0, (1, 0, 0), ((1, 0, 0), (0, 1, 1)), id="zero-minimum-one-sample"),
+    ],
+)
+def test_data_availability_and_verdict_are_independent(
+    mock_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    minimum: int,
+    sample_counts: tuple[int, int, int],
+    expected: tuple[tuple[int, int, int], tuple[int, int, int]],
+) -> None:
+    """Check published gauges without mutating the shared test registry."""
+    registry = CollectorRegistry()
+    for metric, attr in (
+        ("slo_data_available", "SLO_DATA_AVAILABLE"),
+        ("slo_compliance_status", "SLO_COMPLIANCE_STATUS"),
+    ):
+        gauge = Gauge(metric, "isolated test gauge", ["slo_name"], registry=registry)
+        monkeypatch.setattr(f"api.metrics.{attr}", gauge)
+    monkeypatch.setattr("api.slo_evaluator.REGISTRY", registry)
+    monkeypatch.setattr(SLOEvaluator, "_last_compliance", {})
+    latency = Histogram("http_request_duration_seconds", "test", registry=registry)
+    rebuilds = Histogram("graph_rebuild_duration_seconds", "test", registry=registry, buckets=(300,))
+    requests = Counter("http_requests", "test", registry=registry)
+    latency_count, rebuild_count, request_count = sample_counts
+    for _ in range(latency_count):
+        latency.observe(0.2)
+    for _ in range(rebuild_count):
+        rebuilds.observe(100)
+    requests.inc(request_count)
+    settings = mock_settings.model_copy(update={"slo_api_latency_min_requests": minimum})
+    results = SLOEvaluator(settings=settings).evaluate_all()
+
+    expected_availability, expected_verdicts = expected
+    for result, available, verdict in zip(results, expected_availability, expected_verdicts, strict=True):
+        labels = {"slo_name": result.slo_name}
+        assert registry.get_sample_value("slo_data_available", labels) == available
+        assert registry.get_sample_value("slo_compliance_status", labels) == verdict
+        assert result.is_compliant is bool(verdict)
