@@ -94,7 +94,10 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
 
     it("verifies numeric float strength in visualization vs string strength in explanation without NaN", () => {
       const visEdge = visualization200.edges.find(
-        (e) => e.governance_status === "governed" && e.source === "AAPL_BOND_2030" && e.target === "AAPL",
+        (e) =>
+          e.governance_status === "governed" &&
+          e.source === "AAPL_BOND_2030" &&
+          e.target === "AAPL",
       );
       expect(visEdge).toBeDefined();
       expect(typeof visEdge?.strength).toBe("number");
@@ -235,5 +238,4 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
       ).toBeInTheDocument();
     });
   });
-
 });
