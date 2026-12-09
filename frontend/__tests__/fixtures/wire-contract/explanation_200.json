@@ -1,0 +1,99 @@
+{
+  "assertion": {
+    "explanation": {
+      "assertion_id": "as-wire-1",
+      "confidence_bp": 9500,
+      "confidence_method": "manual-review",
+      "confidence_status": "assessed",
+      "confidence_type": "statistical",
+      "effective_at": "2026-12-09T11:46:06.522000Z",
+      "effective_from": "2026-12-08T11:46:06.457960Z",
+      "effective_to": null,
+      "evidence": [
+        {
+          "content_sha256": "bafe46faa6b136147b3215f460ed31652f8742591ffe2992bd59738d80637a27",
+          "evidence_id": "evd-wire-1",
+          "issued_at": null,
+          "licensing": null,
+          "media_type": "application/json",
+          "observed_at": null,
+          "polarity": "supporting",
+          "recorded_at": "2026-12-09T11:46:06.503876",
+          "redacted": false,
+          "reuse_policy": null,
+          "source_ref": "sec://edgar/aapl-bond-prospectus",
+          "visibility": "public"
+        }
+      ],
+      "known_at": "2026-12-09T11:46:06.522000Z",
+      "method_id": "bond.issuer_id.resolution@1",
+      "object_id": "AAPL",
+      "predicate_id": "financial.bond.issuer_reference@1",
+      "proposition": "Apple Inc. is the issuer of AAPL_BOND_2030",
+      "recorded_at": "2026-12-09T11:46:06.486085Z",
+      "sequence": 2,
+      "state": "Accepted",
+      "subject_id": "AAPL_BOND_2030"
+    },
+    "history": {
+      "assertion_id": "as-wire-1",
+      "effective_at": "2026-12-09T11:46:06.522000Z",
+      "effective_from": "2026-12-08T11:46:06.457960Z",
+      "effective_to": null,
+      "events": [
+        {
+          "assertion_id": "as-wire-1",
+          "authority": "proposer",
+          "event_id": "ev-wire-propose",
+          "from_state": null,
+          "recorded_at": "2026-12-09T11:46:06.486085Z",
+          "sequence": 1,
+          "successor_assertion_id": null,
+          "to_state": "Proposed"
+        },
+        {
+          "assertion_id": "as-wire-1",
+          "authority": "acceptor",
+          "event_id": "ev-wire-accept",
+          "from_state": "Proposed",
+          "recorded_at": "2026-12-09T11:46:06.515255Z",
+          "sequence": 2,
+          "successor_assertion_id": null,
+          "to_state": "Accepted"
+        }
+      ],
+      "known_at": "2026-12-09T11:46:06.522000Z",
+      "recorded_at": "2026-12-09T11:46:06.486085Z",
+      "state": "Accepted"
+    }
+  },
+  "edge": {
+    "assertion_id": "as-wire-1",
+    "direction": "subject_to_object",
+    "projection_edge_id": "cbd927ef-6146-49b1-8806-3f35f2af16b6",
+    "relationship_type": "corporate_link",
+    "source": "AAPL_BOND_2030",
+    "strength": "0.8",
+    "target": "AAPL"
+  },
+  "publication": {
+    "contract_version": "grac.v1",
+    "edge_set_hash": "c8c8e738ffe460a7716fcd89fa16baf494fe4015e2551a1f107e53b129a7d345",
+    "effective_at": "2026-12-09T11:46:06.522000Z",
+    "execution_id": "exec-wire-contract-001",
+    "governed_scopes": [
+      {
+        "predicate_id": "financial.bond.issuer_reference@1",
+        "purpose": "financial_graph_current_view"
+      }
+    ],
+    "known_at": "2026-12-09T11:46:06.522000Z",
+    "projection_hash": "7cde1ebba7539771940051098dc1dcfe23bcd2794f28ceee5844691a45f4ad65",
+    "projector_version": "projector.v2",
+    "publication_id": "bfb6eecd-35f8-4a3d-ad7c-46a99956a799",
+    "published_at": "2026-12-09T11:46:06.522000Z",
+    "purpose": "financial_graph_current_view",
+    "rebuild_job_id": "f958be2c-f733-4daf-89dc-514e7dfb2f86",
+    "revision_id": "cadce327-2eda-47d7-8096-3c922cbfe290"
+  }
+}
