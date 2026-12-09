@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 # pylint: disable=import-error
 from slowapi import _rate_limit_exceeded_handler  # type: ignore[import-not-found]
@@ -1029,6 +1029,14 @@ def create_app() -> FastAPI:
 
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
+
+    @app.exception_handler(Exception)
+    async def _server_error_handler(_request: Request, _exc: Exception) -> PlainTextResponse:
+        """Protect the default unhandled-error response from content sniffing."""
+        return PlainTextResponse(
+            "Internal Server Error", status_code=500, headers={"X-Content-Type-Options": "nosniff"}
+        )
+
     app.add_middleware(InstitutionalIPLimitMiddleware)
     app.add_middleware(TenantQuotaMiddleware, settings=get_settings())
 

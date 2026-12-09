@@ -269,6 +269,8 @@ class CorrelationMiddleware:
                 response_headers["X-Correlation-ID"] = correlation_id
                 response_headers["X-Trace-ID"] = trace_id
                 response_headers["X-Span-ID"] = span_id
+                if "x-content-type-options" not in response_headers:
+                    response_headers["X-Content-Type-Options"] = "nosniff"
 
             await send(message)
 

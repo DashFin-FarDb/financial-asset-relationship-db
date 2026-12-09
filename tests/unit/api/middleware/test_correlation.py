@@ -12,6 +12,47 @@ from fastapi.testclient import TestClient
 from api.middleware.correlation import CorrelationMiddleware
 from src.observability.context import get_correlation_id, get_request_id, get_span_id, get_trace_id
 
+pytestmark = pytest.mark.unit
+
+
+def test_content_type_options_default_and_existing_value():
+    """Set nosniff by default while preserving an explicit downstream header."""
+    app = FastAPI()
+    app.add_middleware(CorrelationMiddleware)
+
+    @app.get("/default")
+    async def default_route():
+        """Return a response without an explicit header."""
+        return {"ok": True}
+
+    @app.get("/explicit")
+    async def explicit_route():
+        """Return a response with an explicit header."""
+        from fastapi.responses import Response
+
+        return Response(headers={"X-Content-Type-Options": "custom"})
+
+    with TestClient(app) as client:
+        assert client.get("/default").headers["X-Content-Type-Options"] == "nosniff"
+        assert client.get("/explicit").headers["X-Content-Type-Options"] == "custom"
+
+
+def test_unhandled_error_response_has_nosniff():
+    """The production app's outer error handler also protects 500 responses."""
+    from api.app_factory import create_app
+
+    app = create_app()
+
+    @app.get("/test-unhandled-error")
+    async def fail_route():
+        """Raise an error for the production error handler."""
+        raise RuntimeError("test failure")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get("/test-unhandled-error")
+    assert response.status_code == 500
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
 
 def test_correlation_middleware_logic():
     """Test that CorrelationMiddleware correctly manages IDs."""
