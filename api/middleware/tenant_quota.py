@@ -2,12 +2,14 @@
 
 import logging
 import math
+import sqlite3
 from functools import partial
 from typing import Callable, Protocol
 
 from anyio import CapacityLimiter, Semaphore, WouldBlock, to_thread
 from fastapi import HTTPException, Request
 from fastapi.routing import iter_route_contexts
+from psycopg2 import Error as PsycopgError
 from slowapi.middleware import SlowAPIMiddleware, _should_exempt, sync_check_limits
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -189,7 +191,7 @@ class TenantQuotaMiddleware:
         """Cache only disabled/deleted accounts; token revocation stays session-specific."""
         try:
             user = await self._run_isolated(self.account_slots, self.account_threads, auth.get_user, identity.actor)
-        except SQLAlchemyError:
+        except (sqlite3.Error, PsycopgError, SQLAlchemyError):
             raise HTTPException(503, "Institutional account verification unavailable") from None
         if user is None:
             await self._store_operation("reject_account", identity.tenant, identity.actor, 401)

@@ -61,7 +61,7 @@ def test_client_restart_does_not_reset_budget_and_expiry_recovers(stores):
     assert first.admit("institution", 1).allowed
     first.close()
     assert not second.admit("institution", 1).allowed
-    deadline = time.monotonic() + 3
+    deadline = time.monotonic() + 1.75
     while time.monotonic() < deadline:
         decision = second.admit("institution", 1)
         if decision.allowed:

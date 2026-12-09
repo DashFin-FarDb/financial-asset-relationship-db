@@ -1,8 +1,10 @@
 """Tenant admission, public compatibility and failure-boundary regressions."""
 
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import psycopg2
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
@@ -124,10 +126,18 @@ def test_issuer_normalized_username_binding(admission_app):
     lookup.assert_called_once_with(" alice ")
 
 
-def test_account_store_failure_uses_ip_limit(admission_app):
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("account lookup", {}, Exception("offline")),
+        sqlite3.OperationalError("offline"),
+        psycopg2.OperationalError("offline"),
+    ],
+)
+def test_account_store_failure_uses_ip_limit(admission_app, error):
     """A failed account lookup returns a bounded error and remains IP accounted."""
     app, store, lookup, graph = admission_app
-    lookup.side_effect = OperationalError("account lookup", {}, Exception("offline"))
+    lookup.side_effect = error
     with TestClient(app) as client:
         for expected in (503, 503, 429):
             assert client.get("/api/assets", headers=bearer()).status_code == expected
