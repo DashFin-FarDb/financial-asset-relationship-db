@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 from api.middleware.correlation import CorrelationMiddleware
 from src.observability.context import get_correlation_id, get_request_id, get_span_id, get_trace_id
 
+pytestmark = pytest.mark.unit
+
 
 def test_content_type_options_default_and_existing_value():
     """Set nosniff by default while preserving an explicit downstream header."""
@@ -20,10 +22,12 @@ def test_content_type_options_default_and_existing_value():
 
     @app.get("/default")
     async def default_route():
+        """Return a response without an explicit header."""
         return {"ok": True}
 
     @app.get("/explicit")
     async def explicit_route():
+        """Return a response with an explicit header."""
         from fastapi.responses import Response
 
         return Response(headers={"X-Content-Type-Options": "custom"})
@@ -41,6 +45,7 @@ def test_unhandled_error_response_has_nosniff():
 
     @app.get("/test-unhandled-error")
     async def fail_route():
+        """Raise an error for the production error handler."""
         raise RuntimeError("test failure")
 
     client = TestClient(app, raise_server_exceptions=False)
