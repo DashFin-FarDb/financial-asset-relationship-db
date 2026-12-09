@@ -168,8 +168,8 @@ If any test fails, the material is not ready to publish.
 
 ## Client SLA telemetry boundary
 
-**PROPOSED — evidence date 5 December 2026; implementation:** [SLA router](../../api/routers/sla.py)
-and [report schema](../../api/sla_models.py), tracked in PR #2057. Deployment is unverified.
+**PROPOSED — evidence date 5 December 2026; implementation:** [SLA router](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/api/routers/sla.py)
+and [report schema](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/api/sla_models.py), tracked in PR #2057. Deployment is unverified.
 
 Client service reports disclose only the explicitly bound tenant's reporting window/status summary
 (including profile/deployment identity, observation cutoff, coverage/month status and settlement eligibility),
