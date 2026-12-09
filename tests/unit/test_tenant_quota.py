@@ -176,6 +176,18 @@ def test_anonymous_header_cannot_bypass_ip_limits(admission_app):
     assert not store.counts
 
 
+def test_duplicate_authorization_cannot_bypass_tenant_quota(admission_app):
+    """An enrolled token plus a second header cannot fall back to the public gate."""
+    app, store, lookup, graph = admission_app
+    store.counts["institution"] = 50
+    headers = [("Authorization", bearer()["Authorization"]), ("Authorization", "Bearer another-token")]
+    with TestClient(app) as client:
+        for expected in (400, 400, 429):
+            assert client.get("/api/assets", headers=headers).status_code == expected
+    lookup.assert_not_called()
+    graph.assert_not_called()
+
+
 def test_quota_failure_is_503_without_lookup_or_graph_work(admission_app):
     """Unavailable authority is neither a quota 429 nor a memory fallback."""
     app, store, lookup, graph = admission_app

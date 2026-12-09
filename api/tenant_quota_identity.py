@@ -67,7 +67,9 @@ def _enforce_current_binding(request: Request, identity: InstitutionalIdentity) 
 def resolve_institutional_identity(request: Request, limits: Mapping[str, int]) -> InstitutionalIdentity | None:
     """Leave public traffic on IP limits and require current bindings for enrollment."""
     headers = request.headers.getlist("authorization")
-    if len(headers) != 1:
+    if len(headers) > 1:
+        raise HTTPException(400, "Multiple authorization headers are not allowed")
+    if not headers:
         return None
     scheme, _, token = headers[0].strip().partition(" ")
     if scheme.lower() != "bearer" or not token.strip():

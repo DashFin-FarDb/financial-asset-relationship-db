@@ -9,7 +9,6 @@ from typing import Callable, Protocol
 from anyio import CapacityLimiter, Semaphore, WouldBlock, to_thread
 from fastapi import HTTPException, Request
 from fastapi.routing import iter_route_contexts
-from psycopg2 import Error as PsycopgError
 from slowapi.middleware import SlowAPIMiddleware, _should_exempt, sync_check_limits
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -24,6 +23,14 @@ from src.observability.facade import ObservabilityEvent, log_event
 from .. import auth
 from ..tenant_quota_identity import resolve_institutional_identity
 from ..tenant_quota_store import QuotaDecision, QuotaUnavailable, RedisTenantQuota
+
+try:
+    import psycopg2
+except ImportError:
+    _ACCOUNT_DB_ERRORS: tuple[type[Exception], ...] = (sqlite3.Error, SQLAlchemyError)
+else:
+    _ACCOUNT_DB_ERRORS = (sqlite3.Error, psycopg2.Error, SQLAlchemyError)
+
 
 logger = logging.getLogger(__name__)
 _ADMITTED = "fardb.institutional_admitted"
@@ -191,7 +198,7 @@ class TenantQuotaMiddleware:
         """Cache only disabled/deleted accounts; token revocation stays session-specific."""
         try:
             user = await self._run_isolated(self.account_slots, self.account_threads, auth.get_user, identity.actor)
-        except (sqlite3.Error, PsycopgError, SQLAlchemyError):
+        except _ACCOUNT_DB_ERRORS:
             raise HTTPException(503, "Institutional account verification unavailable") from None
         if user is None:
             await self._store_operation("reject_account", identity.tenant, identity.actor, 401)
