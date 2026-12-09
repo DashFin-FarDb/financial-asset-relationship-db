@@ -1,4 +1,4 @@
-"""Integration test generating and verifying FastAPI-serialized wire fixtures."""
+"""Verify FastAPI-serialized responses against frontend wire fixtures."""
 
 from __future__ import annotations
 
@@ -15,12 +15,8 @@ from fastapi.testclient import TestClient
 import api.graph_lifecycle_providers as providers
 import api.routers.graph_admin as graph_admin
 from api.graph_lifecycle import (
-    GraphRuntimeLifecycleState,
-    complete_rebuild,
-    get_runtime_lifecycle_state,
     reset_graph,
     synchronize_runtime_graph,
-    transition_runtime_lifecycle_state,
 )
 from api.main import app
 from api.routers import assertions as assertions_router
@@ -198,7 +194,7 @@ def test_backend_contract_matches_frontend_fixtures(
 
     synchronize_runtime_graph(persisted_graph, job_id=job_id)
 
-    # 5. Capture GET /api/visualization (200)
+    # 5. Verify GET /api/visualization (200)
     response_vis_200 = client.get("/api/visualization")
     assert response_vis_200.status_code == 200
     payload_vis_200 = response_vis_200.json()
@@ -270,5 +266,22 @@ def test_backend_contract_matches_frontend_fixtures(
     stable_explanation_fields = ("source", "target", "relationship_type", "strength", "assertion_id")
     assert {key: payload_exp_200["edge"][key] for key in stable_explanation_fields} == {
         key: fixture_exp["edge"][key] for key in stable_explanation_fields
+    }
+    assertion_fields = (
+        "assertion_id",
+        "predicate_id",
+        "proposition",
+        "confidence_bp",
+        "confidence_method",
+        "confidence_status",
+        "confidence_type",
+    )
+    fixture_explanation = fixture_exp["assertion"]["explanation"]
+    assert {key: explanation[key] for key in assertion_fields} == {
+        key: fixture_explanation[key] for key in assertion_fields
+    }
+    evidence_fields = ("evidence_id", "polarity", "source_ref", "content_sha256")
+    assert {key: evidence_entry[key] for key in evidence_fields} == {
+        key: fixture_explanation["evidence"][0][key] for key in evidence_fields
     }
     assert payload_503 == fixture_503

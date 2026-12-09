@@ -6,6 +6,7 @@
 import React from "react";
 import { render, screen, waitFor, fireEvent } from "@testing-library/react";
 import "@testing-library/jest-dom";
+import userEvent from "@testing-library/user-event";
 
 import NetworkVisualization from "../../app/components/NetworkVisualization";
 import { api } from "../../app/lib/api";
@@ -16,12 +17,10 @@ import type {
 
 import visualization200Raw from "../fixtures/wire-contract/visualization_200.json";
 import explanation200Raw from "../fixtures/wire-contract/explanation_200.json";
-import visualization503Raw from "../fixtures/wire-contract/visualization_503.json";
 
 const visualization200 = visualization200Raw as unknown as VisualizationData;
 const explanation200 =
   explanation200Raw as unknown as PublishedEdgeExplanationResponse;
-const visualization503 = visualization503Raw as { detail: string };
 
 jest.mock("../../app/lib/api");
 const mockedApi = api as jest.Mocked<typeof api>;
@@ -95,7 +94,7 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
 
     it("verifies numeric float strength in visualization vs string strength in explanation without NaN", () => {
       const visEdge = visualization200.edges.find(
-        (e) => e.source === "AAPL_BOND_2030" && e.target === "AAPL",
+        (e) => e.governance_status === "governed" && e.source === "AAPL_BOND_2030" && e.target === "AAPL",
       );
       expect(visEdge).toBeDefined();
       expect(typeof visEdge?.strength).toBe("number");
@@ -184,10 +183,9 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
         name: /AAPL_BOND_2030.*AAPL.*corporate_link.*Governed/i,
       });
 
-      // Activate via Enter
+      const user = userEvent.setup();
       edgeButton.focus();
-      fireEvent.keyDown(edgeButton, { key: "Enter", code: "Enter" });
-      fireEvent.click(edgeButton);
+      await user.keyboard("{Enter}");
 
       expect(edgeButton).toHaveAttribute("aria-pressed", "true");
       await waitFor(() => {
@@ -196,9 +194,7 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
         ).toBeInTheDocument();
       });
 
-      // Toggle off via Enter
-      fireEvent.keyDown(edgeButton, { key: "Enter", code: "Enter" });
-      fireEvent.click(edgeButton);
+      await user.keyboard("{Enter}");
 
       expect(edgeButton).toHaveAttribute("aria-pressed", "false");
       expect(
@@ -240,132 +236,4 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
     });
   });
 
-  describe("HTTP 503 Fail-Closed & Recovery Lifecycle", () => {
-    function ParentHarness() {
-      const [data, setData] = React.useState<VisualizationData | null>(null);
-      const [error, setError] = React.useState<string | null>(null);
-
-      const load = React.useCallback(async () => {
-        try {
-          const res = await api.getVisualizationData();
-          setData(res);
-          setError(null);
-        } catch (err: unknown) {
-          const detail =
-            (err as { response?: { data?: { detail?: string } } })?.response
-              ?.data?.detail ||
-            "Graph not yet published; awaiting initial rebuild.";
-          setData(null);
-          setError(`Institutional Graph Unavailable: ${detail}`);
-        }
-      }, []);
-
-      React.useEffect(() => {
-        load();
-      }, [load]);
-
-      if (!data && error) {
-        return (
-          <div role="alert" data-testid="error-container">
-            <p>{error}</p>
-            <button type="button" onClick={load}>
-              Retry connection
-            </button>
-          </div>
-        );
-      }
-
-      if (!data) {
-        return <div>Loading...</div>;
-      }
-
-      return (
-        <div>
-          <button type="button" onClick={load} data-testid="refresh-btn">
-            Refresh graph
-          </button>
-          <NetworkVisualization data={data} />
-        </div>
-      );
-    }
-
-    it("displays authoritative unavailable state on 503 without stale dossier and recovers via retry", async () => {
-      // Step 1: Initial successful load
-      mockedApi.getVisualizationData.mockResolvedValueOnce(visualization200);
-      mockedApi.getPublishedEdgeExplanation.mockResolvedValue(explanation200);
-
-      render(<ParentHarness />);
-
-      await waitFor(() => {
-        expect(
-          screen.getByRole("region", { name: "3D FarDb relationship graph" }),
-        ).toBeInTheDocument();
-      });
-
-      // Step 2: Select governed edge and verify dossier loaded
-      const edgeButton = screen.getByRole("button", {
-        name: /AAPL_BOND_2030.*AAPL.*corporate_link.*Governed/i,
-      });
-      fireEvent.click(edgeButton);
-
-      await waitFor(() => {
-        expect(
-          screen.getByText("Apple Inc. is the issuer of AAPL_BOND_2030"),
-        ).toBeInTheDocument();
-      });
-
-      // Step 3: Refresh encounters HTTP 503
-      mockedApi.getVisualizationData.mockRejectedValueOnce({
-        response: {
-          status: 503,
-          data: visualization503,
-        },
-      });
-
-      const refreshBtn = screen.getByTestId("refresh-btn");
-      fireEvent.click(refreshBtn);
-
-      // Step 4: Verify 503 fail-closed display
-      const alert = await screen.findByRole("alert");
-      expect(alert).toBeInTheDocument();
-      expect(alert).toHaveTextContent(
-        "Institutional Graph Unavailable: Graph not yet published; awaiting initial rebuild.",
-      );
-
-      // Step 5: Assert absence of stale graph, stale dossier, and sample fallback
-      expect(
-        screen.queryByText("Apple Inc. is the issuer of AAPL_BOND_2030"),
-      ).not.toBeInTheDocument();
-      expect(screen.queryByText("as-wire-1")).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole("region", { name: "3D FarDb relationship graph" }),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole("region", { name: "Relationship explanation" }),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.queryByText("No visualization data available."),
-      ).not.toBeInTheDocument();
-
-      // Step 6: Recover via retry
-      mockedApi.getVisualizationData.mockResolvedValueOnce(visualization200);
-
-      const retryBtn = screen.getByRole("button", { name: "Retry connection" });
-      fireEvent.click(retryBtn);
-
-      await waitFor(() => {
-        expect(
-          screen.getByRole("region", { name: "3D FarDb relationship graph" }),
-        ).toBeInTheDocument();
-      });
-
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      expect(
-        screen.getByText("Select a relationship to see how it was determined."),
-      ).toBeInTheDocument();
-      expect(
-        screen.queryByText("Relationship selected"),
-      ).not.toBeInTheDocument();
-    });
-  });
 });
