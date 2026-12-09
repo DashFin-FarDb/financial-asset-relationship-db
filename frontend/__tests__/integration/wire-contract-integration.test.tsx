@@ -83,7 +83,9 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
       expect(explanation200.publication.revision_id).toBe(revId);
 
       // Assert projection_edge_id linkage
-      expect(visEdge.projection_edge_id).toBe(explanation200.edge.projection_edge_id);
+      expect(visEdge.projection_edge_id).toBe(
+        explanation200.edge.projection_edge_id,
+      );
       expect(visEdge.assertion_id).toBe(explanation200.edge.assertion_id);
 
       // Assert canonical edge_id schema: published:<publication_id>:edge:<projection_edge_id>:canonical
@@ -156,7 +158,9 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
         screen.getByText(/sec:\/\/edgar\/aapl-bond-prospectus/),
       ).toBeInTheDocument();
       expect(
-        screen.getByText(/bafe46faa6b136147b3215f460ed31652f8742591ffe2992bd59738d80637a27/),
+        screen.getByText(
+          /bafe46faa6b136147b3215f460ed31652f8742591ffe2992bd59738d80637a27/,
+        ),
       ).toBeInTheDocument();
 
       // Assert publication & revision identity in UI
@@ -249,7 +253,8 @@ describe("Wire-Contract Integration — Backend/Frontend Combined Tree", () => {
         } catch (err: unknown) {
           const detail =
             (err as { response?: { data?: { detail?: string } } })?.response
-              ?.data?.detail || "Graph not yet published; awaiting initial rebuild.";
+              ?.data?.detail ||
+            "Graph not yet published; awaiting initial rebuild.";
           setData(null);
           setError(`Institutional Graph Unavailable: ${detail}`);
         }
