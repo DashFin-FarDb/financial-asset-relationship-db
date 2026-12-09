@@ -258,7 +258,9 @@ def test_backend_contract_matches_frontend_fixtures(
     fixture_vis = json.loads((fixtures_dir / "visualization_200.json").read_text(encoding="utf-8"))
     fixture_exp = json.loads((fixtures_dir / "explanation_200.json").read_text(encoding="utf-8"))
     fixture_503 = json.loads((fixtures_dir / "visualization_503.json").read_text(encoding="utf-8"))
-    fixture_edge = next(edge for edge in fixture_vis["edges"] if edge.get("assertion_id") == "as-wire-1")
+    fixture_edges = [edge for edge in fixture_vis["edges"] if edge.get("assertion_id") == "as-wire-1"]
+    assert len(fixture_edges) == 1
+    fixture_edge = fixture_edges[0]
     stable_edge_fields = ("source", "target", "relationship_type", "strength", "assertion_id", "governance_status")
     assert {key: governed_edge[key] for key in stable_edge_fields} == {
         key: fixture_edge[key] for key in stable_edge_fields
