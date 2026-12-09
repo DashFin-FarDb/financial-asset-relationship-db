@@ -1,0 +1,733 @@
+{
+  "edges": [
+    {
+      "edge_id": "legacy:e2399ed316c802039d93462fc6ba5c1f9e187d4e87db8e15642125308d307f47",
+      "relationship_type": "event_impact",
+      "source": "AAPL",
+      "strength": 0.15,
+      "target": "AAPL_BOND_2030"
+    },
+    {
+      "edge_id": "legacy:cbcf3a3d47c4d4edcf55e9fa2de27abefdd82082ba2007879e90cef8a0895712",
+      "relationship_type": "same_sector",
+      "source": "AAPL",
+      "strength": 0.7,
+      "target": "AAPL_BOND_2030"
+    },
+    {
+      "edge_id": "legacy:944d773ae2e806c8ecdb712ade35815ccf6ca392d078d27bc69f8abdca415180",
+      "relationship_type": "competitor",
+      "source": "AAPL",
+      "strength": 0.3,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:726b0d3f0feec000e9e49ab38fdcb4763307d1fec53a600678ac9f2d3fbf57ab",
+      "relationship_type": "event_impact",
+      "source": "AAPL",
+      "strength": 0.15,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:47e6566678f313eb1c9802c9f2f6790ac8b026b3b2788d439e245ca94590311f",
+      "relationship_type": "same_sector",
+      "source": "AAPL",
+      "strength": 0.7,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:390b3339db6cb9bf17f350732a9ea525a724b77655068b0d1ab2979b9000e04b",
+      "relationship_type": "same_sector",
+      "source": "AAPL",
+      "strength": 0.7,
+      "target": "MSFT_BOND_2028"
+    },
+    {
+      "edge_id": "legacy:943b1e4121011ee1d34e125f1afd9bd60bde937be3b5d6436e2411e1c54b17fa",
+      "relationship_type": "event_impact",
+      "source": "AAPL",
+      "strength": 0.15,
+      "target": "NVDA"
+    },
+    {
+      "edge_id": "legacy:d45c0e7bf3260b57198f7db0d76981dd47980b482b9b057dc331a3b7ae856b6f",
+      "relationship_type": "same_sector",
+      "source": "AAPL",
+      "strength": 0.7,
+      "target": "NVDA"
+    },
+    {
+      "assertion_id": "as-wire-1",
+      "edge_id": "published:bfb6eecd-35f8-4a3d-ad7c-46a99956a799:edge:cbd927ef-6146-49b1-8806-3f35f2af16b6:canonical",
+      "governance_status": "governed",
+      "projection_edge_id": "cbd927ef-6146-49b1-8806-3f35f2af16b6",
+      "relationship_type": "corporate_link",
+      "revision_id": "cadce327-2eda-47d7-8096-3c922cbfe290",
+      "scope_refs": [
+        "financial.bond.issuer_reference@1"
+      ],
+      "source": "AAPL_BOND_2030",
+      "strength": 0.8,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:8b7923df8e4408c0320972e71ce86ab5736d352aea0d43111898ae587fdc44a0",
+      "relationship_type": "same_sector",
+      "source": "AAPL_BOND_2030",
+      "strength": 0.7,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:bd437936b9b627ea08d61e7c7cc1872568585b1a326bcf159c10bfd72956e37b",
+      "relationship_type": "same_sector",
+      "source": "AAPL_BOND_2030",
+      "strength": 0.7,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:73308365f0b502d996ff912cc650889dea7177e13aa4a0e93916e0736b08305e",
+      "relationship_type": "same_sector",
+      "source": "AAPL_BOND_2030",
+      "strength": 0.7,
+      "target": "MSFT_BOND_2028"
+    },
+    {
+      "edge_id": "legacy:772d8e360a85a690de37a79daac13338364b8035b1d3bb68cfedaa6c3a6a033a",
+      "relationship_type": "same_sector",
+      "source": "AAPL_BOND_2030",
+      "strength": 0.7,
+      "target": "NVDA"
+    },
+    {
+      "edge_id": "legacy:2a5e937ae4dac9a4812d7a011ab9dd059b3481830d0a8cddebf0a736d9331e84",
+      "relationship_type": "cost_input",
+      "source": "CL_F",
+      "strength": 0.7,
+      "target": "CVX"
+    },
+    {
+      "edge_id": "legacy:cafa14416cdb0f6d33aa3ec57e7fc2d0ef753a308e1ef86c70b3749e39eba2ab",
+      "relationship_type": "event_impact",
+      "source": "CL_F",
+      "strength": 0.6,
+      "target": "CVX"
+    },
+    {
+      "edge_id": "legacy:55204ec1b44aaa32d5e666e74a4b083617cca02083c2ed6617d24730d958893b",
+      "relationship_type": "same_sector",
+      "source": "CL_F",
+      "strength": 0.7,
+      "target": "CVX"
+    },
+    {
+      "edge_id": "legacy:83facc0e60e9bbc8d0fd7b24512ef0b1a4f71771328a2d06a07dc7e4dae8d930",
+      "relationship_type": "same_sector",
+      "source": "CL_F",
+      "strength": 0.7,
+      "target": "NG_F"
+    },
+    {
+      "edge_id": "legacy:b9e1e23469c3db92de9b5481ef32ccea497092abe358b8b035eaf7c392b045d7",
+      "relationship_type": "cost_input",
+      "source": "CL_F",
+      "strength": 0.7,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:2bbdff53445e104f1ace3044dbb392f0893e8ce6675165aa06575830e28990de",
+      "relationship_type": "event_impact",
+      "source": "CL_F",
+      "strength": 0.6,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:569677e2e4ba3b0cb637de05fb0b484d91d1e7f868bdb476fbf6b4d961c38918",
+      "relationship_type": "same_sector",
+      "source": "CL_F",
+      "strength": 0.7,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:a1c28d751e05335fddb33128651dedc78f0ce473685c16f699ba9f1b62c5a467",
+      "relationship_type": "same_sector",
+      "source": "CVX",
+      "strength": 0.7,
+      "target": "CL_F"
+    },
+    {
+      "edge_id": "legacy:7715dbd80ef75871be5e718d1dd42c2e3c0b4b569e2b67ed90a98d0c38883f74",
+      "relationship_type": "same_sector",
+      "source": "CVX",
+      "strength": 0.7,
+      "target": "NG_F"
+    },
+    {
+      "edge_id": "legacy:9a95c3cf9ad8d73aa5ed428b5a67bd7ccfcce179539ee3aeaed5d4c35d78f287",
+      "relationship_type": "competitor",
+      "source": "CVX",
+      "strength": 0.2,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:4cecee9ee10b264f51c91f077959eed882ae0bebef2e960e2749e8f9708d3d7d",
+      "relationship_type": "same_sector",
+      "source": "CVX",
+      "strength": 0.7,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:cec0c356854545181d6ab27a21a68975faac2c5c01b4d2b94a9602b1bcadd4f3",
+      "relationship_type": "correlation",
+      "source": "EURUSD",
+      "strength": 0.75,
+      "target": "GBPUSD"
+    },
+    {
+      "edge_id": "legacy:c02bdb10f9717a136a93f705acf0c67aa9066e5d34124676ee8d7f1168e0b611",
+      "relationship_type": "same_sector",
+      "source": "EURUSD",
+      "strength": 0.7,
+      "target": "GBPUSD"
+    },
+    {
+      "edge_id": "legacy:44baa8a7c8a31f189453d420e7042a36ee731b8bf12b3be7e8455db1221b1a5e",
+      "relationship_type": "same_sector",
+      "source": "EURUSD",
+      "strength": 0.7,
+      "target": "USDJPY"
+    },
+    {
+      "edge_id": "legacy:88985840f4951f1dc24d89c6ab03f4b7304a2bafdc782f6238b155905ac0e6c8",
+      "relationship_type": "same_sector",
+      "source": "GBPUSD",
+      "strength": 0.7,
+      "target": "EURUSD"
+    },
+    {
+      "edge_id": "legacy:92799799ff2a0d3f4a2177a2e4ab6961502bd84f1be5b03ac837bef3378feba4",
+      "relationship_type": "same_sector",
+      "source": "GBPUSD",
+      "strength": 0.7,
+      "target": "USDJPY"
+    },
+    {
+      "edge_id": "legacy:dc59e4b66306d742ed17e15dffd6dd69548e6a75b9e54ebc38aee8bb7604c972",
+      "relationship_type": "correlation",
+      "source": "GC_F",
+      "strength": 0.85,
+      "target": "SI_F"
+    },
+    {
+      "edge_id": "legacy:6f32924f5e2867d75016fc8c4558f69d172ea63ac4424678149b232eacbcb097",
+      "relationship_type": "same_sector",
+      "source": "GC_F",
+      "strength": 0.7,
+      "target": "SI_F"
+    },
+    {
+      "edge_id": "legacy:fa672c0a2916a0cbcdbbc997e04ae27ca85b024f0cbd33b5c2c864474e30f055",
+      "relationship_type": "competitor",
+      "source": "MSFT",
+      "strength": 0.3,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:ca263b51ca706381ddaf038a4d958710bfadf6ca8637c35343773378e023330d",
+      "relationship_type": "same_sector",
+      "source": "MSFT",
+      "strength": 0.7,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:be8ac7c0e22767c643b86b503bd35e62c8a69e85d077c1712cc8e54d8708572d",
+      "relationship_type": "same_sector",
+      "source": "MSFT",
+      "strength": 0.7,
+      "target": "AAPL_BOND_2030"
+    },
+    {
+      "edge_id": "legacy:be8e215980cecd8f4bc777aface6ee3fb483e6013ba3f7eae5e17ed7ac4c71ec",
+      "relationship_type": "same_sector",
+      "source": "MSFT",
+      "strength": 0.7,
+      "target": "MSFT_BOND_2028"
+    },
+    {
+      "edge_id": "legacy:6cf2658b82d98ebbe0aa23c459876e834e9676c720e84b2076f7006a01c21818",
+      "relationship_type": "same_sector",
+      "source": "MSFT",
+      "strength": 0.7,
+      "target": "NVDA"
+    },
+    {
+      "edge_id": "legacy:30e1667c5f253d01a2dc2c41c967ecc16f3bbebfdabfdef032911f5e20b31fb5",
+      "relationship_type": "same_sector",
+      "source": "MSFT_BOND_2028",
+      "strength": 0.7,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:761391c8a445371d8c23efeea31d653ce9037c423e6f84a84057d3251bb7b81a",
+      "relationship_type": "same_sector",
+      "source": "MSFT_BOND_2028",
+      "strength": 0.7,
+      "target": "AAPL_BOND_2030"
+    },
+    {
+      "edge_id": "legacy:cc7c2d0165000e70363f79d3843daeb1eac977be04d98c1199e994b8fae1ce2b",
+      "relationship_type": "same_sector",
+      "source": "MSFT_BOND_2028",
+      "strength": 0.7,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:46d4b57fafd115ffd21ca69a21d23c621cbfe5a2c79e4ec67373a25e1cb23346",
+      "relationship_type": "same_sector",
+      "source": "MSFT_BOND_2028",
+      "strength": 0.7,
+      "target": "NVDA"
+    },
+    {
+      "edge_id": "legacy:56c1852225f5adc09f42298fcf7c4890a81b4629de0e77e2bb7aaf5c57c78f71",
+      "relationship_type": "same_sector",
+      "source": "NG_F",
+      "strength": 0.7,
+      "target": "CL_F"
+    },
+    {
+      "edge_id": "legacy:29e9e52cbbc9dcfbe994fd4986e93c85c9997d9a98fbc3f78b491c7ab9b549f1",
+      "relationship_type": "same_sector",
+      "source": "NG_F",
+      "strength": 0.7,
+      "target": "CVX"
+    },
+    {
+      "edge_id": "legacy:a837f84a096424ed10caff86260a5a9d4ddf118e0ff86dac8f4cefce7207c98a",
+      "relationship_type": "cost_input",
+      "source": "NG_F",
+      "strength": 0.5,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:857ffb98aa5eebc8b7a02d10aab29e33e220180af63c521455619cca78ed2093",
+      "relationship_type": "same_sector",
+      "source": "NG_F",
+      "strength": 0.7,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:439b065369d5f892ef213d6ff177da4c8750bdacff80d488f07b4812f7b0ba74",
+      "relationship_type": "same_sector",
+      "source": "NVDA",
+      "strength": 0.7,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:987101acd3950588ace6bc924543dbcf838cdde7e87aa29d12e4342922837398",
+      "relationship_type": "same_sector",
+      "source": "NVDA",
+      "strength": 0.7,
+      "target": "AAPL_BOND_2030"
+    },
+    {
+      "edge_id": "legacy:bfd71e5c03c798dc22c9b1ff25ada582f7ae67efd04d84cae2cee68f3bccf682",
+      "relationship_type": "same_sector",
+      "source": "NVDA",
+      "strength": 0.7,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:de5db0523ed29bb92a6a9c3d1da2b882326a176499da17d91c9a339a29bd9992",
+      "relationship_type": "same_sector",
+      "source": "NVDA",
+      "strength": 0.7,
+      "target": "MSFT_BOND_2028"
+    },
+    {
+      "edge_id": "legacy:33fb60b92aad54667fb2203fe03bc6dac8d20e5503f778b2996238c3ee7774b1",
+      "relationship_type": "correlation",
+      "source": "SI_F",
+      "strength": 0.85,
+      "target": "GC_F"
+    },
+    {
+      "edge_id": "legacy:a4556ba03d98440bce0b5e64c2ff5825987ce9d48f25aa0655ce3b4e00520a3c",
+      "relationship_type": "same_sector",
+      "source": "SI_F",
+      "strength": 0.7,
+      "target": "GC_F"
+    },
+    {
+      "edge_id": "legacy:189fa3b738577cf0d9b60aae24cb4b60b489551862c03fc87359128d03664b43",
+      "relationship_type": "same_sector",
+      "source": "USDJPY",
+      "strength": 0.7,
+      "target": "EURUSD"
+    },
+    {
+      "edge_id": "legacy:0428919f21fd914c4516cb2a7023965885a04498a688f492c9b7bf281d8b598d",
+      "relationship_type": "same_sector",
+      "source": "USDJPY",
+      "strength": 0.7,
+      "target": "GBPUSD"
+    },
+    {
+      "edge_id": "legacy:ad9e075843e3dcf1822dc1049d36f3f0fb17c5c1cd8f5feebcede6add505e861",
+      "relationship_type": "correlation",
+      "source": "USDJPY",
+      "strength": 0.65,
+      "target": "US_10Y"
+    },
+    {
+      "edge_id": "legacy:b4581d3d770fdb574ef77332ed1d29e13a44177dff1f93eaf2cee61edee51a5d",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "AAPL"
+    },
+    {
+      "edge_id": "legacy:76fceda8deea7fda42efa77741e4059e15716c4eb0b45cb1bc1096224962379d",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "EURUSD"
+    },
+    {
+      "edge_id": "legacy:6c068c104543a9412c3cddfeb5fdbc364989633ef91f12f1fc15767b13304bcb",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "GBPUSD"
+    },
+    {
+      "edge_id": "legacy:72f93c9706a36801eb346f4eecd35f253c4ea3d76121c307bff2b0a85951c357",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "GC_F"
+    },
+    {
+      "edge_id": "legacy:2b81735cad5863e5bbbffaf42897170c1d1fd42c1e772c649c9218be0d4aefce",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "JPM"
+    },
+    {
+      "edge_id": "legacy:5ebfd8cea0b35965600ac8018bf17f8d2f360b0b9f27644e614ab5fdcf3bdd6c",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "MSFT"
+    },
+    {
+      "edge_id": "legacy:54565dd372501769d7c130f330169e9eb71e168a7da75deb0798f7b00cf1f72c",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "USDJPY"
+    },
+    {
+      "edge_id": "legacy:19ba957a3e3a53b47b0568257f48d53c109750e1891798f8c2ed9dc679ed44bc",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "US_2Y"
+    },
+    {
+      "edge_id": "legacy:85dfbbec877fb4d4f15ee463211686b49ea91b3cd435e4c5808849259af00ea4",
+      "relationship_type": "same_sector",
+      "source": "US_10Y",
+      "strength": 0.7,
+      "target": "US_2Y"
+    },
+    {
+      "edge_id": "legacy:67fdf69f92be56917d43c30af48f80365e550ea308115c76db3f98aefd696637",
+      "relationship_type": "yield_curve",
+      "source": "US_10Y",
+      "strength": 0.9,
+      "target": "US_2Y"
+    },
+    {
+      "edge_id": "legacy:5f45b0d76747d5ef1051b7309bcfbaf88e0fc273fb242e34fe568b409b1a735f",
+      "relationship_type": "event_impact",
+      "source": "US_10Y",
+      "strength": 0.25,
+      "target": "XOM"
+    },
+    {
+      "edge_id": "legacy:1ff6bb7421ec5367772f2e3415b142113ba6ac34a2288c0cf027a9cffca50362",
+      "relationship_type": "same_sector",
+      "source": "US_2Y",
+      "strength": 0.7,
+      "target": "US_10Y"
+    },
+    {
+      "edge_id": "legacy:2adbb0cb59927aeb43aa905efae4b7ebcc909f6d7933bda93cafb04f3d02a620",
+      "relationship_type": "yield_curve",
+      "source": "US_2Y",
+      "strength": 0.9,
+      "target": "US_10Y"
+    },
+    {
+      "edge_id": "legacy:e441dc3521433a71fd2e88ae664d2267d39ff9bd736085b50579bf630a4e76ea",
+      "relationship_type": "same_sector",
+      "source": "XOM",
+      "strength": 0.7,
+      "target": "CL_F"
+    },
+    {
+      "edge_id": "legacy:905925b4b6356be431d5c645f8ab7305608a6eb44b729f19502b8df9b19adebb",
+      "relationship_type": "competitor",
+      "source": "XOM",
+      "strength": 0.2,
+      "target": "CVX"
+    },
+    {
+      "edge_id": "legacy:9e1663361b66f0b72bcfa47a061036a243a261aa2b4e94da962ebfe8075856a3",
+      "relationship_type": "same_sector",
+      "source": "XOM",
+      "strength": 0.7,
+      "target": "CVX"
+    },
+    {
+      "edge_id": "legacy:8eb21a8c28fb4478e0ff6dd05abe8de655c1cb2fdb66f60e66aeeec642936a50",
+      "relationship_type": "same_sector",
+      "source": "XOM",
+      "strength": 0.7,
+      "target": "NG_F"
+    }
+  ],
+  "network_density": 0.2046783625730994,
+  "nodes": [
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "AAPL",
+      "name": "Apple Inc.",
+      "size": 20,
+      "symbol": "AAPL",
+      "x": 0.320145,
+      "y": 0.0,
+      "z": 0.947368
+    },
+    {
+      "asset_class": "Fixed Income",
+      "color": "#2ca02c",
+      "id": "AAPL_BOND_2030",
+      "name": "Apple 2030 Bond",
+      "size": 15,
+      "symbol": "AAPL30",
+      "x": -0.397673,
+      "y": -0.364301,
+      "z": 0.842105
+    },
+    {
+      "asset_class": "Commodity",
+      "color": "#ff7f0e",
+      "id": "CL_F",
+      "name": "Crude Oil WTI",
+      "size": 19,
+      "symbol": "CL=F",
+      "x": 0.059105,
+      "y": 0.673476,
+      "z": 0.736842
+    },
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "CVX",
+      "name": "Chevron Corporation",
+      "size": 13,
+      "symbol": "CVX",
+      "x": 0.47173,
+      "y": -0.615288,
+      "z": 0.631579
+    },
+    {
+      "asset_class": "Currency",
+      "color": "#d62728",
+      "id": "EURUSD",
+      "name": "Euro",
+      "size": 11,
+      "symbol": "EUR",
+      "x": -0.837291,
+      "y": 0.148105,
+      "z": 0.526316
+    },
+    {
+      "asset_class": "Currency",
+      "color": "#d62728",
+      "id": "GBPUSD",
+      "name": "British Pound",
+      "size": 9,
+      "symbol": "GBP",
+      "x": 0.765317,
+      "y": 0.486832,
+      "z": 0.421053
+    },
+    {
+      "asset_class": "Commodity",
+      "color": "#ff7f0e",
+      "id": "GC_F",
+      "name": "Gold",
+      "size": 9,
+      "symbol": "GC=F",
+      "x": -0.24632,
+      "y": -0.916299,
+      "z": 0.315789
+    },
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "JNJ",
+      "name": "Johnson & Johnson",
+      "size": 5,
+      "symbol": "JNJ",
+      "x": -0.450577,
+      "y": 0.867559,
+      "z": 0.210526
+    },
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "JPM",
+      "name": "JPMorgan Chase & Co.",
+      "size": 5,
+      "symbol": "JPM",
+      "x": 0.934103,
+      "y": -0.341133,
+      "z": 0.105263
+    },
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "MSFT",
+      "name": "Microsoft Corporation",
+      "size": 15,
+      "symbol": "MSFT",
+      "x": -0.924346,
+      "y": -0.381556,
+      "z": 0.0
+    },
+    {
+      "asset_class": "Fixed Income",
+      "color": "#2ca02c",
+      "id": "MSFT_BOND_2028",
+      "name": "Microsoft 2028 Bond",
+      "size": 13,
+      "symbol": "MSFT28",
+      "x": 0.421491,
+      "y": 0.900702,
+      "z": -0.105263
+    },
+    {
+      "asset_class": "Commodity",
+      "color": "#ff7f0e",
+      "id": "NG_F",
+      "name": "Natural Gas",
+      "size": 13,
+      "symbol": "NG=F",
+      "x": 0.292576,
+      "y": -0.93278,
+      "z": -0.210526
+    },
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "NVDA",
+      "name": "NVIDIA Corporation",
+      "size": 13,
+      "symbol": "NVDA",
+      "x": -0.820938,
+      "y": 0.47575,
+      "z": -0.315789
+    },
+    {
+      "asset_class": "Commodity",
+      "color": "#ff7f0e",
+      "id": "SI_F",
+      "name": "Silver",
+      "size": 9,
+      "symbol": "SI=F",
+      "x": 0.88588,
+      "y": 0.194758,
+      "z": -0.421053
+    },
+    {
+      "asset_class": "Currency",
+      "color": "#d62728",
+      "id": "USDJPY",
+      "name": "Japanese Yen",
+      "size": 11,
+      "symbol": "JPY",
+      "x": -0.489026,
+      "y": -0.69559,
+      "z": -0.526316
+    },
+    {
+      "asset_class": "Fixed Income",
+      "color": "#2ca02c",
+      "id": "US_10Y",
+      "name": "US Treasury 10-Year Note",
+      "size": 20,
+      "symbol": "US10Y",
+      "x": -0.099636,
+      "y": 0.768883,
+      "z": -0.631579
+    },
+    {
+      "asset_class": "Fixed Income",
+      "color": "#2ca02c",
+      "id": "US_2Y",
+      "name": "US Treasury 2-Year Note",
+      "size": 9,
+      "symbol": "US2Y",
+      "x": 0.516952,
+      "y": -0.435688,
+      "z": -0.736842
+    },
+    {
+      "asset_class": "Equity",
+      "color": "#1f77b4",
+      "id": "XOM",
+      "name": "Exxon Mobil",
+      "size": 13,
+      "symbol": "XOM",
+      "x": -0.538853,
+      "y": -0.022283,
+      "z": -0.842105
+    },
+    {
+      "asset_class": "Commodity",
+      "color": "#ff7f0e",
+      "id": "ZC_F",
+      "name": "Corn",
+      "size": 5,
+      "symbol": "ZC=F",
+      "x": 0.226928,
+      "y": 0.225824,
+      "z": -0.947368
+    }
+  ],
+  "publication": {
+    "contract_version": "grac.v1",
+    "edge_set_hash": "c8c8e738ffe460a7716fcd89fa16baf494fe4015e2551a1f107e53b129a7d345",
+    "effective_at": "2026-12-09T11:46:06.522000Z",
+    "execution_id": "exec-wire-contract-001",
+    "governed_scopes": [
+      {
+        "predicate_id": "financial.bond.issuer_reference@1",
+        "purpose": "financial_graph_current_view"
+      }
+    ],
+    "known_at": "2026-12-09T11:46:06.522000Z",
+    "projection_hash": "7cde1ebba7539771940051098dc1dcfe23bcd2794f28ceee5844691a45f4ad65",
+    "projector_version": "projector.v2",
+    "publication_id": "bfb6eecd-35f8-4a3d-ad7c-46a99956a799",
+    "published_at": "2026-12-09T11:46:06.522000Z",
+    "purpose": "financial_graph_current_view",
+    "rebuild_job_id": "f958be2c-f733-4daf-89dc-514e7dfb2f86",
+    "revision_id": "cadce327-2eda-47d7-8096-3c922cbfe290"
+  }
+}
