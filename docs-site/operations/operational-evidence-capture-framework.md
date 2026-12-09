@@ -301,7 +301,7 @@ submission through the competent authority's channel.
   deadline and explain the delay. Legal/Compliance reviews any applicable
   Article 5 derogations. Automation uses the ordinary deadlines.
 
-Use the [operational drill issue template](../../.github/ISSUE_TEMPLATE/operational_drill_evidence.md)
+Use the [operational drill issue template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/operational_drill_evidence.md)
 and create the `dora-incident` label before enrollment. Use approved redacted
 timestamps on public issues and keep incident details and receipts in protected
 storage. Keep enrolled issues open through final submission. Issue changes and
@@ -313,6 +313,6 @@ calendar reminders for live incidents and verify webhook receipt during drills.
 [Commission Delegated Regulation (EU) 2025/301, Articles 4 and 5](https://eur-lex.europa.eu/eli/reg_del/2025/301/oj/eng)
 
 Configure the authenticated HTTPS recipient using the
-[monitoring deployment prerequisite](../../monitoring/README.md#legalcompliance-notification-prerequisite).
+[monitoring deployment prerequisite](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/monitoring/README.md#legalcompliance-notification-prerequisite).
 Retain route-validation and recipient-delivery receipts from the operational drill
 in protected evidence storage.

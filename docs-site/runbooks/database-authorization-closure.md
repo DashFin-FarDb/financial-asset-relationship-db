@@ -90,7 +90,7 @@ databases.
 ## Remediation sequence (ADR 0007)
 
 Track progress with the
-[Database authorization closure](../../.github/ISSUE_TEMPLATE/database_authorization_closure.md) issue template.
+[Database authorization closure](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/database_authorization_closure.md) issue template.
 Use the worksheets:
 
 - Restricted: [db-authz-restricted-closure.md](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/evidence-records/templates/db-authz-restricted-closure.md)

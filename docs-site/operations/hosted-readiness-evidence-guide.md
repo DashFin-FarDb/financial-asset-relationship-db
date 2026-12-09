@@ -188,7 +188,7 @@ Use this structure when attaching evidence to an RC record or issue:
 ## How to Link Evidence into RC Issues
 
 Attach or link the hosted evidence inside the release-candidate evidence issue created from
-[`.github/ISSUE_TEMPLATE/release_candidate_evidence.md`](../../.github/ISSUE_TEMPLATE/release_candidate_evidence.md).
+[`.github/ISSUE_TEMPLATE/release_candidate_evidence.md`](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/release_candidate_evidence.md).
 
 Use the release-candidate issue for the operator-facing evidence record, and keep this guide as the shared reference
 for what should be captured and how it should be classified.
@@ -212,7 +212,7 @@ the evidence structure.
 - [Operational Evidence Capture Framework](./operational-evidence-capture-framework.md)
 - [Enterprise Release Checklist](../release-checklist.md)
 - [Backup, Restore, and DR Runbook](../runbooks/backup-restore-dr.md)
-- [Release candidate evidence capture template](../../.github/ISSUE_TEMPLATE/release_candidate_evidence.md)
+- [Release candidate evidence capture template](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/.github/ISSUE_TEMPLATE/release_candidate_evidence.md)
 - [RC1 / Objective 2 follow-up evidence record](../evidence-records/rc1-objective-2-follow-up.md)
 - [ADR 0002: Hosted Deployment and Persistence](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0002-hosted-deployment-and-persistence.md)
 - [ADR 0003: Distributed Lock Refresh and Heartbeat Strategy](https://github.com/DashFin-FarDb/financial-asset-relationship-db/blob/main/docs/adr/0003-distributed-lock-refresh-and-heartbeat-strategy.md)
