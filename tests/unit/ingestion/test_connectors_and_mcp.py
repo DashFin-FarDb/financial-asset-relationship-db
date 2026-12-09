@@ -1,0 +1,293 @@
+# ruff: noqa: S101, S105, S106
+"""Unit tests for outbound REST API & MCP pull connectors, FastMCP server tools, and operator CLI."""
+
+from __future__ import annotations
+
+import json
+import socket
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from mcp_server import _build_mcp_app, graph
+from scripts.ingest_grac_data import main as cli_main
+from src.data.ingestion_resilience import RetryPolicy
+from src.ingestion.connectors.api_connector import FetchedHTTPPayload, ResilientGRACAPIConnector
+from src.ingestion.connectors.mcp_connector import (
+    GRACMCPPullConnector,
+    build_sanitized_stdio_env,
+    validate_allowlisted_stdio_command,
+)
+from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
+from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
+from src.ingestion.quarantine import QuarantineLedger
+from src.ingestion.security import PacketFramingError, SSRFBlockedError
+from src.models.financial_models import AssetClass, Bond, Equity
+
+
+def _make_pipeline() -> IngestionAirlockPipeline:
+    resolver = DeterministicEntityResolver(
+        [
+            CanonicalEntity("AAPL_BOND_2030", "AAPL30", "Apple 2030 Senior Note", "Bond"),
+            CanonicalEntity("AAPL", "AAPL", "Apple Inc.", "Equity"),
+        ]
+    )
+    return IngestionAirlockPipeline(entity_resolver=resolver, quarantine_ledger=QuarantineLedger())
+
+
+def _public_dns(_host: str, port: int, **_kw):
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+
+@pytest.mark.unit
+class TestOutboundAPIConnector:
+    """Verify SSRF enforcement, transient retry recovery, and messy feed ingestion on API pulls."""
+
+    @staticmethod
+    def test_retries_transient_failure_then_ingests_messy_feed() -> None:
+        attempts = {"count": 0}
+
+        def flaky_transport(url: str, _headers, _timeout, _max_bytes) -> FetchedHTTPPayload:
+            assert url == "https://partner.example.com/bonds.ndjson"
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise ConnectionError("transient reset")
+            ndjson_body = (
+                b'{"subj":"AAPL_BND_2030","issr":"Apple Inc.","pred":"bond_issuer","as_of":"2026-12-09T00:00:00Z"}\n'
+                b'{"subj":"UNKNOWN_XYZ","issr":"AAPL","pred":"bond_issuer","as_of":"2026-12-09T00:00:00Z"}\n'
+            )
+            return FetchedHTTPPayload(raw_bytes=ndjson_body, content_type="application/x-ndjson", status_code=200)
+
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            retry_policy=RetryPolicy(max_attempts=2, initial_delay_seconds=0.0, max_delay_seconds=0.0),
+            transport_fn=flaky_transport,
+            dns_resolver=_public_dns,
+        )
+        report = connector.pull_and_ingest(
+            "https://partner.example.com/bonds.ndjson",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert attempts["count"] == 2
+        assert report.total_count == 2
+        assert report.dry_run_valid_count == 1
+        assert report.quarantined_count == 1
+
+    @staticmethod
+    def test_blocks_unlisted_host_without_calling_network() -> None:
+        called = {"network": False}
+
+        def forbidden_transport(*_args):
+            called["network"] = True
+            raise AssertionError("network must not be called")
+
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            transport_fn=forbidden_transport,
+            dns_resolver=_public_dns,
+        )
+        with pytest.raises(SSRFBlockedError):
+            connector.pull_and_ingest(
+                "https://attacker.example.org/steal",
+                proposer_ctx=build_proposer_authority_context("connector:partner"),
+                session=None,
+                dry_run=True,
+            )
+        assert called["network"] is False
+
+
+@pytest.mark.unit
+class TestMCPConnectorsAndFastMCPTools:
+    """Verify sanitized MCP stdio env, outbound MCP session pull, and inbound FastMCP tools."""
+
+    @staticmethod
+    def test_stdio_env_sanitizer_strips_host_secrets_and_command_allowlist() -> None:
+        dirty_env = {
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "SECRET_KEY": "top-secret-jwt-key",
+            "DATABASE_URL": "postgresql://user:pass@db/prod",
+            "POSTGRES_URL": "postgresql://user:pass@db/prod",
+            "GITHUB_TOKEN": "ghp_secret",
+            "CUSTOM_API_KEY": "12345",
+        }
+        clean_env = build_sanitized_stdio_env(dirty_env)
+        assert set(clean_env.keys()) == {"PATH", "LANG"}
+
+        assert (
+            validate_allowlisted_stdio_command("/usr/bin/mcp-bonds", allowed_executables=frozenset({"mcp-bonds"}))
+            == "/usr/bin/mcp-bonds"
+        )
+        with pytest.raises(PacketFramingError):
+            validate_allowlisted_stdio_command("mcp-bonds; rm -rf /", allowed_executables=frozenset({"mcp-bonds"}))
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_outbound_mcp_pull_connector_ingests_tool_and_resource_outputs() -> None:
+        class FakeMCPSession:
+            async def read_resource(self, uri: str):
+                assert uri == "bonds://feed/latest"
+                return SimpleNamespace(
+                    contents=[
+                        SimpleNamespace(
+                            text='[{"subj":"AAPL_BOND_2030","issr":"Apple Inc","pred":"bond_issuer","as_of":"2026-12-09T00:00:00Z"}]'
+                        )
+                    ]
+                )
+
+            async def call_tool(self, name: str, arguments: dict):
+                assert name == "fetch_issuer_claims"
+                assert arguments == {"sector": "Technology"}
+                return SimpleNamespace(
+                    content=[
+                        SimpleNamespace(
+                            text='{"subject":"AAPL_BND_2030","object":"AAPL","predicate":"bond_issuer","effective_from":"03/04/2026"}'
+                        )
+                    ]
+                )
+
+        connector = GRACMCPPullConnector(source_id="ext_mcp", pipeline=_make_pipeline())
+        ctx = build_proposer_authority_context("mcp_pull:ext")
+        fake_session = FakeMCPSession()
+
+        res_report = await connector.pull_resource_and_ingest(
+            fake_session,
+            "bonds://feed/latest",
+            proposer_ctx=ctx,
+            db_session=None,
+            dry_run=True,
+        )
+        assert res_report.dry_run_valid_count == 1
+
+        tool_report = await connector.call_tool_and_ingest(
+            fake_session,
+            "fetch_issuer_claims",
+            {"sector": "Technology"},
+            proposer_ctx=ctx,
+            db_session=None,
+            dry_run=True,
+        )
+        assert tool_report.quarantined_count == 1
+        assert tool_report.items[0].quarantine_reason == "ambiguous_datetime_format"
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_fastmcp_server_ingest_and_quarantine_tools() -> None:
+        original_assets = dict(graph._graph.assets)
+        try:
+            graph._graph.assets.clear()
+            graph._graph.assets["AAPL"] = Equity(
+                id="AAPL",
+                symbol="AAPL",
+                name="Apple Inc.",
+                asset_class=AssetClass.EQUITY,
+                sector="Technology",
+                price=180.0,
+            )
+            graph._graph.assets["AAPL_BOND_2030"] = Bond(
+                id="AAPL_BOND_2030",
+                symbol="AAPL30",
+                name="Apple 2030 Bond",
+                asset_class=AssetClass.FIXED_INCOME,
+                sector="Technology",
+                price=99.5,
+                yield_to_maturity=4.5,
+                coupon_rate=4.0,
+                maturity_date="2030-05-01",
+                credit_rating="AA+",
+                issuer_id="AAPL",
+            )
+            mcp_app = _build_mcp_app()
+
+            # Missing auth_token when dry_run=False must fail closed
+            unauth_res = await mcp_app.call_tool(
+                "ingest_grac_assertions",
+                {"records_json": '{"subject":"AAPL_BOND_2030","object":"AAPL"}', "dry_run": False},
+            )
+            unauth_text = unauth_res[0][0].text if isinstance(unauth_res, tuple) else unauth_res[0].text
+            assert json.loads(unauth_text)["error"] == "authentication_required"
+
+            # Dry-run fuzzy ingestion via FastMCP tool
+            batch_payload = json.dumps(
+                [
+                    {
+                        "subj": "AAPL_BND_2030",
+                        "issr": "Apple Incorporated",
+                        "pred": "bond_issuer",
+                        "as_of": "2026-12-09T00:00:00Z",
+                    },
+                    {"subj": "BAD_UNKNOWN", "issr": "AAPL", "pred": "bond_issuer", "as_of": "2026-12-09T00:00:00Z"},
+                ]
+            )
+            dry_res = await mcp_app.call_tool(
+                "ingest_grac_assertions",
+                {"records_json": batch_payload, "source_id": "mcp_test", "dry_run": True},
+            )
+            dry_text = dry_res[0][0].text if isinstance(dry_res, tuple) else dry_res[0].text
+            parsed_report = json.loads(dry_text)
+            assert parsed_report["dry_run_valid_count"] == 1
+            assert parsed_report["quarantined_count"] == 1
+
+            q_res = await mcp_app.call_tool("get_grac_quarantine_summary", {"limit": 5})
+            q_text = q_res[0][0].text if isinstance(q_res, tuple) else q_res[0].text
+            q_data = json.loads(q_text)
+            assert q_data["chain_valid"] is True
+            assert q_data["total_sequence"] >= 1
+        finally:
+            graph._graph.assets.clear()
+            graph._graph.assets.update(original_assets)
+
+
+@pytest.mark.unit
+class TestOperatorCLI:
+    """Verify CLI CSV/NDJSON dry-run, path traversal blocking, and quarantine spool verification."""
+
+    @staticmethod
+    def test_cli_csv_dry_run_and_quarantine_verification(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        drops = tmp_path / "drops"
+        drops.mkdir()
+        spool = tmp_path / "quarantine.ndjson"
+        csv_file = drops / "messy_feed.csv"
+        csv_file.write_text(
+            "Subjekt,Issr,Pred,Efective_From\n"
+            "AAPL_BND_2030,Apple Incorporated,bond_issuer,2026-12-09T00:00:00Z\n"
+            "AAPL_BOND_2030,AAPL,bond_issuer,04/05/2026\n",
+            encoding="utf-8",
+        )
+
+        rc = cli_main(
+            [
+                "--file",
+                str(csv_file),
+                "--allowed-root",
+                str(drops),
+                "--quarantine-spool",
+                str(spool),
+                "--dry-run",
+            ]
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["dry_run_valid_count"] == 1
+        assert out["quarantined_count"] == 1
+        assert out["items"][0]["subject_id"] == "AAPL_BOND_2030"
+        assert out["items"][0]["object_id"] == "AAPL"
+        assert out["items"][1]["quarantine_reason"] == "ambiguous_datetime_format"
+
+        verify_rc = cli_main(["--verify-quarantine", str(spool)])
+        assert verify_rc == 0
+        verify_out = json.loads(capsys.readouterr().out)
+        assert verify_out == {"chain_valid": True, "verification_error": None, "verified_receipt_count": 1}
+
+        # Escape attempt outside --allowed-root must exit with code 2
+        outside = tmp_path / "outside.csv"
+        outside.write_text("subject,object\nA,B\n", encoding="utf-8")
+        escape_rc = cli_main(["--file", str(outside), "--allowed-root", str(drops), "--dry-run"])
+        assert escape_rc == 2

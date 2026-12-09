@@ -1,0 +1,86 @@
+# ruff: noqa: S101
+"""Unit tests for QuarantineLedger hash-chain tamper detection, 0600 spool permissions, and zero-body custody."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from src.ingestion.entity_resolver import EntityCandidateScore
+from src.ingestion.quarantine import (
+    GENESIS_PREV_HASH,
+    QuarantineLedger,
+    verify_quarantine_spool_file,
+)
+from src.ingestion.security import compute_raw_sha256
+
+
+@pytest.mark.unit
+class TestQuarantineLedger:
+    """Verify hash-chained receipts, tamper detection, file permissions, and zero raw-value leakage."""
+
+    @staticmethod
+    def test_hash_chain_continuity_spool_permissions_and_tamper_detection(tmp_path: Path) -> None:
+        spool = tmp_path / "quarantine.ndjson"
+        ledger = QuarantineLedger(spool_path=spool)
+
+        sensitive_dirty_payload = b'{"subject":"SENSITIVE_PII_JOHN_DOE_SSN_999","object":"UNKNOWN"}'
+        r1 = ledger.record(
+            source_id="feed_one",
+            transport="webhook",
+            raw_packet_sha256=compute_raw_sha256(sensitive_dirty_payload),
+            reason_code="entity_below_threshold",
+            diagnostics=("slot:subject",),
+            candidates=(EntityCandidateScore("AAPL_BOND_2030", 4100, 4, "grac.ingest.fuzzy_composite@1"),),
+        )
+        r2 = ledger.record(
+            source_id="feed_one",
+            transport="webhook",
+            raw_packet_sha256=compute_raw_sha256(b'{"bad": 2}'),
+            reason_code="missing_predicate",
+        )
+
+        assert r1.sequence == 1
+        assert r1.prev_receipt_sha256 == GENESIS_PREV_HASH
+        assert r2.sequence == 2
+        assert r2.prev_receipt_sha256 == r1.receipt_sha256
+
+        # Spool must never contain raw untrusted payload strings
+        spool_text = spool.read_text(encoding="utf-8")
+        assert "SENSITIVE_PII_JOHN_DOE_SSN_999" not in spool_text
+
+        if os.name == "posix":
+            mode = stat.S_IMODE(spool.stat().st_mode)
+            assert mode == 0o600
+
+        valid, count, err = verify_quarantine_spool_file(spool)
+        assert valid is True
+        assert count == 2
+        assert err is None
+
+        # Reopen ledger on existing spool and append 3rd receipt preserving chain continuity
+        reopened = QuarantineLedger(spool_path=spool)
+        r3 = reopened.record(
+            source_id="feed_two",
+            transport="cli_file",
+            raw_packet_sha256=compute_raw_sha256(b'{"bad": 3}'),
+            reason_code="ambiguous_datetime_format",
+        )
+        assert r3.sequence == 3
+        assert r3.prev_receipt_sha256 == r2.receipt_sha256
+        assert verify_quarantine_spool_file(spool) == (True, 3, None)
+
+        # Tamper with line 2 reason_code and confirm verifier catches hash mismatch fail-closed
+        lines = spool.read_text(encoding="utf-8").splitlines()
+        tampered_obj = json.loads(lines[1])
+        tampered_obj["reason_code"] = "forged_reason"
+        lines[1] = json.dumps(tampered_obj, sort_keys=True)
+        spool.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        tamper_valid, _tamper_count, tamper_err = verify_quarantine_spool_file(spool)
+        assert tamper_valid is False
+        assert tamper_err == "receipt_hash_tampered_at_seq_2"

@@ -1,0 +1,251 @@
+"""Operator CLI for the GRAC Ingestion Airlock (JSON/NDJSON/CSV files, outbound API pull, and quarantine verification).
+
+Examples:
+  # Dry-run messy CSV/NDJSON file against sample or DB-loaded entity universe:
+  python scripts/ingest_grac_data.py --file ./drops/messy_bonds.csv --allowed-root ./drops --dry-run
+
+  # Verify tamper-evident hash chain of a quarantine spool file:
+  python scripts/ingest_grac_data.py --verify-quarantine ./var/quarantine.ndjson
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from src.data.database import create_engine_from_url, create_session_factory
+from src.data.db_models import AssetORM
+from src.data.repository import session_scope
+from src.data.sample_data import create_sample_database
+from src.ingestion.connectors.api_connector import ResilientGRACAPIConnector
+from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
+from src.ingestion.normalizer import DirtyRecordNormalizer, parse_strict_bitemporal_utc
+from src.ingestion.pipeline import (
+    IngestionAirlockPipeline,
+    IngestionBatchReport,
+    build_proposer_authority_context,
+)
+from src.ingestion.quarantine import QuarantineLedger, verify_quarantine_spool_file
+from src.ingestion.security import PathConfinementError, validate_confined_file_path
+
+
+@contextmanager
+def _optional_db_session(database_url: str | None) -> Iterator[Session | None]:
+    if not database_url:
+        yield None
+        return
+    engine = create_engine_from_url(database_url)
+    factory = create_session_factory(engine)
+    try:
+        with session_scope(factory) as session:
+            yield session
+    finally:
+        engine.dispose()
+
+
+def _load_entities(session: Session | None, entities_json_path: str | None) -> list[CanonicalEntity]:
+    by_id: dict[str, CanonicalEntity] = {}
+    if entities_json_path:
+        raw = json.loads(Path(entities_json_path).read_text(encoding="utf-8"))
+        for entry in raw:
+            ent = CanonicalEntity(
+                entity_id=str(entry["entity_id"]),
+                symbol=str(entry.get("symbol") or entry["entity_id"]),
+                name=str(entry.get("name") or entry["entity_id"]),
+                entity_type=str(entry.get("entity_type") or "Asset"),
+                aliases=tuple(str(a) for a in entry.get("aliases", ())),
+            )
+            by_id[ent.entity_id] = ent
+
+    if session is not None:
+        for row in session.execute(select(AssetORM).order_by(AssetORM.id)).scalars().all():
+            if row.id in by_id:
+                continue
+            ent_type = row.asset_class or "Asset"
+            if row.issuer_id is not None and ent_type.lower() in {"fixed income", "fixed_income"}:
+                ent_type = "Bond"
+            by_id[row.id] = CanonicalEntity(
+                entity_id=row.id,
+                symbol=row.symbol or row.id,
+                name=row.name or row.id,
+                entity_type=ent_type,
+            )
+
+    if not by_id:
+        sample_graph = create_sample_database()
+        resolver = DeterministicEntityResolver.from_fardb_assets(sample_graph.assets.values())
+        return list(resolver._by_id.values())  # pylint: disable=protected-access
+    return list(by_id.values())
+
+
+def _ingest_local_file(
+    confined_path: Path,
+    *,
+    pipeline: IngestionAirlockPipeline,
+    source_id: str,
+    proposer_actor: str,
+    session: Session | None,
+    default_effective_from_raw: str | None,
+    dry_run: bool,
+) -> IngestionBatchReport:
+    raw_bytes = confined_path.read_bytes()
+    default_eff = (
+        parse_strict_bitemporal_utc(default_effective_from_raw, field_name="default_effective_from")
+        if default_effective_from_raw
+        else None
+    )
+    ctx = build_proposer_authority_context(proposer_actor)
+    suffix = confined_path.suffix.lower()
+    source_ref = f"file://{confined_path.name}"
+
+    if suffix == ".csv":
+        return pipeline.ingest_csv_bytes(
+            raw_bytes,
+            source_id=source_id,
+            transport="cli_file",
+            proposer_ctx=ctx,
+            session=None if dry_run else session,
+            fallback_source_ref=source_ref,
+            default_effective_from=default_eff,
+            dry_run=dry_run,
+        )
+    if suffix in {".ndjson", ".jsonl"}:
+        return pipeline.ingest_ndjson_lines(
+            raw_bytes.splitlines(),
+            source_id=source_id,
+            transport="cli_file",
+            proposer_ctx=ctx,
+            session=None if dry_run else session,
+            fallback_source_ref=source_ref,
+            default_effective_from=default_eff,
+            dry_run=dry_run,
+        )
+    return pipeline.ingest_raw_json_batch(
+        raw_bytes,
+        source_id=source_id,
+        transport="cli_file",
+        proposer_ctx=ctx,
+        session=None if dry_run else session,
+        fallback_source_ref=source_ref,
+        default_effective_from=default_eff,
+        dry_run=dry_run,
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build argument parser for the GRAC Ingestion Airlock CLI."""
+    parser = argparse.ArgumentParser(
+        prog="ingest_grac_data.py",
+        description="GRAC Ingestion Airlock CLI — deterministic dirty-data ingestion and quarantine verification.",
+    )
+    parser.add_argument("--file", help="Path to local .json, .ndjson/.jsonl, or .csv batch file.")
+    parser.add_argument(
+        "--allowed-root",
+        default=".",
+        help="Confined directory root for --file (blocks symlink/path traversal outside root).",
+    )
+    parser.add_argument("--pull-api", help="HTTPS URL of an allowlisted external REST feed to pull.")
+    parser.add_argument(
+        "--allow-host",
+        action="append",
+        default=[],
+        help="Explicitly allowlisted hostname for --pull-api (repeatable).",
+    )
+    parser.add_argument("--verify-quarantine", help="Verify hash-chain integrity of an NDJSON quarantine spool file.")
+    parser.add_argument("--quarantine-spool", help="Optional path to append 0600 digest-only quarantine receipts.")
+    parser.add_argument("--database-url", help="Durable SQLAlchemy database URL (required unless --dry-run).")
+    parser.add_argument("--entities-json", help="Optional JSON file of canonical governed entities.")
+    parser.add_argument("--source-id", default="cli_batch", help="Bounded source identifier (default: cli_batch).")
+    parser.add_argument("--proposer", default="cli:operator", help="GRAC proposer principal actor_id.")
+    parser.add_argument("--default-effective-from", help="Fallback UTC ISO-8601 effective_from timestamp.")
+    parser.add_argument(
+        "--min-confidence-bp", type=int, default=8500, help="Minimum confidence basis points [0..10000]."
+    )
+    parser.add_argument("--min-tie-margin-bp", type=int, default=300, help="Minimum tie-break margin basis points.")
+    parser.add_argument("--no-fuzzy", action="store_true", help="Disable Tier-4 fuzzy string matching.")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Run full security, digest, and fuzzy resolution with no DB writes."
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Execute the GRAC Ingestion Airlock CLI."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    if args.verify_quarantine:
+        valid, count, err = verify_quarantine_spool_file(args.verify_quarantine)
+        summary = {"chain_valid": valid, "verified_receipt_count": count, "verification_error": err}
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0 if valid else 2
+
+    if not args.file and not args.pull_api:
+        parser.error("Provide --file, --pull-api, or --verify-quarantine.")
+
+    if not args.dry_run and not args.database_url:
+        parser.error("--database-url is required unless --dry-run is specified.")
+
+    ledger = QuarantineLedger(spool_path=args.quarantine_spool)
+
+    with _optional_db_session(None if args.dry_run else args.database_url) as session:
+        entities = _load_entities(session, args.entities_json)
+        resolver = DeterministicEntityResolver(
+            entities,
+            min_confidence_bp=args.min_confidence_bp,
+            min_tie_margin_bp=args.min_tie_margin_bp,
+        )
+        pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            normalizer=DirtyRecordNormalizer(),
+            quarantine_ledger=ledger,
+            allow_fuzzy=not args.no_fuzzy,
+        )
+
+        if args.file:
+            try:
+                confined = validate_confined_file_path(args.file, allowed_root=args.allowed_root)
+            except PathConfinementError as exc:
+                print(json.dumps({"error": exc.reason_code}, sort_keys=True), file=sys.stderr)
+                return 2
+            report = _ingest_local_file(
+                confined,
+                pipeline=pipeline,
+                source_id=args.source_id,
+                proposer_actor=args.proposer,
+                session=session,
+                default_effective_from_raw=args.default_effective_from,
+                dry_run=args.dry_run,
+            )
+        else:
+            connector = ResilientGRACAPIConnector(
+                provider_name=args.source_id,
+                allowed_hosts=frozenset(args.allow_host),
+                pipeline=pipeline,
+            )
+            default_eff = (
+                parse_strict_bitemporal_utc(args.default_effective_from, field_name="default_effective_from")
+                if args.default_effective_from
+                else None
+            )
+            report = connector.pull_and_ingest(
+                args.pull_api,
+                proposer_ctx=build_proposer_authority_context(args.proposer),
+                session=session,
+                default_effective_from=default_eff,
+                dry_run=args.dry_run,
+            )
+
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

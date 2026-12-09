@@ -1,0 +1,487 @@
+"""Zero-trust security gate, canonical framing, HMAC anti-replay, and SSRF guards for GRAC ingestion.
+
+All functions fail closed with sanitized reason codes and field-name diagnostics only —
+raw payload values and credential fragments are never echoed in exceptions or logs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import re
+import socket
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+DEFAULT_MAX_PACKET_BYTES = 65_536
+DEFAULT_MAX_BATCH_BYTES = 2_097_152
+DEFAULT_MAX_BATCH_RECORDS = 500
+DEFAULT_MAX_JSON_DEPTH = 12
+DEFAULT_REPLAY_WINDOW_SECONDS = 300
+MAX_NONCE_CACHE_ENTRIES = 16_384
+
+_NONCE_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
+_SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_HEX_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+# High-confidence secret/credential patterns that must never be ingested as assertion payloads.
+_SECRET_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("bearer_header", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]{20,}=*")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("github_pat", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
+    ("stripe_live_key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b")),
+)
+
+_FORBIDDEN_CREDENTIAL_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "secretkey",
+        "clientsecret",
+        "privatekey",
+        "apikey",
+        "xapikey",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "authorization",
+        "bearer",
+    }
+)
+
+
+class IngestionSecurityError(Exception):
+    """Base fail-closed security exception carrying only sanitized reason codes and paths."""
+
+    def __init__(self, reason_code: str, diagnostics: tuple[str, ...] = ()) -> None:
+        """Initialize the security error with a sanitized reason code and field paths."""
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+        self.diagnostics = diagnostics
+
+
+class PacketFramingError(IngestionSecurityError):
+    """Raised when raw bytes violate byte bounds, UTF-8 validity, control-char, or JSON rules."""
+
+
+class SecretLeakDetectedError(IngestionSecurityError):
+    """Raised when an incoming payload contains a credential key or secret-shaped token."""
+
+
+class SignatureVerificationError(IngestionSecurityError):
+    """Raised when HMAC-SHA256 signature, timestamp window, or replay nonce fails validation."""
+
+
+class SSRFBlockedError(IngestionSecurityError):
+    """Raised when an outbound pull URL targets a non-allowlisted host or non-public IP."""
+
+
+class PathConfinementError(IngestionSecurityError):
+    """Raised when a local file batch path escapes its confined root directory."""
+
+
+def compute_raw_sha256(raw_bytes: bytes) -> str:
+    """Compute lowercase hexadecimal SHA-256 over untouched ingress bytes."""
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def validate_source_identifier(source_id: str) -> str:
+    """Validate and return a bounded alphanumeric source/channel identifier."""
+    cleaned = (source_id or "").strip()
+    if not _SOURCE_ID_PATTERN.fullmatch(cleaned):
+        raise PacketFramingError("invalid_source_identifier")
+    return cleaned
+
+
+def decode_strict_utf8_no_nulls(raw_bytes: bytes) -> str:
+    """Decode strict UTF-8 (stripping an optional leading BOM) and reject null/control bytes."""
+    try:
+        text = raw_bytes.decode("utf-8-sig", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise PacketFramingError("invalid_utf8_encoding") from exc
+
+    if "\x00" in text:
+        raise PacketFramingError("null_byte_forbidden")
+
+    for ch in text:
+        code = ord(ch)
+        if (code < 0x20 and ch not in ("\t", "\n", "\r")) or (0x7F <= code <= 0x9F):
+            raise PacketFramingError("control_character_forbidden")
+    return text
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON object keys without echoing values."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise PacketFramingError("duplicate_json_key", (f"key:{sanitize_field_path(key)}",))
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_json_constant(constant: str) -> Any:
+    """Reject NaN, Infinity, and -Infinity constants in JSON input."""
+    raise PacketFramingError("non_finite_json_constant", (f"const:{constant[:16]}",))
+
+
+def sanitize_field_path(raw_path: str) -> str:
+    """Sanitize a field name/path for safe diagnostic output (alphanumeric + punctuation cap)."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.\[\]@-]", "_", raw_path or "")
+    return cleaned[:96] or "unknown_field"
+
+
+def enforce_max_container_depth(value: Any, *, max_depth: int = DEFAULT_MAX_JSON_DEPTH) -> None:
+    """Verify iteratively that container nesting depth does not exceed ``max_depth``."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise PacketFramingError("json_max_depth_exceeded", (f"max_depth:{max_depth}",))
+        if isinstance(current, dict):
+            for child in current.values():
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+        elif isinstance(current, list):
+            for child in current:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+
+
+def _is_forbidden_credential_key(key: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+    if normalized in {"tokentype", "relationshipid", "evidenceid", "assertionid"}:
+        return False
+    return normalized in _FORBIDDEN_CREDENTIAL_KEY_TOKENS or any(
+        token in normalized for token in ("password", "privatekey", "clientsecret", "apikey", "accesstoken")
+    )
+
+
+def assert_no_embedded_credentials(payload: Any, *, path: str = "$") -> None:
+    """Scan keys and string values for embedded credentials; never echo matched values."""
+    stack: list[tuple[Any, str]] = [(payload, path)]
+    while stack:
+        current, cur_path = stack.pop()
+        if isinstance(current, dict):
+            for key, val in current.items():
+                key_str = str(key)
+                child_path = f"{cur_path}.{sanitize_field_path(key_str)}"
+                if _is_forbidden_credential_key(key_str):
+                    raise SecretLeakDetectedError("suspected_secret_in_payload", (f"forbidden_key:{child_path}",))
+                stack.append((val, child_path))
+        elif isinstance(current, list):
+            for idx, item in enumerate(current):
+                stack.append((item, f"{cur_path}[{idx}]"))
+        elif isinstance(current, str) and len(current) >= 16:
+            sample = current[:4096]
+            for detector_name, pattern in _SECRET_VALUE_PATTERNS:
+                if pattern.search(sample):
+                    raise SecretLeakDetectedError(
+                        "suspected_secret_in_payload",
+                        (f"detector:{detector_name}", f"path:{cur_path}"),
+                    )
+
+
+def parse_untrusted_json_packet(
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+) -> dict[str, Any]:
+    """Parse one untrusted JSON object frame with strict size, UTF-8, key, depth, and secret checks."""
+    if not raw_bytes:
+        raise PacketFramingError("empty_packet")
+    if len(raw_bytes) > max_bytes:
+        raise PacketFramingError("packet_exceeds_max_bytes", (f"max_bytes:{max_bytes}",))
+
+    text = decode_strict_utf8_no_nulls(raw_bytes)
+    if not text.strip():
+        raise PacketFramingError("empty_packet")
+
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except PacketFramingError:
+        raise
+    except RecursionError as exc:
+        raise PacketFramingError("json_max_depth_exceeded") from exc
+    except json.JSONDecodeError as exc:
+        raise PacketFramingError("malformed_json", (f"line:{exc.lineno}", f"col:{exc.colno}")) from exc
+
+    enforce_max_container_depth(parsed, max_depth=max_depth)
+    if not isinstance(parsed, dict):
+        raise PacketFramingError("packet_root_must_be_object")
+    assert_no_embedded_credentials(parsed)
+    return parsed
+
+
+def canonicalize_record_bytes(record: Mapping[str, Any]) -> bytes:
+    """Serialize a parsed record dict into deterministic UTF-8 JSON bytes for per-item hashing."""
+    return json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+
+
+def parse_untrusted_json_batch(
+    raw_bytes: bytes,
+    *,
+    max_batch_bytes: int = DEFAULT_MAX_BATCH_BYTES,
+    max_packet_bytes: int = DEFAULT_MAX_PACKET_BYTES,
+    max_records: int = DEFAULT_MAX_BATCH_RECORDS,
+    max_depth: int = DEFAULT_MAX_JSON_DEPTH,
+) -> list[tuple[bytes, dict[str, Any]]]:
+    """Parse a JSON batch array (or ``{"records": [...]}`` wrapper) into ``(raw_item_bytes, dict)`` pairs."""
+    if not raw_bytes:
+        raise PacketFramingError("empty_batch")
+    if len(raw_bytes) > max_batch_bytes:
+        raise PacketFramingError("batch_exceeds_max_bytes", (f"max_batch_bytes:{max_batch_bytes}",))
+
+    text = decode_strict_utf8_no_nulls(raw_bytes)
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_json_keys,
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except PacketFramingError:
+        raise
+    except RecursionError as exc:
+        raise PacketFramingError("json_max_depth_exceeded") from exc
+    except json.JSONDecodeError as exc:
+        raise PacketFramingError("malformed_json", (f"line:{exc.lineno}", f"col:{exc.colno}")) from exc
+
+    enforce_max_container_depth(parsed, max_depth=max_depth + 1)
+
+    if (
+        isinstance(parsed, dict)
+        and set(parsed.keys()) <= {"records", "source_ref"}
+        and isinstance(parsed.get("records"), list)
+    ):
+        items = parsed["records"]
+    elif isinstance(parsed, list):
+        items = parsed
+    else:
+        raise PacketFramingError("batch_root_must_be_array_or_records_envelope")
+
+    if len(items) == 0:
+        raise PacketFramingError("empty_batch_records")
+    if len(items) > max_records:
+        raise PacketFramingError("batch_exceeds_max_records", (f"max_records:{max_records}",))
+
+    output: list[tuple[bytes, dict[str, Any]]] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise PacketFramingError("batch_item_must_be_object", (f"index:{index}",))
+        assert_no_embedded_credentials(item, path=f"$[{index}]")
+        item_bytes = canonicalize_record_bytes(item)
+        if len(item_bytes) > max_packet_bytes:
+            raise PacketFramingError("packet_exceeds_max_bytes", (f"index:{index}",))
+        output.append((item_bytes, item))
+    return output
+
+
+class NonceReplayCache:
+    """Thread-safe, TTL-bounded anti-replay cache for signed webhooks and UDP/TCP packets."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = DEFAULT_REPLAY_WINDOW_SECONDS * 2,
+        max_entries: int = MAX_NONCE_CACHE_ENTRIES,
+        monotonic_clock: Callable[[], float] | None = None,
+    ) -> None:
+        """Initialize the TTL-bounded anti-replay nonce cache."""
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be > 0")
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        self._ttl_seconds = float(ttl_seconds)
+        self._max_entries = max_entries
+        self._clock = monotonic_clock or time.monotonic
+        self._lock = threading.RLock()
+        self._seen: dict[tuple[str, str], float] = {}
+
+    def check_and_record(self, source_id: str, nonce: str) -> bool:
+        """Return True and record ``(source_id, nonce)`` if unseen within TTL; False on replay."""
+        now = self._clock()
+        key = (source_id, nonce)
+        with self._lock:
+            expired = [k for k, exp in self._seen.items() if exp <= now]
+            for k in expired:
+                del self._seen[k]
+            if key in self._seen:
+                return False
+            while len(self._seen) >= self._max_entries:
+                oldest = next(iter(self._seen))
+                del self._seen[oldest]
+            self._seen[key] = now + self._ttl_seconds
+            return True
+
+    def clear(self) -> None:
+        """Clear replay entries (for isolated test runs)."""
+        with self._lock:
+            self._seen.clear()
+
+
+@dataclass(frozen=True, slots=True)
+class SignedPacketVerificationRequest:
+    """Parameters for constant-time HMAC-SHA256 + timestamp + replay-nonce verification."""
+
+    source_id: str
+    signature_header: str
+    timestamp_raw: str | int
+    nonce: str
+    payload_bytes: bytes
+    secrets_by_id: Mapping[str, str]
+    replay_cache: NonceReplayCache
+    replay_window_seconds: int = DEFAULT_REPLAY_WINDOW_SECONDS
+    now_epoch_seconds: float | None = None
+
+
+def compute_packet_hmac_sha256(secret: str, *, timestamp: int, nonce: str, payload_bytes: bytes) -> str:
+    """Compute canonical lowercase hex HMAC-SHA256 over ``{timestamp}.{nonce}.{payload_bytes}``."""
+    prefix = f"{timestamp}.{nonce}.".encode()
+    mac = hmac.new(secret.encode("utf-8"), digestmod=hashlib.sha256)
+    mac.update(prefix)
+    mac.update(payload_bytes)
+    return mac.hexdigest()
+
+
+def verify_hmac_envelope(req: SignedPacketVerificationRequest) -> None:
+    """Verify HMAC-SHA256 authenticity, freshness window, and single-use nonce fail-closed.
+
+    Signature comparison occurs before recording the nonce so unauthenticated traffic
+    cannot pollute or evict legitimate nonces in the replay cache.
+    """
+    source_id = validate_source_identifier(req.source_id)
+    secret = req.secrets_by_id.get(source_id)
+    if not secret or len(secret) < 32:
+        raise SignatureVerificationError("unknown_or_unconfigured_hmac_source", (f"source:{source_id}",))
+
+    nonce = (req.nonce or "").strip()
+    if not _NONCE_PATTERN.fullmatch(nonce):
+        raise SignatureVerificationError("invalid_packet_nonce")
+
+    try:
+        if isinstance(req.timestamp_raw, bool):
+            raise ValueError("bool timestamp forbidden")
+        timestamp = int(str(req.timestamp_raw).strip())
+    except ValueError as exc:
+        raise SignatureVerificationError("invalid_packet_timestamp") from exc
+
+    raw_sig = (req.signature_header or "").strip().lower()
+    if raw_sig.startswith("sha256="):
+        raw_sig = raw_sig[len("sha256=") :]
+    if not _HEX_SHA256_PATTERN.fullmatch(raw_sig):
+        raise SignatureVerificationError("malformed_hmac_signature")
+
+    expected_sig = compute_packet_hmac_sha256(
+        secret,
+        timestamp=timestamp,
+        nonce=nonce,
+        payload_bytes=req.payload_bytes,
+    )
+    if not hmac.compare_digest(raw_sig, expected_sig):
+        raise SignatureVerificationError("hmac_signature_mismatch")
+
+    now_epoch = time.time() if req.now_epoch_seconds is None else float(req.now_epoch_seconds)
+    if abs(now_epoch - float(timestamp)) > float(req.replay_window_seconds):
+        raise SignatureVerificationError("packet_timestamp_outside_replay_window")
+
+    if not req.replay_cache.check_and_record(source_id, nonce):
+        raise SignatureVerificationError("packet_nonce_replayed")
+
+
+def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
+    """Return True when ``addr`` belongs to a private, link-local, metadata, or reserved network."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        return not allow_loopback
+    return addr.is_private or addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified
+
+
+def validate_outbound_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str],
+    allow_http_loopback: bool = False,
+    resolver: Callable[..., list[Any]] | None = None,
+) -> str:
+    """Validate an outbound pull URL against SSRF, host allowlist, and private-IP DNS rebinding."""
+    cleaned = (url or "").strip()
+    if not cleaned or len(cleaned) > 2048:
+        raise SSRFBlockedError("invalid_outbound_url")
+
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    hostname = (parsed.hostname or "").lower()
+    if not hostname or parsed.username or parsed.password or parsed.fragment:
+        raise SSRFBlockedError("malformed_or_credentialed_outbound_url")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError("invalid_outbound_port") from exc
+
+    is_loopback_name = hostname in {"localhost", "127.0.0.1", "::1"}
+    if scheme == "https":
+        effective_port = port or 443
+    elif scheme == "http" and allow_http_loopback and is_loopback_name:
+        effective_port = port or 80
+    else:
+        raise SSRFBlockedError("outbound_https_required")
+
+    normalized_allowlist = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
+    if hostname not in normalized_allowlist:
+        raise SSRFBlockedError("outbound_host_not_allowlisted", (f"host:{sanitize_field_path(hostname)}",))
+
+    resolve_fn = resolver or socket.getaddrinfo
+    try:
+        addr_infos = resolve_fn(hostname, effective_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise SSRFBlockedError("outbound_dns_resolution_failed") from exc
+
+    if not addr_infos:
+        raise SSRFBlockedError("outbound_dns_resolution_empty")
+
+    for info in addr_infos:
+        sockaddr = info[4]
+        raw_ip = sockaddr[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise SSRFBlockedError("outbound_invalid_resolved_ip") from exc
+        if _is_disallowed_ip(ip_obj, allow_loopback=allow_http_loopback and is_loopback_name):
+            raise SSRFBlockedError("outbound_private_or_reserved_ip_blocked")
+
+    return cleaned
+
+
+def validate_confined_file_path(file_path: str | Path, *, allowed_root: str | Path) -> Path:
+    """Resolve ``file_path`` and verify it resides strictly inside ``allowed_root``."""
+    try:
+        root_resolved = Path(allowed_root).resolve(strict=True)
+        target_resolved = Path(file_path).resolve(strict=True)
+    except OSError as exc:
+        raise PathConfinementError("batch_file_not_found") from exc
+
+    if not target_resolved.is_relative_to(root_resolved):
+        raise PathConfinementError("batch_file_escapes_allowed_root")
+    if not target_resolved.is_file():
+        raise PathConfinementError("batch_target_not_regular_file")
+    return target_resolved

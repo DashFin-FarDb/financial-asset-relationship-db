@@ -27,6 +27,12 @@ _INTEGER_ENV_FIELDS = frozenset(
         "slo_api_latency_min_requests",
         "gradio_port",
         "max_sector_peers",
+        "grac_ingestion_max_packet_bytes",
+        "grac_ingestion_max_batch_bytes",
+        "grac_ingestion_max_batch_records",
+        "grac_ingestion_min_confidence_bp",
+        "grac_ingestion_min_tie_margin_bp",
+        "grac_ingestion_replay_window_seconds",
         _POSTGRES_REQUEST_STATEMENT_TIMEOUT_FIELD,
     }
 )
@@ -238,6 +244,17 @@ class Settings(BaseModel):
     slo_error_rate_threshold: float = Field(default=0.01, ge=0.0, le=1.0)
     slo_evaluation_interval_seconds: float = Field(default=60.0, ge=1.0)
 
+    # GRAC Ingestion Airlock Configuration
+    grac_ingestion_max_packet_bytes: int = Field(default=65_536, ge=256, le=1_048_576)
+    grac_ingestion_max_batch_bytes: int = Field(default=2_097_152, ge=1024, le=16_777_216)
+    grac_ingestion_max_batch_records: int = Field(default=500, ge=1, le=10_000)
+    grac_ingestion_min_confidence_bp: int = Field(default=8500, ge=0, le=10_000)
+    grac_ingestion_min_tie_margin_bp: int = Field(default=300, ge=0, le=10_000)
+    grac_ingestion_replay_window_seconds: int = Field(default=300, ge=1, le=3600)
+    grac_ingestion_hmac_secrets_json: str = Field(default="", max_length=65_536, repr=False, exclude=True)
+    grac_ingestion_allowed_outbound_hosts_raw: str = Field(default="")
+    grac_ingestion_quarantine_spool_path: str | None = Field(default=None)
+
     @field_validator(
         "random_seed",
         "line_length",
@@ -251,6 +268,12 @@ class Settings(BaseModel):
         "slo_error_rate_threshold",
         "slo_evaluation_interval_seconds",
         "gradio_port",
+        "grac_ingestion_max_packet_bytes",
+        "grac_ingestion_max_batch_bytes",
+        "grac_ingestion_max_batch_records",
+        "grac_ingestion_min_confidence_bp",
+        "grac_ingestion_min_tie_margin_bp",
+        "grac_ingestion_replay_window_seconds",
         "postgres_request_statement_timeout_milliseconds",
         mode="before",
     )
@@ -315,6 +338,34 @@ class Settings(BaseModel):
     def allowed_origins(self) -> list[str]:
         """Return CORS allowed origins as a list."""
         return _parse_csv_env(self.allowed_origins_raw) if self.allowed_origins_raw else []
+
+    @property
+    def grac_ingestion_allowed_outbound_hosts(self) -> frozenset[str]:
+        """Return lowercase allowlisted outbound hostnames for API/MCP pull connectors."""
+        if not self.grac_ingestion_allowed_outbound_hosts_raw:
+            return frozenset()
+        return frozenset(h.lower() for h in _parse_csv_env(self.grac_ingestion_allowed_outbound_hosts_raw))
+
+    @property
+    def grac_ingestion_hmac_secrets(self) -> dict[str, str]:
+        """Parse and validate source/key-id -> HMAC secret mapping without leaking values."""
+        raw = self.grac_ingestion_hmac_secrets_json.strip()
+        if not raw:
+            return {}
+        try:
+            parsed = json.loads(raw, object_pairs_hook=_unique_quota_fields)
+        except (ValueError, RecursionError):
+            raise ValueError("Invalid GRAC_INGESTION_HMAC_SECRETS_JSON") from None
+        if not isinstance(parsed, dict):
+            raise ValueError("GRAC_INGESTION_HMAC_SECRETS_JSON must be a JSON object")
+        validated: dict[str, str] = {}
+        for key_id, secret in parsed.items():
+            if not isinstance(key_id, str) or not re.fullmatch(r"^[A-Za-z0-9._:-]{1,64}$", key_id):
+                raise ValueError("Invalid HMAC source/key identifier in GRAC_INGESTION_HMAC_SECRETS_JSON")
+            if not isinstance(secret, str) or len(secret.strip()) < 32:
+                raise ValueError("Each GRAC ingestion HMAC secret must be at least 32 characters")
+            validated[key_id] = secret.strip()
+        return validated
 
     @property
     def required_secret_key(self) -> str:
@@ -435,6 +486,15 @@ def load_settings() -> Settings:
         slo_rebuild_duration_max_seconds=os.getenv("SLO_REBUILD_DURATION_MAX_SECONDS"),  # type: ignore[arg-type]
         slo_error_rate_threshold=os.getenv("SLO_ERROR_RATE_THRESHOLD"),  # type: ignore[arg-type]
         slo_evaluation_interval_seconds=os.getenv("SLO_EVALUATION_INTERVAL_SECONDS"),  # type: ignore[arg-type]
+        grac_ingestion_max_packet_bytes=os.getenv("GRAC_INGESTION_MAX_PACKET_BYTES"),  # type: ignore[arg-type]
+        grac_ingestion_max_batch_bytes=os.getenv("GRAC_INGESTION_MAX_BATCH_BYTES"),  # type: ignore[arg-type]
+        grac_ingestion_max_batch_records=os.getenv("GRAC_INGESTION_MAX_BATCH_RECORDS"),  # type: ignore[arg-type]
+        grac_ingestion_min_confidence_bp=os.getenv("GRAC_INGESTION_MIN_CONFIDENCE_BP"),  # type: ignore[arg-type]
+        grac_ingestion_min_tie_margin_bp=os.getenv("GRAC_INGESTION_MIN_TIE_MARGIN_BP"),  # type: ignore[arg-type]
+        grac_ingestion_replay_window_seconds=os.getenv("GRAC_INGESTION_REPLAY_WINDOW_SECONDS"),  # type: ignore[arg-type]
+        grac_ingestion_hmac_secrets_json=os.getenv("GRAC_INGESTION_HMAC_SECRETS_JSON", "").strip(),
+        grac_ingestion_allowed_outbound_hosts_raw=os.getenv("GRAC_INGESTION_ALLOWED_OUTBOUND_HOSTS", ""),
+        grac_ingestion_quarantine_spool_path=(os.getenv("GRAC_INGESTION_QUARANTINE_SPOOL_PATH", "").strip() or None),
     )
 
 
