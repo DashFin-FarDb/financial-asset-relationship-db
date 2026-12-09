@@ -228,3 +228,60 @@ sets the API container's `SLA_METRICS_TOKEN_FILE`; the scraper's host-side
 `SLA_METRICS_TOKEN_FILE` points to the same protected token bytes. Grant only the
 required container identities read access. Do not put a token value in Compose
 `environment`. The report API responses use `Cache-Control: no-store`.
+
+## Institutional tenant request quotas
+
+The FastAPI quota gate is opt-in; public graph reads keep their default IP limits.
+For an enrolled tenant, configure all API workers with the same Redis authority,
+namespace and explicit policy:
+
+```text
+TENANT_QUOTA_ENABLED=true
+TENANT_QUOTA_NAMESPACE=fardb
+TENANT_QUOTA_LIMITS={"institution":50}
+TENANT_USER_BINDINGS=alice:institution,bob:institution
+```
+
+Supply `TENANT_QUOTA_REDIS_URL` through the runtime secret environment. Use
+`rediss://` with certificate and hostname verification outside literal loopback;
+URI query overrides are rejected. No Redis connection is opened when disabled.
+The Redis Python client is pinned to 7.4.1 for Python 3.10 compatibility;
+SlowAPI is pinned to 0.1.10 because its limit-check helpers are used by the
+FastAPI included-router adapter.
+
+Enrollment requires a signed, unexpired JWT, its current explicit actor-to-tenant
+binding and an active account. A caller-supplied tenant header grants no quota.
+The tenant's quota is shared across accounts, workers and matched asset,
+relationship, metric, visualization and assertion operations. Redis server time
+and an atomic rolling 1,000-ms window enforce the configured requests per second.
+This is a throughput quota, not an in-flight concurrency guarantee or a proven
+production capacity envelope. The existing per-endpoint login/report limits
+remain independent; institutional admission replaces only the default IP cap.
+
+An initial capacity check returns `429` with `Retry-After` for an already
+exhausted budget before account lookup or body consumption. Capacity is checked
+again and atomically charged after active-account validation; a concurrent fill
+can therefore reject after that lookup, always before graph work. Disabled or
+deleted accounts do not consume quota. Their rejected status is cached in Redis
+for one second across workers, bounding repeated SQL lookups independently of
+successful-admission budgets; reactivation may take up to one second to be seen.
+Negative-cache keys hash the tenant and actor, and do not affect other accounts. Invalid/stale credentials retain ordinary
+public access under the IP gate; protected routers retain their auth dependencies.
+Other early admission failures also consume the default IP budget. Authority failure or inconsistent live policy
+returns `503`, with no local-memory fallback. Redis checks and account lookups use separate bounded worker pools (16 each);
+full admission/account slots return `503` without queuing or borrowing the
+default worker pool. Existing token revocation remains worker-local;
+this feature does not provide distributed revocation.
+
+Redis must retain quota state without eviction for this guarantee. Closing an
+API client's pool does not delete the shared budget. Pause enrolled traffic for
+at least one full second before changing a live policy across workers. Redis
+flushes, state loss, failover and hosted deployment validation remain operational
+readiness requirements; the local tests do not certify those properties.
+
+CircleCI's Python executor supplies a disposable, digest-pinned Redis 7.2 service
+and runs `tests/integration/test_tenant_quota_redis.py` through its normal test
+suite. To run that integration file locally, set
+`TEST_TENANT_QUOTA_REDIS_URL` to an explicitly disposable loopback Redis, then run
+`python -m pytest tests/integration/test_tenant_quota_redis.py`. Without that
+variable the integration tests skip; they never connect to a hosted Redis.
