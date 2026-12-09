@@ -378,6 +378,30 @@ def _accept_issuer_assertion(publication_session_factory: sessionmaker) -> None:
         )
 
 
+def test_ambiguous_shared_scope_refuses_publication_without_mutation(
+    publication_session_factory: sessionmaker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An incomplete shared scope cannot replace the previously persisted graph."""
+    from src.logic.relationship_projection import ProjectionError
+
+    contract, predicates, transitions = graph_admin.load_contract_bundle()
+    original = predicates.predicates[0]
+    extra = original.model_copy(update={"id": "financial.other@1"})
+    expanded = predicates.model_copy(update={"predicates": [*predicates.predicates, extra]})
+    monkeypatch.setattr(graph_admin, "load_contract_bundle", lambda: (contract, expanded, transitions))
+    _accept_issuer_assertion(publication_session_factory)
+    job_id = _create_running_job(publication_session_factory)
+    with session_scope(publication_session_factory) as session:
+        before = _canonical_relationships(AssetGraphRepository(session).load_graph().relationships)
+    with pytest.raises(ProjectionError, match="financial.other@1"):
+        _finalize(publication_session_factory, job_id)
+    with session_scope(publication_session_factory) as session:
+        assert _canonical_relationships(AssetGraphRepository(session).load_graph().relationships) == before
+        assert _publication_count(session) == 0
+        assert _revision_count(session) == 0
+        assert session.get(RebuildJobORM, job_id).status == RebuildJobStatus.RUNNING
+
+
 def _verify_first_publication_and_retract(publication_session_factory: sessionmaker) -> None:
     """Verify restart state and retract the accepted issuer assertion."""
     with session_scope(publication_session_factory) as session:
