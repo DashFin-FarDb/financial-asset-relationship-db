@@ -44,14 +44,14 @@ def _verified_identity(token: str) -> InstitutionalIdentity | None:
         if is_token_revoked(jti):
             raise _unauthorized()
         return InstitutionalIdentity(actor=actor, tenant=tenant, jti=jti)
-    except (InvalidTokenError, ValueError, RecursionError, HTTPException):
+    except (InvalidTokenError, ValueError, TypeError, RecursionError, HTTPException):
         return None
 
 
 def _enforce_current_binding(request: Request, identity: InstitutionalIdentity) -> None:
     """Reject stale bindings and tenant-header overrides of an enrolled identity."""
     bindings = [entry.split(":", 1) for entry in os.getenv("TENANT_USER_BINDINGS", "").split(",") if ":" in entry]
-    current = [value.strip().lower() for user, value in bindings if user.strip() == identity.actor]
+    current = [value.strip().lower() for user, value in bindings if user.strip() == identity.actor.strip()]
     tenant_headers = request.headers.getlist("x-tenant-id")
     if current != [identity.tenant] or len(tenant_headers) > 1:
         raise HTTPException(403, "Current institutional tenant binding required")

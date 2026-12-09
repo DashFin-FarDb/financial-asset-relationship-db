@@ -232,7 +232,10 @@ An initial capacity check returns `429` with `Retry-After` for an already
 exhausted budget before account lookup or body consumption. Capacity is checked
 again and atomically charged after active-account validation; a concurrent fill
 can therefore reject after that lookup, always before graph work. Disabled or
-deleted accounts do not consume quota. Invalid/stale credentials retain ordinary
+deleted accounts do not consume quota. Their rejected status is cached in Redis
+for one second across workers, bounding repeated SQL lookups independently of
+successful-admission budgets; reactivation may take up to one second to be seen.
+Negative-cache keys hash the tenant and actor, and do not affect other accounts. Invalid/stale credentials retain ordinary
 public access under the IP gate; protected routers retain their auth dependencies.
 Other early admission failures also consume the default IP budget. Authority failure or inconsistent live policy
 returns `503`, with no local-memory fallback. Redis checks and account lookups use separate bounded worker pools (16 each);

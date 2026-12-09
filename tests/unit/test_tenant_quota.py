@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy.exc import OperationalError
 
 from api import auth
 from api.middleware.tenant_quota import InstitutionalIPLimitMiddleware, TenantQuotaMiddleware
@@ -26,6 +27,7 @@ class FakeQuota:
     def __init__(self):
         """Keep an independent count per tenant for one fixed unit-test window."""
         self.counts = {}
+        self.rejections = {}
         self.unavailable = False
         self.closed = False
 
@@ -46,6 +48,16 @@ class FakeQuota:
             return QuotaDecision(False, 700)
         self.counts[tenant] = count + 1
         return QuotaDecision(True, 0)
+
+    def rejected_account(self, tenant, actor):
+        """Return a deterministic negative-account fixture result."""
+        if self.unavailable:
+            raise QuotaUnavailable
+        return self.rejections.get((tenant, actor))
+
+    def reject_account(self, tenant, actor, status):
+        """Record a negative result without consuming the tenant's budget."""
+        self.rejections[tenant, actor] = status
 
     def close(self):
         """Record lifecycle cleanup."""
@@ -84,6 +96,43 @@ def admission_app(monkeypatch, request):
 def bearer(actor="alice", tenant="institution"):
     """Create an issuer-signed credential using the existing auth implementation."""
     return {"Authorization": "Bearer " + auth.create_access_token({"sub": actor, "tenant_id": tenant})}
+
+
+def test_signed_null_exp_uses_public_ip_limit(admission_app):
+    """A malformed signed expiry cannot bypass public IP accounting or crash admission."""
+    import jwt
+
+    app, store, lookup, _ = admission_app
+    token = jwt.encode(
+        {"sub": "alice", "tenant_id": "institution", "jti": "null-exp", "exp": None},
+        auth.SECRET_KEY,
+        algorithm=auth.ALGORITHM,
+    )
+    with TestClient(app) as client:
+        for expected in (200, 200, 429):
+            assert client.get("/api/assets", headers={"Authorization": f"Bearer {token}"}).status_code == expected
+    assert not store.counts
+    lookup.assert_not_called()
+
+
+def test_issuer_normalized_username_binding(admission_app):
+    """A token for a username with surrounding spaces keeps its issuer tenant binding."""
+    app, store, lookup, _ = admission_app
+    with TestClient(app) as client:
+        assert client.get("/api/assets", headers=bearer(" alice ")).status_code == 200
+    assert store.counts["institution"] == 1
+    lookup.assert_called_once_with(" alice ")
+
+
+def test_account_store_failure_uses_ip_limit(admission_app):
+    """A failed account lookup returns a bounded error and remains IP accounted."""
+    app, store, lookup, graph = admission_app
+    lookup.side_effect = OperationalError("account lookup", {}, Exception("offline"))
+    with TestClient(app) as client:
+        for expected in (503, 503, 429):
+            assert client.get("/api/assets", headers=bearer()).status_code == expected
+    assert not store.counts
+    graph.assert_not_called()
 
 
 def test_institutional_budget_shared_by_accounts_and_routes(admission_app):
@@ -367,3 +416,35 @@ def test_rejections_keep_cors_and_correlation_headers(admission_app, failure):
     assert response.status_code == failure
     assert response.headers["access-control-allow-origin"] == "https://client.example"
     assert response.headers["x-correlation-id"]
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_rejected_account_replay_avoids_sql_without_consuming_quota(admission_app, disabled):
+    """A shared negative account result bounds SQL work and leaves other users usable."""
+    app, store, lookup, graph = admission_app
+    lookup.side_effect = None
+    lookup.return_value = UserInDB(username="alice", hashed_password="unused", disabled=True) if disabled else None
+    with TestClient(app) as client:
+        expected = 400 if disabled else 401
+        assert client.get("/api/assets", headers=bearer()).status_code == expected
+        assert client.get("/api/assets", headers=bearer()).status_code == expected
+        assert client.get("/api/assets", headers=bearer()).status_code == 429
+        assert lookup.call_count == 1
+        assert not store.counts
+        graph.assert_not_called()
+        lookup.return_value = UserInDB(username="bob", hashed_password="unused", disabled=False)
+        assert client.get("/api/assets", headers=bearer("bob")).status_code == 200
+
+
+@pytest.mark.parametrize("raw", ["", " ", " false "])
+def test_blank_quota_configuration_is_disabled_by_default(monkeypatch, raw):
+    """Unset optional policy fields cannot break startup when the feature is off."""
+    from src.config.settings import load_settings
+
+    monkeypatch.setenv("TENANT_QUOTA_ENABLED", raw)
+    monkeypatch.setenv("TENANT_QUOTA_LIMITS", " ")
+    monkeypatch.setenv("TENANT_QUOTA_NAMESPACE", " ")
+    settings = load_settings()
+    assert settings.tenant_quota_enabled is False
+    assert settings.tenant_quota_limits == {}
+    assert settings.tenant_quota_namespace == "fardb"

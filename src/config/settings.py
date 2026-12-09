@@ -381,8 +381,8 @@ def load_settings() -> Settings:
     postgres_url = os.getenv("POSTGRES_URL")
     postgres_request_statement_timeout_milliseconds: Any = os.getenv("POSTGRES_REQUEST_STATEMENT_TIMEOUT_MILLISECONDS")
 
-    tenant_quota_enabled: Any = os.getenv("TENANT_QUOTA_ENABLED", "false")
-    tenant_quota_limits: Any = os.getenv("TENANT_QUOTA_LIMITS", "{}")
+    tenant_quota_enabled: Any = os.getenv("TENANT_QUOTA_ENABLED", "").strip() or "false"
+    tenant_quota_limits: Any = os.getenv("TENANT_QUOTA_LIMITS", "").strip() or "{}"
 
     return Settings(
         env=os.getenv("ENV", "development").strip().lower(),  # type: ignore[arg-type]
@@ -397,7 +397,7 @@ def load_settings() -> Settings:
         gnc_audit_owner=os.getenv("GNC_AUDIT_OWNER", "").strip(),
         tenant_quota_enabled=tenant_quota_enabled,
         tenant_quota_redis_url=os.getenv("TENANT_QUOTA_REDIS_URL", "").strip(),
-        tenant_quota_namespace=os.getenv("TENANT_QUOTA_NAMESPACE", "fardb").strip(),
+        tenant_quota_namespace=os.getenv("TENANT_QUOTA_NAMESPACE", "").strip() or "fardb",
         tenant_quota_limits=tenant_quota_limits,
         sla_inventory_path=os.getenv("SLA_INVENTORY_PATH", "").strip(),
         sla_reports_directory=os.getenv("SLA_REPORTS_DIRECTORY", "").strip(),

@@ -106,6 +106,32 @@ class RedisTenantQuota:
             raise QuotaUnavailable
         return QuotaDecision(allowed=allowed == 1, retry_after_ms=retry_ms, observed_at_ms=observed_at_ms)
 
+    def _account_key(self, tenant: str, actor: str) -> str:
+        """Keep rejected-account identifiers out of Redis key text."""
+        digest = hashlib.sha256((tenant + "\0" + actor).encode("utf-8")).hexdigest()
+        return f"fardb:tenant-quota:rejected:{self.namespace}:{digest}"
+
+    def rejected_account(self, tenant: str, actor: str) -> int | None:
+        """Read a shared one-second negative result before another SQL lookup."""
+        try:
+            result = self.client.get(self._account_key(tenant, actor))
+        except (RedisError, OSError, ValueError):
+            raise QuotaUnavailable from None
+        if result is None:
+            return None
+        if result not in (b"400", b"401"):
+            raise QuotaUnavailable
+        return int(result)
+
+    def reject_account(self, tenant: str, actor: str, status: int) -> None:
+        """Bound disabled/deleted-account replay work without charging tenant quota."""
+        if type(status) is not int or status not in (400, 401):
+            raise QuotaUnavailable
+        try:
+            self.client.set(self._account_key(tenant, actor), status, px=1000)
+        except (RedisError, OSError, ValueError):
+            raise QuotaUnavailable from None
+
     def close(self) -> None:
         """Release only this worker's pool; quota state lives in the shared server."""
         self.client.close()

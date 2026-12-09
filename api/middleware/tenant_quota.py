@@ -9,6 +9,7 @@ from anyio import CapacityLimiter, Semaphore, WouldBlock, to_thread
 from fastapi import HTTPException, Request
 from fastapi.routing import iter_route_contexts
 from slowapi.middleware import SlowAPIMiddleware, _should_exempt, sync_check_limits
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
@@ -40,6 +41,14 @@ class QuotaBackend(Protocol):
         """Charge a request or raise QuotaUnavailable."""
         ...
 
+    def rejected_account(self, tenant: str, actor: str) -> int | None:
+        """Read a short-lived shared negative account result."""
+        ...
+
+    def reject_account(self, tenant: str, actor: str, status: int) -> None:
+        """Cache a disabled/deleted account result for one second."""
+        ...
+
     def close(self) -> None:
         """Release worker-local resources."""
         ...
@@ -47,10 +56,14 @@ class QuotaBackend(Protocol):
 
 def _route_handler(request: Request) -> Callable | None:
     """Resolve included FastAPI routers using their effective path prefixes."""
+    if "tenant_quota_route_handler" in request.scope:
+        return request.scope["tenant_quota_route_handler"]
     for context in iter_route_contexts(request.app.routes):
         match, _ = context.matches(request.scope)
         if match == Match.FULL:
+            request.scope["tenant_quota_route_handler"] = context.endpoint
             return context.endpoint
+    request.scope["tenant_quota_route_handler"] = None
     return None
 
 
@@ -132,8 +145,12 @@ class TenantQuotaMiddleware:
         limiter = request.app.state.limiter
         if not limiter.enabled or _should_exempt(limiter, handler):
             return response
-        limited, _ = sync_check_limits(limiter, request, handler, request.app)
-        return limited if limited is not None else response
+        limited, inject_headers = sync_check_limits(limiter, request, handler, request.app)
+        if limited is not None:
+            return limited
+        if inject_headers:
+            response = limiter._inject_headers(response, request.state.view_rate_limit)
+        return response
 
     async def _run_isolated(self, slots: Semaphore, threads: CapacityLimiter, function, *args):
         """Bound concurrent work and reject overload without queuing on other pools."""
@@ -146,15 +163,12 @@ class TenantQuotaMiddleware:
         finally:
             slots.release()
 
-    async def _quota_decision(self, identity, *, charge: bool) -> QuotaDecision:
+    async def _store_operation(self, operation: str, *args):
         """Keep Redis work independent of database and default worker capacity."""
         try:
             if self.store is None:
                 raise QuotaUnavailable
-            operation = self.store.admit if charge else self.store.check
-            return await self._run_isolated(
-                self.quota_slots, self.quota_threads, operation, identity.tenant, self.limits[identity.tenant]
-            )
+            return await self._run_isolated(self.quota_slots, self.quota_threads, getattr(self.store, operation), *args)
         except QuotaUnavailable:
             log_event(
                 logger,
@@ -164,6 +178,32 @@ class TenantQuotaMiddleware:
                 ),
             )
             raise HTTPException(503, "Institutional quota verification unavailable") from None
+
+    async def _quota_decision(self, identity, *, charge: bool) -> QuotaDecision:
+        """Check or atomically charge the enrolled tenant's shared capacity."""
+        return await self._store_operation(
+            "admit" if charge else "check", identity.tenant, self.limits[identity.tenant]
+        )
+
+    async def _active_account(self, request: Request, identity) -> None:
+        """Cache only disabled/deleted accounts; token revocation stays session-specific."""
+        try:
+            user = await self._run_isolated(self.account_slots, self.account_threads, auth.get_user, identity.actor)
+        except SQLAlchemyError:
+            raise HTTPException(503, "Institutional account verification unavailable") from None
+        if user is None:
+            await self._store_operation("reject_account", identity.tenant, identity.actor, 401)
+            raise HTTPException(401, "Institutional account is not active", headers={"WWW-Authenticate": "Bearer"})
+        if auth.is_token_revoked(identity.jti):
+            raise HTTPException(
+                401, "Institutional credential is no longer active", headers={"WWW-Authenticate": "Bearer"}
+            )
+        try:
+            await auth.get_current_active_user(current_user=user, request=request)
+        except HTTPException as exc:
+            if exc.status_code == 400:
+                await self._store_operation("reject_account", identity.tenant, identity.actor, 400)
+            raise
 
     @staticmethod
     def _exhausted(decision: QuotaDecision) -> Response:
@@ -179,15 +219,14 @@ class TenantQuotaMiddleware:
         identity = resolve_institutional_identity(request, self.limits)
         if identity is None:
             return None
+        rejected = await self._store_operation("rejected_account", identity.tenant, identity.actor)
+        if rejected is not None:
+            headers = {"WWW-Authenticate": "Bearer"} if rejected == 401 else None
+            raise HTTPException(rejected, "Institutional account is not active", headers=headers)
         decision = await self._quota_decision(identity, charge=False)
         if not decision.allowed:
             return self._exhausted(decision)
-        user = await self._run_isolated(self.account_slots, self.account_threads, auth.get_user, identity.actor)
-        if user is None or auth.is_token_revoked(identity.jti):
-            raise HTTPException(
-                401, "Institutional credential is no longer active", headers={"WWW-Authenticate": "Bearer"}
-            )
-        await auth.get_current_active_user(current_user=user, request=request)
+        await self._active_account(request, identity)
         decision = await self._quota_decision(identity, charge=True)
         if not decision.allowed:
             return self._exhausted(decision)

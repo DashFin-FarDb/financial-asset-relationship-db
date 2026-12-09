@@ -92,3 +92,18 @@ def test_capacity_check_does_not_charge_or_reserve(stores):
         assert stores[0].check("institution", 1).allowed
     assert stores[1].admit("institution", 1).allowed
     assert not stores[0].check("institution", 1).allowed
+
+
+def test_negative_account_result_shared_and_expires(stores):
+    """A replay on another worker skips account work for at most one second."""
+    first, second = stores
+    assert second.rejected_account("institution", "alice") is None
+    first.reject_account("institution", "alice", 400)
+    assert second.rejected_account("institution", "alice") == 400
+    assert second.rejected_account("institution", "bob") is None
+    assert second.admit("institution", 1).allowed
+    deadline = time.monotonic() + 3
+    while second.rejected_account("institution", "alice") is not None:
+        if time.monotonic() >= deadline:
+            pytest.fail("Negative account result did not expire")
+        time.sleep(0.02)
