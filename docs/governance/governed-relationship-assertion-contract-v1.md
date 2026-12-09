@@ -331,6 +331,9 @@ Disputed, rejected, withdrawn, retracted, and superseded assertions do not emit 
    future explicit contract amendment with authority, history, compatibility, and migration rules.
 7. **Legacy overlay:** Legacy edges inside an established scope must not reappear merely because the governed
    revision emits zero edges. Scopes from failed, orphaned, or merely persisted candidates have no overlay authority.
+   When predicates for the same purpose share an edge type, an overlay must refuse to replace existing relationships
+   of that type until all those predicates have established scopes. If no existing relationship has that type, the
+   incomplete shared group does not prevent the overlay. Predicates in other purposes do not affect this check.
 
 ### Publication
 
