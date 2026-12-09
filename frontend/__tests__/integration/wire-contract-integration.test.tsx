@@ -26,31 +26,8 @@ jest.mock("../../app/lib/api");
 const mockedApi = api as jest.Mocked<typeof api>;
 
 jest.mock("react-plotly.js", () => {
-  return function MockPlot({
-    data,
-    onClick,
-  }: {
-    data: unknown;
-    onClick?: (event: unknown) => void;
-  }) {
-    return (
-      <div data-testid="mock-plot">
-        <div data-testid="plot-data">{JSON.stringify(data)}</div>
-        <button
-          type="button"
-          data-testid="plot-click-trigger"
-          onClick={() => {
-            if (onClick) {
-              onClick({
-                points: [{ customdata: "edge-test" }],
-              });
-            }
-          }}
-        >
-          Click Plot Edge
-        </button>
-      </div>
-    );
+  return function MockPlot({ data }: { data: unknown }) {
+    return <div data-testid="mock-plot">{JSON.stringify(data)}</div>;
   };
 });
 
