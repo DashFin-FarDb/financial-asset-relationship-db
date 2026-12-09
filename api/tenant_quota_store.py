@@ -97,6 +97,11 @@ class RedisTenantQuota:
             )
         except (RedisError, OSError, ValueError):
             raise QuotaUnavailable from None
+        return self._decode_decision(result)
+
+    @staticmethod
+    def _decode_decision(result: object) -> QuotaDecision:
+        """Reject malformed Redis script results before using their policy decision."""
         if not isinstance(result, list) or len(result) != 3 or any(type(value) is not int for value in result):
             raise QuotaUnavailable
         allowed, retry_ms, observed_at_ms = result
