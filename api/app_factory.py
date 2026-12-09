@@ -959,8 +959,6 @@ async def _slo_evaluation_loop() -> None:
 
     Includes exponential backoff on failures and checks lifecycle state.
     """
-    from src.config.settings import get_settings
-
     from .slo_evaluator import SLOEvaluator
 
     settings = get_settings()
