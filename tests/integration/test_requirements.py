@@ -264,7 +264,7 @@ class TestMcpCompatibleMajorBounds:
     @pytest.mark.parametrize(
         ("package", "expected_bounds"),
         [
-            ("mcp", ">=1.23.0,<2.0.0"),
+            ("mcp", ">=1.30.0,<2.0.0"),
             ("fastmcp", ">=3.4.7,<4.0.0"),
         ],
     )
