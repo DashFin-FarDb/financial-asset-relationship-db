@@ -21,6 +21,7 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
+from jwt import InvalidTokenError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -50,6 +51,7 @@ from ..auth import (
     User,
     _build_credentials_exception,
     _build_expired_exception,
+    _decode_jwt_payload,
     _decode_username_from_token,
     _log_security_event,
     _SecurityAuditEvent,
@@ -73,6 +75,7 @@ from ..ingestion_models import (
     QuarantineInspectionResponse,
     QuarantineReceiptResponse,
 )
+from ..tenant_context import TenantContext, get_tenant_context
 from .assertions import _assertion_repository_session
 
 logger = logging.getLogger(__name__)
@@ -251,6 +254,7 @@ async def _read_bounded_request_body(request: Request, *, max_bytes: int) -> byt
 async def ingest_json_batch(
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     source_id: Annotated[str, Query(min_length=1, max_length=64)] = "rest_api",
     dry_run: Annotated[bool, Query()] = False,
     allow_fuzzy: Annotated[bool, Query()] = True,
@@ -260,6 +264,7 @@ async def ingest_json_batch(
     """Ingest a JSON batch of clean or messy records into GRAC ``Proposed`` assertions."""
     settings = get_settings()
     enforce_assertion_proposer_rbac(current_user, settings, request=request)
+    idempotency_actor = f"{tenant_ctx.tenant_id}:{current_user.username}"
 
     try:
         safe_source = validate_source_identifier(source_id)
@@ -284,7 +289,7 @@ async def ingest_json_batch(
         try:
             is_replay, cached = ingestion_idempotency_store.begin(
                 scope="grac_ingest_batch",
-                actor=current_user.username,
+                actor=idempotency_actor,
                 key=normalized_idem_key,
                 fingerprint=req_fingerprint,
             )
@@ -316,7 +321,7 @@ async def ingest_json_batch(
             if normalized_idem_key is not None:
                 ingestion_idempotency_store.abort(
                     scope="grac_ingest_batch",
-                    actor=current_user.username,
+                    actor=idempotency_actor,
                     key=normalized_idem_key,
                 )
             raise
@@ -324,7 +329,7 @@ async def ingest_json_batch(
         if normalized_idem_key is not None:
             ingestion_idempotency_store.complete(
                 scope="grac_ingest_batch",
-                actor=current_user.username,
+                actor=idempotency_actor,
                 key=normalized_idem_key,
                 fingerprint=req_fingerprint,
                 response=result,
@@ -338,6 +343,7 @@ async def ingest_json_batch(
 async def ingest_ndjson_packet_stream(
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     source_id: Annotated[str, Query(min_length=1, max_length=64)] = "ndjson_stream",
     dry_run: Annotated[bool, Query()] = False,
     allow_fuzzy: Annotated[bool, Query()] = True,
@@ -495,6 +501,18 @@ def _authenticate_websocket_proposer(websocket: WebSocket, settings: Settings) -
         user = get_user(username)
         if user is None or user.disabled:
             return None
+        try:
+            token_payload = _decode_jwt_payload(token)
+            token_tenant = token_payload.get("tenant_id")
+            if isinstance(token_tenant, str) and token_tenant.strip():
+                user = user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
+        except InvalidTokenError:
+            return None
+        get_tenant_context(
+            current_user=user,
+            settings=settings,
+            x_tenant_id=websocket.headers.get("x-tenant-id"),
+        )
         enforce_assertion_proposer_rbac(user, settings, request=None)
         return user
     except HTTPException:
@@ -578,6 +596,7 @@ async def ingest_websocket_packets(
 def inspect_quarantine_ledger(
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> QuarantineInspectionResponse:
     """Operator-only read endpoint returning recent digest-only quarantine receipts & chain proof."""

@@ -12,6 +12,7 @@ from typing import Annotated, NoReturn, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from jwt import InvalidTokenError
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -62,6 +63,7 @@ from ..auth import (
     User,
     _build_credentials_exception,
     _build_expired_exception,
+    _decode_jwt_payload,
     _decode_username_from_token,
     enforce_assertion_proposer_rbac,
     get_current_active_user,
@@ -76,6 +78,7 @@ from ..graph_lifecycle_providers import (
     resolve_durable_graph_persistence_url,
     resolve_hosted_graph_database_url,
 )
+from ..tenant_context import TenantContext, get_tenant_context, require_tenant_access
 
 router = APIRouter()
 _UTC = timezone.utc
@@ -383,12 +386,20 @@ def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
             detail="Invalid proposal bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    try:
+        token_payload = _decode_jwt_payload(token)
+        token_tenant = token_payload.get("tenant_id")
+        if isinstance(token_tenant, str) and token_tenant.strip():
+            return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
+    except InvalidTokenError:
+        pass
     return user
 
 
 def _supersession_authority_contexts(
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     proposal_bearer_token: Annotated[str, Depends(_proposal_bearer_token)],
 ) -> SupersessionAuthorityContexts:
     """Authenticate and build the two authority contexts required by supersession."""
@@ -398,6 +409,7 @@ def _supersession_authority_contexts(
         request=request,
     )
     proposer_user = _resolve_proposer_user_from_token(proposal_bearer_token, request)
+    require_tenant_access(proposer_user.tenant_id, tenant_ctx)
     return SupersessionAuthorityContexts(
         proposal=_authority_context(proposer_user.username, "proposer", request),
         determination=_authority_context(reviewer.username, "acceptor", request),
@@ -409,6 +421,7 @@ def create_assertion(
     payload: AssertionProposalRequest,
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> AssertionCommandResponse:
     """Create an assertion proposal or idempotently reuse the same proposer's prior proposal."""
     enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
@@ -448,6 +461,7 @@ def decide_assertion(
     payload: AssertionDecisionRequest,
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> AssertionCommandResponse:
     """Apply a governed lifecycle decision against an existing assertion."""
     if payload.to_state == "Withdrawn":
@@ -492,6 +506,7 @@ def supersede_assertion(
     assertion_id: str,
     payload: AssertionSupersessionRequest,
     authority: Annotated[SupersessionAuthorityContexts, Depends(_supersession_authority_contexts)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> AssertionCommandResponse:
     """Atomically create a successor assertion and supersede the predecessor."""
     successor = AssertionProposal(
