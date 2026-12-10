@@ -26,13 +26,16 @@ from src.ingestion.entity_resolver import EntityCandidateScore
 from src.ingestion.security import PathConfinementError, has_secret_pattern, sanitize_field_path
 
 UTC = timezone.utc
-QUARANTINE_SCHEMA_VERSION = "grac.ingest.quarantine.v1"
+QUARANTINE_SCHEMA_VERSION_V1 = "grac.ingest.quarantine.v1"
+QUARANTINE_SCHEMA_VERSION_V2 = "grac.ingest.quarantine.v2"
+QUARANTINE_SCHEMA_VERSION = QUARANTINE_SCHEMA_VERSION_V2
+SUPPORTED_QUARANTINE_SCHEMA_VERSIONS = frozenset({QUARANTINE_SCHEMA_VERSION_V1, QUARANTINE_SCHEMA_VERSION_V2})
 QUARANTINE_HASH_DOMAIN = "grac.ingest.quarantine.receipt.v1"
 GENESIS_PREV_HASH = "0" * 64
 DEFAULT_TENANT_ID = "default"
 
 _SAFE_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
-_SAFE_TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
+_SAFE_TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MappingOrAny = Any
 
@@ -143,7 +146,9 @@ def _normalize_tenant_id(tenant_id: str | None) -> str:
         raise ValueError("tenant_id must be a string")
     cleaned = tenant_id.strip().lower()
     if not cleaned or not _SAFE_TENANT_RE.fullmatch(cleaned) or has_secret_pattern(cleaned):
-        raise ValueError("Invalid tenant_id format: must be 1-128 safe lowercase characters")
+        raise ValueError(
+            "Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters"
+        )
     return cleaned
 
 
@@ -252,8 +257,10 @@ def _validate_single_receipt_link(
     expected_prev: str | None,
 ) -> str | None:
     """Validate one receipt's schema, packet digest, sequence link, and self-hash."""
-    if receipt.schema_version != QUARANTINE_SCHEMA_VERSION:
+    if receipt.schema_version not in SUPPORTED_QUARANTINE_SCHEMA_VERSIONS:
         return f"unsupported_schema_version_at_seq_{receipt.sequence}"
+    if receipt.schema_version == QUARANTINE_SCHEMA_VERSION_V2 and not receipt._has_explicit_tenant_id:
+        return f"missing_tenant_id_at_seq_{receipt.sequence}"
     if not _SHA256_RE.fullmatch(receipt.raw_packet_sha256):
         return f"invalid_raw_packet_sha256_at_seq_{receipt.sequence}"
     if expected_seq is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -38,6 +39,7 @@ from .db_models import (
 )
 
 UTC = timezone.utc
+_REBUILD_TENANT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1340,8 +1342,12 @@ class AssetGraphRepository:
         cleaned = tenant_id.strip().lower()
         if not cleaned:
             raise ValueError("tenant_id must not be empty")
-        if len(cleaned) > 128:
-            raise ValueError("tenant_id must not exceed 128 characters")
+        if len(cleaned) > 64:
+            raise ValueError("tenant_id must not exceed 64 characters")
+        if not _REBUILD_TENANT_ID_PATTERN.fullmatch(cleaned):
+            raise ValueError(
+                "Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters"
+            )
         return cleaned
 
     def create_rebuild_job(
@@ -1544,16 +1550,25 @@ class AssetGraphRepository:
                 raise ValueError(f"Execution identity mismatch: {job.execution_id} != {execution_id}")
             raise ValueError(f"Failed to mark job {job_id} as succeeded")
 
-    def mark_rebuild_job_cancel_requested(self, job_id: str, *, tenant_id: str | None = None) -> None:
+    def mark_rebuild_job_cancel_requested(
+        self,
+        job_id: str,
+        *,
+        tenant_id: str | None = None,
+        expected_execution_id: str | None = None,
+    ) -> None:
         """
         Transition rebuild job to cancel_requested status.
 
         Args:
             job_id: The job identifier to update.
             tenant_id: Optional owning tenant filter; when provided, only cancels a job owned by this tenant.
+            expected_execution_id: Optional execution_id guard (Stage 5C) ensuring a stale request
+                cannot cancel a newer execution attempt.
 
         Raises:
-            ValueError: If the job does not exist (or is not owned by tenant_id) or is not in a cancellable status.
+            ValueError: If the job does not exist (or is not owned by tenant_id), execution_id mismatches,
+                or the job is not in a cancellable status.
         """
         normalized_tenant = self._normalize_rebuild_tenant_id(tenant_id) if tenant_id is not None else None
 
@@ -1579,6 +1594,8 @@ class AssetGraphRepository:
         )
         if normalized_tenant is not None:
             stmt = stmt.where(RebuildJobORM.tenant_id == normalized_tenant)
+        if expected_execution_id is not None:
+            stmt = stmt.where(RebuildJobORM.execution_id == expected_execution_id)
         result = self.session.execute(stmt)
 
         # If no rows were updated, check why
@@ -1587,6 +1604,9 @@ class AssetGraphRepository:
             job = self.session.get(RebuildJobORM, job_id)
             if job is None or (normalized_tenant is not None and job.tenant_id != normalized_tenant):
                 raise ValueError(f"Rebuild job {job_id} not found")
+
+            if expected_execution_id is not None and job.execution_id != expected_execution_id:
+                raise ValueError(f"Execution identity mismatch: {job.execution_id} != {expected_execution_id}")
 
             if job.status == RebuildJobStatus.CANCEL_REQUESTED:
                 # Already cancel_requested, idempotent success

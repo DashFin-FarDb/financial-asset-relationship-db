@@ -384,6 +384,7 @@ def postgresql_heartbeat_schema_gaps(inspector: Inspector) -> list[str]:
         "execution_id",
         "checkpoint_data",
         "cancellation_requested_at",
+        "tenant_id",
     }
     columns = {cast(dict[str, Any], column)["name"]: column for column in inspector.get_columns("rebuild_jobs")}
     gaps = [f"rebuild_jobs.{name}" for name in sorted(required_columns - set(columns))]

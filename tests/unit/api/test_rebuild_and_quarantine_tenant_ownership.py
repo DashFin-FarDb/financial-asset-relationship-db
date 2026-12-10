@@ -16,15 +16,18 @@ from api.auth import create_access_token
 from api.graph_lifecycle_providers import clear_graph_lifecycle_settings_cache
 from api.main import app
 from api.metrics import AUTH_ACCESS_DENIED_TOTAL
-from api.routers import graph_admin
+from api.routers import graph_admin, ingestion
 from src.config.settings import get_settings
 from src.data.database import create_session_factory, init_db
 from src.data.db_models import RebuildJobStatus
 from src.data.migrations import apply_migrations
 from src.data.repository import AssetGraphRepository, session_scope
+from src.ingestion.entity_resolver import DeterministicEntityResolver
+from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
 from src.ingestion.quarantine import (
     GENESIS_PREV_HASH,
-    QUARANTINE_SCHEMA_VERSION,
+    QUARANTINE_SCHEMA_VERSION_V1,
+    QUARANTINE_SCHEMA_VERSION_V2,
     QuarantineLedger,
     compute_quarantine_receipt_hash,
     verify_quarantine_spool_file,
@@ -55,6 +58,7 @@ def rebuild_repo_factory(tmp_path: Path) -> Iterator[Callable[[], AssetGraphRepo
     sessions = []
 
     def _make_repo() -> AssetGraphRepository:
+        """Create a new repository bound to a tracked SQLite session."""
         session = session_factory()
         sessions.append(session)
         return AssetGraphRepository(session)
@@ -141,27 +145,60 @@ class TestRebuildJobTenantOwnershipRepository:
         reader.session.commit()
         assert reader.get_rebuild_job(alpha_job_id).status == RebuildJobStatus.CANCEL_REQUESTED  # type: ignore[union-attr]
 
-        # Stage 5C safety: execution_id check remains enforced on state mutations
+        # Stage 5C safety: execution_id check remains enforced on state mutations & cancellation
         reader.mark_rebuild_job_running(beta_job_id, "exec-1")
         reader.session.commit()
         with pytest.raises(ValueError, match="Execution identity mismatch"):
             reader.update_rebuild_checkpoint(beta_job_id, "wrong-exec", '{"step": 1}')
+        with pytest.raises(ValueError, match="Execution identity mismatch"):
+            reader.mark_rebuild_job_cancel_requested(
+                beta_job_id,
+                tenant_id="tenant-beta",
+                expected_execution_id="wrong-exec",
+            )
 
     @staticmethod
-    def test_create_rejects_empty_or_oversized_tenant_id(
+    def test_create_rejects_empty_oversized_or_malformed_tenant_id(
         rebuild_repo_factory: Callable[[], AssetGraphRepository],
     ) -> None:
-        """Empty or >128 character tenant_id values are rejected."""
+        """Empty, >64 character, or invalid-character tenant_id values are rejected."""
         repo = rebuild_repo_factory()
         with pytest.raises(ValueError, match="must not be empty"):
             repo.create_rebuild_job(requested_by="op", tenant_id="   ")
-        with pytest.raises(ValueError, match="must not exceed 128 characters"):
-            repo.create_rebuild_job(requested_by="op", tenant_id="t" * 129)
+        with pytest.raises(ValueError, match="must not exceed 64 characters"):
+            repo.create_rebuild_job(requested_by="op", tenant_id="t" * 65)
+        for bad_tenant in ("tenant alpha", "tenant.dot", "-leading-dash", "bad!id"):
+            with pytest.raises(ValueError, match="Invalid tenant_id format"):
+                repo.create_rebuild_job(requested_by="op", tenant_id=bad_tenant)
 
     @staticmethod
     def test_sqlite_migration_adds_tenant_id_column_and_index_idempotently(tmp_path: Path) -> None:
-        """Applying SQLite migrations upgrades a legacy DB without tenant_id safely and idempotently."""
+        """Applying SQLite migrations upgrades a legacy DB with existing rows safely and idempotently."""
         db_path = tmp_path / "legacy_rebuild.db"
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("""
+                CREATE TABLE rebuild_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    requested_by TEXT NOT NULL,
+                    source TEXT,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    duration_ms INTEGER,
+                    node_count INTEGER,
+                    edge_count INTEGER,
+                    sanitized_failure_category TEXT,
+                    sanitized_failure_message TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                INSERT INTO rebuild_jobs (job_id, status, requested_by, created_at, updated_at)
+                VALUES ('legacy-job-1', 'succeeded', 'legacy_op', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+                """)
+            conn.commit()
+
         apply_migrations(db_path)
         # Re-running must be idempotent
         apply_migrations(db_path)
@@ -169,8 +206,10 @@ class TestRebuildJobTenantOwnershipRepository:
         with sqlite3.connect(db_path) as conn:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(rebuild_jobs)")}
             indexes = {row[1] for row in conn.execute("PRAGMA index_list(rebuild_jobs)")}
+            legacy_tenant = conn.execute("SELECT tenant_id FROM rebuild_jobs WHERE job_id = 'legacy-job-1'").fetchone()
         assert "tenant_id" in columns
         assert "ix_rebuild_jobs_tenant_id" in indexes
+        assert legacy_tenant == ("default",)
 
         engine = create_engine(f"sqlite:///{db_path}")
         try:
@@ -180,18 +219,26 @@ class TestRebuildJobTenantOwnershipRepository:
             engine.dispose()
 
 
+def _seed_tenant_jobs(session_factory: Callable[[], object]) -> tuple[str, str]:
+    """Seed one pending rebuild job for tenant-alpha and one for tenant-beta."""
+    with session_scope(session_factory) as session:
+        repo = AssetGraphRepository(session)
+        alpha_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id="tenant-alpha")
+        beta_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id="tenant-beta")
+    return alpha_pending_id, beta_pending_id
+
+
 @pytest.mark.unit
 class TestRebuildJobRouterTenantOwnership:
     """Verify HTTP-layer tenant_id stamping and 403/filtering enforcement on graph_admin routes."""
 
     @staticmethod
-    def test_rebuild_trigger_stamps_tenant_id_and_enforces_cross_tenant_boundaries(
+    def test_rebuild_trigger_stamps_tenant_id_and_status_enforces_boundary(
         router_db_setup: tuple[TestClient, Callable[[], object]],
     ) -> None:
-        """POST /api/graph/rebuild stamps tenant_id; status/list/cancel enforce strict tenant isolation."""
+        """POST /api/graph/rebuild stamps tenant_id; GET status allows same-tenant and denies cross-tenant."""
         client, session_factory = router_db_setup
 
-        # Trigger a real rebuild as tenant-alpha
         rebuild_resp = client.post(
             "/api/graph/rebuild",
             headers=_tenant_headers("admin", "tenant-alpha"),
@@ -199,17 +246,11 @@ class TestRebuildJobRouterTenantOwnership:
         assert rebuild_resp.status_code == 200
 
         with session_scope(session_factory) as session:
-            repo = AssetGraphRepository(session)
-            alpha_jobs = repo.list_rebuild_jobs(tenant_id="tenant-alpha")
+            alpha_jobs = AssetGraphRepository(session).list_rebuild_jobs(tenant_id="tenant-alpha")
             assert len(alpha_jobs) == 1
             alpha_completed_job_id = alpha_jobs[0].job_id
             assert alpha_jobs[0].tenant_id == "tenant-alpha"
 
-            # Seed an active/pending job for tenant-alpha and one for tenant-beta
-            alpha_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id="tenant-alpha")
-            beta_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id="tenant-beta")
-
-        # Same-tenant GET status succeeds
         ok_status = client.get(
             f"/api/graph/rebuild/jobs/{alpha_completed_job_id}",
             headers=_tenant_headers("admin", "tenant-alpha"),
@@ -217,7 +258,6 @@ class TestRebuildJobRouterTenantOwnership:
         assert ok_status.status_code == 200
         assert ok_status.json()["job_id"] == alpha_completed_job_id
 
-        # Cross-tenant GET status returns 403 and increments denial metric
         before = AUTH_ACCESS_DENIED_TOTAL.labels(required_role="tenant_boundary")._value.get()
         cross_status = client.get(
             f"/api/graph/rebuild/jobs/{alpha_completed_job_id}",
@@ -228,7 +268,14 @@ class TestRebuildJobRouterTenantOwnership:
         assert cross_status.json()["detail"] == "Cross-tenant access denied."
         assert after == before + 1
 
-        # Cross-tenant POST cancel returns 403 and leaves job untouched
+    @staticmethod
+    def test_cancel_rebuild_job_enforces_tenant_boundary(
+        router_db_setup: tuple[TestClient, Callable[[], object]],
+    ) -> None:
+        """POST /api/graph/rebuild/jobs/{id}/cancel rejects cross-tenant callers and succeeds for owner."""
+        client, session_factory = router_db_setup
+        alpha_pending_id, _beta_pending_id = _seed_tenant_jobs(session_factory)
+
         cross_cancel = client.post(
             f"/api/graph/rebuild/jobs/{alpha_pending_id}/cancel",
             headers=_tenant_headers("admin", "tenant-beta"),
@@ -239,23 +286,29 @@ class TestRebuildJobRouterTenantOwnership:
             assert job is not None
             assert job.status == RebuildJobStatus.PENDING
 
-        # Same-tenant POST cancel succeeds
         ok_cancel = client.post(
             f"/api/graph/rebuild/jobs/{alpha_pending_id}/cancel",
             headers=_tenant_headers("admin", "tenant-alpha"),
         )
         assert ok_cancel.status_code == 200
 
-        # GET list strictly excludes other tenants' jobs and computes tenant-scoped totals
+    @staticmethod
+    def test_list_rebuild_jobs_filters_strictly_by_tenant(
+        router_db_setup: tuple[TestClient, Callable[[], object]],
+    ) -> None:
+        """GET /api/graph/rebuild/jobs excludes other tenants' jobs and computes tenant-scoped totals."""
+        client, session_factory = router_db_setup
+        alpha_pending_id, beta_pending_id = _seed_tenant_jobs(session_factory)
+
         alpha_list = client.get(
             "/api/graph/rebuild/jobs",
             headers=_tenant_headers("admin", "tenant-alpha"),
         )
         assert alpha_list.status_code == 200
         alpha_payload = alpha_list.json()
-        assert alpha_payload["total"] == 2
-        assert alpha_payload["count"] == 2
-        assert {item["job_id"] for item in alpha_payload["jobs"]} == {alpha_completed_job_id, alpha_pending_id}
+        assert alpha_payload["total"] == 1
+        assert alpha_payload["count"] == 1
+        assert [item["job_id"] for item in alpha_payload["jobs"]] == [alpha_pending_id]
 
         beta_list = client.get(
             "/api/graph/rebuild/jobs",
@@ -315,15 +368,15 @@ class TestQuarantineLedgerTenantOwnership:
 
         assert verify_quarantine_spool_file(spool) == (False, 1, "receipt_hash_tampered_at_seq_1")
 
-        # Stripping tenant_id from a newly recorded receipt must also fail hash verification
+        # Stripping tenant_id from a newly recorded v2 receipt must fail closed
         del tampered["tenant_id"]
         lines[0] = json.dumps(tampered, sort_keys=True)
         spool.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        assert verify_quarantine_spool_file(spool) == (False, 1, "receipt_hash_tampered_at_seq_1")
+        assert verify_quarantine_spool_file(spool) == (False, 1, "missing_tenant_id_at_seq_1")
 
     @staticmethod
     def test_legacy_spool_entry_without_tenant_id_loads_as_default_and_preserves_chain(tmp_path: Path) -> None:
-        """Legacy spool receipts lacking a tenant_id key load as 'default' without breaking chain verification."""
+        """Legacy v1 spool receipts lacking tenant_id load as 'default' and chain cleanly with v2 receipts."""
         spool = tmp_path / "legacy_quarantine.ndjson"
         legacy_payload = {
             "candidates": [],
@@ -333,7 +386,7 @@ class TestQuarantineLedgerTenantOwnership:
             "reason_code": "invalid_packet",
             "receipt_id": "11111111-1111-4111-8111-111111111111",
             "recorded_at_utc": "2026-10-01T00:00:00.000000Z",
-            "schema_version": QUARANTINE_SCHEMA_VERSION,
+            "schema_version": QUARANTINE_SCHEMA_VERSION_V1,
             "sequence": 1,
             "source_id": "legacy_feed",
             "transport": "webhook",
@@ -348,10 +401,11 @@ class TestQuarantineLedgerTenantOwnership:
         loaded = ledger.recent_receipts()
         assert len(loaded) == 1
         assert loaded[0].tenant_id == "default"
+        assert loaded[0].schema_version == QUARANTINE_SCHEMA_VERSION_V1
         assert len(ledger.recent_receipts(tenant_id="default")) == 1
         assert len(ledger.recent_receipts(tenant_id="tenant-alpha")) == 0
 
-        # Appending a new tenant-scoped receipt onto the legacy spool preserves full chain validity
+        # Appending a new tenant-scoped v2 receipt onto the legacy spool preserves full chain validity
         new_receipt = ledger.record(
             source_id="modern_feed",
             transport="webhook",
@@ -360,6 +414,7 @@ class TestQuarantineLedgerTenantOwnership:
             tenant_id="tenant-alpha",
         )
         assert new_receipt.sequence == 2
+        assert new_receipt.schema_version == QUARANTINE_SCHEMA_VERSION_V2
         assert new_receipt.prev_receipt_sha256 == legacy_record["receipt_sha256"]
         assert new_receipt.tenant_id == "tenant-alpha"
         assert verify_quarantine_spool_file(spool) == (True, 2, None)
@@ -367,11 +422,66 @@ class TestQuarantineLedgerTenantOwnership:
         assert ledger.count_receipts(tenant_id="tenant-alpha") == 1
 
     @staticmethod
+    def test_pipeline_stamps_tenant_id_and_inspection_route_filters_by_tenant(
+        router_db_setup: tuple[TestClient, Callable[[], object]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """IngestionAirlockPipeline stamps tenant_id on quarantined items and GET /api/ingestion/quarantine filters."""
+        client, _session_factory = router_db_setup
+        shared_ledger = QuarantineLedger()
+        resolver = DeterministicEntityResolver(())
+        proposer_ctx = build_proposer_authority_context("admin")
+
+        alpha_pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            quarantine_ledger=shared_ledger,
+            tenant_id="tenant-alpha",
+        )
+        beta_pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            quarantine_ledger=shared_ledger,
+            tenant_id="tenant-beta",
+        )
+
+        alpha_outcome = alpha_pipeline.ingest_raw_packet(
+            b"not-valid-json",
+            source_id="feed_alpha",
+            transport="rest_batch",
+            proposer_ctx=proposer_ctx,
+            session=None,
+        )
+        beta_outcome = beta_pipeline.ingest_raw_packet(
+            b"also-not-json",
+            source_id="feed_beta",
+            transport="rest_batch",
+            proposer_ctx=proposer_ctx,
+            session=None,
+        )
+        assert alpha_outcome.outcome == "quarantined"
+        assert beta_outcome.outcome == "quarantined"
+
+        monkeypatch.setattr(ingestion, "get_shared_quarantine_ledger", lambda _settings: shared_ledger)
+
+        alpha_resp = client.get(
+            "/api/ingestion/quarantine",
+            headers=_tenant_headers("admin", "tenant-alpha"),
+        )
+        assert alpha_resp.status_code == 200
+        assert [r["receipt_id"] for r in alpha_resp.json()["receipts"]] == [alpha_outcome.quarantine_receipt_id]
+
+        beta_resp = client.get(
+            "/api/ingestion/quarantine",
+            headers=_tenant_headers("admin", "tenant-beta"),
+        )
+        assert beta_resp.status_code == 200
+        assert [r["receipt_id"] for r in beta_resp.json()["receipts"]] == [beta_outcome.quarantine_receipt_id]
+
+    @staticmethod
     def test_invalid_tenant_id_rejected() -> None:
-        """Blank, malformed, or secret-shaped tenant IDs are rejected."""
+        """Blank, malformed, oversized, or secret-shaped tenant IDs are rejected."""
         ledger = QuarantineLedger()
         raw_sha = compute_raw_sha256(b"{}")
-        for bad_tenant in ("", "   ", "bad tenant!", "ghp_" + ("A" * 36)):
+        for bad_tenant in ("", "   ", "bad tenant!", "tenant.dot", "t" * 65, "ghp_" + ("A" * 36)):
             with pytest.raises(ValueError, match="Invalid tenant_id"):
                 ledger.record(
                     source_id="feed",

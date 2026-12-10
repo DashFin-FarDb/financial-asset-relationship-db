@@ -18,13 +18,12 @@ from functools import partial
 from time import perf_counter
 from typing import Annotated, Any, NoReturn, cast
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from src.config.settings import Settings, get_settings
 from src.data.database import create_engine_from_url, create_session_factory
 from src.data.db_models import RebuildJobORM, RebuildJobStatus
 from src.data.distributed_lock import DistributedLock, LockAcquisitionTimeout, LockLifecycleState, LockState
@@ -137,23 +136,6 @@ _CURRENT_REBUILD_TENANT_ID: contextvars.ContextVar[str] = contextvars.ContextVar
     "rebuild_tenant_id",
     default="default",
 )
-
-
-def _get_rebuild_operator_tenant_context(
-    request: Request,
-    current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
-    settings: Annotated[Settings, Depends(get_settings)],
-    x_tenant_id: Annotated[str | None, Header(alias="X-Tenant-ID")] = None,
-) -> TenantContext:
-    """Resolve TenantContext through the rebuild operator dependency chain."""
-    override = request.app.dependency_overrides.get(get_tenant_context)
-    if override is not None:
-        return cast(TenantContext, override())
-    return get_tenant_context(
-        current_user=current_user,
-        settings=settings,
-        x_tenant_id=x_tenant_id,
-    )
 
 
 @contextmanager
@@ -697,11 +679,12 @@ async def rebuild_graph(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
     request_fp = fingerprint_request(_REBUILD_PATH, str(settings.use_real_data_fetcher))
+    idempotency_actor = f"{tenant_ctx.tenant_id}:{user_ref}"
     if normalized_key is not None:
         try:
             is_replay, cached_response = rebuild_idempotency_store.begin(
                 scope=_REBUILD_PATH,
-                actor=user_ref,
+                actor=idempotency_actor,
                 key=normalized_key,
                 fingerprint=request_fp,
             )
@@ -716,7 +699,7 @@ async def rebuild_graph(
         rebuild_lock = _claim_rebuild_or_raise()
     except HTTPException as exc:
         if normalized_key is not None:
-            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=user_ref, key=normalized_key)
+            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
         if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
         raise
@@ -740,7 +723,7 @@ async def rebuild_graph(
         if normalized_key is not None:
             rebuild_idempotency_store.complete(
                 scope=_REBUILD_PATH,
-                actor=user_ref,
+                actor=idempotency_actor,
                 key=normalized_key,
                 fingerprint=request_fp,
                 response=response,
@@ -748,7 +731,7 @@ async def rebuild_graph(
         return response
     except Exception:
         if normalized_key is not None:
-            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=user_ref, key=normalized_key)
+            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
         raise
     finally:
         if lock_acquired:
@@ -2199,7 +2182,7 @@ def _orm_to_response(job_orm: RebuildJobORM) -> RebuildJobResponse:
 def get_rebuild_job(
     job_id: str,
     _current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(_get_rebuild_operator_tenant_context)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> RebuildJobResponse:
     """Get rebuild job status by job ID."""
     with _rebuild_persistence_session() as session:
@@ -2249,7 +2232,11 @@ def cancel_rebuild_job(
             )
         require_tenant_access(job_orm.tenant_id, tenant_ctx)
         try:
-            repo.mark_rebuild_job_cancel_requested(job_id, tenant_id=tenant_ctx.tenant_id)
+            repo.mark_rebuild_job_cancel_requested(
+                job_id,
+                tenant_id=tenant_ctx.tenant_id,
+                expected_execution_id=job_orm.execution_id,
+            )
             record_rebuild_state_transition("pending_or_running", "cancel_requested")
         except ValueError as exc:
             # Check if job exists at all
@@ -2279,7 +2266,7 @@ def cancel_rebuild_job(
 @router.get("/api/graph/rebuild/jobs")
 def list_rebuild_jobs(
     _current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(_get_rebuild_operator_tenant_context)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     limit: Annotated[int, Query(ge=1, le=_MAX_REBUILD_JOB_LIST_RESULTS)] = _MAX_REBUILD_JOB_LIST_RESULTS,
     offset: Annotated[int, Query(ge=0)] = 0,
     status_filter: Annotated[RebuildJobStatus | None, Query(alias="status")] = None,
