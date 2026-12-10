@@ -353,7 +353,7 @@ class AirlockStagingRepository:
         """Apply an authorized reviewer state transition bound to ``reviewer_ctx``."""
         if not isinstance(reviewer_ctx, AuthorityContext):
             raise AirlockAuthorityError("reviewer_ctx must be an AuthorityContext")
-        if not (reviewer_ctx.roles & required_roles):
+        if reviewer_ctx.roles.isdisjoint(required_roles):
             raise AirlockAuthorityError(
                 f"reviewer_ctx lacks required role {sorted(required_roles)} for transition to {target_state}"
             )
@@ -484,11 +484,39 @@ class AirlockStagingRepository:
         return plan, existing_graph
 
     @staticmethod
+    def _verify_proposition_match(existing: Assertion, expected: AssertionProposal) -> None:
+        """Verify an existing graph assertion matches the staged item's expected proposition."""
+        mismatches: list[str] = []
+        for attr in (
+            "assertion_id",
+            "predicate_id",
+            "subject_id",
+            "object_id",
+            "method_id",
+            "proposition",
+            "confidence_status",
+            "confidence_bp",
+            "confidence_type",
+            "confidence_method",
+        ):
+            if getattr(existing, attr) != getattr(expected, attr):
+                mismatches.append(attr)
+        if _as_utc(existing.effective_from) != _as_utc(expected.effective_from):
+            mismatches.append("effective_from")
+        if _as_utc(existing.effective_to) != _as_utc(expected.effective_to):
+            mismatches.append("effective_to")
+        if mismatches:
+            raise AirlockConflictError(
+                f"existing graph assertion {existing.assertion_id!r} proposition mismatch on {mismatches}"
+            )
+
+    @staticmethod
     def _existing_graph_effect(
         existing_graph: AssertionAsOf | None,
         *,
         item: AirlockStagingItem,
         target_assertion_id: str,
+        expected_proposal: AssertionProposal | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
         """Extract and verify the existing graph assertion + initial Proposed event for idempotent replay."""
         if existing_graph is None or not existing_graph.events:
@@ -502,6 +530,8 @@ class AirlockStagingRepository:
                 f"existing graph assertion actor_id ({propose_event.actor_id!r}) does not match "
                 f"staged upstream actor_id ({item.actor_id!r})"
             )
+        if expected_proposal is not None:
+            AirlockStagingRepository._verify_proposition_match(existing_graph.assertion, expected_proposal)
         return existing_graph.assertion, propose_event
 
     def emit_approved_to_grac(
@@ -558,12 +588,20 @@ class AirlockStagingRepository:
                 return item, assertion, event
 
             if plan.action == "idempotent_ack":
-                # Crash recovery: graph assertion already committed; verify actor binding without re-proposing.
+                # Crash recovery: verify proposition & actor binding, and ensure graph transaction is durably committed.
+                expected_proposal = proposal_builder(item, plan.target_assertion_id)
+                if expected_proposal.assertion_id != plan.target_assertion_id:
+                    raise AirlockValidationError(
+                        f"proposal_builder returned assertion_id={expected_proposal.assertion_id!r}, "
+                        f"expected deterministic target {plan.target_assertion_id!r}"
+                    )
                 assertion, event = self._existing_graph_effect(
                     existing_graph,
                     item=item,
                     target_assertion_id=plan.target_assertion_id,
+                    expected_proposal=expected_proposal,
                 )
+                commit_graph()
             else:
                 proposal = proposal_builder(item, plan.target_assertion_id)
                 if proposal.assertion_id != plan.target_assertion_id:

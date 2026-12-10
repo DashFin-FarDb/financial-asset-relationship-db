@@ -195,11 +195,30 @@ def validate_bounded_str(value: str, field_name: str, max_len: int) -> str:
     return cleaned
 
 
+def _metadata_scalar_cost(obj: Any) -> int | None:
+    """Return compact JSON byte cost for allowed scalar metadata values, or ``None`` if non-scalar."""
+    if isinstance(obj, str):
+        if len(obj) > MAX_METADATA_SCALAR_STR_LEN:
+            raise AirlockValidationError(
+                f"payload_metadata string value exceeds maximum length {MAX_METADATA_SCALAR_STR_LEN} "
+                "(raw evidence bodies are forbidden)"
+            )
+        return len(obj.encode("utf-8")) + 2
+    if obj is None:
+        return 4
+    if isinstance(obj, bool):
+        return 4 if obj else 5
+    if isinstance(obj, (int, float)):
+        return len(str(obj))
+    return None
+
+
 def _validate_metadata_only(obj: Any, *, depth: int = 0, budget: list[int] | None = None) -> None:
     """Recursively enforce fail-closed metadata allowlist, bounded scalars, and running size budget."""
     remaining = budget if budget is not None else [MAX_PAYLOAD_METADATA_JSON_BYTES]
 
     def _consume(cost: int) -> None:
+        """Deduct ``cost`` bytes from the remaining metadata size budget."""
         remaining[0] -= cost
         if remaining[0] < 0:
             raise AirlockValidationError(
@@ -210,20 +229,13 @@ def _validate_metadata_only(obj: Any, *, depth: int = 0, budget: list[int] | Non
         raise AirlockValidationError("payload_metadata nesting depth exceeds maximum allowed (4)")
     if isinstance(obj, (bytes, bytearray, memoryview)):
         raise AirlockValidationError("payload_metadata must not contain raw binary bytes")
-    if isinstance(obj, str):
-        if len(obj) > MAX_METADATA_SCALAR_STR_LEN:
-            raise AirlockValidationError(
-                f"payload_metadata string value exceeds maximum length {MAX_METADATA_SCALAR_STR_LEN} "
-                "(raw evidence bodies are forbidden)"
-            )
-        _consume(len(obj.encode("utf-8")) + 2)
-        return
-    if obj is None or isinstance(obj, (bool, int, float)):
-        _consume(len(str(obj)) + 1)
+    scalar_cost = _metadata_scalar_cost(obj)
+    if scalar_cost is not None:
+        _consume(scalar_cost)
         return
     if isinstance(obj, Mapping):
         _consume(2)
-        for key, value in obj.items():
+        for idx, (key, value) in enumerate(obj.items()):
             if not isinstance(key, str):
                 raise AirlockValidationError("payload_metadata keys must be strings")
             normalized_key = key.strip().lower()
@@ -231,13 +243,14 @@ def _validate_metadata_only(obj: Any, *, depth: int = 0, budget: list[int] | Non
                 raise AirlockValidationError(
                     f"payload_metadata key {key!r} is not in ALLOWED_PAYLOAD_METADATA_KEYS (metadata/digests only)"
                 )
-            _consume(len(key.encode("utf-8")) + 4)
+            _consume(len(key.encode("utf-8")) + 3 + (1 if idx > 0 else 0))
             _validate_metadata_only(value, depth=depth + 1, budget=remaining)
         return
     if isinstance(obj, (list, tuple)):
         _consume(2)
-        for item in obj:
-            _consume(1)
+        for idx, item in enumerate(obj):
+            if idx > 0:
+                _consume(1)
             _validate_metadata_only(item, depth=depth + 1, budget=remaining)
         return
     raise AirlockValidationError(f"payload_metadata contains unsupported value type: {type(obj).__name__}")
