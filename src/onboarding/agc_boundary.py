@@ -82,7 +82,7 @@ class JCSAttestationEnvelopeVerifier:
                 attestation_version=ATTESTATION_VERSION_V2,
                 contract_version=CONTRACT_VERSION_GRAC_V1,
             )
-        except (TypeError, ValueError):
+        except (ArithmeticError, TypeError, ValueError):
             return AGCCertificationSummary(
                 verifier_id=self.verifier_id,
                 mode="jcs_provenance_envelope",

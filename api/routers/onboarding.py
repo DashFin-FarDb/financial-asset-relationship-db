@@ -206,8 +206,9 @@ def _evaluate_airlock_readiness(settings: Settings) -> IngestionAirlockReadiness
             payloads_and_digests_redacted=True,
         )
         post_fingerprint = _airlock_cache_fingerprint(ledger)
-        with _airlock_cache_lock:
-            _airlock_cache_entry = (post_fingerprint, time.monotonic(), result)
+        if post_fingerprint == fingerprint:
+            with _airlock_cache_lock:
+                _airlock_cache_entry = (fingerprint, time.monotonic(), result)
         return result
     except (OSError, RuntimeError, ValueError):
         return IngestionAirlockReadinessResponse(

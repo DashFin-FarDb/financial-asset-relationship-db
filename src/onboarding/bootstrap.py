@@ -244,9 +244,10 @@ def seed_separation_of_duties_principals(
 ) -> DualPrincipalSeedResult:
     """Idempotently seed distinct proposer and reviewer/operator principals for GRAC workflows."""
     normalized_env = environment_mode.strip().lower()
-    if normalized_env == "production" and not allow_production_bootstrap:
+    if normalized_env in {"production", "staging"} and not allow_production_bootstrap:
         raise PermissionError(
-            "Refusing to run principal bootstrap when ENV=production without explicit allow_production_bootstrap=True"
+            f"Refusing to run principal bootstrap when ENV={normalized_env} without explicit "
+            "allow_production_bootstrap=True"
         )
 
     cleaned_tenant = tenant_id.strip().lower()

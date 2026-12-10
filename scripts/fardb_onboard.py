@@ -62,6 +62,13 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
 
     exit_code = 0 if report.ready else 1
     if args.seed_principals:
+        if not report.ready:
+            print(
+                "Error: Refusing to run --seed-principals because runtime environment readiness failed.",
+                file=sys.stderr,
+            )
+            _emit(output_payload, as_json=args.json, lines=lines)
+            return 1
         proposer_pw = os.environ.get("ONBOARD_PROPOSER_PASSWORD", "")
         reviewer_pw = os.environ.get("ONBOARD_REVIEWER_PASSWORD", "")
         if not proposer_pw or not reviewer_pw:

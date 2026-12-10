@@ -235,7 +235,7 @@ def verify_gnc_contract_file(repo_root: Path) -> tuple[bool, str | None, str | N
         return False, None, f"Failed to parse GNC contract JSON: {exc}"
 
     try:
-        from scripts.gnc.schema import GncSchemaError, validate_contract
+        from scripts.gnc.schema import validate_contract
     except ImportError as exc:
         return False, None, f"GNC contract validator unavailable: {exc}"
 
@@ -245,7 +245,7 @@ def verify_gnc_contract_file(repo_root: Path) -> tuple[bool, str | None, str | N
         if contract_id != "gnc.phase2-deterministic-advisory":
             return False, contract_id or None, f"Unexpected GNC contract_id: {contract_id!r}"
         return True, contract_id, None
-    except (GncSchemaError, ValueError, TypeError, KeyError) as exc:
+    except (ValueError, TypeError, KeyError) as exc:
         return False, None, f"GNC contract schema validation failed: {exc}"
 
 
