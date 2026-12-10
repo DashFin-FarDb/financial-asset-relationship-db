@@ -172,6 +172,7 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
                     raw_packet_sha256=compute_raw_sha256(data),
                     reason_code=exc.reason_code,
                     diagnostics=exc.diagnostics,
+                    tenant_id=pipeline.tenant_id,
                 )
                 self.processed_outcomes.append(
                     IngestionItemOutcome(
@@ -328,6 +329,7 @@ class SignedTCPPacketServer:
                     raw_packet_sha256=compute_raw_sha256(frame),
                     reason_code=exc.reason_code,
                     diagnostics=exc.diagnostics,
+                    tenant_id=pipeline.tenant_id,
                 )
                 return IngestionItemOutcome(
                     outcome="quarantined",

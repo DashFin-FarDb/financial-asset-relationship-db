@@ -122,7 +122,13 @@ class IAssetGraphRepository(Protocol):
         """Delete a regulatory event."""
         ...
 
-    def create_rebuild_job(self, *, requested_by: str, source: str | None = None) -> str:
+    def create_rebuild_job(
+        self,
+        *,
+        requested_by: str,
+        source: str | None = None,
+        tenant_id: str | None = None,
+    ) -> str:
         """Create a new pending rebuild job."""
         ...
 
@@ -148,7 +154,13 @@ class IAssetGraphRepository(Protocol):
         """Transition a job to SUCCEEDED and record metrics."""
         ...
 
-    def mark_rebuild_job_cancel_requested(self, job_id: str) -> None:
+    def mark_rebuild_job_cancel_requested(
+        self,
+        job_id: str,
+        *,
+        tenant_id: str | None = None,
+        expected_execution_id: str | None = None,
+    ) -> None:
         """Mark a job for cancellation."""
         ...
 
@@ -160,21 +172,26 @@ class IAssetGraphRepository(Protocol):
         """Transition a job to FAILED and record failure details."""
         ...
 
-    def get_rebuild_job(self, job_id: str) -> RebuildJobORM | None:
+    def get_rebuild_job(self, job_id: str, *, tenant_id: str | None = None) -> RebuildJobORM | None:
         """Retrieve a rebuild job by its ID."""
         ...
 
     def list_rebuild_jobs(
-        self, *, limit: int | None = None, offset: int | None = None, status: str | None = None
+        self,
+        *,
+        limit: int | None = None,
+        offset: int | None = None,
+        status: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[RebuildJobORM]:
-        """List rebuild jobs, optionally filtered by status."""
+        """List rebuild jobs, optionally filtered by status and tenant."""
         ...
 
-    def count_rebuild_jobs(self, *, status: str | None = None) -> int:
-        """Count rebuild jobs, optionally filtered by status."""
+    def count_rebuild_jobs(self, *, status: str | None = None, tenant_id: str | None = None) -> int:
+        """Count rebuild jobs, optionally filtered by status and tenant."""
         ...
 
-    def get_latest_successful_rebuild_job(self) -> RebuildJobORM | None:
+    def get_latest_successful_rebuild_job(self, *, tenant_id: str | None = None) -> RebuildJobORM | None:
         """Return the most recently completed SUCCEEDED job."""
         ...
 

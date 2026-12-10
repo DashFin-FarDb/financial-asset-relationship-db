@@ -73,7 +73,7 @@ from ..ingestion_models import (
     QuarantineInspectionResponse,
     QuarantineReceiptResponse,
 )
-from ..tenant_context import TenantContext, get_tenant_context
+from ..tenant_context import DEFAULT_TENANT_ID, TenantContext, get_tenant_context, normalize_tenant_id
 from .assertions import _assertion_repository_session
 
 logger = logging.getLogger(__name__)
@@ -169,6 +169,7 @@ def build_runtime_pipeline(
     settings: Settings,
     *,
     allow_fuzzy: bool = True,
+    tenant_id: str = DEFAULT_TENANT_ID,
 ) -> IngestionAirlockPipeline:
     """Construct an ``IngestionAirlockPipeline`` bound to current settings and entity universe."""
     resolver = build_entity_resolver_from_session(session, settings)
@@ -180,6 +181,7 @@ def build_runtime_pipeline(
         max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
         max_batch_records=settings.grac_ingestion_max_batch_records,
         allow_fuzzy=allow_fuzzy,
+        tenant_id=tenant_id,
     )
 
 
@@ -304,7 +306,12 @@ async def ingest_json_batch(
     def _run_batch_sync() -> IngestionBatchResponse:
         try:
             with _assertion_repository_session() as session:
-                pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+                pipeline = build_runtime_pipeline(
+                    session,
+                    settings,
+                    allow_fuzzy=allow_fuzzy,
+                    tenant_id=tenant_ctx.tenant_id,
+                )
                 report = pipeline.ingest_raw_json_batch(
                     raw_bytes,
                     source_id=safe_source,
@@ -366,7 +373,12 @@ async def ingest_ndjson_packet_stream(
 
     def _run_ndjson_sync() -> IngestionBatchResponse:
         with _assertion_repository_session() as session:
-            pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+            pipeline = build_runtime_pipeline(
+                session,
+                settings,
+                allow_fuzzy=allow_fuzzy,
+                tenant_id=_tenant_ctx.tenant_id,
+            )
             report = pipeline.ingest_ndjson_lines(
                 lines,
                 source_id=safe_source,
@@ -542,9 +554,16 @@ async def ingest_websocket_packets(
         correlation_id=websocket.headers.get("x-correlation-id"),
     )
 
+    ws_tenant_id = normalize_tenant_id(getattr(user, "tenant_id", None))
+
     def _run_ws_packet_sync(packet_bytes: bytes) -> dict[str, object]:
         with _assertion_repository_session() as session:
-            ws_pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+            ws_pipeline = build_runtime_pipeline(
+                session,
+                settings,
+                allow_fuzzy=allow_fuzzy,
+                tenant_id=ws_tenant_id,
+            )
             outcome = ws_pipeline.ingest_raw_packet(
                 packet_bytes,
                 source_id=safe_source,
@@ -594,7 +613,7 @@ async def ingest_websocket_packets(
 def inspect_quarantine_ledger(
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> QuarantineInspectionResponse:
     """Operator-only read endpoint returning recent digest-only quarantine receipts & chain proof."""
@@ -606,7 +625,7 @@ def inspect_quarantine_ledger(
     )
     ledger = get_shared_quarantine_ledger(settings)
     is_valid, verified_count, err = ledger.verify_integrity()
-    receipts = ledger.recent_receipts(limit=limit)
+    receipts = ledger.recent_receipts(limit=limit, tenant_id=tenant_ctx.tenant_id)
     return QuarantineInspectionResponse(
         chain_valid=is_valid,
         verified_receipt_count=verified_count,

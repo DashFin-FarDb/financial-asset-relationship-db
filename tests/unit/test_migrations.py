@@ -61,6 +61,7 @@ class TestPostgresqlHeartbeatSchemaGaps:
         gaps = postgresql_heartbeat_schema_gaps(inspector)
 
         assert "rebuild_jobs.execution_id" in gaps
+        assert "rebuild_jobs.tenant_id" in gaps
         assert "rebuild_jobs.active_worker_id width <= 64" in gaps
         assert "ck_rebuild_jobs_status" in gaps
 
@@ -75,6 +76,7 @@ class TestPostgresqlHeartbeatSchemaGaps:
             _make_col("execution_id", length=64),
             _make_col("checkpoint_data"),
             _make_col("cancellation_requested_at"),
+            _make_col("tenant_id", length=128),
         ]
         inspector.get_check_constraints.return_value = [
             {
@@ -105,6 +107,7 @@ class TestPostgresqlHeartbeatSchemaGaps:
             _make_col("execution_id", length=length),
             _make_col("checkpoint_data"),
             _make_col("cancellation_requested_at"),
+            _make_col("tenant_id", length=128),
         ]
         inspector.get_check_constraints.return_value = [
             {
@@ -135,6 +138,7 @@ class TestPostgresqlHeartbeatSchemaGaps:
             _make_col("execution_id", length=64),
             _make_col("checkpoint_data"),
             _make_col("cancellation_requested_at"),
+            _make_col("tenant_id", length=128),
         ]
         inspector.get_check_constraints.return_value = [{"name": "ck_rebuild_jobs_status", "sqltext": sqltext}]
 
@@ -151,6 +155,7 @@ class TestPostgresqlHeartbeatSchemaGaps:
             _make_col("execution_id", length=64),
             _make_col("checkpoint_data"),
             _make_col("cancellation_requested_at"),
+            _make_col("tenant_id", length=128),
         ]
         inspector.get_check_constraints.return_value = [
             {

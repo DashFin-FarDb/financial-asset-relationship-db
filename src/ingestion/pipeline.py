@@ -40,7 +40,12 @@ from src.ingestion.entity_resolver import (
     EntityResolutionFailure,
 )
 from src.ingestion.normalizer import DirtyRecordNormalizer, NormalizationFailure
-from src.ingestion.quarantine import QuarantineLedger, QuarantineReceipt
+from src.ingestion.quarantine import (
+    DEFAULT_TENANT_ID,
+    QuarantineLedger,
+    QuarantineReceipt,
+    _normalize_tenant_id,
+)
 from src.ingestion.security import (
     DEFAULT_MAX_BATCH_BYTES,
     DEFAULT_MAX_BATCH_RECORDS,
@@ -195,6 +200,7 @@ class IngestionAirlockPipeline:
         max_batch_records: int = DEFAULT_MAX_BATCH_RECORDS,
         max_json_depth: int = DEFAULT_MAX_JSON_DEPTH,
         allow_fuzzy: bool = True,
+        tenant_id: str = DEFAULT_TENANT_ID,
         metrics_recorder: Callable[[str, str, str], None] | None = None,
         duration_observer: Callable[[str, float], None] | None = None,
     ) -> None:
@@ -207,6 +213,7 @@ class IngestionAirlockPipeline:
         self.max_batch_records = max_batch_records
         self.max_json_depth = max_json_depth
         self.allow_fuzzy = allow_fuzzy
+        self.tenant_id = _normalize_tenant_id(tenant_id)
         self._record_metric = metrics_recorder or _default_metrics_recorder
         self._observe_duration = duration_observer or _default_duration_observer
 
@@ -227,6 +234,7 @@ class IngestionAirlockPipeline:
             reason_code=reason_code,
             diagnostics=diagnostics,
             candidates=candidates,
+            tenant_id=self.tenant_id,
         )
         self._record_metric(transport, "quarantined", receipt.reason_code)
         return IngestionItemOutcome(

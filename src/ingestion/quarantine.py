@@ -16,7 +16,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,11 +26,16 @@ from src.ingestion.entity_resolver import EntityCandidateScore
 from src.ingestion.security import PathConfinementError, has_secret_pattern, sanitize_field_path
 
 UTC = timezone.utc
-QUARANTINE_SCHEMA_VERSION = "grac.ingest.quarantine.v1"
+QUARANTINE_SCHEMA_VERSION_V1 = "grac.ingest.quarantine.v1"
+QUARANTINE_SCHEMA_VERSION_V2 = "grac.ingest.quarantine.v2"
+QUARANTINE_SCHEMA_VERSION = QUARANTINE_SCHEMA_VERSION_V2
+SUPPORTED_QUARANTINE_SCHEMA_VERSIONS = frozenset({QUARANTINE_SCHEMA_VERSION_V1, QUARANTINE_SCHEMA_VERSION_V2})
 QUARANTINE_HASH_DOMAIN = "grac.ingest.quarantine.receipt.v1"
 GENESIS_PREV_HASH = "0" * 64
+DEFAULT_TENANT_ID = "default"
 
 _SAFE_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_SAFE_TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MappingOrAny = Any
 
@@ -133,6 +138,20 @@ class QuarantineCandidateSummary:
         }
 
 
+def _normalize_tenant_id(tenant_id: str | None) -> str:
+    """Normalize and validate a quarantine receipt tenant identifier."""
+    if tenant_id is None:
+        return DEFAULT_TENANT_ID
+    if not isinstance(tenant_id, str):
+        raise ValueError("tenant_id must be a string")
+    cleaned = tenant_id.strip().lower()
+    if not cleaned or not _SAFE_TENANT_RE.fullmatch(cleaned) or has_secret_pattern(cleaned):
+        raise ValueError(
+            "Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters"
+        )
+    return cleaned
+
+
 @dataclass(frozen=True, slots=True)
 class QuarantineReceipt:
     """Immutable, domain-separated hash-chained quarantine record."""
@@ -149,10 +168,12 @@ class QuarantineReceipt:
     candidates: tuple[QuarantineCandidateSummary, ...]
     prev_receipt_sha256: str
     receipt_sha256: str
+    tenant_id: str = DEFAULT_TENANT_ID
+    _has_explicit_tenant_id: bool = field(default=True, repr=False, compare=False)
 
     def payload_without_hash(self) -> dict[str, Any]:
         """Return canonical dict representation excluding ``receipt_sha256``."""
-        return {
+        payload: dict[str, Any] = {
             "candidates": [c.to_dict() for c in self.candidates],
             "diagnostics": list(self.diagnostics),
             "prev_receipt_sha256": self.prev_receipt_sha256,
@@ -165,6 +186,9 @@ class QuarantineReceipt:
             "source_id": self.source_id,
             "transport": self.transport,
         }
+        if self._has_explicit_tenant_id:
+            payload["tenant_id"] = self.tenant_id
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         """Return full canonical dict including ``receipt_sha256``."""
@@ -191,6 +215,16 @@ class QuarantineReceipt:
         raw_diag = raw.get("diagnostics", [])
         if not isinstance(raw_diag, list):
             raise ValueError("Invalid diagnostics list in quarantine receipt")
+        has_explicit_tenant = "tenant_id" in raw
+        if has_explicit_tenant:
+            raw_tenant = raw["tenant_id"]
+            if not isinstance(raw_tenant, str):
+                raise ValueError("Invalid tenant_id in quarantine receipt")
+            tenant_id = _normalize_tenant_id(raw_tenant)
+            if tenant_id != raw_tenant:
+                raise ValueError("Noncanonical tenant_id in quarantine receipt")
+        else:
+            tenant_id = DEFAULT_TENANT_ID
         return cls(
             schema_version=str(raw["schema_version"]),
             receipt_id=str(raw["receipt_id"]),
@@ -204,6 +238,8 @@ class QuarantineReceipt:
             candidates=candidates,
             prev_receipt_sha256=str(raw["prev_receipt_sha256"]),
             receipt_sha256=str(raw["receipt_sha256"]),
+            tenant_id=tenant_id,
+            _has_explicit_tenant_id=has_explicit_tenant,
         )
 
 
@@ -223,8 +259,10 @@ def _validate_single_receipt_link(
     expected_prev: str | None,
 ) -> str | None:
     """Validate one receipt's schema, packet digest, sequence link, and self-hash."""
-    if receipt.schema_version != QUARANTINE_SCHEMA_VERSION:
+    if receipt.schema_version not in SUPPORTED_QUARANTINE_SCHEMA_VERSIONS:
         return f"unsupported_schema_version_at_seq_{receipt.sequence}"
+    if receipt.schema_version == QUARANTINE_SCHEMA_VERSION_V2 and not receipt._has_explicit_tenant_id:
+        return f"missing_tenant_id_at_seq_{receipt.sequence}"
     if not _SHA256_RE.fullmatch(receipt.raw_packet_sha256):
         return f"invalid_raw_packet_sha256_at_seq_{receipt.sequence}"
     if expected_seq is None:
@@ -466,11 +504,13 @@ class QuarantineLedger:
         reason_code: str,
         diagnostics: Sequence[str] = (),
         candidates: Sequence[EntityCandidateScore] = (),
+        tenant_id: str = DEFAULT_TENANT_ID,
     ) -> QuarantineReceipt:
         """Append one digest-only receipt to the hash chain and optional 0600 NDJSON spool."""
         if not _SHA256_RE.fullmatch(raw_packet_sha256):
             raise ValueError("raw_packet_sha256 must be 64 lowercase hex characters")
 
+        safe_tenant = _normalize_tenant_id(tenant_id)
         safe_source = _sanitize_source_id(source_id)
         safe_transport = sanitize_field_path(transport)[:32]
         safe_reason = _sanitize_reason_code(reason_code)
@@ -503,6 +543,7 @@ class QuarantineLedger:
                 "schema_version": QUARANTINE_SCHEMA_VERSION,
                 "sequence": next_seq,
                 "source_id": safe_source,
+                "tenant_id": safe_tenant,
                 "transport": safe_transport,
             }
             digest = compute_quarantine_receipt_hash(draft)
@@ -519,6 +560,8 @@ class QuarantineLedger:
                 candidates=safe_candidates,
                 prev_receipt_sha256=prev_hash,
                 receipt_sha256=digest,
+                tenant_id=safe_tenant,
+                _has_explicit_tenant_id=True,
             )
 
             if spool_fd is not None:
@@ -543,13 +586,29 @@ class QuarantineLedger:
             self._recent.append(receipt)
             return receipt
 
-    def recent_receipts(self, *, limit: int = 50) -> tuple[QuarantineReceipt, ...]:
-        """Return up to ``limit`` most recent receipts (newest first)."""
+    def recent_receipts(
+        self,
+        *,
+        limit: int = 50,
+        tenant_id: str | None = None,
+    ) -> tuple[QuarantineReceipt, ...]:
+        """Return up to ``limit`` most recent receipts (newest first), optionally filtered by ``tenant_id``."""
         capped = max(1, min(int(limit), 500))
+        normalized_tenant = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         with self._lock:
             items = list(self._recent)
+        if normalized_tenant is not None:
+            items = [item for item in items if item.tenant_id == normalized_tenant]
         items.reverse()
         return tuple(items[:capped])
+
+    def count_receipts(self, *, tenant_id: str | None = None) -> int:
+        """Return the count of in-memory receipts, optionally filtered by ``tenant_id``."""
+        normalized_tenant = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
+        with self._lock:
+            if normalized_tenant is None:
+                return len(self._recent)
+            return sum(1 for item in self._recent if item.tenant_id == normalized_tenant)
 
     def verify_integrity(self) -> tuple[bool, int, str | None]:
         """Verify either the backing spool file (if configured) or the in-memory receipt ring."""

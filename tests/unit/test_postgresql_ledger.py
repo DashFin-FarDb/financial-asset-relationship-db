@@ -23,6 +23,7 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261016120000_add_snapshot_attestation.sql"),
         ("graph", "20261119070000_add_equity_valuation_metrics.sql"),
         ("graph", "20261127030000_enforce_single_running_rebuild_job.sql"),
+        ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
     ),
     "coordination": (("coordination", "20260817153557_cq_03b_r2_coordination_forward_baseline.sql"),),
     "combined": (
@@ -33,6 +34,7 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261016120000_add_snapshot_attestation.sql"),
         ("graph", "20261119070000_add_equity_valuation_metrics.sql"),
         ("graph", "20261127030000_enforce_single_running_rebuild_job.sql"),
+        ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
     ),
 }
 
@@ -136,7 +138,7 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
     """The committed manifest must resolve exact, timestamp-ordered component unions."""
     manifest = ledger.load_and_validate_manifest()
 
-    assert manifest.sha256 == "88b78c38bea5251b443a5c4b7194da8f8641539d0b88287fbd1ece2abbfb2b2a"
+    assert manifest.sha256 == "80434c03f2b910a050ddd3fd87e1d06d804a8d094c6454f0b59eead6db2c1a69"
     assert (
         tuple(
             table_name

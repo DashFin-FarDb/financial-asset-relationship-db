@@ -99,18 +99,26 @@ async def test_rebuild_graph_replays_cached_response_for_same_idempotency_key(
 
     try:
         first = await graph_admin.rebuild_graph(
-            current_user=user, _tenant_ctx=tenant_context, idempotency_key="idem-rebuild-001"
+            current_user=user, tenant_ctx=tenant_context, idempotency_key="idem-rebuild-001"
         )
         second = await graph_admin.rebuild_graph(
-            current_user=user, _tenant_ctx=tenant_context, idempotency_key="idem-rebuild-001"
+            current_user=user, tenant_ctx=tenant_context, idempotency_key="idem-rebuild-001"
         )
         assert first == second == {"status": "rebuilt", "job_id": "job-1"}
         assert calls == 1
 
+        # Same operator and key under a different tenant must NOT replay the first tenant's response
+        other_tenant = TenantContext(tenant_id="tenant-beta", actor_id=user.username, isolation_enforced=True)
+        third = await graph_admin.rebuild_graph(
+            current_user=user, tenant_ctx=other_tenant, idempotency_key="idem-rebuild-001"
+        )
+        assert third == {"status": "rebuilt", "job_id": "job-2"}
+        assert calls == 2
+
         # Malformed key returns 400
         with pytest.raises(HTTPException) as exc_info:
             await graph_admin.rebuild_graph(
-                current_user=user, _tenant_ctx=tenant_context, idempotency_key="invalid key!"
+                current_user=user, tenant_ctx=tenant_context, idempotency_key="invalid key!"
             )
         assert exc_info.value.status_code == 400
     finally:

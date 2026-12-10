@@ -244,6 +244,13 @@ class RebuildJobORM(Base):
     )
 
     job_id: Mapped[str] = mapped_column(String, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        default="default",
+        server_default="default",
+        index=True,
+    )
     requested_by: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     source: Mapped[str | None] = mapped_column(String(32), nullable=True)

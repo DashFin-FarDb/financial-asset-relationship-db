@@ -105,7 +105,7 @@ from ..metrics import (
     update_rebuild_state_metric,
 )
 from ..services.relationship_index import invalidate_governed_relationship_index_cache
-from ..tenant_context import TenantContext, get_tenant_context
+from ..tenant_context import TenantContext, get_tenant_context, require_tenant_access
 
 # Re-export only the minimal public API used by intra-package routing.
 # Private helpers (prefixed with _) remain module-internal and should be accessed
@@ -132,6 +132,21 @@ _MAX_REBUILD_JOB_LIST_RESULTS = 100
 _MAX_AUDIT_USER_REF_LENGTH = 64
 _MAX_FAILURE_MESSAGE_LENGTH = 512
 _GRAC_CURRENT_PURPOSE = "financial_graph_current_view"
+_CURRENT_REBUILD_TENANT_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "rebuild_tenant_id",
+    default="default",
+)
+
+
+@contextmanager
+def _scoped_rebuild_tenant(tenant_id: str) -> Generator[None, None, None]:
+    """Bind the active rebuild tenant identifier in a ContextVar for worker threads."""
+    token = _CURRENT_REBUILD_TENANT_ID.set(tenant_id)
+    try:
+        yield
+    finally:
+        _CURRENT_REBUILD_TENANT_ID.reset(token)
+
 
 # Regex to match URLs, DSNs, and user:pass@host credential sequences for redaction.
 # Intent: Redact connection strings, credentials, and full URL segments containing sensitive details.
@@ -649,7 +664,7 @@ async def _execute_rebuild_with_error_handling(
 @router.post(_REBUILD_PATH)
 async def rebuild_graph(
     current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> GraphRebuildResponse:
     """Rebuild, persist, and synchronize graph state (supports optional Idempotency-Key)."""
@@ -664,11 +679,12 @@ async def rebuild_graph(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
 
     request_fp = fingerprint_request(_REBUILD_PATH, str(settings.use_real_data_fetcher))
+    idempotency_actor = f"{tenant_ctx.tenant_id}:{user_ref}"
     if normalized_key is not None:
         try:
             is_replay, cached_response = rebuild_idempotency_store.begin(
                 scope=_REBUILD_PATH,
-                actor=user_ref,
+                actor=idempotency_actor,
                 key=normalized_key,
                 fingerprint=request_fp,
             )
@@ -683,7 +699,7 @@ async def rebuild_graph(
         rebuild_lock = _claim_rebuild_or_raise()
     except HTTPException as exc:
         if normalized_key is not None:
-            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=user_ref, key=normalized_key)
+            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
         if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
         raise
@@ -696,17 +712,18 @@ async def rebuild_graph(
         await rebuild_lock.acquire()
         lock_acquired = True
 
-        response = await _execute_rebuild_with_error_handling(
-            loop,
-            settings,
-            user_ref=user_ref,
-            started_at=started_at,
-            tracking_state=tracking_state,
-        )
+        with _scoped_rebuild_tenant(tenant_ctx.tenant_id):
+            response = await _execute_rebuild_with_error_handling(
+                loop,
+                settings,
+                user_ref=user_ref,
+                started_at=started_at,
+                tracking_state=tracking_state,
+            )
         if normalized_key is not None:
             rebuild_idempotency_store.complete(
                 scope=_REBUILD_PATH,
-                actor=user_ref,
+                actor=idempotency_actor,
                 key=normalized_key,
                 fingerprint=request_fp,
                 response=response,
@@ -714,7 +731,7 @@ async def rebuild_graph(
         return response
     except Exception:
         if normalized_key is not None:
-            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=user_ref, key=normalized_key)
+            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
         raise
     finally:
         if lock_acquired:
@@ -1332,8 +1349,10 @@ def _perform_rebuild_and_persist_sync(
     *,
     user_ref: str,
     execution_id: str,
+    tenant_id: str | None = None,
 ) -> GraphRebuildResponse:
     """Rebuild, persist, and publish the asset relationship graph."""
+    effective_tenant_id = tenant_id if tenant_id is not None else _CURRENT_REBUILD_TENANT_ID.get()
     (
         domain_session_factory,
         coordination_session_factory,
@@ -1366,6 +1385,7 @@ def _perform_rebuild_and_persist_sync(
             user_ref,
             dist_lock.holder_id,
             execution_id,
+            tenant_id=effective_tenant_id,
         )
 
         # Heartbeat orchestration
@@ -1477,13 +1497,19 @@ def _validate_coordination_database_primary(session_factory: Callable[[], Sessio
         raise RuntimeError("Could not verify coordination database role") from exc
 
 
-def _create_job_safe(session_factory: Callable[[], Session], user_ref: str) -> str:
+def _create_job_safe(
+    session_factory: Callable[[], Session],
+    user_ref: str,
+    *,
+    tenant_id: str = "default",
+) -> str:
     """
     Create a rebuild job record in pending status.
 
     Parameters:
         session_factory (Callable[[], Session]): Factory that produces a new DB session for repository operations.
         user_ref (str): Bounded, printable identifier for the requesting user.
+        tenant_id (str): Owning tenant identifier to stamp on the rebuild job.
 
     Returns:
         job_id (str): Identifier of the created rebuild job.
@@ -1493,7 +1519,10 @@ def _create_job_safe(session_factory: Callable[[], Session], user_ref: str) -> s
     """
     try:
         with session_scope(session_factory) as session:
-            return AssetGraphRepository(session).create_rebuild_job(requested_by=user_ref)
+            return AssetGraphRepository(session).create_rebuild_job(
+                requested_by=user_ref,
+                tenant_id=tenant_id,
+            )
     except Exception as exc:
         log_event(
             logger,
@@ -1972,6 +2001,8 @@ def _create_and_start_rebuild_job(
     user_ref: str,
     worker_id: str,
     execution_id: str,
+    *,
+    tenant_id: str = "default",
 ) -> tuple[str, float]:
     """
     Create a rebuild job record, transition it to running, and record an initial heartbeat.
@@ -1981,6 +2012,7 @@ def _create_and_start_rebuild_job(
         user_ref (str): Sanitized identifier of the user who requested the rebuild.
         worker_id (str): Identifier of the worker that will own the job heartbeat.
         execution_id (str): Unique execution identity for this run attempt.
+        tenant_id (str): Owning tenant identifier to stamp on the rebuild job.
 
     Behavior:
         - Creates a pending rebuild job, marks it running, and updates rebuild state metrics.
@@ -1994,7 +2026,7 @@ def _create_and_start_rebuild_job(
         GraphPersistenceSaveError: If recording the initial heartbeat fails (the function will attempt
         to persist a failed terminal job state and then raise this error).
     """
-    job_id = _create_job_safe(session_factory, user_ref)
+    job_id = _create_job_safe(session_factory, user_ref, tenant_id=tenant_id)
     update_rebuild_state_metric("pending")
     record_rebuild_state_transition("none", "pending")
     job_started_at = perf_counter()
@@ -2150,6 +2182,7 @@ def _orm_to_response(job_orm: RebuildJobORM) -> RebuildJobResponse:
 def get_rebuild_job(
     job_id: str,
     _current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> RebuildJobResponse:
     """Get rebuild job status by job ID."""
     with _rebuild_persistence_session() as session:
@@ -2159,6 +2192,7 @@ def get_rebuild_job(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Rebuild job not found",
             )
+        require_tenant_access(job_orm.tenant_id, tenant_ctx)
         return _orm_to_response(job_orm)
 
 
@@ -2166,7 +2200,7 @@ def get_rebuild_job(
 def cancel_rebuild_job(
     job_id: str,
     _current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> dict[str, str]:
     """Request cancellation of a pending or running rebuild job.
 
@@ -2176,20 +2210,33 @@ def cancel_rebuild_job(
     Args:
         job_id: The identifier of the rebuild job to cancel.
         _current_user: The authenticated operator user making the request.
+        tenant_ctx: Verified tenant boundary for row-level ownership enforcement.
 
     Returns:
         dict: A message confirming that cancellation has been requested.
 
     Raises:
         HTTPException:
+            403 if the rebuild job belongs to a different tenant.
             404 if the rebuild job is not found.
             409 if the rebuild job is in a terminal status and cannot be cancelled.
             503 if the database is unreachable.
     """
     with _rebuild_persistence_session() as session:
         repo = AssetGraphRepository(session)
+        job_orm = repo.get_rebuild_job(job_id)
+        if job_orm is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Rebuild job not found",
+            )
+        require_tenant_access(job_orm.tenant_id, tenant_ctx)
         try:
-            repo.mark_rebuild_job_cancel_requested(job_id)
+            repo.mark_rebuild_job_cancel_requested(
+                job_id,
+                tenant_id=tenant_ctx.tenant_id,
+                expected_execution_id=job_orm.execution_id,
+            )
             record_rebuild_state_transition("pending_or_running", "cancel_requested")
         except ValueError as exc:
             # Check if job exists at all
@@ -2210,7 +2257,7 @@ def cancel_rebuild_job(
             ObservabilityEvent(
                 event="rebuild_cancellation_requested",
                 message=f"Cancellation requested for job {job_id} by {_current_user.username}",
-                metadata={"job_id": job_id, "user": _current_user.username},
+                metadata={"job_id": job_id, "user": _current_user.username, "tenant_id": tenant_ctx.tenant_id},
             ),
         )
     return {"message": "Cancellation requested"}
@@ -2219,6 +2266,7 @@ def cancel_rebuild_job(
 @router.get("/api/graph/rebuild/jobs")
 def list_rebuild_jobs(
     _current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     limit: Annotated[int, Query(ge=1, le=_MAX_REBUILD_JOB_LIST_RESULTS)] = _MAX_REBUILD_JOB_LIST_RESULTS,
     offset: Annotated[int, Query(ge=0)] = 0,
     status_filter: Annotated[RebuildJobStatus | None, Query(alias="status")] = None,
@@ -2227,9 +2275,14 @@ def list_rebuild_jobs(
     with _rebuild_persistence_session() as session:
         repo = AssetGraphRepository(session)
         status_value = status_filter.value if status_filter is not None else None
-        jobs_orm = repo.list_rebuild_jobs(limit=limit, offset=offset, status=status_value)
+        jobs_orm = repo.list_rebuild_jobs(
+            limit=limit,
+            offset=offset,
+            status=status_value,
+            tenant_id=tenant_ctx.tenant_id,
+        )
         jobs = [_orm_to_response(job_orm) for job_orm in jobs_orm]
-        total = repo.count_rebuild_jobs(status=status_value)
+        total = repo.count_rebuild_jobs(status=status_value, tenant_id=tenant_ctx.tenant_id)
         return RebuildJobListResponse(
             jobs=jobs,
             count=len(jobs),
