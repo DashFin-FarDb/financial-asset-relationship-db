@@ -736,6 +736,15 @@ export default function OnboardingHub() {
                   | Tenant Isolation:{" "}
                   {status.tenant_isolation_enforced ? "Enforced" : "Permissive"}
                 </p>
+                <p className="mt-1 text-xs text-emerald-900">
+                  Ingestion Airlock:{" "}
+                  {status.ingestion_airlock_readiness.chain_valid
+                    ? "Chain Valid"
+                    : "Chain Degraded"}{" "}
+                  (Sequence:{" "}
+                  {status.ingestion_airlock_readiness.total_sequence}) |
+                  Payloads &amp; Digests Redacted
+                </p>
               </div>
               <button
                 type="button"

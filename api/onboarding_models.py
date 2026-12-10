@@ -60,6 +60,20 @@ class AGCCertificationSummaryResponse(BaseModel):
     diagnostics: list[str]
 
 
+class IngestionAirlockReadinessResponse(BaseModel):
+    """Disclosure-safe Ingestion Airlock quarantine ledger readiness summary.
+
+    Exposes only hash-chain validity and monotonic sequence count; raw payloads,
+    receipt entries, and cryptographic digests are strictly omitted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    chain_valid: bool
+    total_sequence: int = Field(ge=0)
+    payloads_and_digests_redacted: Literal[True] = True
+
+
 class TenantOnboardingStatusResponse(BaseModel):
     """Tenant-scoped live onboarding readiness status."""
 
@@ -74,6 +88,7 @@ class TenantOnboardingStatusResponse(BaseModel):
     can_operate_rebuilds: bool
     registered_domains: list[str]
     agc_readiness: AGCCertificationSummaryResponse
+    ingestion_airlock_readiness: IngestionAirlockReadinessResponse
 
 
 class PredicateOnboardingStatusResponse(BaseModel):

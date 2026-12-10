@@ -73,6 +73,11 @@ const MOCK_STATUS = {
       "docs/strategy/claims-and-truth-policy.md#client-sla-telemetry-boundary",
     diagnostics: ["RFC 8785 JCS v2 snapshot envelope verified."],
   },
+  ingestion_airlock_readiness: {
+    chain_valid: true,
+    total_sequence: 3,
+    payloads_and_digests_redacted: true as const,
+  },
 };
 
 describe("OnboardingHub", () => {
@@ -153,6 +158,11 @@ describe("OnboardingHub", () => {
     expect(window.sessionStorage.length).toBe(0);
     expect(screen.getByText("envelope_verified")).toBeInTheDocument();
     expect(screen.getByText("Enforced (True)")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Ingestion Airlock: Chain Valid \(Sequence: 3\) \| Payloads & Digests Redacted/i,
+      ),
+    ).toBeInTheDocument();
 
     // Stage 2: Run Domain Conformance
     fireEvent.click(screen.getByText("Run Conformance Check"));

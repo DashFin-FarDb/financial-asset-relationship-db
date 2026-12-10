@@ -25,6 +25,7 @@ def _build_onboarding_client(
         analyst_usernames=("alice_proposer",),
         tenant_isolation_enforced=tenant_isolation_enforced,
         default_tenant_id="default",
+        grac_ingestion_quarantine_spool_path=None,
     )
 
     app = FastAPI()
@@ -72,6 +73,13 @@ def test_onboarding_status_enforces_tenant_isolation_and_redacts_agc(
     assert payload["separation_of_duties_configured"] is True
     assert payload["agc_readiness"]["proprietary_details_redacted"] is True
     assert payload["agc_readiness"]["deterministic_canonicalization_ready"] is True
+
+    airlock = payload["ingestion_airlock_readiness"]
+    assert airlock["chain_valid"] is True
+    assert isinstance(airlock["total_sequence"], int)
+    assert airlock["total_sequence"] >= 0
+    assert airlock["payloads_and_digests_redacted"] is True
+    assert set(airlock.keys()) == {"chain_valid", "total_sequence", "payloads_and_digests_redacted"}
 
     cross_resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_other"})
     assert cross_resp.status_code == 403
@@ -143,3 +151,28 @@ def test_preflight_proposal_endpoint_checks_caller_against_intended_acceptor(
     assert self_accept_resp.status_code == 200
     assert self_accept_resp.json()["valid"] is False
     assert self_accept_resp.json()["separation_of_duties_ready"] is False
+
+
+def test_onboarding_status_airlock_readiness_fails_closed_without_disclosure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/onboarding/status fails closed on quarantine ledger errors without leaking payloads or digests."""
+    import api.routers.onboarding as onboarding_module
+
+    def _broken_ledger(_settings: object = None) -> object:
+        raise RuntimeError("corrupted spool /secret/path digest=deadbeef")
+
+    monkeypatch.setattr(onboarding_module, "get_shared_quarantine_ledger", _broken_ledger)
+
+    alice = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    client = _build_onboarding_client(alice, tenant_isolation_enforced=True)
+    resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    assert resp.status_code == 200
+    airlock = resp.json()["ingestion_airlock_readiness"]
+    assert airlock == {
+        "chain_valid": False,
+        "total_sequence": 0,
+        "payloads_and_digests_redacted": True,
+    }
+    assert "deadbeef" not in resp.text
+    assert "/secret/path" not in resp.text

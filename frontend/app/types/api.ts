@@ -312,6 +312,12 @@ export interface AGCCertificationSummary {
   diagnostics: string[];
 }
 
+export interface IngestionAirlockReadiness {
+  chain_valid: boolean;
+  total_sequence: number;
+  payloads_and_digests_redacted: true;
+}
+
 export interface TenantOnboardingStatus {
   tenant_id: string;
   actor_id: string;
@@ -322,6 +328,7 @@ export interface TenantOnboardingStatus {
   can_operate_rebuilds: boolean;
   registered_domains: string[];
   agc_readiness: AGCCertificationSummary;
+  ingestion_airlock_readiness: IngestionAirlockReadiness;
 }
 
 export interface PredicateOnboardingStatus {

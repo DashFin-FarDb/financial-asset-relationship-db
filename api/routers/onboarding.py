@@ -26,6 +26,7 @@ from ..graph_lifecycle_providers import AuthoritativeGraphUnavailableError
 from ..onboarding_models import (
     AGCCertificationSummaryResponse,
     DomainOnboardingReceiptResponse,
+    IngestionAirlockReadinessResponse,
     OnboardingBlueprintResponse,
     OnboardingProposalPreflightRequest,
     OnboardingProposalPreflightResponse,
@@ -36,6 +37,7 @@ from ..onboarding_models import (
 )
 from ..rate_limit import limiter
 from ..tenant_context import TenantContext, get_tenant_context
+from .ingestion import get_shared_quarantine_ledger
 
 router = APIRouter(prefix="/api/onboarding", tags=["onboarding"])
 
@@ -137,6 +139,31 @@ def _evaluate_agc_summary() -> AGCCertificationSummaryResponse:
     )
 
 
+def _evaluate_airlock_readiness(settings: Settings) -> IngestionAirlockReadinessResponse:
+    """Evaluate disclosure-safe Ingestion Airlock quarantine ledger readiness.
+
+    Returns only hash-chain validity and monotonic sequence count; raw payloads,
+    receipt entries, and cryptographic digests are never disclosed.
+    """
+    try:
+        ledger_settings = settings if hasattr(settings, "grac_ingestion_quarantine_spool_path") else None
+        ledger = get_shared_quarantine_ledger(ledger_settings)
+        chain_valid, _verified_count, _err = ledger.verify_integrity()
+        total_sequence = ledger.total_sequence
+    except (OSError, RuntimeError, ValueError):
+        return IngestionAirlockReadinessResponse(
+            chain_valid=False,
+            total_sequence=0,
+            payloads_and_digests_redacted=True,
+        )
+
+    return IngestionAirlockReadinessResponse(
+        chain_valid=bool(chain_valid),
+        total_sequence=max(0, int(total_sequence)),
+        payloads_and_digests_redacted=True,
+    )
+
+
 @router.get("/blueprint", response_model=OnboardingBlueprintResponse)
 @limiter.limit("30/minute")
 def get_onboarding_blueprint(
@@ -186,6 +213,7 @@ def get_tenant_onboarding_status(
         can_operate_rebuilds=bool(set(roles) & {"operator", "admin"}),
         registered_domains=list(registry.list_domains()),
         agc_readiness=_evaluate_agc_summary(),
+        ingestion_airlock_readiness=_evaluate_airlock_readiness(settings),
     )
 
 
