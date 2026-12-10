@@ -632,6 +632,7 @@ class TestAirlockStagingDialectWiring:
         ddl_called = False
 
         def _forbid_ddl(_self: AirlockStagingRepository) -> None:
+            """Record an unexpected SQLite schema-DDL call on a PostgreSQL engine."""
             nonlocal ddl_called
             ddl_called = True
 
@@ -657,11 +658,11 @@ class TestAirlockStagingDialectWiring:
         assert ddl_called is False
 
     @staticmethod
-    def test_sqlite_fallback_isolates_staging_file_from_graph_file_and_emits_without_lock(
+    def test_sqlite_fallback_isolates_staging_url_from_graph_file(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When staging falls back to a SQLite graph file, a sibling staging file avoids writer-lock deadlock."""
+        """When staging falls back to a SQLite graph file, URL resolution isolates it to a sibling file."""
         graph_path = tmp_path / "shared_graph.db"
         graph_url = f"sqlite:///{graph_path.as_posix()}"
         monkeypatch.delenv("COORDINATION_DATABASE_URL", raising=False)

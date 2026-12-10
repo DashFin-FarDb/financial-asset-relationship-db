@@ -176,25 +176,74 @@ def _sqlite_file_path(url: str) -> Path | None:
         return None
     if parsed.get_backend_name() != "sqlite" or not parsed.database or parsed.database == ":memory:":
         return None
-    return Path(parsed.database).resolve()
+    raw_db = parsed.database
+    if raw_db.startswith("file:"):
+        raw_db = raw_db[5:].split("?", 1)[0]
+        if not raw_db or raw_db == ":memory:":
+            return None
+    return Path(raw_db).resolve()
+
+
+def _is_postgres_url(url: str) -> bool:
+    """Return True when ``url`` uses a PostgreSQL dialect scheme."""
+    lowered = url.strip().lower()
+    return lowered.startswith(("postgresql://", "postgresql+", "postgres://"))
+
+
+def _select_raw_staging_url(
+    lifecycle_settings: object,
+    hosted_graph_url: str | None,
+) -> tuple[str | None, bool]:
+    """Select the raw ADR 0014 staging URL and whether it was explicitly configured."""
+    explicit_coord_env = (os.getenv("COORDINATION_DATABASE_URL") or "").strip()
+    if explicit_coord_env:
+        return explicit_coord_env, True
+
+    coordination_setting = getattr(lifecycle_settings, "coordination_database_url", None)
+    database_setting = getattr(lifecycle_settings, "database_url", None)
+    clean_coord = coordination_setting.strip() if isinstance(coordination_setting, str) else ""
+    clean_db = database_setting.strip() if isinstance(database_setting, str) else ""
+
+    if clean_coord and (clean_coord != clean_db or _is_postgres_url(clean_coord)):
+        return clean_coord, True
+    return (hosted_graph_url or clean_coord or None), False
+
+
+def _maybe_isolate_sqlite_staging_url(
+    resolved_staging_url: str,
+    hosted_graph_url: str | None,
+    *,
+    explicit_staging_configured: bool,
+) -> str:
+    """Isolate fallback SQLite staging into a sibling file to avoid graph-DB writer-lock deadlocks."""
+    if explicit_staging_configured or not hosted_graph_url:
+        return resolved_staging_url
+    staging_sqlite_path = _sqlite_file_path(resolved_staging_url)
+    if staging_sqlite_path is None:
+        return resolved_staging_url
+    try:
+        resolved_graph_url = resolve_durable_graph_persistence_url(hosted_graph_url)
+    except GraphPersistenceInvalidUrlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Graph database URL is misconfigured for airlock staging isolation",
+        ) from exc
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
+        return resolved_staging_url
+
+    graph_sqlite_path = _sqlite_file_path(resolved_graph_url)
+    if graph_sqlite_path is not None and graph_sqlite_path == staging_sqlite_path:
+        suffix = staging_sqlite_path.suffix or ".db"
+        sibling_path = staging_sqlite_path.with_name(f"{staging_sqlite_path.stem}_airlock_staging{suffix}")
+        return f"sqlite:///{sibling_path.as_posix()}"
+    return resolved_staging_url
 
 
 def _resolve_airlock_staging_persistence_url() -> str:
     """Resolve the durable database URL for ADR 0014 airlock staging persistence."""
     lifecycle_settings = get_graph_lifecycle_settings()
     hosted_graph_url = resolve_hosted_graph_database_url(lifecycle_settings)
-    explicit_coord_env = (os.getenv("COORDINATION_DATABASE_URL") or "").strip()
-    coordination_setting = getattr(lifecycle_settings, "coordination_database_url", None)
-    database_setting = getattr(lifecycle_settings, "database_url", None)
-    clean_coord = coordination_setting.strip() if isinstance(coordination_setting, str) else ""
-    clean_db = database_setting.strip() if isinstance(database_setting, str) else ""
-
-    if explicit_coord_env:
-        raw_url: str | None = explicit_coord_env
-    elif clean_coord and clean_coord != clean_db:
-        raw_url = clean_coord
-    else:
-        raw_url = hosted_graph_url or clean_coord or None
+    raw_url, explicit_staging_configured = _select_raw_staging_url(lifecycle_settings, hosted_graph_url)
 
     try:
         resolved_staging_url = resolve_durable_graph_persistence_url(raw_url)
@@ -209,22 +258,11 @@ def _resolve_airlock_staging_persistence_url() -> str:
             detail="Airlock staging database not configured",
         ) from exc
 
-    staging_sqlite_path = _sqlite_file_path(resolved_staging_url)
-    if staging_sqlite_path is not None and hosted_graph_url:
-        try:
-            resolved_graph_url = resolve_durable_graph_persistence_url(hosted_graph_url)
-        except (GraphPersistenceInvalidUrlError, GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
-            resolved_graph_url = None
-        if resolved_graph_url is not None:
-            graph_sqlite_path = _sqlite_file_path(resolved_graph_url)
-            if graph_sqlite_path is not None and graph_sqlite_path == staging_sqlite_path:
-                # Isolate SQLite staging into a sibling file so staging BEGIN IMMEDIATE never
-                # deadlocks against the separate graph SQLite connection during two-step emission.
-                suffix = staging_sqlite_path.suffix or ".db"
-                sibling_path = staging_sqlite_path.with_name(f"{staging_sqlite_path.stem}_airlock_staging{suffix}")
-                return f"sqlite:///{sibling_path.as_posix()}"
-
-    return resolved_staging_url
+    return _maybe_isolate_sqlite_staging_url(
+        resolved_staging_url,
+        hosted_graph_url,
+        explicit_staging_configured=explicit_staging_configured,
+    )
 
 
 def _airlock_staging_repository_for_url(persistence_url: str) -> AirlockStagingRepository:
@@ -915,14 +953,17 @@ def _validate_proposal_matches_approved_metadata(
         if not isinstance(staged_raw, str) or payload_dt is None:
             mismatches.append(dt_field)
             continue
+        normalized_raw = staged_raw[:-1] + "+00:00" if staged_raw.endswith(("Z", "z")) else staged_raw
         try:
-            staged_dt = datetime.fromisoformat(staged_raw)
-        except ValueError:
+            staged_dt = datetime.fromisoformat(normalized_raw)
+            if staged_dt.utcoffset() is None:
+                staged_dt = staged_dt.replace(tzinfo=timezone.utc)
+            staged_utc = staged_dt.astimezone(timezone.utc)
+            payload_utc = payload_dt.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
             mismatches.append(dt_field)
             continue
-        if staged_dt.utcoffset() is None:
-            staged_dt = staged_dt.replace(tzinfo=timezone.utc)
-        if staged_dt.astimezone(timezone.utc) != payload_dt.astimezone(timezone.utc):
+        if staged_utc != payload_utc:
             mismatches.append(dt_field)
 
     if mismatches:
@@ -1032,6 +1073,7 @@ def emit_airlock_staging_item(
     proposer_ctx = _authority_context(current_user.username, "proposer", request)
 
     def _build_proposal(item: AirlockStagingItem, target_assertion_id: str) -> AssertionProposal:
+        """Build an ``AssertionProposal`` verified against approved immutable staging metadata."""
         _validate_proposal_matches_approved_metadata(item, payload)
         return AssertionProposal(
             assertion_id=target_assertion_id,
