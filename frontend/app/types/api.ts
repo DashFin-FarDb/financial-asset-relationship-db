@@ -271,3 +271,105 @@ export interface InstitutionalSLAReport {
   latency_p95_target_seconds: number;
   latency_p99_target_seconds: number;
 }
+
+// --- FarDb-GRAC-AGC Onboarding ---
+
+export type OnboardingPillar = "FarDb" | "GRAC" | "AGC" | "Governance";
+
+export interface OnboardingStageDescriptor {
+  stage_id: string;
+  pillar: OnboardingPillar;
+  title: string;
+  summary: string;
+  required_role: string;
+}
+
+export interface RoleSeparationGuide {
+  role: string;
+  grac_authority: string;
+  responsibilities: string;
+}
+
+export interface OnboardingBlueprintResponse {
+  contract_version: string;
+  attestation_version: string;
+  disclosure_policy_ref: string;
+  registered_domains: string[];
+  governed_predicates: string[];
+  stages: OnboardingStageDescriptor[];
+  role_matrix: RoleSeparationGuide[];
+}
+
+export interface AGCCertificationSummary {
+  verifier_id: string;
+  mode: "jcs_provenance_envelope" | "external_agc_plugin";
+  attestation_version: string;
+  contract_version: string;
+  deterministic_canonicalization_ready: boolean;
+  certificate_status: "envelope_verified" | "plugin_verified" | "failed";
+  proprietary_details_redacted: true;
+  disclosure_policy_ref: string;
+  diagnostics: string[];
+}
+
+export interface TenantOnboardingStatus {
+  tenant_id: string;
+  actor_id: string;
+  actor_roles: string[];
+  tenant_isolation_enforced: boolean;
+  separation_of_duties_configured: boolean;
+  can_propose_assertions: boolean;
+  can_operate_rebuilds: boolean;
+  registered_domains: string[];
+  agc_readiness: AGCCertificationSummary;
+}
+
+export interface PredicateOnboardingStatus {
+  predicate_id: string;
+  governed_in_grac_v1: boolean;
+  method_ids: string[];
+  projection_purpose: string | null;
+  claim_class: "CURRENT" | "NEXT" | "RESEARCH";
+}
+
+export interface DomainOnboardingReceipt {
+  domain_id: string;
+  passed: boolean;
+  conformance_checks_run: number;
+  entity_types: string[];
+  predicate_ids: string[];
+  grac_governed_predicates: string[];
+  unregistered_predicates: string[];
+  predicate_statuses: PredicateOnboardingStatus[];
+  agc_precheck_status: "digest_verified" | "failed";
+  claim_class: "CURRENT" | "NEXT" | "RESEARCH";
+  failures: string[];
+}
+
+export interface OnboardingProposalPreflightRequest {
+  assertion_id: string;
+  predicate_id: string;
+  subject_id: string;
+  object_id: string;
+  method_id: string;
+  proposition: string;
+  effective_from: string;
+  effective_to?: string | null;
+  confidence_status: "assessed" | "not_assessed";
+  confidence_bp?: number | null;
+  confidence_type?: string | null;
+  confidence_method?: string | null;
+  intended_acceptor_id?: string | null;
+}
+
+export interface OnboardingProposalPreflightResponse {
+  valid: boolean;
+  contract_version: string;
+  predicate_registered: boolean;
+  method_allowed: boolean;
+  separation_of_duties_ready: boolean;
+  projection_edge_type: string | null;
+  projection_purpose: string | null;
+  errors: string[];
+  warnings: string[];
+}

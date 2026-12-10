@@ -32,6 +32,11 @@ jest.mock("../../app/components/AssetList", () => {
     return <div data-testid="asset-list">Assets</div>;
   };
 });
+jest.mock("../../app/components/OnboardingHub", () => {
+  return function MockOnboardingHub() {
+    return <div data-testid="onboarding-hub">Onboarding</div>;
+  };
+});
 
 const mockedApi = api as jest.Mocked<typeof api>;
 
@@ -123,6 +128,7 @@ describe("Home Page", () => {
     render(<Home />);
     expect(screen.getByText("GRAC Demonstrator")).toBeInTheDocument();
     expect(screen.getByText("3D Visualization")).toBeInTheDocument();
+    expect(screen.getByText("Onboarding")).toBeInTheDocument();
     expect(screen.getByText("Metrics & Analytics")).toBeInTheDocument();
     expect(screen.getByText("Asset Explorer")).toBeInTheDocument();
   });
@@ -182,6 +188,9 @@ describe("Home Page", () => {
 
     fireEvent.click(screen.getByText("3D Visualization"));
     expect(screen.getByTestId("network-visualization")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Onboarding"));
+    expect(screen.getByTestId("onboarding-hub")).toBeInTheDocument();
 
     fireEvent.click(screen.getByText("Metrics & Analytics"));
     expect(screen.getByTestId("metrics-dashboard")).toBeInTheDocument();

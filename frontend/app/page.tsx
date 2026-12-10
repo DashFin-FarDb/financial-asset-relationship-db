@@ -7,10 +7,16 @@ import axios from "axios";
 import InstitutionalDemo from "./components/InstitutionalDemo";
 import MetricsDashboard from "./components/MetricsDashboard";
 import InstitutionalSLAPanel from "./components/InstitutionalSLAPanel";
+import OnboardingHub from "./components/OnboardingHub";
 import AssetList from "./components/AssetList";
 import type { Metrics, VisualizationData } from "./types/api";
 
-type HomeTab = "demonstrator" | "visualization" | "metrics" | "assets";
+type HomeTab =
+  | "demonstrator"
+  | "visualization"
+  | "onboarding"
+  | "metrics"
+  | "assets";
 
 type HomeContentProps = Readonly<{
   activeTab: HomeTab;
@@ -38,6 +44,7 @@ type TabDefinition = Readonly<{
 const TAB_DEFINITIONS: readonly TabDefinition[] = [
   { key: "demonstrator", label: "GRAC Demonstrator" },
   { key: "visualization", label: "3D Visualization" },
+  { key: "onboarding", label: "Onboarding" },
   { key: "metrics", label: "Metrics & Analytics" },
   { key: "assets", label: "Asset Explorer" },
 ];
@@ -106,6 +113,14 @@ function HomeContent(props: HomeContentProps) {
           graphError={visualizationError}
           onRetry={onRetryVisualization}
         />
+      </div>
+    );
+  }
+
+  if (activeTab === "onboarding") {
+    return (
+      <div {...tabPanelProps}>
+        <OnboardingHub />
       </div>
     );
   }

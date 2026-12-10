@@ -57,6 +57,7 @@ from .routers.graph_admin import router as graph_admin_router
 from .routers.graph_admin import shutdown_rebuild_executor_sync as shutdown_rebuild_executor
 from .routers.ingestion import router as ingestion_router
 from .routers.metrics import router as metrics_router
+from .routers.onboarding import router as onboarding_router
 from .routers.relationships import router as relationships_router
 from .routers.research_runs import router as research_runs_router
 from .routers.sla import router as sla_router
@@ -1059,6 +1060,7 @@ def create_app() -> FastAPI:
     app.include_router(assertions_router)
     app.include_router(ingestion_router)
     app.include_router(research_runs_router)
+    app.include_router(onboarding_router)
     app.include_router(system_router)
     app.include_router(sla_router)
     app.include_router(graph_admin_router)
