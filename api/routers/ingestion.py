@@ -500,8 +500,12 @@ def _authenticate_websocket_proposer(websocket: WebSocket, settings: Settings) -
         if user is None or user.disabled:
             return None
         token_tenant = token_payload.get("tenant_id")
-        if isinstance(token_tenant, str) and token_tenant.strip():
+        if token_tenant is not None:
+            if not isinstance(token_tenant, str) or not token_tenant.strip():
+                return None
             user = user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
+        elif settings.tenant_isolation_enforced:
+            return None
         get_tenant_context(
             current_user=user,
             settings=settings,

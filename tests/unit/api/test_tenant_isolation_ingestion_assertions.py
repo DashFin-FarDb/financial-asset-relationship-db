@@ -215,6 +215,18 @@ class TestIngestionTenantIsolation:
             pass
         assert malformed_exc.value.code == 1008
 
+        # Malformed blank tenant_id claim in JWT must fail closed (1008) rather than falling back to default.
+        blank_claim_token = create_access_token({"sub": "proposer_a", "tenant_id": "   "})
+        with (
+            pytest.raises(WebSocketDisconnect) as blank_claim_exc,
+            client.websocket_connect(
+                "/api/ingestion/ws/packets?source_id=ws_tenant",
+                headers={**_headers(blank_claim_token), "X-Tenant-ID": "default"},
+            ),
+        ):
+            pass
+        assert blank_claim_exc.value.code == 1008
+
         with client.websocket_connect(
             "/api/ingestion/ws/packets?source_id=ws_tenant",
             headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-alpha"},

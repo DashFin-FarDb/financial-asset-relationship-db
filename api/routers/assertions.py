@@ -385,8 +385,19 @@ def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
             headers={"WWW-Authenticate": "Bearer"},
         )
     token_tenant = token_payload.get("tenant_id")
-    if isinstance(token_tenant, str) and token_tenant.strip():
+    if token_tenant is not None:
+        if not isinstance(token_tenant, str) or not token_tenant.strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid proposal bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
+    if get_settings().tenant_isolation_enforced:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant context is required when tenant isolation is enforced.",
+        )
     return user
 
 
