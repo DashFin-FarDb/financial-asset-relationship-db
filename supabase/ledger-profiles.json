@@ -67,6 +67,11 @@
           "timestamp": "20261127030000",
           "filename": "20261127030000_enforce_single_running_rebuild_job.sql",
           "sha256": "d5e223bf162aec23e5bfd328d9de2d6600726bf73033dffa43ac19ab4f62023b"
+        },
+        {
+          "timestamp": "20261210150000",
+          "filename": "20261210150000_add_rebuild_job_tenant_id.sql",
+          "sha256": "1c3f0c4d5ee818acfeb47448793e45fd891e34602c3d1363f10b73cf1ffa55b0"
         }
       ]
     },
