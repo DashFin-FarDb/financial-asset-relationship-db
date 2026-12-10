@@ -1,7 +1,7 @@
 # Enterprise Readiness Index
 
 **Publication date:** 2026-07-15
-**Last reconciled:** 2026-12-10 against GitHub main at `46c942535` (PRs `#2084`–`#2088`) and the linked issue records.
+**Last reconciled:** 2026-12-10 against GitHub main at `717568c46` (PRs `#2084`–`#2091`) and the linked issue records.
 **Purpose:** Single entry point for enterprise-readiness audit, roadmap, PR plan, release criteria, and release evidence
 
 ## Where to start
@@ -76,13 +76,15 @@ Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Action
 
 ### Dated evidence update — 2026-12-10
 
-Between PRs `#2084` and `#2088` (through `main@46c942535`), five Enterprise Readiness slices landed in dependency order while keeping the frozen `grac.v1` schema and SQLite + PostgreSQL parity intact (see [FarDb-GRAC-AGC Onboarding, Airlock & Outbox Guide](fardb-grac-agc-onboarding-and-airlock-guide.md) for the complete file/dependency map and verification runbook):
+Between PRs `#2084` and `#2091` (through `main@717568c46`), seven Enterprise Readiness code slices (plus documentation sync `#2089`) landed in dependency order while keeping the frozen `grac.v1` schema and SQLite + PostgreSQL parity intact (see [FarDb-GRAC-AGC Onboarding, Airlock & Outbox Guide](fardb-grac-agc-onboarding-and-airlock-guide.md) for the complete file/dependency map and verification runbook):
 
 - **GRAC Dirty-Data Ingestion Airlock (PR `#2084`, `df525afaa`):** Fail-closed security gate, bounded packet listener, float-free normalizer, deterministic entity resolver, SHA-256 hash-chained quarantine ledger, API/MCP connectors, `api/routers/ingestion.py`, and `scripts/ingest_grac_data.py`.
 - **ADR 0015 Shared-Edge Legacy Overlay Guard (PR `#2085`, `b3da4ee32`):** Fail-closed ambiguity guard in `src/logic/relationship_projection.py`.
 - **Tenant Isolation Parity (PR `#2086`, `4d10589e5`):** Enforced `TenantContext` across authenticated Ingestion Airlock and GRAC assertion command routes, single-pass `_decode_token_claims` with fail-closed blank JWT `tenant_id` validation in `api/auth.py`, tenant-scoped `ingestion_idempotency_store`, and `tenant_boundary` denial metrics.
 - **ADR 0014 Durable `airlock_*` Staging Tables & Two-Step Outbox (PR `#2087`, `8796d0179`):** Standalone `AirlockBase` ORM (`airlock_staging_items`, composite PK `(tenant_id, staging_id)`, zero FKs into `relationship_*`), pure I/O-free `src/ingestion/outbox_emitter.py` (RFC 9562 UUIDv8), fail-closed canonical metadata allowlist (`allow_nan=False`), `AuthorityContext` separation (`proposer != reviewer`), and crash-safe `AirlockStagingRepository.emit_approved_to_grac()` with mandatory `commit_graph()` and proposition-equivalence verification on `idempotent_ack`.
 - **FarDb-GRAC-AGC Unified Onboarding Stack (PR `#2088`, `46c942535`):** 4-plane onboarding core (`src/onboarding/`), `/api/onboarding/*` routes (fail-closed on `AuthoritativeGraphUnavailableError` with disclosure-safe AGC and Ingestion Airlock readiness), `X-Tenant-ID` CORS support, Next.js `OnboardingHub.tsx`, and `scripts/fardb_onboard.py`.
+- **Row-Level `tenant_id` Ownership on Rebuild Jobs & Quarantine Ledger (PR `#2091`, `a7f90426a`):** Added indexed `rebuild_jobs.tenant_id` (SQLite additive migration + forward-only PG18 graph-ledger migration `20261210150000_add_rebuild_job_tenant_id.sql` with exact `catalog_sha256` digests in `supabase/ledger-profiles.json`), declarative `Depends(get_tenant_context)` across `api/routers/graph_admin.py` preserving Stage 5C guards, and versioned `v1`/`v2` `QuarantineEntry` `tenant_id` ownership wired end-to-end through `GET /api/ingestion/quarantine`.
+- **ADR 0014 Airlock Staging & Outbox HTTP Routes (PR `#2090`, `717568c46`):** Wired `POST/GET /api/ingestion/staging`, `GET /api/ingestion/staging/{staging_id}`, `POST /api/ingestion/staging/{staging_id}/decision`, and `POST /api/ingestion/staging/{delivery_key}/emit` to `AirlockStagingRepository`, enforcing immutable staging metadata verification, atomic `idempotent_replay` reporting, and fail-closed `503` on explicit SQLite staging/graph file collisions.
 
 ### Current issue and evidence status
 
@@ -97,7 +99,7 @@ Between PRs `#2084` and `#2088` (through `main@46c942535`), five Enterprise Read
 The [release evidence pack](release-evidence-pack.md) defines the release proof. The
 [completion checklist](roadmap/enterprise-readiness-completion-checklist.md) applies those criteria to each tracked item.
 [PR #2044](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2044) landed the CircleCI repair for developer
-tracing dependencies and auth/rebuild regression coverage. Rebuild-job tenant ownership still needs disposition.
+tracing dependencies and auth/rebuild regression coverage. Rebuild-job and quarantine-ledger row-level tenant ownership subsequently landed in [PR #2091](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2091) (`a7f90426a`).
 
 ## Roadmap Status Snapshot
 
