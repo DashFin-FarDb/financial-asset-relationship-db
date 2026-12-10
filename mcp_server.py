@@ -7,11 +7,18 @@ import threading
 
 from mcp.server.fastmcp import FastMCP
 
+from src.ingestion.entity_resolver import DeterministicEntityResolver
+from src.ingestion.pipeline import (
+    IngestionAirlockPipeline,
+    build_proposer_authority_context,
+)
+from src.ingestion.quarantine import QuarantineLedger
 from src.logic.asset_graph import AssetRelationshipGraph
 from src.models.financial_models import AssetClass, Equity
 
-# Shared lock for graph access
+# Shared lock for graph access and MCP quarantine ledger
 _graph_lock = threading.Lock()
+_mcp_quarantine_ledger = QuarantineLedger()
 
 
 class _ThreadSafeGraph:  # pylint: disable=too-few-public-methods
@@ -83,6 +90,158 @@ def _get_3d_layout_resource() -> str:
     )
 
 
+def _verify_mcp_operator_token(auth_token: str) -> str | None:
+    """Verify an operator JWT for MCP quarantine inspection; return a JSON error string on failure."""
+    token_clean = (auth_token or "").strip()
+    if not token_clean:
+        return json.dumps(
+            {"error": "authentication_required", "detail": "Operator auth_token is required"},
+            sort_keys=True,
+        )
+    try:
+        from api.auth import (
+            _build_credentials_exception,
+            _build_expired_exception,
+            _decode_username_from_token,
+            get_current_rebuild_operator_user,
+            get_user,
+        )
+        from src.config.settings import get_settings
+
+        settings = get_settings()
+        username = _decode_username_from_token(
+            token=token_clean,
+            credentials_exception=_build_credentials_exception(),
+            expired_exception=_build_expired_exception(),
+            request=None,
+        )
+        user = get_user(username)
+        if user is None or user.disabled:
+            return json.dumps({"error": "unauthorized", "detail": "Invalid or disabled principal"}, sort_keys=True)
+        get_current_rebuild_operator_user(current_user=user, settings=settings, request=None)
+        return None
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        return json.dumps({"error": "forbidden", "detail": type(exc).__name__}, sort_keys=True)
+
+
+def _resolve_active_mcp_quarantine_ledger() -> QuarantineLedger:
+    """Resolve the API process-shared durable quarantine ledger, falling back only when API runtime is absent."""
+    try:
+        from api.routers.ingestion import get_shared_quarantine_ledger
+    except ImportError:  # pragma: no cover - fallback when API package is unavailable
+        return _mcp_quarantine_ledger
+    return get_shared_quarantine_ledger()
+
+
+def _run_mcp_dry_run_ingestion(
+    raw_bytes: bytes,
+    *,
+    is_batch: bool,
+    source_id: str,
+    allow_fuzzy: bool,
+) -> str:
+    """Execute dry-run GRAC ingestion over in-memory assets without touching the durable spool."""
+    assets_snapshot = list(graph.assets.values())
+    try:
+        from src.config.settings import get_settings
+
+        cfg = get_settings()
+        resolver = DeterministicEntityResolver.from_fardb_assets(
+            assets_snapshot,
+            min_confidence_bp=cfg.grac_ingestion_min_confidence_bp,
+            min_tie_margin_bp=cfg.grac_ingestion_min_tie_margin_bp,
+        )
+        pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            quarantine_ledger=_mcp_quarantine_ledger,
+            max_packet_bytes=cfg.grac_ingestion_max_packet_bytes,
+            max_batch_bytes=cfg.grac_ingestion_max_batch_bytes,
+            max_batch_records=cfg.grac_ingestion_max_batch_records,
+            allow_fuzzy=allow_fuzzy,
+        )
+    except Exception:  # pragma: no cover - standalone MCP fallback without API env vars
+        resolver = DeterministicEntityResolver.from_fardb_assets(assets_snapshot)
+        pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            quarantine_ledger=_mcp_quarantine_ledger,
+            allow_fuzzy=allow_fuzzy,
+        )
+    ctx = build_proposer_authority_context("mcp:dry_run")
+    if is_batch:
+        report = pipeline.ingest_raw_json_batch(
+            raw_bytes,
+            source_id=source_id,
+            transport="mcp_tool",
+            proposer_ctx=ctx,
+            session=None,
+            dry_run=True,
+        )
+        return json.dumps(report.to_dict(), sort_keys=True)
+    item = pipeline.ingest_raw_packet(
+        raw_bytes,
+        source_id=source_id,
+        transport="mcp_tool",
+        proposer_ctx=ctx,
+        session=None,
+        dry_run=True,
+    )
+    return json.dumps(item.to_dict(), sort_keys=True)
+
+
+def _run_mcp_durable_ingestion(
+    raw_bytes: bytes,
+    *,
+    is_batch: bool,
+    source_id: str,
+    token_clean: str,
+    allow_fuzzy: bool,
+) -> str:
+    """Authenticate ``token_clean`` and persist GRAC proposals through the runtime pipeline."""
+    from api.auth import (
+        _build_credentials_exception,
+        _build_expired_exception,
+        _decode_username_from_token,
+        enforce_assertion_proposer_rbac,
+        get_user,
+    )
+    from api.routers.assertions import _assertion_repository_session
+    from api.routers.ingestion import build_runtime_pipeline
+    from src.config.settings import get_settings
+
+    settings = get_settings()
+    username = _decode_username_from_token(
+        token=token_clean,
+        credentials_exception=_build_credentials_exception(),
+        expired_exception=_build_expired_exception(),
+        request=None,
+    )
+    user = get_user(username)
+    if user is None or user.disabled:
+        return json.dumps({"error": "unauthorized", "detail": "Invalid or disabled proposer principal"})
+    enforce_assertion_proposer_rbac(user, settings, request=None)
+
+    ctx = build_proposer_authority_context(user.username)
+    with _assertion_repository_session() as session:
+        pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+        if is_batch:
+            report = pipeline.ingest_raw_json_batch(
+                raw_bytes,
+                source_id=source_id,
+                transport="mcp_tool",
+                proposer_ctx=ctx,
+                session=session,
+            )
+            return json.dumps(report.to_dict(), sort_keys=True)
+        item = pipeline.ingest_raw_packet(
+            raw_bytes,
+            source_id=source_id,
+            transport="mcp_tool",
+            proposer_ctx=ctx,
+            session=session,
+        )
+        return json.dumps(item.to_dict(), sort_keys=True)
+
+
 def _register_mcp_handlers(mcp: FastMCP) -> None:
     """
     Register MCP handlers on the given FastMCP application.
@@ -136,7 +295,72 @@ def _register_mcp_handlers(mcp: FastMCP) -> None:
         except ValueError as e:
             return f"Validation Error: {str(e)}"
 
+    def ingest_grac_assertions(
+        records_json: str,
+        source_id: str = "mcp_client",
+        auth_token: str = "",
+        dry_run: bool = False,
+        allow_fuzzy: bool = True,
+    ) -> str:
+        """
+        Validate, fuzzy-resolve, and ingest messy JSON assertion records through the GRAC Ingestion Airlock.
+
+        When ``dry_run=False``, ``auth_token`` must be a valid FarDB proposer JWT and proposals are
+        persisted to durable GRAC storage as ``Proposed`` assertions with SHA-256 evidence digests.
+        When ``dry_run=True``, evaluates records against the in-memory governed graph without DB writes.
+        """
+        from src.ingestion.security import is_json_batch_document
+
+        raw_bytes = (records_json or "").encode("utf-8", errors="surrogatepass")
+        is_batch = raw_bytes.lstrip().startswith(b"[") or is_json_batch_document(raw_bytes)
+        if dry_run:
+            return _run_mcp_dry_run_ingestion(
+                raw_bytes,
+                is_batch=is_batch,
+                source_id=source_id,
+                allow_fuzzy=allow_fuzzy,
+            )
+
+        token_clean = (auth_token or "").strip()
+        if not token_clean:
+            return json.dumps(
+                {"error": "authentication_required", "detail": "auth_token is required unless dry_run=True"}
+            )
+        try:
+            return _run_mcp_durable_ingestion(
+                raw_bytes,
+                is_batch=is_batch,
+                source_id=source_id,
+                token_clean=token_clean,
+                allow_fuzzy=allow_fuzzy,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            return json.dumps({"error": "ingestion_rejected", "detail": type(exc).__name__})
+
+    def get_grac_quarantine_summary(auth_token: str = "", limit: int = 20) -> str:
+        """Return recent digest-only quarantine receipts for an authenticated rebuild operator."""
+        auth_error = _verify_mcp_operator_token(auth_token)
+        if auth_error is not None:
+            return auth_error
+
+        active_ledger = _resolve_active_mcp_quarantine_ledger()
+        valid, count, err = active_ledger.verify_integrity()
+        receipts = [r.to_dict() for r in active_ledger.recent_receipts(limit=max(1, min(limit, 100)))]
+        return json.dumps(
+            {
+                "chain_valid": valid,
+                "head_sha256": active_ledger.head_sha256,
+                "receipts": receipts,
+                "total_sequence": active_ledger.total_sequence,
+                "verification_error": err,
+                "verified_receipt_count": count,
+            },
+            sort_keys=True,
+        )
+
     mcp.tool()(add_equity_node)
+    mcp.tool()(ingest_grac_assertions)
+    mcp.tool()(get_grac_quarantine_summary)
     mcp.resource("graph://data/3d-layout")(_get_3d_layout_resource)
 
 

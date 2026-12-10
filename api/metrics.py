@@ -232,6 +232,19 @@ INGESTION_RESILIENCE_EVENTS_TOTAL = Counter(
     ["provider", "outcome"],  # success | retry | circuit_open | failure
 )
 
+GRAC_INGESTION_PACKETS_TOTAL = Counter(
+    "grac_ingestion_packets_total",
+    "Total packets/records processed by the GRAC Ingestion Airlock.",
+    ["transport", "outcome", "reason"],
+)
+
+GRAC_INGESTION_DURATION_SECONDS = Histogram(
+    "grac_ingestion_duration_seconds",
+    "Latency of GRAC Ingestion Airlock batch or stream processing in seconds.",
+    ["transport"],
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, float("inf")),
+)
+
 RESEARCH_RUNS_CREATED_TOTAL = Counter(
     "research_runs_created_total",
     "Total immutable ResearchRun provenance records created by domain.",
@@ -244,6 +257,21 @@ _KNOWN_RATE_LIMIT_BACKENDS = frozenset({"memory", "redis", "memcached", "mongodb
 _KNOWN_IDEMPOTENCY_OUTCOMES = frozenset({"hit", "miss", "conflict"})
 _KNOWN_LOGIN_OUTCOMES = frozenset({"success", "failure"})
 _KNOWN_INGESTION_OUTCOMES = frozenset({"success", "retry", "circuit_open", "failure"})
+_KNOWN_GRAC_TRANSPORTS = frozenset(
+    {
+        "rest_batch",
+        "ndjson_stream",
+        "webhook",
+        "websocket",
+        "tcp_packet",
+        "udp_packet",
+        "api_pull",
+        "mcp_pull",
+        "mcp_tool",
+        "cli_file",
+    }
+)
+_KNOWN_GRAC_AIRLOCK_OUTCOMES = frozenset({"proposed", "idempotent_reuse", "dry_run_valid", "quarantined"})
 
 
 def update_graph_metrics(asset_count: int, relationship_count: int) -> None:
@@ -319,6 +347,24 @@ def record_ingestion_resilience_event(provider: str, outcome: str) -> None:
     safe_provider = (provider or "unknown").strip().lower()[:32] or "unknown"
     label = outcome if outcome in _KNOWN_INGESTION_OUTCOMES else "failure"
     INGESTION_RESILIENCE_EVENTS_TOTAL.labels(provider=safe_provider, outcome=label).inc()
+
+
+def record_grac_ingestion_packet(transport: str, outcome: str, reason: str = "ok") -> None:
+    """Record a GRAC Ingestion Airlock packet outcome with bounded label cardinality."""
+    safe_transport = transport if transport in _KNOWN_GRAC_TRANSPORTS else "other"
+    safe_outcome = outcome if outcome in _KNOWN_GRAC_AIRLOCK_OUTCOMES else "quarantined"
+    safe_reason = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in (reason or "unknown").lower())[:48]
+    GRAC_INGESTION_PACKETS_TOTAL.labels(
+        transport=safe_transport,
+        outcome=safe_outcome,
+        reason=safe_reason or "unknown",
+    ).inc()
+
+
+def observe_grac_ingestion_duration(transport: str, duration_seconds: float) -> None:
+    """Observe processing duration for a GRAC Ingestion Airlock operation."""
+    safe_transport = transport if transport in _KNOWN_GRAC_TRANSPORTS else "other"
+    GRAC_INGESTION_DURATION_SECONDS.labels(transport=safe_transport).observe(max(0.0, float(duration_seconds)))
 
 
 def update_slo_data_available(slo_name: str, data_available: bool) -> None:
