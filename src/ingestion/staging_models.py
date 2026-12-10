@@ -239,9 +239,10 @@ def _validate_metadata_only(obj: Any, *, depth: int = 0, budget: list[int] | Non
             if not isinstance(key, str):
                 raise AirlockValidationError("payload_metadata keys must be strings")
             normalized_key = key.strip().lower()
-            if normalized_key not in ALLOWED_PAYLOAD_METADATA_KEYS:
+            if key != normalized_key or normalized_key not in ALLOWED_PAYLOAD_METADATA_KEYS:
                 raise AirlockValidationError(
-                    f"payload_metadata key {key!r} is not in ALLOWED_PAYLOAD_METADATA_KEYS (metadata/digests only)"
+                    f"payload_metadata key {key!r} must be a canonical key in ALLOWED_PAYLOAD_METADATA_KEYS "
+                    "(metadata/digests only)"
                 )
             _consume(len(key.encode("utf-8")) + 3 + (1 if idx > 0 else 0))
             _validate_metadata_only(value, depth=depth + 1, budget=remaining)
@@ -262,7 +263,13 @@ def serialize_payload_metadata(metadata: Mapping[str, Any]) -> str:
         raise AirlockValidationError("payload_metadata must be a mapping")
     _validate_metadata_only(metadata)
     try:
-        serialized = json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        serialized = json.dumps(
+            metadata,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+            allow_nan=False,
+        )
     except (TypeError, ValueError) as exc:
         raise AirlockValidationError(f"payload_metadata must be JSON-serializable: {exc}") from exc
     if len(serialized.encode("utf-8")) > MAX_PAYLOAD_METADATA_JSON_BYTES:
