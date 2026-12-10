@@ -128,7 +128,7 @@ For the full enterprise-readiness package, see
 
 ### FarDb-GRAC-AGC Onboarding, Ingestion Airlock & ADR 0014 Outbox
 
-For the complete architecture walkthrough, dependency/dependent file matrix, and operator/developer/agent runbook covering the unified Onboarding Hub (`Onboarding` tab, `/api/onboarding/*`, `scripts/fardb_onboard.py`), the fail-closed GRAC Ingestion Airlock (`/api/ingestion/*`, `scripts/ingest_grac_data.py`), Tenant Isolation parity, and the ADR 0014 durable `airlock_staging_items` two-step outbox, see
+For the complete architecture walkthrough, dependency/dependent file matrix, and operator/developer/agent runbook covering the unified Onboarding Hub (`Onboarding` tab, `/api/onboarding/*`, `scripts/fardb_onboard.py`), the fail-closed GRAC Ingestion Airlock (`/api/ingestion/*`, `/api/ingestion/staging*`, `scripts/ingest_grac_data.py`), request-level & row-level Tenant Isolation (including `rebuild_jobs.tenant_id` and versioned quarantine receipts), and the ADR 0014 durable `airlock_staging_items` two-step outbox, see
 [docs/fardb-grac-agc-onboarding-and-airlock-guide.md](./docs/fardb-grac-agc-onboarding-and-airlock-guide.md).
 
 For dated product strategy, current-versus-target claims, and the long-range FarDB platform
