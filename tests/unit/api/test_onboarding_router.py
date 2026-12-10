@@ -176,3 +176,53 @@ def test_onboarding_status_airlock_readiness_fails_closed_without_disclosure(
     }
     assert "deadbeef" not in resp.text
     assert "/secret/path" not in resp.text
+
+
+def test_onboarding_status_airlock_cache_and_sanitized_logging(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Airlock readiness caches unchanged ledger checks, invalidates on mutation, and logs sanitized warnings."""
+    import logging
+
+    import api.routers.onboarding as onboarding_module
+
+    class _FakeLedger:
+        def __init__(self) -> None:
+            self.total_sequence = 2
+            self.head_sha256 = "a" * 64
+            self._spool_path = None
+            self.verify_calls = 0
+            self.next_result: tuple[bool, int, str | None] = (True, 2, None)
+
+        def verify_integrity(self) -> tuple[bool, int, str | None]:
+            self.verify_calls += 1
+            return self.next_result
+
+    fake_ledger = _FakeLedger()
+    monkeypatch.setattr(onboarding_module, "get_shared_quarantine_ledger", lambda _settings=None: fake_ledger)
+    monkeypatch.setattr(onboarding_module, "_airlock_cache_entry", None)
+
+    alice = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    client = _build_onboarding_client(alice, tenant_isolation_enforced=True)
+
+    # First call verifies once; second call hits cache
+    resp1 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    resp2 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    assert resp1.json()["ingestion_airlock_readiness"]["chain_valid"] is True
+    assert fake_ledger.verify_calls == 1
+
+    # Mutating ledger state invalidates cache; failure logs sanitized warning without secret paths/digests
+    fake_ledger.total_sequence = 3
+    fake_ledger.head_sha256 = "b" * 64
+    fake_ledger.next_result = (False, 3, "mismatch /secret/spool deadbeef")
+    with caplog.at_level(logging.WARNING, logger="api.routers.onboarding"):
+        resp3 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    assert resp3.status_code == 200
+    assert resp3.json()["ingestion_airlock_readiness"]["chain_valid"] is False
+    assert fake_ledger.verify_calls == 2
+    assert "integrity_check_failed" in caplog.text
+    assert "/secret/spool" not in caplog.text
+    assert "deadbeef" not in caplog.text

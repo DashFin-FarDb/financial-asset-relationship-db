@@ -79,8 +79,11 @@ function formatApiError(error: unknown, fallback: string): string {
     const status = error.response?.status;
     const detail = (error.response?.data as { detail?: unknown } | undefined)
       ?.detail;
-    if (typeof detail === "string" && detail.trim()) {
-      return detail;
+    if (typeof detail === "string") {
+      const trimmed = detail.trim();
+      if (trimmed && trimmed.length <= 256) {
+        return trimmed;
+      }
     }
     if (status === 401) return "Authentication failed or session expired.";
     if (status === 403)
@@ -551,15 +554,20 @@ export default function OnboardingHub() {
     if (!username.trim() || !password) return;
     setAuthLoading(true);
     setAuthError("");
+    let issuedToken: string | null = null;
     try {
       const tokenRes = await api.signInForSLA(username.trim(), password);
+      issuedToken = tokenRes.access_token;
       const liveStatus = await api.getOnboardingStatus(
-        tokenRes.access_token,
+        issuedToken,
         tenantHeader.trim() || undefined,
       );
-      setToken(tokenRes.access_token);
+      setToken(issuedToken);
       setStatus(liveStatus);
     } catch (err) {
+      if (issuedToken) {
+        void api.signOutForSLA(issuedToken).catch(() => undefined);
+      }
       setToken(null);
       setStatus(null);
       setAuthError(

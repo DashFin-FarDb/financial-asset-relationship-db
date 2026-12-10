@@ -276,3 +276,58 @@ def test_agent_preflight_validates_task_brief_gnc_contract_and_cli(
     assert rc == 0
     parsed = json.loads(captured.out)
     assert parsed["passed"] is True
+
+
+def test_seed_dual_principals_guards_hasher_and_upserter_independently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Providing upsert_user_fn without hash_password_fn must not invoke initialize_schema()."""
+    import api.auth
+    import api.database
+
+    schema_called = False
+
+    def _fail_initialize_schema() -> None:
+        nonlocal schema_called
+        schema_called = True
+        raise AssertionError("initialize_schema should not be called when upsert_user_fn is provided")
+
+    monkeypatch.setattr(api.database, "initialize_schema", _fail_initialize_schema)
+    monkeypatch.setattr(api.auth, "get_password_hash", lambda pw: f"hashed:{pw}")
+
+    recorded: list[str] = []
+    result = seed_separation_of_duties_principals(
+        tenant_id="tenant_isolated",
+        proposer_username="alice_proposer",
+        proposer_password="StrongProposerPassword!1",
+        reviewer_username="bob_reviewer",
+        reviewer_password="StrongReviewerPassword!2",
+        environment_mode="development",
+        hash_password_fn=None,
+        upsert_user_fn=lambda *, username, hashed_password, user_profile: recorded.append(username),
+    )
+    assert schema_called is False
+    assert recorded == ["alice_proposer", "bob_reviewer"]
+    assert result.separation_of_duties_verified is True
+
+
+def test_verify_gnc_contract_file_reports_distinct_import_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing scripts.gnc.schema surfaces a distinct validator-unavailable diagnostic."""
+    import builtins
+    from typing import Any
+
+    real_import = builtins.__import__
+
+    def _blocked_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "scripts.gnc.schema":
+            raise ImportError("simulated missing gnc schema")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked_import)
+    ok, contract_id, err = verify_gnc_contract_file(_WORKTREE_ROOT)
+    assert ok is False
+    assert contract_id is None
+    assert err is not None
+    assert err.startswith("GNC contract validator unavailable:")

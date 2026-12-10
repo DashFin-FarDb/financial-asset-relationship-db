@@ -193,4 +193,43 @@ describe("OnboardingHub", () => {
       );
     });
   });
+
+  it("revokes freshly issued token and caps oversized error detail when status fetch fails", async () => {
+    mockedApi.getOnboardingBlueprint.mockResolvedValue(MOCK_BLUEPRINT);
+    mockedApi.signInForSLA.mockResolvedValue({
+      access_token: "orphaned-token-123",
+      token_type: "bearer",
+    });
+    mockedApi.signOutForSLA.mockResolvedValue(undefined);
+    const oversizedDetail = "X".repeat(300);
+    mockedApi.getOnboardingStatus.mockRejectedValue({
+      isAxiosError: true,
+      response: {
+        status: 403,
+        data: { detail: oversizedDetail },
+      },
+    });
+
+    render(<OnboardingHub />);
+
+    fireEvent.change(screen.getByLabelText("Username"), {
+      target: { value: "alice_proposer" },
+    });
+    fireEvent.change(screen.getByLabelText("Password (in-memory only)"), {
+      target: { value: "StrongPassword!123" },
+    });
+    fireEvent.click(screen.getByText("Inspect Tenant Readiness"));
+
+    await waitFor(() => {
+      expect(mockedApi.signOutForSLA).toHaveBeenCalledWith(
+        "orphaned-token-123",
+      );
+      expect(
+        screen.getByText(
+          "Access denied for the active role or tenant boundary.",
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(oversizedDetail)).not.toBeInTheDocument();
+  });
 });

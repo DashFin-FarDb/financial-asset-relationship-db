@@ -244,15 +244,20 @@ def seed_separation_of_duties_principals(
     _validate_bootstrap_password("proposer_password", proposer_password)
     _validate_bootstrap_password("reviewer_password", reviewer_password)
 
-    if hash_password_fn is None or upsert_user_fn is None:
-        from api.auth import get_password_hash, user_repository
+    if hash_password_fn is None:
+        from api.auth import get_password_hash
+
+        hasher = get_password_hash
+    else:
+        hasher = hash_password_fn
+
+    if upsert_user_fn is None:
+        from api.auth import user_repository
         from api.database import initialize_schema
 
         initialize_schema()
-        hasher = hash_password_fn or get_password_hash
-        upserter = upsert_user_fn or user_repository.create_or_update_user
+        upserter = user_repository.create_or_update_user
     else:
-        hasher = hash_password_fn
         upserter = upsert_user_fn
 
     proposer_hash = hasher(proposer_password)

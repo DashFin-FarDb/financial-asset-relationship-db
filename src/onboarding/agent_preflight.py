@@ -226,11 +226,14 @@ def verify_gnc_contract_file(repo_root: Path) -> tuple[bool, str | None, str | N
         return False, None, f"Failed to parse GNC contract JSON: {exc}"
 
     try:
-        from scripts.gnc.schema import validate_contract
+        from scripts.gnc.schema import GncSchemaError, validate_contract
+    except ImportError as exc:
+        return False, None, f"GNC contract validator unavailable: {exc}"
 
+    try:
         normalized = validate_contract(raw_payload)
         return True, str(normalized.get("contract_id", "")), None
-    except Exception as exc:
+    except (GncSchemaError, ValueError, TypeError, KeyError) as exc:
         return False, None, f"GNC contract schema validation failed: {exc}"
 
 

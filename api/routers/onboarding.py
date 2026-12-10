@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import re
+import threading
+import time
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
@@ -40,6 +44,12 @@ from ..tenant_context import TenantContext, get_tenant_context
 from .ingestion import get_shared_quarantine_ledger
 
 router = APIRouter(prefix="/api/onboarding", tags=["onboarding"])
+logger = logging.getLogger(__name__)
+
+_AIRLOCK_INTEGRITY_CACHE_TTL_SECONDS = 5.0
+_AIRLOCK_REASON_RE = re.compile(r"^[a-z0-9_.-]{1,64}$")
+_airlock_cache_lock = threading.Lock()
+_airlock_cache_entry: tuple[tuple[object, ...], float, IngestionAirlockReadinessResponse] | None = None
 
 _STAGES: tuple[OnboardingStageDescriptor, ...] = (
     OnboardingStageDescriptor(
@@ -139,29 +149,73 @@ def _evaluate_agc_summary() -> AGCCertificationSummaryResponse:
     )
 
 
+def _airlock_cache_fingerprint(ledger: object) -> tuple[object, ...]:
+    """Build a lightweight change-detection fingerprint for a quarantine ledger."""
+    seq = getattr(ledger, "total_sequence", None)
+    head = getattr(ledger, "head_sha256", None)
+    spool_path = getattr(ledger, "_spool_path", None)
+    spool_stat: tuple[int, int] | None = None
+    if spool_path is not None:
+        try:
+            st = spool_path.stat()
+            spool_stat = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            spool_stat = (-1, -1)
+    return (id(ledger), seq, head, spool_stat)
+
+
+def _sanitize_airlock_log_reason(err: object) -> str:
+    """Return a disclosure-safe short tag for operator logs without leaking paths or digests."""
+    if isinstance(err, str) and _AIRLOCK_REASON_RE.fullmatch(err):
+        return err
+    return "integrity_check_failed"
+
+
 def _evaluate_airlock_readiness(settings: Settings) -> IngestionAirlockReadinessResponse:
     """Evaluate disclosure-safe Ingestion Airlock quarantine ledger readiness.
 
     Returns only hash-chain validity and monotonic sequence count; raw payloads,
-    receipt entries, and cryptographic digests are never disclosed.
+    receipt entries, and cryptographic digests are never disclosed. Uses a short
+    fingerprint-keyed cache to avoid synchronously re-verifying an unchanged
+    quarantine ledger on every status poll.
     """
+    global _airlock_cache_entry
     try:
         ledger_settings = settings if hasattr(settings, "grac_ingestion_quarantine_spool_path") else None
         ledger = get_shared_quarantine_ledger(ledger_settings)
-        chain_valid, _verified_count, _err = ledger.verify_integrity()
-        total_sequence = ledger.total_sequence
+        fingerprint = _airlock_cache_fingerprint(ledger)
+        now = time.monotonic()
+        with _airlock_cache_lock:
+            if (
+                _airlock_cache_entry is not None
+                and _airlock_cache_entry[0] == fingerprint
+                and (now - _airlock_cache_entry[1]) < _AIRLOCK_INTEGRITY_CACHE_TTL_SECONDS
+            ):
+                return _airlock_cache_entry[2]
+
+        chain_valid, _verified_count, err = ledger.verify_integrity()
+        total_sequence = max(0, int(ledger.total_sequence))
+        if not chain_valid:
+            logger.warning(
+                "Ingestion airlock quarantine ledger integrity check failed (total_sequence=%d, reason=%s)",
+                total_sequence,
+                _sanitize_airlock_log_reason(err),
+            )
+        result = IngestionAirlockReadinessResponse(
+            chain_valid=bool(chain_valid),
+            total_sequence=total_sequence,
+            payloads_and_digests_redacted=True,
+        )
+        post_fingerprint = _airlock_cache_fingerprint(ledger)
+        with _airlock_cache_lock:
+            _airlock_cache_entry = (post_fingerprint, time.monotonic(), result)
+        return result
     except (OSError, RuntimeError, ValueError):
         return IngestionAirlockReadinessResponse(
             chain_valid=False,
             total_sequence=0,
             payloads_and_digests_redacted=True,
         )
-
-    return IngestionAirlockReadinessResponse(
-        chain_valid=bool(chain_valid),
-        total_sequence=max(0, int(total_sequence)),
-        payloads_and_digests_redacted=True,
-    )
 
 
 @router.get("/blueprint", response_model=OnboardingBlueprintResponse)
