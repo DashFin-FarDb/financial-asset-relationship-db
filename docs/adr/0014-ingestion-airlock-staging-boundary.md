@@ -78,10 +78,12 @@ FarDb adopts a standalone **Ingestion Airlock** upstream of `grac.v1` (epic `AR-
 
 ### Claim discipline
 
-| Artefact                                                                  | Claim class after this ADR                                                               |
-| :------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------- |
-| ADR 0014 architecture decision                                            | **Accepted** (decision ratified)                                                         |
-| Airlock staging schema, vault, KMS custody, and `grac.v1` emitter runtime | **`NEXT`** until implemented in bounded PR slices with exact-SHA CI and staging evidence |
+| Artefact                                                                                                                                                                                                                               | Claim class after PRs `#2084` & `#2087`                                                  |
+| :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------- |
+| ADR 0014 architecture decision                                                                                                                                                                                                         | **Accepted** (decision ratified)                                                         |
+| Fail-closed Ingestion Airlock pipeline, hash-chained quarantine ledger, connectors, and REST/WS API (`src/ingestion/*`, `api/routers/ingestion.py`)                                                                                    | **`CURRENT`** (PR `#2084`, `df525afaa`; tenant-isolated in PR `#2086`, `4d10589e5`)      |
+| Standalone `airlock_staging_items` ORM (`AirlockBase`), pure I/O-free `outbox_emitter.py` (UUIDv8), and SQLite/PostgreSQL `AirlockStagingRepository` (`src/ingestion/staging_models.py`, `outbox_emitter.py`, `staging_repository.py`) | **`CURRENT`** (PR `#2087`, `8796d0179`)                                                  |
+| Hosted Supabase `coordination` ledger DDL migration, airlock-owned evidence vault, and AWS KMS/STS reviewer signing custody                                                                                                            | **`NEXT`** until implemented in bounded PR slices with exact-SHA CI and staging evidence |
 
 ## Consequences
 

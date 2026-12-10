@@ -1,19 +1,20 @@
 # Enterprise Readiness Index
 
 **Publication date:** 2026-07-15
-**Last reconciled:** 2026-11-29 against GitHub main at `0628082eb5b34dbdc71d526894b1a92b2469c4cf` and the linked issue records.
+**Last reconciled:** 2026-12-10 against GitHub main at `46c942535` (PRs `#2084`–`#2088`) and the linked issue records.
 **Purpose:** Single entry point for enterprise-readiness audit, roadmap, PR plan, release criteria, and release evidence
 
 ## Where to start
 
-| Task                                         | Document                                                                                                                                                              |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Check completion criteria for a tracked item | [Enterprise readiness checklist](roadmap/enterprise-readiness-completion-checklist.md)                                                                                |
-| Qualify a release or collect its evidence    | [Release checklist](release-checklist.md) and [release evidence pack](release-evidence-pack.md)                                                                       |
-| Understand promotion, rollback, and recovery | [Deployment operating model](enterprise-deployment-operating-model.md) and [backup and restore runbook](runbooks/backup-restore-dr.md)                                |
-| Change a rebuild or recovery path            | [State machine and operating authority](governance/state-machine-and-operating-authority.md)                                                                          |
-| Verify database authorization                | [ADR 0007](adr/0007-database-authorization-boundary.md) and [database authorization runbook](runbooks/database-authorization-closure.md)                              |
-| Capture evidence or run an operational drill | [Evidence capture framework](operations/operational-evidence-capture-framework.md) and [drill and scale pack](testing/operational-drill-and-scale-validation-pack.md) |
+| Task                                                                                 | Document                                                                                                                                                              |
+| ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Check completion criteria for a tracked item                                         | [Enterprise readiness checklist](roadmap/enterprise-readiness-completion-checklist.md)                                                                                |
+| Qualify a release or collect its evidence                                            | [Release checklist](release-checklist.md) and [release evidence pack](release-evidence-pack.md)                                                                       |
+| Understand promotion, rollback, and recovery                                         | [Deployment operating model](enterprise-deployment-operating-model.md) and [backup and restore runbook](runbooks/backup-restore-dr.md)                                |
+| Change a rebuild or recovery path                                                    | [State machine and operating authority](governance/state-machine-and-operating-authority.md)                                                                          |
+| Verify database authorization                                                        | [ADR 0007](adr/0007-database-authorization-boundary.md) and [database authorization runbook](runbooks/database-authorization-closure.md)                              |
+| Capture evidence or run an operational drill                                         | [Evidence capture framework](operations/operational-evidence-capture-framework.md) and [drill and scale pack](testing/operational-drill-and-scale-validation-pack.md) |
+| Onboard tenants, domains, agents, or inspect the Ingestion Airlock & ADR 0014 Outbox | [FarDb-GRAC-AGC Onboarding, Airlock & Outbox Guide](fardb-grac-agc-onboarding-and-airlock-guide.md)                                                                   |
 
 ## Executive Summary
 
@@ -72,6 +73,16 @@ Between PRs #1965 and #1990 (through `main@de676fc64`), the following non-Action
 - **Documentation hygiene (PRs #1986–#1992):** Archived 118 historical root/`docs/` files locally with SHA-256 manifests and refreshed core developer, readiness, strategy, and agent docs.
 - **Security, resilience, concurrency & performance (PRs #1993–#2000, #2008, #2011):** Added JWT key rotation (`JWT_KEY_ID`, `JWT_PREVIOUS_SECRET_KEYS`) and `jti` revocation (`POST /api/auth/logout`), shared rate-limit store precedence and fail-closed guard (`RATE_LIMIT_STORAGE_URI`, `REQUIRE_SHARED_RATE_LIMIT_STORE`), Playwright E2E smoke suite (`npm run test:e2e`), resilient ingestion adapter (`src/data/ingestion_resilience.py`), atomic monotonic fencing CAS, rebuild `Idempotency-Key` support, PostgreSQL chunked bulk upsert fast path, 0-alert Dependabot remediation (`filelock==4.2.1`, `minimatch==11.0.9`), and application RBAC role hierarchy (`resolve_user_roles`, `require_roles`, JWT `roles` claim, assertion proposer guard).
 - **Full-stack observability, readiness & release automation (PRs #1995, #2001–#2007, #2009–#2010):** Wired Grafana dashboard auto-provisioning (`api-overview.json`, `rebuild-operations.json`, `slo-compliance.json`, `graph-postgres-bridge.json`), Prometheus/Alertmanager routing, Grafana datasource plugins (`vercel`, `netlify`, `sentry`), Graph↔DB boundary metrics (`fardb_graph_persistence_configured`, `graph_projection_last_published_timestamp_seconds`, `graph_db_persistence_duration_seconds`), optional OTLP tracing (`src/observability/tracing.py`) and JSON log file output (`LOG_FILE_PATH`), strict `GET /api/ready` readiness probe, security/resilience Prometheus metrics, production Docker `/api/ready` healthcheck and env passthroughs (`Dockerfile.api`, `docker-compose.production.yml`), and cumulative `hardening_tier` P1–P3 workflow wiring (`#1917`).
+
+### Dated evidence update — 2026-12-10
+
+Between PRs `#2084` and `#2088` (through `main@46c942535`), five Enterprise Readiness slices landed in dependency order while keeping the frozen `grac.v1` schema and SQLite + PostgreSQL parity intact (see [FarDb-GRAC-AGC Onboarding, Airlock & Outbox Guide](fardb-grac-agc-onboarding-and-airlock-guide.md) for the complete file/dependency map and verification runbook):
+
+- **GRAC Dirty-Data Ingestion Airlock (PR `#2084`, `df525afaa`):** Fail-closed security gate, bounded packet listener, float-free normalizer, deterministic entity resolver, SHA-256 hash-chained quarantine ledger, API/MCP connectors, `api/routers/ingestion.py`, and `scripts/ingest_grac_data.py`.
+- **ADR 0015 Shared-Edge Legacy Overlay Guard (PR `#2085`, `b3da4ee32`):** Fail-closed ambiguity guard in `src/logic/relationship_projection.py`.
+- **Tenant Isolation Parity (PR `#2086`, `4d10589e5`):** Enforced `TenantContext` across authenticated Ingestion Airlock and GRAC assertion command routes, single-pass `_decode_token_claims` with fail-closed blank JWT `tenant_id` validation in `api/auth.py`, tenant-scoped `ingestion_idempotency_store`, and `tenant_boundary` denial metrics.
+- **ADR 0014 Durable `airlock_*` Staging Tables & Two-Step Outbox (PR `#2087`, `8796d0179`):** Standalone `AirlockBase` ORM (`airlock_staging_items`, composite PK `(tenant_id, staging_id)`, zero FKs into `relationship_*`), pure I/O-free `src/ingestion/outbox_emitter.py` (RFC 9562 UUIDv8), fail-closed canonical metadata allowlist (`allow_nan=False`), `AuthorityContext` separation (`proposer != reviewer`), and crash-safe `AirlockStagingRepository.emit_approved_to_grac()` with mandatory `commit_graph()` and proposition-equivalence verification on `idempotent_ack`.
+- **FarDb-GRAC-AGC Unified Onboarding Stack (PR `#2088`, `46c942535`):** 4-plane onboarding core (`src/onboarding/`), `/api/onboarding/*` routes (fail-closed on `AuthoritativeGraphUnavailableError` with disclosure-safe AGC and Ingestion Airlock readiness), `X-Tenant-ID` CORS support, Next.js `OnboardingHub.tsx`, and `scripts/fardb_onboard.py`.
 
 ### Current issue and evidence status
 

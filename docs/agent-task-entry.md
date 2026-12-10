@@ -45,6 +45,7 @@ The repository's durable authorities include:
 - [State machine and operating authority](governance/state-machine-and-operating-authority.md)
 - [Enterprise readiness index](enterprise-readiness-index.md)
 - [GRAC v1 exact-SHA staging sign-off](governance/grac-v1-exact-sha-evidence-signoff.md)
+- [FarDb-GRAC-AGC Onboarding, Airlock & Outbox Guide](fardb-grac-agc-onboarding-and-airlock-guide.md) (run `python3 scripts/fardb_onboard.py --agent-preflight --task-summary "<summary>" --json` to generate a structured task-entry preflight brief)
 
 The external programme workspace may select priority, but it does not prove delivery. If it is unavailable, require
 the task brief to reproduce the selected work-item ID, decision, scope, and completion condition; do not guess them.
