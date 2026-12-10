@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,7 +15,11 @@ import pytest
 from mcp_server import _build_mcp_app, graph
 from scripts.ingest_grac_data import main as cli_main
 from src.data.ingestion_resilience import RetryPolicy
-from src.ingestion.connectors.api_connector import FetchedHTTPPayload, ResilientGRACAPIConnector
+from src.ingestion.connectors.api_connector import (
+    FetchedHTTPPayload,
+    ResilientGRACAPIConnector,
+    _default_requests_transport,
+)
 from src.ingestion.connectors.mcp_connector import (
     GRACMCPPullConnector,
     build_sanitized_stdio_env,
@@ -43,6 +49,95 @@ def _public_dns(_host: str, port: int, **_kw):
 @pytest.mark.unit
 class TestOutboundAPIConnector:
     """Verify SSRF enforcement, transient retry recovery, and messy feed ingestion on API pulls."""
+
+    @staticmethod
+    def test_pinned_transport_handles_real_response_and_refuses_redirect() -> None:
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302 if self.path == "/redirect" else 200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            assert _default_requests_transport(url + "/feed", {}, (2, 2), 100).raw_bytes == b"{}"
+            with pytest.raises(SSRFBlockedError, match="outbound_redirect_forbidden"):
+                _default_requests_transport(url + "/redirect", {}, (2, 2), 100)
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
+    @staticmethod
+    def test_dns_rebinding_to_private_address_is_blocked_before_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+        def private_dns(_host, port, **_kwargs):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        def forbidden_pool(*_args, **_kwargs):
+            raise AssertionError("private destination must never be connected")
+
+        monkeypatch.setattr("src.ingestion.connectors.api_connector.socket.getaddrinfo", private_dns)
+        monkeypatch.setattr("src.ingestion.connectors.api_connector.urllib3.HTTPSConnectionPool", forbidden_pool)
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            dns_resolver=_public_dns,
+        )
+        with pytest.raises(SSRFBlockedError, match="outbound_private_or_reserved_ip_blocked"):
+            connector.pull_and_ingest(
+                "https://partner.example.com/feed",
+                proposer_ctx=build_proposer_authority_context("connector:partner"),
+                session=None,
+                dry_run=True,
+            )
+
+    @staticmethod
+    def test_transport_pins_vetted_address_and_preserves_tls_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+        observed: dict = {}
+
+        class FakeResponse:
+            status = 200
+            headers = {"Content-Type": "application/json"}
+
+            def stream(self, **_kwargs):
+                return iter([b"{}"])
+
+            def close(self):
+                pass
+
+        class FakePool:
+            def __init__(self, address, **kwargs):
+                observed["address"] = address
+                observed["tls"] = kwargs
+
+            def urlopen(self, method, target, **kwargs):
+                observed["request"] = (method, target, kwargs)
+                return FakeResponse()
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("src.ingestion.connectors.api_connector.socket.getaddrinfo", _public_dns)
+        monkeypatch.setattr("src.ingestion.connectors.api_connector.urllib3.HTTPSConnectionPool", FakePool)
+        result = _default_requests_transport(
+            "https://partner.example.com/feed?q=1", {"host": "attacker.invalid"}, (1.0, 2.0), 100
+        )
+        assert result.raw_bytes == b"{}"
+        assert observed["address"] == "93.184.216.34"
+        assert observed["tls"]["assert_hostname"] == "partner.example.com"
+        assert observed["tls"]["server_hostname"] == "partner.example.com"
+        assert observed["tls"]["cert_reqs"] == "CERT_REQUIRED"
+        assert observed["request"][1] == "/feed?q=1"
+        assert observed["request"][2]["headers"]["Host"] == "partner.example.com"
+        assert observed["request"][2]["redirect"] is False
 
     @staticmethod
     def test_json_content_type_with_ndjson_is_processed_as_multiple_records() -> None:

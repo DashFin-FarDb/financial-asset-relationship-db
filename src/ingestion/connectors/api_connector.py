@@ -9,14 +9,18 @@ Enforces:
 
 from __future__ import annotations
 
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
+import certifi
 import requests
+import urllib3
 from sqlalchemy.orm import Session
 
 from src.data.ingestion_resilience import (
@@ -57,23 +61,63 @@ def _default_requests_transport(
     timeout: tuple[float, float],
     max_bytes: int,
 ) -> FetchedHTTPPayload:
-    """Fetch bounded response bytes with redirects disabled and streaming byte ceiling."""
-    with requests.Session() as http_session:
-        http_session.trust_env = False  # Ignore untrusted HTTP_PROXY / netrc environment injection
-        with http_session.get(
-            url,
-            headers=dict(headers),
-            timeout=timeout,
-            allow_redirects=False,
-            stream=True,
-        ) as resp:
-            if 300 <= resp.status_code < 400:
+    """Connect to a vetted address while retaining hostname-based TLS verification."""
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    if hostname is None:
+        raise SSRFBlockedError("invalid_outbound_url")
+    resolved: list[Any] = []
+
+    def capture_addresses(host: str, port: int, **kwargs: Any) -> list[Any]:
+        addresses = socket.getaddrinfo(host, port, **kwargs)
+        resolved.extend(addresses)
+        return addresses
+
+    # Validate the exact addresses used to connect, rather than relying on an earlier DNS lookup.
+    validate_outbound_url(
+        url,
+        allowed_hosts=frozenset({hostname}),
+        allow_http_loopback=parsed.scheme == "http",
+        resolver=capture_addresses,
+    )
+    address = resolved[0][4][0]
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    pool: urllib3.HTTPConnectionPool
+    if parsed.scheme == "https":
+        pool = urllib3.HTTPSConnectionPool(
+            address,
+            port=port,
+            cert_reqs="CERT_REQUIRED",
+            ca_certs=certifi.where(),
+            assert_hostname=hostname,
+            server_hostname=hostname,
+        )
+    else:
+        pool = urllib3.HTTPConnectionPool(address, port=port)
+    request_headers = {key: value for key, value in headers.items() if key.lower() != "host"}
+    request_headers["Host"] = parsed.netloc
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
+    try:
+        resp = pool.urlopen(
+            "GET",
+            target,
+            headers=request_headers,
+            timeout=urllib3.Timeout(connect=timeout[0], read=timeout[1]),
+            redirect=False,
+            retries=False,
+            preload_content=False,
+        )
+        try:
+            if 300 <= resp.status < 400:
                 raise SSRFBlockedError("outbound_redirect_forbidden")
-            resp.raise_for_status()
+            if resp.status >= 400:
+                raise requests.HTTPError(f"HTTP status {resp.status}")
 
             chunks: list[bytes] = []
             total = 0
-            for chunk in resp.iter_content(chunk_size=16_384):
+            for chunk in resp.stream(amt=16_384, decode_content=True):
                 if not chunk:
                     continue
                 total += len(chunk)
@@ -85,8 +129,12 @@ def _default_requests_transport(
             return FetchedHTTPPayload(
                 raw_bytes=b"".join(chunks),
                 content_type=content_type,
-                status_code=int(resp.status_code),
+                status_code=int(resp.status),
             )
+        finally:
+            resp.close()
+    finally:
+        pool.close()
 
 
 class ResilientGRACAPIConnector:

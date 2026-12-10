@@ -15,6 +15,7 @@ import re
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,36 @@ GENESIS_PREV_HASH = "0" * 64
 
 _SAFE_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@contextmanager
+def _locked_spool(path: Path | None):
+    """Serialize cooperating writers across processes using the spool file itself."""
+    if path is None:
+        yield None
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield fd
+        finally:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
 
 
 def _format_canonical_utc(dt: datetime) -> str:
@@ -243,9 +274,12 @@ class QuarantineLedger:
         self._recent: deque[QuarantineReceipt] = deque(maxlen=max_memory_receipts)
         self._sequence = 0
         self._head_hash = GENESIS_PREV_HASH
+        self._spool_offset = 0
 
         if self._spool_path is not None:
-            self._initialize_from_existing_spool(self._spool_path)
+            with _locked_spool(self._spool_path):
+                self._initialize_from_existing_spool(self._spool_path)
+                self._spool_offset = self._spool_path.stat().st_size
 
     def _initialize_from_existing_spool(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,6 +306,31 @@ class QuarantineLedger:
                 self._recent.append(receipt)
                 self._sequence = receipt.sequence
                 self._head_hash = receipt.receipt_sha256
+
+    def _refresh_spool(self, fd: int) -> None:
+        """Validate receipts appended by other writers since this ledger last held the lock."""
+        if os.fstat(fd).st_size < self._spool_offset:
+            raise RuntimeError("Refusing to append to a truncated quarantine spool")
+        os.lseek(fd, self._spool_offset, os.SEEK_SET)
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            for line in handle:
+                if not line.endswith(b"\n"):
+                    raise RuntimeError("Refusing to append to an incomplete quarantine spool")
+                try:
+                    receipt = QuarantineReceipt.from_dict(json.loads(line))
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise RuntimeError("Refusing to append to a corrupted quarantine spool") from exc
+                valid, _, _ = verify_quarantine_receipts((receipt,))
+                if (
+                    not valid
+                    or receipt.sequence != self._sequence + 1
+                    or receipt.prev_receipt_sha256 != self._head_hash
+                ):
+                    raise RuntimeError("Refusing to append to a corrupted quarantine spool")
+                self._sequence = receipt.sequence
+                self._head_hash = receipt.receipt_sha256
+                self._recent.append(receipt)
+            self._spool_offset = handle.tell()
 
     @property
     def head_sha256(self) -> str:
@@ -312,7 +371,9 @@ class QuarantineLedger:
             for c in candidates[:5]
         )
 
-        with self._lock:
+        with self._lock, _locked_spool(self._spool_path) as spool_fd:
+            if spool_fd is not None:
+                self._refresh_spool(spool_fd)
             next_seq = self._sequence + 1
             prev_hash = self._head_hash
             receipt_id = str(uuid4())
@@ -347,14 +408,16 @@ class QuarantineLedger:
                 receipt_sha256=digest,
             )
 
-            if self._spool_path is not None:
+            if spool_fd is not None:
                 line_bytes = _canonical_json_bytes(receipt.to_dict()) + b"\n"
-                fd = os.open(str(self._spool_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                try:
-                    os.write(fd, line_bytes)
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+                remaining = memoryview(line_bytes)
+                while remaining:
+                    written = os.write(spool_fd, remaining)
+                    if written <= 0:
+                        raise OSError("Failed to append quarantine receipt")
+                    remaining = remaining[written:]
+                os.fsync(spool_fd)
+                self._spool_offset += len(line_bytes)
 
             self._sequence = next_seq
             self._head_hash = digest
@@ -371,7 +434,7 @@ class QuarantineLedger:
 
     def verify_integrity(self) -> tuple[bool, int, str | None]:
         """Verify either the backing spool file (if configured) or the in-memory receipt ring."""
-        with self._lock:
+        with self._lock, _locked_spool(self._spool_path):
             if self._spool_path is not None:
                 return verify_quarantine_spool_file(self._spool_path)
             return verify_quarantine_receipts(list(self._recent))

@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -19,9 +20,44 @@ from src.ingestion.quarantine import (
 from src.ingestion.security import compute_raw_sha256
 
 
+def _write_from_process(path: str) -> None:
+    ledger = QuarantineLedger(spool_path=path)
+    for _ in range(10):
+        ledger.record(
+            source_id="feed",
+            transport="udp_packet",
+            raw_packet_sha256=compute_raw_sha256(b"{}"),
+            reason_code="invalid_packet",
+        )
+
+
 @pytest.mark.unit
 class TestQuarantineLedger:
     """Verify hash-chained receipts, tamper detection, file permissions, and zero raw-value leakage."""
+
+    @staticmethod
+    def test_separate_processes_serialize_spool_chain(tmp_path: Path) -> None:
+        spool = tmp_path / "process-shared.ndjson"
+        with ProcessPoolExecutor(max_workers=2) as executor:
+            list(executor.map(_write_from_process, [str(spool), str(spool)]))
+        assert verify_quarantine_spool_file(spool) == (True, 20, None)
+
+    @staticmethod
+    def test_independent_writers_serialize_spool_chain(tmp_path: Path) -> None:
+        spool = tmp_path / "shared.ndjson"
+        writers = [QuarantineLedger(spool_path=spool), QuarantineLedger(spool_path=spool)]
+
+        def append(index: int) -> None:
+            writers[index % 2].record(
+                source_id="feed",
+                transport="udp_packet",
+                raw_packet_sha256=compute_raw_sha256(b"{}"),
+                reason_code="invalid_packet",
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(append, range(40)))
+        assert verify_quarantine_spool_file(spool) == (True, 40, None)
 
     @staticmethod
     def test_untrusted_diagnostic_values_are_not_persisted(tmp_path: Path) -> None:
