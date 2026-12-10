@@ -104,6 +104,41 @@ def test_overlay_empty_established_scope_suppresses_legacy_edge_type(predicates)
     }
 
 
+def test_overlay_rejects_ambiguous_shared_legacy_type_without_mutation(predicates) -> None:
+    """A partial shared scope cannot erase relationships with unknown ownership."""
+    original = predicates.predicates[0]
+    other = original.model_copy(update={"id": "financial.other@1"})
+    relationships = {"BOND": [("ISSUER", "corporate_link", 0.9)]}
+    revision = _overlay_revision(scopes=(GovernedScope(PURPOSE, PREDICATE_ID),))
+    with pytest.raises(ProjectionError, match="financial.other@1"):
+        overlay_governed_relationships(relationships, revision, [original, other])
+    assert relationships == {"BOND": [("ISSUER", "corporate_link", 0.9)]}
+
+
+def test_overlay_shared_type_all_established_or_no_existing_edges(predicates) -> None:
+    """Complete scopes replace legacy edges; absent legacy edges need no ownership decision."""
+    original = predicates.predicates[0]
+    other = original.model_copy(update={"id": "financial.other@1"})
+    partial = _overlay_revision(scopes=(GovernedScope(PURPOSE, PREDICATE_ID),))
+    complete = _overlay_revision(scopes=(GovernedScope(PURPOSE, PREDICATE_ID), GovernedScope(PURPOSE, other.id)))
+    assert overlay_governed_relationships({}, partial, [original, other]) == {}
+    assert (
+        overlay_governed_relationships({"BOND": [("ISSUER", "corporate_link", 0.9)]}, complete, [original, other]) == {}
+    )
+
+
+def test_overlay_ignores_shared_type_in_other_purpose(predicates) -> None:
+    """Only predicates in the revision's purpose participate in ownership."""
+    original = predicates.predicates[0]
+    other = original.model_copy(
+        update={"id": "other@1", "projection": original.projection.model_copy(update={"purpose": "other"})}
+    )
+    revision = _overlay_revision(scopes=(GovernedScope(PURPOSE, PREDICATE_ID),))
+    assert (
+        overlay_governed_relationships({"BOND": [("ISSUER", "corporate_link", 0.9)]}, revision, [original, other]) == {}
+    )
+
+
 def test_overlay_adds_bidirectional_governed_edge_deterministically(predicates) -> None:
     """A governed bidirectional edge replaces legacy ownership in both directions."""
     revision = _overlay_revision(

@@ -568,6 +568,18 @@ def overlay_governed_relationships(
     legacy edge to reappear.
     """
     governed_edge_types = _governed_edge_types(revision, predicate_registry)
+    predicates = _predicate_index(predicate_registry)
+    established = {scope.predicate_id for scope in revision.governed_scopes}
+    for edge_type in sorted(governed_edge_types):
+        missing = sorted(
+            predicate.id
+            for predicate in predicates.values()
+            if predicate.projection.purpose == revision.purpose
+            and predicate.projection.edge_type == edge_type
+            and predicate.id not in established
+        )
+        if missing and any(entry[1] == edge_type for entries in relationships.values() for entry in entries):
+            raise ProjectionError(f"ambiguous legacy edge type {edge_type!r}; unestablished predicates: {missing}")
     overlaid = _retained_relationships(relationships, governed_edge_types)
 
     for edge in revision.edges:
