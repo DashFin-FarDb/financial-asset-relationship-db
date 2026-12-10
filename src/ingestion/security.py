@@ -28,6 +28,22 @@ DEFAULT_MAX_JSON_DEPTH = 12
 DEFAULT_REPLAY_WINDOW_SECONDS = 300
 MAX_NONCE_CACHE_ENTRIES = 16_384
 
+
+def looks_like_ndjson(raw: bytes) -> bool:
+    """Distinguish a multiline JSON document from a sequence of JSON objects."""
+    lines = [line for line in raw.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return False
+    try:
+        json.loads(raw)
+        return False
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        try:
+            return isinstance(json.loads(lines[0]), dict)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return False
+
+
 _NONCE_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _HEX_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")

@@ -26,6 +26,7 @@ from src.ingestion.security import (
     DEFAULT_MAX_BATCH_BYTES,
     IngestionSecurityError,
     PacketFramingError,
+    looks_like_ndjson,
     validate_outbound_url,
     validate_source_identifier,
 )
@@ -215,7 +216,7 @@ class GRACMCPPullConnector:
             )
 
         lines = [line for line in raw_bytes.splitlines() if line.strip()]
-        if len(lines) > 1:
+        if looks_like_ndjson(raw_bytes):
             return self.pipeline.ingest_ndjson_lines(
                 lines,
                 source_id=self.source_id,

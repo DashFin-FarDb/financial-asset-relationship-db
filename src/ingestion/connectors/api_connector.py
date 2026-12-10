@@ -30,6 +30,7 @@ from src.ingestion.security import (
     DEFAULT_MAX_BATCH_BYTES,
     PacketFramingError,
     SSRFBlockedError,
+    looks_like_ndjson,
     validate_outbound_url,
     validate_source_identifier,
 )
@@ -151,9 +152,7 @@ class ResilientGRACAPIConnector:
         raw = fetched.raw_bytes
         stripped = raw.lstrip()
 
-        if fetched.content_type in {"application/x-ndjson", "application/jsonl"} or (
-            b"\n" in stripped and stripped.startswith(b"{") and not stripped.rstrip().endswith(b"}")
-        ):
+        if fetched.content_type in {"application/x-ndjson", "application/jsonl"} or looks_like_ndjson(raw):
             return self.pipeline.ingest_ndjson_lines(
                 raw.splitlines(),
                 source_id=self.provider_name,

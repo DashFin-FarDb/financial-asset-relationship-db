@@ -45,6 +45,29 @@ class TestOutboundAPIConnector:
     """Verify SSRF enforcement, transient retry recovery, and messy feed ingestion on API pulls."""
 
     @staticmethod
+    def test_json_content_type_with_ndjson_is_processed_as_multiple_records() -> None:
+        raw = (
+            b'{"subject":"AAPL_BOND_2030","object":"AAPL","predicate":"bond_issuer","effective_from":"2026-12-09T00:00:00Z"}\n'
+            b'{"subject":"unknown","object":"AAPL","predicate":"bond_issuer","effective_from":"2026-12-09T00:00:00Z"}\n'
+        )
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            transport_fn=lambda *_: FetchedHTTPPayload(raw, "application/json", 200),
+            dns_resolver=_public_dns,
+        )
+        report = connector.pull_and_ingest(
+            "https://partner.example.com/feed",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert report.total_count == 2
+        assert report.dry_run_valid_count == 1
+        assert report.quarantined_count == 1
+
+    @staticmethod
     def test_duplicate_csv_headers_are_quarantined() -> None:
         report = _make_pipeline().ingest_csv_bytes(
             b"subject,subject,object,predicate\nAAPL_BOND_2030,other,AAPL,bond_issuer\n",
@@ -119,6 +142,30 @@ class TestOutboundAPIConnector:
 @pytest.mark.unit
 class TestMCPConnectorsAndFastMCPTools:
     """Verify sanitized MCP stdio env, outbound MCP session pull, and inbound FastMCP tools."""
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_pretty_json_object_is_one_mcp_packet() -> None:
+        class FakeSession:
+            async def read_resource(self, _uri: str):
+                payload = {
+                    "subject": "AAPL_BOND_2030",
+                    "object": "AAPL",
+                    "predicate": "bond_issuer",
+                    "effective_from": "2026-12-09T00:00:00Z",
+                }
+                return SimpleNamespace(contents=[SimpleNamespace(text=json.dumps(payload, indent=2))])
+
+        connector = GRACMCPPullConnector(source_id="ext_mcp", pipeline=_make_pipeline())
+        report = await connector.pull_resource_and_ingest(
+            FakeSession(),
+            "bonds://feed/latest",
+            proposer_ctx=build_proposer_authority_context("mcp_pull:ext"),
+            db_session=None,
+            dry_run=True,
+        )
+        assert report.total_count == 1
+        assert report.dry_run_valid_count == 1
 
     @staticmethod
     def test_stdio_env_sanitizer_strips_host_secrets_and_command_allowlist() -> None:
