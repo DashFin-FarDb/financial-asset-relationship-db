@@ -402,6 +402,78 @@ def test_ambiguous_shared_scope_refuses_publication_without_mutation(
         assert session.get(RebuildJobORM, job_id).status == RebuildJobStatus.RUNNING
 
 
+def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
+    publication_session_factory: sessionmaker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Combined post-#2084 verification: airlock proposal rolls back on incomplete shared scope and publishes when complete."""
+    import json
+
+    from src.ingestion.entity_resolver import DeterministicEntityResolver
+    from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
+    from src.logic.relationship_projection import ProjectionError
+
+    job_id = _create_running_job(publication_session_factory)
+    with session_scope(publication_session_factory) as session:
+        persisted_graph = AssetGraphRepository(session).load_graph()
+        resolver = DeterministicEntityResolver.from_fardb_assets(persisted_graph.assets.values())
+        airlock = IngestionAirlockPipeline(entity_resolver=resolver)
+        raw_dirty = json.dumps(
+            {
+                "subjekt": "AAPL_BND_2030",
+                "issr": "Apple, Incorporated",
+                "pred": "bond_issuer",
+                "efective_from": (datetime.now(tz=UTC) - timedelta(days=1)).isoformat(),
+            }
+        ).encode("utf-8")
+        ingested = airlock.ingest_raw_packet(
+            raw_dirty,
+            source_id="airlock_pub_test",
+            transport="rest_batch",
+            proposer_ctx=build_proposer_authority_context("airlock-proposer"),
+            session=session,
+        )
+        assert ingested.outcome == "proposed"
+        assert ingested.assertion_id is not None
+        assertion_id = ingested.assertion_id
+
+        RelationshipAssertionRepository(session).transition(
+            RepositoryTransitionRequest(
+                assertion_id=assertion_id,
+                to_state="Accepted",
+                ctx=_authority("independent-reviewer", "acceptor"),
+                expected_sequence=1,
+                rationale="verified airlock evidence digest",
+                event_id="event-airlock-accepted",
+            )
+        )
+        before = _canonical_relationships(persisted_graph.relationships)
+
+    contract, predicates, transitions = graph_admin.load_contract_bundle()
+    original = predicates.predicates[0]
+    extra = original.model_copy(update={"id": "financial.other_corporate@1"})
+    expanded = predicates.model_copy(update={"predicates": [*predicates.predicates, extra]})
+
+    with monkeypatch.context() as m_ctx:
+        m_ctx.setattr(graph_admin, "load_contract_bundle", lambda: (contract, expanded, transitions))
+        with pytest.raises(ProjectionError, match="financial.other_corporate@1"):
+            _finalize(publication_session_factory, job_id)
+
+    with session_scope(publication_session_factory) as session:
+        assert _canonical_relationships(AssetGraphRepository(session).load_graph().relationships) == before
+        assert _publication_count(session) == 0
+        assert _revision_count(session) == 0
+
+    # With the complete single-predicate scope, finalizing publishes the airlock-ingested assertion cleanly.
+    _finalize(publication_session_factory, job_id)
+    with session_scope(publication_session_factory) as session:
+        assert _publication_count(session) == 1
+        published = RelationshipAssertionRepository(session).latest_published_projection(PURPOSE)
+        assert published is not None
+        assert published.revision.edges[0].assertion_id == assertion_id
+        restarted = AssetGraphRepository(session).load_graph()
+        assert ("AAPL", "corporate_link", 0.8) in restarted.relationships["AAPL_BOND_2030"]
+
+
 def _verify_first_publication_and_retract(publication_session_factory: sessionmaker) -> None:
     """Verify restart state and retract the accepted issuer assertion."""
     with session_scope(publication_session_factory) as session:
