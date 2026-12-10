@@ -195,7 +195,7 @@ class TestGRACIngestionAirlockEndToEnd:
 
         wh_replay = client.post("/api/ingestion/webhooks/bloomberg_sim", content=wh_payload, headers=wh_headers)
         assert wh_replay.status_code == 401
-        assert "packet_nonce_replayed" in wh_replay.json()["detail"]
+        assert wh_replay.json()["detail"] == "Webhook signature verification failed"
 
         # 3. WebSocket Real-Time Packet Stream (query-string token refused; Bearer header accepted)
         with pytest.raises(WebSocketDisconnect):

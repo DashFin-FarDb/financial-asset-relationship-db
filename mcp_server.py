@@ -90,6 +90,40 @@ def _get_3d_layout_resource() -> str:
     )
 
 
+def _verify_mcp_operator_token(auth_token: str) -> str | None:
+    """Verify an operator JWT for MCP quarantine inspection; return a JSON error string on failure."""
+    token_clean = (auth_token or "").strip()
+    if not token_clean:
+        return json.dumps(
+            {"error": "authentication_required", "detail": "Operator auth_token is required"},
+            sort_keys=True,
+        )
+    try:
+        from api.auth import (
+            _build_credentials_exception,
+            _build_expired_exception,
+            _decode_username_from_token,
+            get_current_rebuild_operator_user,
+            get_user,
+        )
+        from src.config.settings import get_settings
+
+        settings = get_settings()
+        username = _decode_username_from_token(
+            token=token_clean,
+            credentials_exception=_build_credentials_exception(),
+            expired_exception=_build_expired_exception(),
+            request=None,
+        )
+        user = get_user(username)
+        if user is None or user.disabled:
+            return json.dumps({"error": "unauthorized", "detail": "Invalid or disabled principal"}, sort_keys=True)
+        get_current_rebuild_operator_user(current_user=user, settings=settings, request=None)
+        return None
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        return json.dumps({"error": "forbidden", "detail": type(exc).__name__}, sort_keys=True)
+
+
 def _register_mcp_handlers(mcp: FastMCP) -> None:
     """
     Register MCP handlers on the given FastMCP application.
@@ -243,8 +277,12 @@ def _register_mcp_handlers(mcp: FastMCP) -> None:
         except Exception as exc:  # pylint: disable=broad-exception-caught
             return json.dumps({"error": "ingestion_rejected", "detail": type(exc).__name__})
 
-    def get_grac_quarantine_summary(limit: int = 20) -> str:
-        """Return recent digest-only quarantine receipts and hash-chain verification status from MCP airlock runs."""
+    def get_grac_quarantine_summary(auth_token: str = "", limit: int = 20) -> str:
+        """Return recent digest-only quarantine receipts for an authenticated rebuild operator."""
+        auth_error = _verify_mcp_operator_token(auth_token)
+        if auth_error is not None:
+            return auth_error
+
         valid, count, err = _mcp_quarantine_ledger.verify_integrity()
         receipts = [r.to_dict() for r in _mcp_quarantine_ledger.recent_receipts(limit=max(1, min(limit, 100)))]
         return json.dumps(

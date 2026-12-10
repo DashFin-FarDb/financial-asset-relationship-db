@@ -20,6 +20,7 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, create_session_factory
 from src.data.db_models import AssetORM
 from src.data.repository import session_scope
@@ -80,9 +81,26 @@ def _load_entities(session: Session | None, entities_json_path: str | None) -> l
 
     if not by_id:
         sample_graph = create_sample_database()
-        resolver = DeterministicEntityResolver.from_fardb_assets(sample_graph.assets.values())
-        return list(resolver._by_id.values())  # pylint: disable=protected-access
+        return [
+            CanonicalEntity(
+                entity_id=str(asset.id),
+                symbol=str(getattr(asset, "symbol", asset.id)),
+                name=str(getattr(asset, "name", asset.id)),
+                entity_type=(
+                    "Bond"
+                    if type(asset).__name__ == "Bond"
+                    else str(getattr(getattr(asset, "asset_class", None), "value", type(asset).__name__))
+                ),
+            )
+            for asset in sample_graph.assets.values()
+        ]
     return list(by_id.values())
+
+
+def _read_bounded_file(confined_path: Path, *, max_bytes: int) -> bytes:
+    """Read up to ``max_bytes + 1`` bytes so oversized batch files cannot exhaust memory."""
+    with confined_path.open("rb") as handle:
+        return handle.read(max_bytes + 1)
 
 
 def _ingest_local_file(
@@ -95,7 +113,7 @@ def _ingest_local_file(
     default_effective_from_raw: str | None,
     dry_run: bool,
 ) -> IngestionBatchReport:
-    raw_bytes = confined_path.read_bytes()
+    raw_bytes = _read_bounded_file(confined_path, max_bytes=pipeline.max_batch_bytes)
     default_eff = (
         parse_strict_bitemporal_utc(default_effective_from_raw, field_name="default_effective_from")
         if default_effective_from_raw
@@ -166,9 +184,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proposer", default="cli:operator", help="GRAC proposer principal actor_id.")
     parser.add_argument("--default-effective-from", help="Fallback UTC ISO-8601 effective_from timestamp.")
     parser.add_argument(
-        "--min-confidence-bp", type=int, default=8500, help="Minimum confidence basis points [0..10000]."
+        "--min-confidence-bp",
+        type=int,
+        default=None,
+        help="Minimum confidence basis points [0..10000] (defaults to centralized settings).",
     )
-    parser.add_argument("--min-tie-margin-bp", type=int, default=300, help="Minimum tie-break margin basis points.")
+    parser.add_argument(
+        "--min-tie-margin-bp",
+        type=int,
+        default=None,
+        help="Minimum tie-break margin basis points (defaults to centralized settings).",
+    )
     parser.add_argument("--no-fuzzy", action="store_true", help="Disable Tier-4 fuzzy string matching.")
     parser.add_argument(
         "--dry-run", action="store_true", help="Run full security, digest, and fuzzy resolution with no DB writes."
@@ -193,19 +219,29 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not args.database_url:
         parser.error("--database-url is required unless --dry-run is specified.")
 
-    ledger = QuarantineLedger(spool_path=args.quarantine_spool)
+    settings = get_settings()
+    min_confidence_bp = (
+        args.min_confidence_bp if args.min_confidence_bp is not None else settings.grac_ingestion_min_confidence_bp
+    )
+    min_tie_margin_bp = (
+        args.min_tie_margin_bp if args.min_tie_margin_bp is not None else settings.grac_ingestion_min_tie_margin_bp
+    )
+    ledger = QuarantineLedger(spool_path=args.quarantine_spool or settings.grac_ingestion_quarantine_spool_path)
 
     with _optional_db_session(None if args.dry_run else args.database_url) as session:
         entities = _load_entities(session, args.entities_json)
         resolver = DeterministicEntityResolver(
             entities,
-            min_confidence_bp=args.min_confidence_bp,
-            min_tie_margin_bp=args.min_tie_margin_bp,
+            min_confidence_bp=min_confidence_bp,
+            min_tie_margin_bp=min_tie_margin_bp,
         )
         pipeline = IngestionAirlockPipeline(
             entity_resolver=resolver,
             normalizer=DirtyRecordNormalizer(),
             quarantine_ledger=ledger,
+            max_packet_bytes=settings.grac_ingestion_max_packet_bytes,
+            max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
+            max_batch_records=settings.grac_ingestion_max_batch_records,
             allow_fuzzy=not args.no_fuzzy,
         )
 
@@ -225,10 +261,14 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
             )
         else:
+            allowed_hosts = (
+                frozenset(args.allow_host) if args.allow_host else settings.grac_ingestion_allowed_outbound_hosts
+            )
             connector = ResilientGRACAPIConnector(
                 provider_name=args.source_id,
-                allowed_hosts=frozenset(args.allow_host),
+                allowed_hosts=allowed_hosts,
                 pipeline=pipeline,
+                max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
             )
             default_eff = (
                 parse_strict_bitemporal_utc(args.default_effective_from, field_name="default_effective_from")

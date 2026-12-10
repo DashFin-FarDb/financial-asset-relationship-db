@@ -10,6 +10,7 @@ Enforces:
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,6 +33,7 @@ from src.ingestion.security import (
     validate_outbound_url,
     validate_source_identifier,
 )
+from src.logic.reconciliation_engine import RebuildCancelledError
 
 UTC = timezone.utc
 
@@ -219,7 +221,7 @@ class ResilientGRACAPIConnector:
         last_exc: Exception | None = None
         for attempt in range(1, self.retry_policy.max_attempts + 1):
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("API pull cancelled")
+                raise RebuildCancelledError("API pull cancelled")
             self.circuit_breaker.before_call()
             try:
                 result = self._transport(validated_url, headers, self.timeout, self.max_batch_bytes)
@@ -232,9 +234,12 @@ class ResilientGRACAPIConnector:
                 if state.value == "open" or attempt >= self.retry_policy.max_attempts:
                     raise
                 delay = self.retry_policy.delay_for_attempt(attempt)
-                if cancel_event is not None:
-                    if cancel_event.wait(timeout=delay):
-                        raise RuntimeError("API pull cancelled during backoff") from exc
+                if delay > 0:
+                    if cancel_event is not None:
+                        if cancel_event.wait(timeout=delay):
+                            raise RebuildCancelledError("API pull cancelled during backoff") from exc
+                    else:
+                        time.sleep(delay)
                 continue
             self.circuit_breaker.record_success()
             return result

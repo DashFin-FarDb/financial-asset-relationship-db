@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import re
 import socket
 import threading
@@ -136,6 +137,14 @@ def _reject_non_finite_json_constant(constant: str) -> Any:
     raise PacketFramingError("non_finite_json_constant", (f"const:{constant[:16]}",))
 
 
+def _parse_finite_json_float(raw_float: str) -> float:
+    """Parse a JSON float and reject values that overflow to +/-Infinity."""
+    val = float(raw_float)
+    if not math.isfinite(val):
+        raise PacketFramingError("non_finite_json_constant", ("const:overflow",))
+    return val
+
+
 def sanitize_field_path(raw_path: str) -> str:
     """Sanitize a field name/path for safe diagnostic output (alphanumeric + punctuation cap)."""
     cleaned = re.sub(r"[^A-Za-z0-9_.\[\]@-]", "_", raw_path or "")
@@ -169,7 +178,7 @@ def _is_forbidden_credential_key(key: str) -> bool:
 
 
 def assert_no_embedded_credentials(payload: Any, *, path: str = "$") -> None:
-    """Scan keys and string values for embedded credentials; never echo matched values."""
+    """Scan all keys and bounded string values for embedded credentials; never echo matched values."""
     stack: list[tuple[Any, str]] = [(payload, path)]
     while stack:
         current, cur_path = stack.pop()
@@ -179,14 +188,20 @@ def assert_no_embedded_credentials(payload: Any, *, path: str = "$") -> None:
                 child_path = f"{cur_path}.{sanitize_field_path(key_str)}"
                 if _is_forbidden_credential_key(key_str):
                     raise SecretLeakDetectedError("suspected_secret_in_payload", (f"forbidden_key:{child_path}",))
+                if len(key_str) >= 16:
+                    for detector_name, pattern in _SECRET_VALUE_PATTERNS:
+                        if pattern.search(key_str):
+                            raise SecretLeakDetectedError(
+                                "suspected_secret_in_payload",
+                                (f"detector:{detector_name}", f"path:{child_path}"),
+                            )
                 stack.append((val, child_path))
         elif isinstance(current, list):
             for idx, item in enumerate(current):
                 stack.append((item, f"{cur_path}[{idx}]"))
         elif isinstance(current, str) and len(current) >= 16:
-            sample = current[:4096]
             for detector_name, pattern in _SECRET_VALUE_PATTERNS:
-                if pattern.search(sample):
+                if pattern.search(current):
                     raise SecretLeakDetectedError(
                         "suspected_secret_in_payload",
                         (f"detector:{detector_name}", f"path:{cur_path}"),
@@ -214,6 +229,7 @@ def parse_untrusted_json_packet(
             text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except PacketFramingError:
         raise
@@ -221,6 +237,8 @@ def parse_untrusted_json_packet(
         raise PacketFramingError("json_max_depth_exceeded") from exc
     except json.JSONDecodeError as exc:
         raise PacketFramingError("malformed_json", (f"line:{exc.lineno}", f"col:{exc.colno}")) from exc
+    except ValueError as exc:
+        raise PacketFramingError("malformed_json") from exc
 
     enforce_max_container_depth(parsed, max_depth=max_depth)
     if not isinstance(parsed, dict):
@@ -256,6 +274,7 @@ def parse_untrusted_json_batch(
             text,
             object_pairs_hook=_reject_duplicate_json_keys,
             parse_constant=_reject_non_finite_json_constant,
+            parse_float=_parse_finite_json_float,
         )
     except PacketFramingError:
         raise
@@ -263,6 +282,8 @@ def parse_untrusted_json_batch(
         raise PacketFramingError("json_max_depth_exceeded") from exc
     except json.JSONDecodeError as exc:
         raise PacketFramingError("malformed_json", (f"line:{exc.lineno}", f"col:{exc.colno}")) from exc
+    except ValueError as exc:
+        raise PacketFramingError("malformed_json") from exc
 
     enforce_max_container_depth(parsed, max_depth=max_depth + 1)
 
@@ -315,9 +336,14 @@ class NonceReplayCache:
         self._lock = threading.RLock()
         self._seen: dict[tuple[str, str], float] = {}
 
-    def check_and_record(self, source_id: str, nonce: str) -> bool:
-        """Return True and record ``(source_id, nonce)`` if unseen within TTL; False on replay."""
+    def check_and_record(self, source_id: str, nonce: str, *, ttl_seconds: float | None = None) -> bool:
+        """Return True and record ``(source_id, nonce)`` if unseen within TTL; False on replay.
+
+        Refuses to evict unexpired live nonces when at capacity (raises ``SignatureVerificationError``
+        fail-closed to prevent CWE-294 cache-flood replay attacks).
+        """
         now = self._clock()
+        effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
         key = (source_id, nonce)
         with self._lock:
             expired = [k for k, exp in self._seen.items() if exp <= now]
@@ -325,10 +351,9 @@ class NonceReplayCache:
                 del self._seen[k]
             if key in self._seen:
                 return False
-            while len(self._seen) >= self._max_entries:
-                oldest = next(iter(self._seen))
-                del self._seen[oldest]
-            self._seen[key] = now + self._ttl_seconds
+            if len(self._seen) >= self._max_entries:
+                raise SignatureVerificationError("replay_cache_capacity_exhausted")
+            self._seen[key] = now + effective_ttl
             return True
 
     def clear(self) -> None:
@@ -402,17 +427,18 @@ def verify_hmac_envelope(req: SignedPacketVerificationRequest) -> None:
     if abs(now_epoch - float(timestamp)) > float(req.replay_window_seconds):
         raise SignatureVerificationError("packet_timestamp_outside_replay_window")
 
-    if not req.replay_cache.check_and_record(source_id, nonce):
+    required_nonce_ttl = float(req.replay_window_seconds) * 2.0 + 60.0
+    if not req.replay_cache.check_and_record(source_id, nonce, ttl_seconds=required_nonce_ttl):
         raise SignatureVerificationError("packet_nonce_replayed")
 
 
 def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:
-    """Return True when ``addr`` belongs to a private, link-local, metadata, or reserved network."""
+    """Return True when ``addr`` is non-global (private, CGNAT 100.64/10, link-local, metadata, or reserved)."""
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
     if addr.is_loopback:
         return not allow_loopback
-    return addr.is_private or addr.is_link_local or addr.is_multicast or addr.is_reserved or addr.is_unspecified
+    return not addr.is_global
 
 
 def validate_outbound_url(

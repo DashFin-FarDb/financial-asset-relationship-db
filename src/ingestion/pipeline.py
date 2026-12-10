@@ -657,7 +657,7 @@ class IngestionAirlockPipeline:
             outcome = self._quarantine(
                 source_id=source_id[:32] if source_id else "invalid_source",
                 transport=transport,
-                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
+                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes or b""),
                 reason_code=reason,
             )
             self._observe_duration(transport, time.monotonic() - started)

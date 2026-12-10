@@ -274,6 +274,7 @@ async def ingest_json_batch(
         safe_source,
         str(dry_run),
         str(allow_fuzzy),
+        default_effective_from.isoformat() if default_effective_from is not None else "",
         compute_raw_sha256(raw_bytes),
     )
 
@@ -422,7 +423,7 @@ async def ingest_signed_webhook(
         )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Webhook signature verification failed: {exc.reason_code}",
+            detail="Webhook signature verification failed",
         ) from exc
 
     proposer_ctx = build_proposer_authority_context(
@@ -432,7 +433,7 @@ async def ingest_signed_webhook(
     stripped = raw_bytes.lstrip()
     with _assertion_repository_session() as session:
         pipeline = build_runtime_pipeline(session, settings)
-        if stripped.startswith(b"["):
+        if stripped.startswith(b"[") or (stripped.startswith(b"{") and b'"records"' in stripped[:256]):
             report = pipeline.ingest_raw_json_batch(
                 raw_bytes,
                 source_id=safe_source,
@@ -511,6 +512,18 @@ async def ingest_websocket_packets(
         correlation_id=websocket.headers.get("x-correlation-id"),
     )
 
+    with _assertion_repository_session() as init_session:
+        ws_resolver = build_entity_resolver_from_session(init_session, settings)
+    ws_pipeline = IngestionAirlockPipeline(
+        entity_resolver=ws_resolver,
+        normalizer=DirtyRecordNormalizer(),
+        quarantine_ledger=get_shared_quarantine_ledger(settings),
+        max_packet_bytes=settings.grac_ingestion_max_packet_bytes,
+        max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
+        max_batch_records=settings.grac_ingestion_max_batch_records,
+        allow_fuzzy=allow_fuzzy,
+    )
+
     window_started = time.monotonic()
     packets_in_window = 0
 
@@ -520,6 +533,11 @@ async def ingest_websocket_packets(
             msg_type = message.get("type")
             if msg_type == "websocket.disconnect":
                 break
+
+            # Re-verify token expiry/revocation and proposer RBAC before processing each packet.
+            if _authenticate_websocket_proposer(websocket, settings) is None:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
 
             now = time.monotonic()
             if now - window_started >= _WS_WINDOW_SECONDS:
@@ -537,22 +555,8 @@ async def ingest_websocket_packets(
             else:
                 continue
 
-            if len(raw_packet) > settings.grac_ingestion_max_packet_bytes:
-                with _assertion_repository_session() as session:
-                    pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
-                    outcome = pipeline.ingest_raw_packet(
-                        raw_packet[: settings.grac_ingestion_max_packet_bytes + 1],
-                        source_id=safe_source,
-                        transport="websocket",
-                        proposer_ctx=proposer_ctx,
-                        session=session,
-                    )
-                await websocket.send_json(_item_to_response(outcome).model_dump())
-                continue
-
             with _assertion_repository_session() as session:
-                pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
-                outcome = pipeline.ingest_raw_packet(
+                outcome = ws_pipeline.ingest_raw_packet(
                     raw_packet,
                     source_id=safe_source,
                     transport="websocket",

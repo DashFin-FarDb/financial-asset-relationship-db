@@ -235,11 +235,11 @@ class TestMCPConnectorsAndFastMCPTools:
             assert parsed_report["dry_run_valid_count"] == 1
             assert parsed_report["quarantined_count"] == 1
 
+            # Unauthenticated quarantine summary call must fail closed
             q_res = await mcp_app.call_tool("get_grac_quarantine_summary", {"limit": 5})
             q_text = q_res[0][0].text if isinstance(q_res, tuple) else q_res[0].text
             q_data = json.loads(q_text)
-            assert q_data["chain_valid"] is True
-            assert q_data["total_sequence"] >= 1
+            assert q_data["error"] == "authentication_required"
         finally:
             graph._graph.assets.clear()
             graph._graph.assets.update(original_assets)
