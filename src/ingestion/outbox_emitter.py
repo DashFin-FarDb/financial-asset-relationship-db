@@ -302,6 +302,11 @@ def plan_two_step_emission(
     if envelope.state == "EMITTED":
         if not envelope.emitted_assertion_id:
             raise OutboxConflictError("EMITTED staging item is missing emitted_assertion_id")
+        if envelope.emitted_assertion_id != deterministic_id:
+            raise OutboxConflictError(
+                f"EMITTED staging item emitted_assertion_id {envelope.emitted_assertion_id!r} "
+                f"conflicts with deterministic delivery target {deterministic_id!r}"
+            )
         if existing_graph_assertion_id is not None and existing_graph_assertion_id != envelope.emitted_assertion_id:
             raise OutboxConflictError(
                 f"graph assertion_id {existing_graph_assertion_id!r} conflicts with "

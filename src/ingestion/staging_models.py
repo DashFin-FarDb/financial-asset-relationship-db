@@ -195,8 +195,17 @@ def validate_bounded_str(value: str, field_name: str, max_len: int) -> str:
     return cleaned
 
 
-def _validate_metadata_only(obj: Any, *, depth: int = 0) -> None:
-    """Recursively enforce fail-closed metadata allowlist and bounded scalar values."""
+def _validate_metadata_only(obj: Any, *, depth: int = 0, budget: list[int] | None = None) -> None:
+    """Recursively enforce fail-closed metadata allowlist, bounded scalars, and running size budget."""
+    remaining = budget if budget is not None else [MAX_PAYLOAD_METADATA_JSON_BYTES]
+
+    def _consume(cost: int) -> None:
+        remaining[0] -= cost
+        if remaining[0] < 0:
+            raise AirlockValidationError(
+                f"payload_metadata_json exceeds maximum size of {MAX_PAYLOAD_METADATA_JSON_BYTES} bytes"
+            )
+
     if depth > 4:
         raise AirlockValidationError("payload_metadata nesting depth exceeds maximum allowed (4)")
     if isinstance(obj, (bytes, bytearray, memoryview)):
@@ -207,10 +216,13 @@ def _validate_metadata_only(obj: Any, *, depth: int = 0) -> None:
                 f"payload_metadata string value exceeds maximum length {MAX_METADATA_SCALAR_STR_LEN} "
                 "(raw evidence bodies are forbidden)"
             )
+        _consume(len(obj.encode("utf-8")) + 2)
         return
     if obj is None or isinstance(obj, (bool, int, float)):
+        _consume(len(str(obj)) + 1)
         return
     if isinstance(obj, Mapping):
+        _consume(2)
         for key, value in obj.items():
             if not isinstance(key, str):
                 raise AirlockValidationError("payload_metadata keys must be strings")
@@ -219,11 +231,14 @@ def _validate_metadata_only(obj: Any, *, depth: int = 0) -> None:
                 raise AirlockValidationError(
                     f"payload_metadata key {key!r} is not in ALLOWED_PAYLOAD_METADATA_KEYS (metadata/digests only)"
                 )
-            _validate_metadata_only(value, depth=depth + 1)
+            _consume(len(key.encode("utf-8")) + 4)
+            _validate_metadata_only(value, depth=depth + 1, budget=remaining)
         return
     if isinstance(obj, (list, tuple)):
+        _consume(2)
         for item in obj:
-            _validate_metadata_only(item, depth=depth + 1)
+            _consume(1)
+            _validate_metadata_only(item, depth=depth + 1, budget=remaining)
         return
     raise AirlockValidationError(f"payload_metadata contains unsupported value type: {type(obj).__name__}")
 
@@ -259,11 +274,13 @@ class AirlockStagingCreate:
     initial_state: AirlockStagingState = "PROPOSED"
 
     def __post_init__(self) -> None:
-        """Validate bounded identifiers, SHA-256 digests, initial state, and metadata-only payload."""
-        validate_bounded_str(self.tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
-        validate_bounded_str(self.delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
-        validate_bounded_str(self.source_id, "source_id", MAX_SOURCE_ID_LEN)
-        validate_bounded_str(self.actor_id, "actor_id", MAX_ACTOR_ID_LEN)
+        """Validate and normalize bounded identifiers, SHA-256 digests, initial state, and metadata-only payload."""
+        object.__setattr__(self, "tenant_id", validate_bounded_str(self.tenant_id, "tenant_id", MAX_TENANT_ID_LEN))
+        object.__setattr__(
+            self, "delivery_key", validate_bounded_str(self.delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
+        )
+        object.__setattr__(self, "source_id", validate_bounded_str(self.source_id, "source_id", MAX_SOURCE_ID_LEN))
+        object.__setattr__(self, "actor_id", validate_bounded_str(self.actor_id, "actor_id", MAX_ACTOR_ID_LEN))
         try:
             validate_sha256_hex(self.raw_packet_sha256, "raw_packet_sha256")
             if self.envelope_digest_sha256 is not None:
@@ -271,7 +288,9 @@ class AirlockStagingCreate:
         except OutboxValidationError as exc:
             raise AirlockValidationError(str(exc)) from exc
         if self.staging_id is not None:
-            validate_bounded_str(self.staging_id, "staging_id", MAX_STAGING_ID_LEN)
+            object.__setattr__(
+                self, "staging_id", validate_bounded_str(self.staging_id, "staging_id", MAX_STAGING_ID_LEN)
+            )
         if self.initial_state not in INITIAL_STAGING_STATES:
             raise AirlockValidationError(
                 f"initial_state must be one of {sorted(INITIAL_STAGING_STATES)}, got {self.initial_state!r}"

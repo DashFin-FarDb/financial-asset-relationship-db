@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from src.data.relationship_assertion_repository import RelationshipAssertionRepository
 from src.governance.relationship_assertion import (
     Assertion,
+    AssertionAsOf,
     AssertionEvent,
     AssertionProposal,
     AuthorityContext,
@@ -461,8 +462,8 @@ class AirlockStagingRepository:
         *,
         graph_repo: RelationshipAssertionRepository,
         expected_digest_sha256: str | None,
-    ) -> tuple[OutboxEmissionPlan, str | None]:
-        """Compute the two-step emission plan together with any existing graph assertion ID."""
+    ) -> tuple[OutboxEmissionPlan, AssertionAsOf | None]:
+        """Compute the two-step emission plan together with any existing graph assertion snapshot."""
         deterministic_id = derive_deterministic_assertion_id(item.tenant_id, item.delivery_key)
         existing_graph = graph_repo.get_as_of(deterministic_id, known_at=_MAX_KNOWN_AT)
         existing_graph_id = existing_graph.assertion.assertion_id if existing_graph is not None else None
@@ -480,7 +481,28 @@ class AirlockStagingRepository:
             raise AirlockStateTransitionError(str(exc)) from exc
         except OutboxValidationError as exc:
             raise AirlockValidationError(str(exc)) from exc
-        return plan, existing_graph_id
+        return plan, existing_graph
+
+    @staticmethod
+    def _existing_graph_effect(
+        existing_graph: AssertionAsOf | None,
+        *,
+        item: AirlockStagingItem,
+        target_assertion_id: str,
+    ) -> tuple[Assertion, AssertionEvent]:
+        """Extract and verify the existing graph assertion + initial Proposed event for idempotent replay."""
+        if existing_graph is None or not existing_graph.events:
+            raise AirlockConflictError(
+                f"staging item for delivery_key={item.delivery_key!r} expected existing assertion "
+                f"({target_assertion_id!r}) in grac.v1"
+            )
+        propose_event = existing_graph.events[0]
+        if propose_event.actor_id != item.actor_id:
+            raise AirlockAuthorityError(
+                f"existing graph assertion actor_id ({propose_event.actor_id!r}) does not match "
+                f"staged upstream actor_id ({item.actor_id!r})"
+            )
+        return existing_graph.assertion, propose_event
 
     def emit_approved_to_grac(
         self,
@@ -521,30 +543,37 @@ class AirlockStagingRepository:
                     f"staged upstream actor_id ({item.actor_id!r})"
                 )
 
-            plan, existing_graph_id = self._build_emission_plan(
+            plan, existing_graph = self._build_emission_plan(
                 item,
                 graph_repo=graph_repo,
                 expected_digest_sha256=expected_digest_sha256,
             )
-            proposal = proposal_builder(item, plan.target_assertion_id)
-            if proposal.assertion_id != plan.target_assertion_id:
-                raise AirlockValidationError(
-                    f"proposal_builder returned assertion_id={proposal.assertion_id!r}, "
-                    f"expected deterministic target {plan.target_assertion_id!r}"
-                )
 
             if plan.action == "already_emitted":
-                if existing_graph_id is None:
-                    raise AirlockConflictError(
-                        f"EMITTED staging item for delivery_key={clean_key!r} has no matching assertion "
-                        f"({plan.target_assertion_id!r}) in grac.v1"
-                    )
-                assertion, event = graph_repo.propose(proposal, proposer_ctx)
+                assertion, event = self._existing_graph_effect(
+                    existing_graph,
+                    item=item,
+                    target_assertion_id=plan.target_assertion_id,
+                )
                 return item, assertion, event
 
-            # Step 1: Propose (or idempotently verify on retry) and DURABLY commit in grac.v1.
-            assertion, event = graph_repo.propose(proposal, proposer_ctx)
-            commit_graph()
+            if plan.action == "idempotent_ack":
+                # Crash recovery: graph assertion already committed; verify actor binding without re-proposing.
+                assertion, event = self._existing_graph_effect(
+                    existing_graph,
+                    item=item,
+                    target_assertion_id=plan.target_assertion_id,
+                )
+            else:
+                proposal = proposal_builder(item, plan.target_assertion_id)
+                if proposal.assertion_id != plan.target_assertion_id:
+                    raise AirlockValidationError(
+                        f"proposal_builder returned assertion_id={proposal.assertion_id!r}, "
+                        f"expected deterministic target {plan.target_assertion_id!r}"
+                    )
+                # Step 1: Propose and DURABLY commit in grac.v1.
+                assertion, event = graph_repo.propose(proposal, proposer_ctx)
+                commit_graph()
 
             if on_graph_committed is not None:
                 on_graph_committed(assertion.assertion_id)
