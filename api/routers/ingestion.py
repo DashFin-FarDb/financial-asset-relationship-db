@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 import time
-from datetime import datetime
-from threading import RLock
-from typing import Annotated
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Lock, RLock
+from typing import Annotated, NoReturn
 
 from fastapi import (
     APIRouter,
@@ -22,12 +24,26 @@ from fastapi import (
     status,
 )
 from sqlalchemy import select
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.config.settings import Settings, get_settings
+from src.data.database import create_engine_from_url
 from src.data.db_models import AssetORM
+from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from src.governance.relationship_assertion import (
+    AssertionProposal,
+    AuthorityRole,
+    ConcurrencyConflict,
+    IllegalTransition,
+    SupersessionCycle,
+    UnauthorizedTransition,
+    ValidationError,
+)
 from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
 from src.ingestion.normalizer import DirtyRecordNormalizer
+from src.ingestion.outbox_emitter import AirlockStagingState
 from src.ingestion.pipeline import (
     IngestionAirlockPipeline,
     IngestionBatchReport,
@@ -44,6 +60,16 @@ from src.ingestion.security import (
     validate_source_identifier,
     verify_hmac_envelope,
 )
+from src.ingestion.staging_models import (
+    AirlockAuthorityError,
+    AirlockConflictError,
+    AirlockNotFoundError,
+    AirlockStagingCreate,
+    AirlockStagingItem,
+    AirlockStateTransitionError,
+    AirlockValidationError,
+)
+from src.ingestion.staging_repository import AirlockStagingRepository
 
 from ..auth import (
     _SECURITY_AUDIT_ACCESS_DENIED,
@@ -59,6 +85,14 @@ from ..auth import (
     get_user,
 )
 from ..graph_lifecycle import get_graph
+from ..graph_lifecycle_providers import (
+    GraphPersistenceInvalidUrlError,
+    GraphPersistenceNonDurableError,
+    GraphPersistenceNotConfiguredError,
+    get_graph_lifecycle_settings,
+    resolve_durable_graph_persistence_url,
+    resolve_hosted_graph_database_url,
+)
 from ..idempotency import (
     IdempotencyConflictError,
     IdempotencyStore,
@@ -67,6 +101,12 @@ from ..idempotency import (
     normalize_idempotency_key,
 )
 from ..ingestion_models import (
+    AirlockStageItemRequest,
+    AirlockStageItemResponse,
+    AirlockStagingDecisionRequest,
+    AirlockStagingEmitRequest,
+    AirlockStagingEmitResponse,
+    AirlockStagingListResponse,
     IngestionBatchResponse,
     IngestionItemResponse,
     QuarantineCandidateResponse,
@@ -74,7 +114,7 @@ from ..ingestion_models import (
     QuarantineReceiptResponse,
 )
 from ..tenant_context import DEFAULT_TENANT_ID, TenantContext, get_tenant_context, normalize_tenant_id
-from .assertions import _assertion_repository_session
+from .assertions import _assertion_repository_session, _authority_context
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -84,10 +124,237 @@ _WS_MAX_PACKETS_PER_WINDOW = 120
 _WS_WINDOW_SECONDS = 10.0
 
 _airlock_state_lock = RLock()
+_airlock_staging_lock = Lock()
 _shared_quarantine_ledger: QuarantineLedger | None = None
 _shared_quarantine_spool_key: str | None = None
 _shared_replay_cache = NonceReplayCache()
 ingestion_idempotency_store = IdempotencyStore()
+_INTERNAL_ERROR_DETAIL = "An internal error occurred. Please try again later."
+_MAX_KNOWN_AT = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+_METADATA_PROPOSAL_EXACT_FIELDS: tuple[str, ...] = (
+    "predicate_id",
+    "subject_id",
+    "object_id",
+    "method_id",
+    "confidence_status",
+    "confidence_bp",
+    "confidence_type",
+    "confidence_method",
+)
+
+_AIRLOCK_ERROR_STATUSES: dict[type[Exception], int] = {
+    AirlockAuthorityError: status.HTTP_403_FORBIDDEN,
+    AirlockNotFoundError: status.HTTP_404_NOT_FOUND,
+    AirlockStateTransitionError: status.HTTP_409_CONFLICT,
+    AirlockConflictError: status.HTTP_409_CONFLICT,
+    AirlockValidationError: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    ConcurrencyConflict: status.HTTP_409_CONFLICT,
+    SupersessionCycle: status.HTTP_409_CONFLICT,
+    UnauthorizedTransition: status.HTTP_403_FORBIDDEN,
+    ValidationError: status.HTTP_422_UNPROCESSABLE_ENTITY,
+    IllegalTransition: status.HTTP_422_UNPROCESSABLE_ENTITY,
+}
+
+
+class _AirlockStagingPersistenceRuntime:
+    """Reusable URL-scoped engine and repository for ADR 0014 airlock staging."""
+
+    def __init__(self) -> None:
+        self.url: str | None = None
+        self.engine: Engine | None = None
+        self.repository: AirlockStagingRepository | None = None
+
+
+_airlock_staging_runtime = _AirlockStagingPersistenceRuntime()
+
+
+def _sqlite_file_path(url: str) -> Path | None:
+    """Return the resolved filesystem path for a file-backed SQLite URL, else None."""
+    try:
+        parsed = make_url(url)
+    except Exception:
+        return None
+    if parsed.get_backend_name() != "sqlite" or not parsed.database or parsed.database == ":memory:":
+        return None
+    raw_db = parsed.database
+    if raw_db.startswith("file:"):
+        raw_db = raw_db[5:].split("?", 1)[0]
+        if not raw_db or raw_db == ":memory:":
+            return None
+    return Path(raw_db).resolve()
+
+
+def _is_postgres_url(url: str) -> bool:
+    """Return True when ``url`` uses a PostgreSQL dialect scheme."""
+    lowered = url.strip().lower()
+    return lowered.startswith(("postgresql://", "postgresql+", "postgres://"))
+
+
+def _select_raw_staging_url(
+    lifecycle_settings: object,
+    hosted_graph_url: str | None,
+) -> tuple[str | None, bool]:
+    """Select the raw ADR 0014 staging URL and whether it was explicitly configured."""
+    explicit_coord_env = (os.getenv("COORDINATION_DATABASE_URL") or "").strip()
+    if explicit_coord_env:
+        return explicit_coord_env, True
+
+    coordination_setting = getattr(lifecycle_settings, "coordination_database_url", None)
+    database_setting = getattr(lifecycle_settings, "database_url", None)
+    clean_coord = coordination_setting.strip() if isinstance(coordination_setting, str) else ""
+    clean_db = database_setting.strip() if isinstance(database_setting, str) else ""
+
+    if clean_coord and (clean_coord != clean_db or _is_postgres_url(clean_coord)):
+        return clean_coord, True
+    return (hosted_graph_url or clean_coord or None), False
+
+
+def _maybe_isolate_sqlite_staging_url(
+    resolved_staging_url: str,
+    hosted_graph_url: str | None,
+    *,
+    explicit_staging_configured: bool,
+) -> str:
+    """Prevent SQLite two-connection BEGIN IMMEDIATE deadlocks against the graph database."""
+    if not hosted_graph_url:
+        return resolved_staging_url
+    staging_sqlite_path = _sqlite_file_path(resolved_staging_url)
+    if staging_sqlite_path is None:
+        return resolved_staging_url
+    try:
+        resolved_graph_url = resolve_durable_graph_persistence_url(hosted_graph_url)
+    except GraphPersistenceInvalidUrlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Graph database URL is misconfigured for airlock staging isolation",
+        ) from exc
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
+        return resolved_staging_url
+
+    graph_sqlite_path = _sqlite_file_path(resolved_graph_url)
+    if graph_sqlite_path is not None and graph_sqlite_path == staging_sqlite_path:
+        if explicit_staging_configured:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "SQLite COORDINATION_DATABASE_URL must use a separate file from "
+                    "ASSET_GRAPH_DATABASE_URL to avoid writer-lock deadlocks"
+                ),
+            )
+        suffix = staging_sqlite_path.suffix or ".db"
+        sibling_path = staging_sqlite_path.with_name(f"{staging_sqlite_path.stem}_airlock_staging{suffix}")
+        return f"sqlite:///{sibling_path.as_posix()}"
+    return resolved_staging_url
+
+
+def _resolve_airlock_staging_persistence_url() -> str:
+    """Resolve the durable database URL for ADR 0014 airlock staging persistence."""
+    lifecycle_settings = get_graph_lifecycle_settings()
+    hosted_graph_url = resolve_hosted_graph_database_url(lifecycle_settings)
+    raw_url, explicit_staging_configured = _select_raw_staging_url(lifecycle_settings, hosted_graph_url)
+
+    try:
+        resolved_staging_url = resolve_durable_graph_persistence_url(raw_url)
+    except GraphPersistenceInvalidUrlError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Airlock staging database is misconfigured",
+        ) from exc
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Airlock staging database not configured",
+        ) from exc
+
+    return _maybe_isolate_sqlite_staging_url(
+        resolved_staging_url,
+        hosted_graph_url,
+        explicit_staging_configured=explicit_staging_configured,
+    )
+
+
+def _airlock_staging_repository_for_url(persistence_url: str) -> AirlockStagingRepository:
+    """Reuse one dialect-aware ``AirlockStagingRepository`` until the configured URL changes."""
+    with _airlock_staging_lock:
+        if _airlock_staging_runtime.url == persistence_url and _airlock_staging_runtime.repository is not None:
+            return _airlock_staging_runtime.repository
+
+        engine = create_engine_from_url(persistence_url)
+        try:
+            repo = AirlockStagingRepository(engine)
+            if make_url(persistence_url).get_backend_name() == "sqlite":
+                repo.ensure_sqlite_schema()
+        except Exception:
+            engine.dispose()
+            raise
+
+        previous_engine = _airlock_staging_runtime.engine
+        _airlock_staging_runtime.url = persistence_url
+        _airlock_staging_runtime.engine = engine
+        _airlock_staging_runtime.repository = repo
+
+        if previous_engine is not None:
+            previous_engine.dispose()
+        return repo
+
+
+def get_airlock_staging_repository() -> AirlockStagingRepository:
+    """Return the dialect-aware ADR 0014 ``AirlockStagingRepository`` dependency."""
+    try:
+        persistence_url = _resolve_airlock_staging_persistence_url()
+        return _airlock_staging_repository_for_url(persistence_url)
+    except HTTPException:
+        raise
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Airlock staging database is unavailable",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=_INTERNAL_ERROR_DETAIL,
+        ) from exc
+
+
+def _raise_airlock_error(exc: Exception) -> NoReturn:
+    """Map ADR 0014 airlock and GRAC domain errors to bounded HTTP responses."""
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, SQLAlchemyError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Airlock staging database is unavailable",
+        ) from exc
+    for exc_type, code in _AIRLOCK_ERROR_STATUSES.items():
+        if isinstance(exc, exc_type):
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=_INTERNAL_ERROR_DETAIL,
+    ) from exc
+
+
+def _staging_item_to_response(item: AirlockStagingItem) -> AirlockStageItemResponse:
+    """Convert an immutable ``AirlockStagingItem`` domain snapshot into its API response model."""
+    return AirlockStageItemResponse(
+        staging_id=item.staging_id,
+        tenant_id=item.tenant_id,
+        delivery_key=item.delivery_key,
+        state=item.state,
+        envelope_digest_sha256=item.envelope_digest_sha256,
+        raw_packet_sha256=item.raw_packet_sha256,
+        source_id=item.source_id,
+        actor_id=item.actor_id,
+        reviewer_id=item.reviewer_id,
+        decision_rationale=item.decision_rationale,
+        payload_metadata=item.payload_metadata,
+        emitted_assertion_id=item.emitted_assertion_id,
+        emitted_event_id=item.emitted_event_id,
+        created_at=item.created_at,
+        updated_at=item.updated_at,
+        emitted_at=item.emitted_at,
+    )
 
 
 def get_shared_quarantine_ledger(settings: Settings | None = None) -> QuarantineLedger:
@@ -103,11 +370,18 @@ def get_shared_quarantine_ledger(settings: Settings | None = None) -> Quarantine
 
 
 def reset_ingestion_runtime_state() -> None:
-    """Clear process-local replay, idempotency, and quarantine singletons for test isolation."""
+    """Clear process-local replay, idempotency, staging, and quarantine singletons for test isolation."""
     global _shared_quarantine_ledger, _shared_quarantine_spool_key
     with _airlock_state_lock:
         _shared_quarantine_ledger = None
         _shared_quarantine_spool_key = None
+    with _airlock_staging_lock:
+        previous_engine = _airlock_staging_runtime.engine
+        _airlock_staging_runtime.url = None
+        _airlock_staging_runtime.engine = None
+        _airlock_staging_runtime.repository = None
+        if previous_engine is not None:
+            previous_engine.dispose()
     _shared_replay_cache.clear()
     ingestion_idempotency_store.clear()
 
@@ -634,3 +908,219 @@ def inspect_quarantine_ledger(
         total_sequence=ledger.total_sequence,
         receipts=[_receipt_to_response(r) for r in receipts],
     )
+
+
+@router.post("/api/ingestion/staging", response_model=AirlockStageItemResponse)
+def stage_airlock_item(
+    payload: AirlockStageItemRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
+) -> AirlockStageItemResponse:
+    """Stage a metadata-only item in the tenant-isolated ADR 0014 airlock staging store."""
+    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    try:
+        create_req = AirlockStagingCreate(
+            tenant_id=tenant_ctx.tenant_id,
+            delivery_key=payload.delivery_key,
+            raw_packet_sha256=payload.raw_packet_sha256,
+            source_id=payload.source_id,
+            actor_id=current_user.username,
+            payload_metadata=payload.payload_metadata,
+            envelope_digest_sha256=payload.envelope_digest_sha256,
+            staging_id=payload.staging_id,
+            initial_state=payload.initial_state,
+        )
+        item = staging_repo.stage_item(create_req)
+        return _staging_item_to_response(item)
+    except Exception as exc:
+        _raise_airlock_error(exc)
+
+
+def _validate_proposal_matches_approved_metadata(
+    item: AirlockStagingItem,
+    payload: AirlockStagingEmitRequest,
+) -> None:
+    """Reject any emit field that contradicts the approved immutable staging metadata."""
+    meta = item.payload_metadata
+    mismatches: list[str] = []
+    for field_name in _METADATA_PROPOSAL_EXACT_FIELDS:
+        if field_name in meta and meta[field_name] != getattr(payload, field_name):
+            mismatches.append(field_name)
+
+    for dt_field in ("effective_from", "effective_to"):
+        if dt_field not in meta:
+            continue
+        staged_raw = meta[dt_field]
+        payload_dt: datetime | None = getattr(payload, dt_field)
+        if staged_raw is None:
+            if payload_dt is not None:
+                mismatches.append(dt_field)
+            continue
+        if not isinstance(staged_raw, str) or payload_dt is None:
+            mismatches.append(dt_field)
+            continue
+        normalized_raw = staged_raw[:-1] + "+00:00" if staged_raw.endswith(("Z", "z")) else staged_raw
+        try:
+            staged_dt = datetime.fromisoformat(normalized_raw)
+            if staged_dt.utcoffset() is None:
+                staged_dt = staged_dt.replace(tzinfo=timezone.utc)
+            staged_utc = staged_dt.astimezone(timezone.utc)
+            payload_utc = payload_dt.astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            mismatches.append(dt_field)
+            continue
+        if staged_utc != payload_utc:
+            mismatches.append(dt_field)
+
+    if mismatches:
+        raise AirlockConflictError(
+            f"emit payload does not match approved staging metadata for fields: {', '.join(mismatches)}"
+        )
+
+
+@router.get("/api/ingestion/staging", response_model=AirlockStagingListResponse)
+def list_airlock_staging_items(
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
+    state: Annotated[AirlockStagingState | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AirlockStagingListResponse:
+    """List ADR 0014 airlock staging items strictly scoped to the caller's tenant."""
+    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    try:
+        items, total = staging_repo.list_items(
+            tenant_id=tenant_ctx.tenant_id,
+            state=state,
+            limit=limit,
+            offset=offset,
+        )
+        return AirlockStagingListResponse(
+            items=[_staging_item_to_response(item) for item in items],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+    except Exception as exc:
+        _raise_airlock_error(exc)
+
+
+@router.get("/api/ingestion/staging/{staging_id}", response_model=AirlockStageItemResponse)
+def get_airlock_staging_item(
+    staging_id: str,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
+) -> AirlockStageItemResponse:
+    """Fetch one ADR 0014 airlock staging item strictly scoped to the caller's tenant."""
+    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    try:
+        item = staging_repo.get_item(tenant_id=tenant_ctx.tenant_id, staging_id=staging_id)
+    except Exception as exc:
+        _raise_airlock_error(exc)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"airlock staging item {staging_id!r} not found",
+        )
+    return _staging_item_to_response(item)
+
+
+@router.post("/api/ingestion/staging/{staging_id}/decision", response_model=AirlockStageItemResponse)
+def decide_airlock_staging_item(
+    staging_id: str,
+    payload: AirlockStagingDecisionRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
+) -> AirlockStageItemResponse:
+    """Apply an authorized reviewer decision (approve/reject/revoke/supersede) to a staged item."""
+    reviewer = get_current_rebuild_operator_user(
+        current_user=current_user,
+        settings=get_settings(),
+        request=request,
+    )
+    reviewer_role: AuthorityRole = "retractor" if payload.decision == "revoke" else "acceptor"
+    reviewer_ctx = _authority_context(reviewer.username, reviewer_role, request)
+    decision_handlers = {
+        "approve": staging_repo.approve_for_emission,
+        "reject": staging_repo.reject_item,
+        "revoke": staging_repo.revoke_item,
+        "supersede": staging_repo.supersede_item,
+    }
+    handler = decision_handlers[payload.decision]
+    try:
+        updated = handler(
+            tenant_id=tenant_ctx.tenant_id,
+            staging_id=staging_id,
+            reviewer_ctx=reviewer_ctx,
+            rationale=payload.rationale,
+        )
+        return _staging_item_to_response(updated)
+    except Exception as exc:
+        _raise_airlock_error(exc)
+
+
+@router.post("/api/ingestion/staging/{delivery_key}/emit", response_model=AirlockStagingEmitResponse)
+def emit_airlock_staging_item(
+    delivery_key: str,
+    payload: AirlockStagingEmitRequest,
+    request: Request,
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
+) -> AirlockStagingEmitResponse:
+    """Execute the idempotent two-step outbox handoff from ADR 0014 staging into GRAC ``Proposed``."""
+    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    proposer_ctx = _authority_context(current_user.username, "proposer", request)
+
+    def _build_proposal(item: AirlockStagingItem, target_assertion_id: str) -> AssertionProposal:
+        """Build an ``AssertionProposal`` verified against approved immutable staging metadata."""
+        _validate_proposal_matches_approved_metadata(item, payload)
+        return AssertionProposal(
+            assertion_id=target_assertion_id,
+            predicate_id=payload.predicate_id,
+            subject_id=payload.subject_id,
+            object_id=payload.object_id,
+            method_id=payload.method_id,
+            proposition=payload.proposition,
+            confidence_status=payload.confidence_status,
+            confidence_bp=payload.confidence_bp,
+            confidence_type=payload.confidence_type,
+            confidence_method=payload.confidence_method,
+            effective_from=payload.effective_from,
+            effective_to=payload.effective_to,
+        )
+
+    with _assertion_repository_session() as graph_session:
+        graph_repo = RelationshipAssertionRepository(graph_session)
+        try:
+            emitted_item, assertion, event, action = staging_repo.emit_approved_to_grac_with_outcome(
+                tenant_id=tenant_ctx.tenant_id,
+                delivery_key=delivery_key,
+                proposal_builder=_build_proposal,
+                proposer_ctx=proposer_ctx,
+                graph_repo=graph_repo,
+                commit_graph=graph_session.commit,
+                expected_digest_sha256=payload.expected_digest_sha256,
+            )
+            current_state = event.to_state
+            if action != "emit":
+                current_as_of = graph_repo.get_as_of(assertion.assertion_id, known_at=_MAX_KNOWN_AT)
+                if current_as_of is not None:
+                    current_state = current_as_of.state
+            return AirlockStagingEmitResponse(
+                staging_item=_staging_item_to_response(emitted_item),
+                assertion_id=assertion.assertion_id,
+                event_id=event.event_id,
+                assertion_state=current_state,
+                idempotent_replay=action != "emit",
+            )
+        except Exception as exc:
+            _raise_airlock_error(exc)

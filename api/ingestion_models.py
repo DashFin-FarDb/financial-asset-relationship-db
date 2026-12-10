@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from datetime import datetime, timedelta
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from typing_extensions import Self
+
+from src.governance.relationship_assertion import LifecycleState
+from src.ingestion.outbox_emitter import AirlockStagingState
+from src.ingestion.staging_models import AirlockValidationError, serialize_payload_metadata
 
 
 class IngestionItemResponse(BaseModel):
@@ -81,3 +87,129 @@ class QuarantineInspectionResponse(BaseModel):
     head_sha256: str
     total_sequence: int
     receipts: list[QuarantineReceiptResponse]
+
+
+class AirlockStageItemRequest(BaseModel):
+    """Request body for staging an item in the ADR 0014 airlock outbox."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    delivery_key: str = Field(min_length=1, max_length=128)
+    raw_packet_sha256: str = Field(min_length=1, max_length=128)
+    source_id: str = Field(min_length=1, max_length=128)
+    payload_metadata: dict[str, Any] = Field(default_factory=dict)
+    envelope_digest_sha256: str | None = None
+    staging_id: str | None = Field(default=None, min_length=1, max_length=64)
+    initial_state: Literal["PROPOSED", "ESCALATED"] = "PROPOSED"
+
+    @field_validator("delivery_key", "staging_id")
+    @classmethod
+    def validate_path_safe_identifier(cls, value: str | None) -> str | None:
+        """Ensure path-addressed identifiers are stripped and contain no path separators or control chars."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("identifier must not be blank")
+        if cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+            raise ValueError("identifier must not contain path separators or dot-segment traversal")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("identifier must not contain control characters")
+        return cleaned
+
+    @field_validator("payload_metadata")
+    @classmethod
+    def validate_payload_metadata_allowlist(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """Enforce the canonical ADR 0014 fail-closed metadata allowlist at the API boundary."""
+        try:
+            serialize_payload_metadata(value)
+        except AirlockValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        return value
+
+
+class AirlockStageItemResponse(BaseModel):
+    """Tenant-scoped snapshot of a staged ADR 0014 airlock item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    staging_id: str
+    tenant_id: str
+    delivery_key: str
+    state: AirlockStagingState
+    envelope_digest_sha256: str
+    raw_packet_sha256: str
+    source_id: str
+    actor_id: str
+    reviewer_id: str | None = None
+    decision_rationale: str | None = None
+    payload_metadata: dict[str, Any]
+    emitted_assertion_id: str | None = None
+    emitted_event_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    emitted_at: datetime | None = None
+
+
+class AirlockStagingListResponse(BaseModel):
+    """Paginated tenant-scoped list of ADR 0014 airlock staging items."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[AirlockStageItemResponse]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=200)
+    offset: int = Field(ge=0)
+
+
+class AirlockStagingDecisionRequest(BaseModel):
+    """Authorized reviewer decision against a staged ADR 0014 airlock item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approve", "reject", "revoke", "supersede"]
+    rationale: str = Field(min_length=1, max_length=4096)
+
+
+class AirlockStagingEmitRequest(BaseModel):
+    """Proposal payload for idempotent two-step outbox emission into GRAC."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    predicate_id: str = Field(min_length=1)
+    subject_id: str = Field(min_length=1)
+    object_id: str = Field(min_length=1)
+    method_id: str = Field(min_length=1)
+    proposition: str = Field(min_length=1)
+    effective_from: datetime
+    effective_to: datetime | None = None
+    confidence_status: Literal["assessed", "not_assessed"] = "not_assessed"
+    confidence_bp: int | None = None
+    confidence_type: str | None = None
+    confidence_method: str | None = None
+    expected_digest_sha256: str | None = None
+
+    @model_validator(mode="after")
+    def validate_effective_interval(self) -> Self:
+        """Require timezone-aware UTC datetimes and reject inverted effective intervals."""
+        if self.effective_from.utcoffset() != timedelta(0):
+            raise ValueError("effective_from must be a timezone-aware UTC datetime")
+        if self.effective_to is None:
+            return self
+        if self.effective_to.utcoffset() != timedelta(0):
+            raise ValueError("effective_to must be a timezone-aware UTC datetime")
+        if self.effective_to < self.effective_from:
+            raise ValueError("effective_to must not precede effective_from")
+        return self
+
+
+class AirlockStagingEmitResponse(BaseModel):
+    """Response returned after idempotent two-step outbox emission into GRAC."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    staging_item: AirlockStageItemResponse
+    assertion_id: str
+    event_id: str
+    assertion_state: LifecycleState
+    idempotent_replay: bool = False

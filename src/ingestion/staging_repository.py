@@ -38,6 +38,7 @@ from src.ingestion.outbox_emitter import (
     OutboxAuthorityError,
     OutboxConflictError,
     OutboxEmissionPlan,
+    OutboxPlanAction,
     OutboxTransitionError,
     OutboxValidationError,
     compute_envelope_digest,
@@ -534,7 +535,7 @@ class AirlockStagingRepository:
             AirlockStagingRepository._verify_proposition_match(existing_graph.assertion, expected_proposal)
         return existing_graph.assertion, propose_event
 
-    def emit_approved_to_grac(
+    def emit_approved_to_grac_with_outcome(
         self,
         *,
         tenant_id: str,
@@ -545,8 +546,8 @@ class AirlockStagingRepository:
         commit_graph: Callable[[], None],
         expected_digest_sha256: str | None = None,
         on_graph_committed: Callable[[str], None] | None = None,
-    ) -> tuple[AirlockStagingItem, Assertion, AssertionEvent]:
-        """Execute the idempotent two-step outbox handoff (``APPROVED_PENDING_EMIT -> EMITTED``).
+    ) -> tuple[AirlockStagingItem, Assertion, AssertionEvent, OutboxPlanAction]:
+        """Execute the idempotent two-step outbox handoff and return the locked ``OutboxPlanAction``.
 
         Holds the staging row write lock across Step 1 (graph proposal + mandatory durable
         ``commit_graph()``) and Step 2 (staging ``EMITTED`` commit) so concurrent reviewer
@@ -580,12 +581,19 @@ class AirlockStagingRepository:
             )
 
             if plan.action == "already_emitted":
+                expected_proposal = proposal_builder(item, plan.target_assertion_id)
+                if expected_proposal.assertion_id != plan.target_assertion_id:
+                    raise AirlockValidationError(
+                        f"proposal_builder returned assertion_id={expected_proposal.assertion_id!r}, "
+                        f"expected deterministic target {plan.target_assertion_id!r}"
+                    )
                 assertion, event = self._existing_graph_effect(
                     existing_graph,
                     item=item,
                     target_assertion_id=plan.target_assertion_id,
+                    expected_proposal=expected_proposal,
                 )
-                return item, assertion, event
+                return item, assertion, event, plan.action
 
             if plan.action == "idempotent_ack":
                 # Crash recovery: verify proposition & actor binding, and ensure graph transaction is durably committed.
@@ -624,7 +632,32 @@ class AirlockStagingRepository:
             row.emitted_at = now
             row.updated_at = now
             session.flush()
-            return _orm_to_item(row), assertion, event
+            return _orm_to_item(row), assertion, event, plan.action
+
+    def emit_approved_to_grac(
+        self,
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
+        proposer_ctx: AuthorityContext,
+        graph_repo: RelationshipAssertionRepository,
+        commit_graph: Callable[[], None],
+        expected_digest_sha256: str | None = None,
+        on_graph_committed: Callable[[str], None] | None = None,
+    ) -> tuple[AirlockStagingItem, Assertion, AssertionEvent]:
+        """Execute the idempotent two-step outbox handoff (``APPROVED_PENDING_EMIT -> EMITTED``)."""
+        item, assertion, event, _action = self.emit_approved_to_grac_with_outcome(
+            tenant_id=tenant_id,
+            delivery_key=delivery_key,
+            proposal_builder=proposal_builder,
+            proposer_ctx=proposer_ctx,
+            graph_repo=graph_repo,
+            commit_graph=commit_graph,
+            expected_digest_sha256=expected_digest_sha256,
+            on_graph_committed=on_graph_committed,
+        )
+        return item, assertion, event
 
     def get_item(self, *, tenant_id: str, staging_id: str) -> AirlockStagingItem | None:
         """Fetch a single staging item by ID, strictly scoped to ``tenant_id``."""
