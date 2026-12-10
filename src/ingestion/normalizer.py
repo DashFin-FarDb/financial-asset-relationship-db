@@ -346,7 +346,7 @@ def canonicalize_record_headers(raw_record: Mapping[str, Any]) -> tuple[dict[str
         canonical, repaired = _resolve_field_header(key_str)
         if canonical is None:
             continue
-        cleaned_val = raw_val if isinstance(raw_val, datetime) else clean_lexical_text(raw_val)
+        cleaned_val = raw_val if isinstance(raw_val, (datetime, bool)) else clean_lexical_text(raw_val)
         prev_cleaned = cleaned_seen.get(canonical)
         if prev_cleaned is not None and cleaned_val is not None:
             if str(prev_cleaned) != str(cleaned_val):
@@ -369,10 +369,13 @@ def canonicalize_record_headers(raw_record: Mapping[str, Any]) -> tuple[dict[str
 _MAX_EPOCH_SECONDS = 4_102_444_800.0  # 2100-01-01T00:00:00Z
 _MIN_UNAMBIGUOUS_EPOCH_MS = 631_152_000_000.0  # 1990-01-01T00:00:00Z (12 digits)
 _MAX_EPOCH_MS = 4_102_444_800_000.0  # 2100-01-01T00:00:00Z (13 digits)
+_MAX_EPOCH_MS_INT = 4_102_444_800_000
 
 
 def _parse_epoch_timestamp_utc(raw_value: int | float, safe_field: str) -> datetime:
     """Convert unambiguous epoch seconds [1970..2100] or 12/13-digit milliseconds [1990..2100] to UTC."""
+    if isinstance(raw_value, int) and (raw_value < 0 or raw_value > _MAX_EPOCH_MS_INT):
+        raise NormalizationFailure("epoch_timestamp_out_of_bounds", (f"field:{safe_field}",))
     epoch = float(raw_value)
     if 0.0 <= epoch <= _MAX_EPOCH_SECONDS:
         return datetime.fromtimestamp(epoch, tz=UTC)

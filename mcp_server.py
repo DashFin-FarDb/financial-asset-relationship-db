@@ -125,13 +125,12 @@ def _verify_mcp_operator_token(auth_token: str) -> str | None:
 
 
 def _resolve_active_mcp_quarantine_ledger() -> QuarantineLedger:
-    """Resolve the API process-shared quarantine ledger when available, falling back to local MCP ledger."""
+    """Resolve the API process-shared durable quarantine ledger, falling back only when API runtime is absent."""
     try:
         from api.routers.ingestion import get_shared_quarantine_ledger
-
-        return get_shared_quarantine_ledger()
-    except Exception:  # pragma: no cover - fallback when API runtime env is absent
+    except ImportError:  # pragma: no cover - fallback when API package is unavailable
         return _mcp_quarantine_ledger
+    return get_shared_quarantine_ledger()
 
 
 def _run_mcp_dry_run_ingestion(
@@ -141,14 +140,32 @@ def _run_mcp_dry_run_ingestion(
     source_id: str,
     allow_fuzzy: bool,
 ) -> str:
-    """Execute dry-run GRAC ingestion over in-memory assets and record any quarantine receipts."""
+    """Execute dry-run GRAC ingestion over in-memory assets without touching the durable spool."""
     assets_snapshot = list(graph.assets.values())
-    resolver = DeterministicEntityResolver.from_fardb_assets(assets_snapshot)
-    pipeline = IngestionAirlockPipeline(
-        entity_resolver=resolver,
-        quarantine_ledger=_resolve_active_mcp_quarantine_ledger(),
-        allow_fuzzy=allow_fuzzy,
-    )
+    try:
+        from src.config.settings import get_settings
+
+        cfg = get_settings()
+        resolver = DeterministicEntityResolver.from_fardb_assets(
+            assets_snapshot,
+            min_confidence_bp=cfg.grac_ingestion_min_confidence_bp,
+            min_tie_margin_bp=cfg.grac_ingestion_min_tie_margin_bp,
+        )
+        pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            quarantine_ledger=_mcp_quarantine_ledger,
+            max_packet_bytes=cfg.grac_ingestion_max_packet_bytes,
+            max_batch_bytes=cfg.grac_ingestion_max_batch_bytes,
+            max_batch_records=cfg.grac_ingestion_max_batch_records,
+            allow_fuzzy=allow_fuzzy,
+        )
+    except Exception:  # pragma: no cover - standalone MCP fallback without API env vars
+        resolver = DeterministicEntityResolver.from_fardb_assets(assets_snapshot)
+        pipeline = IngestionAirlockPipeline(
+            entity_resolver=resolver,
+            quarantine_ledger=_mcp_quarantine_ledger,
+            allow_fuzzy=allow_fuzzy,
+        )
     ctx = build_proposer_authority_context("mcp:dry_run")
     if is_batch:
         report = pipeline.ingest_raw_json_batch(

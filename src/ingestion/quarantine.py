@@ -62,12 +62,15 @@ def resolve_confined_spool_path(
     return resolved
 
 
+_WINDOWS_VIRTUAL_LOCK_OFFSET = 0x4000_0000
+
+
 @contextmanager
 def _locked_spool(path: Path | None):
-    """Serialize cooperating writers across processes using a dedicated sidecar lock file.
+    """Serialize cooperating writers across processes on the spool file itself.
 
-    Locking a dedicated ``.lock`` sidecar avoids Windows mandatory byte-range locks on the
-    spool data file itself so in-lock reads and integrity checks remain portable across OSes.
+    On Windows, locks a 1-byte virtual offset at ``0x4000_0000`` (beyond data bytes) so
+    mandatory byte-range locks never block in-lock reads of ``0..st_size``.
     """
     if path is None:
         yield None
@@ -75,34 +78,29 @@ def _locked_spool(path: Path | None):
 
     safe_path = resolve_confined_spool_path(path)
     safe_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = safe_path.with_name(f".{safe_path.name}.lock")
-    lock_fd = os.open(os.fspath(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
-    spool_fd: int | None = None
+    spool_fd = os.open(os.fspath(safe_path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
+        if os.name == "posix":
+            os.fchmod(spool_fd, 0o600)
         if os.name == "nt":
             import msvcrt
 
-            os.lseek(lock_fd, 0, os.SEEK_SET)
-            msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+            os.lseek(spool_fd, _WINDOWS_VIRTUAL_LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(spool_fd, msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
 
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            fcntl.flock(spool_fd, fcntl.LOCK_EX)
         try:
-            spool_fd = os.open(os.fspath(safe_path), os.O_RDWR | os.O_CREAT, 0o600)
-            if os.name == "posix":
-                os.fchmod(spool_fd, 0o600)
             yield spool_fd
         finally:
-            if spool_fd is not None:
-                os.close(spool_fd)
             if os.name == "nt":
-                os.lseek(lock_fd, 0, os.SEEK_SET)
-                msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+                os.lseek(spool_fd, _WINDOWS_VIRTUAL_LOCK_OFFSET, os.SEEK_SET)
+                msvcrt.locking(spool_fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
             else:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                fcntl.flock(spool_fd, fcntl.LOCK_UN)
     finally:
-        os.close(lock_fd)
+        os.close(spool_fd)
 
 
 def _format_canonical_utc(dt: datetime) -> str:
@@ -415,7 +413,7 @@ class QuarantineLedger:
         os.lseek(fd, self._spool_offset, os.SEEK_SET)
         staged_seq = self._sequence
         staged_hash = self._head_hash
-        staged_receipts: list[QuarantineReceipt] = []
+        staged_recent: deque[QuarantineReceipt] = deque(self._recent, maxlen=self._recent.maxlen)
 
         with os.fdopen(os.dup(fd), "rb") as handle:
             for line in handle:
@@ -439,12 +437,12 @@ class QuarantineLedger:
 
                 staged_seq = receipt.sequence
                 staged_hash = receipt.receipt_sha256
-                staged_receipts.append(receipt)
+                staged_recent.append(receipt)
             new_offset = handle.tell()
 
         self._sequence = staged_seq
         self._head_hash = staged_hash
-        self._recent.extend(staged_receipts)
+        self._recent = staged_recent
         self._spool_offset = new_offset
 
     @property

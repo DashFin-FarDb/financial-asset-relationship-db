@@ -308,6 +308,8 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run=args.dry_run,
                 )
             except Exception as exc:  # pylint: disable=broad-exception-caught
+                if session is not None:
+                    session.rollback()
                 reason = getattr(exc, "reason_code", type(exc).__name__)
                 print(json.dumps({"error": str(reason)}, sort_keys=True), file=sys.stderr)
                 return 2

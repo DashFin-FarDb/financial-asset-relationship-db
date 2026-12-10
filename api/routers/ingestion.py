@@ -299,39 +299,39 @@ async def ingest_json_batch(
     )
 
     def _run_batch_sync() -> IngestionBatchResponse:
-        with _assertion_repository_session() as session:
-            pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
-            report = pipeline.ingest_raw_json_batch(
-                raw_bytes,
-                source_id=safe_source,
-                transport="rest_batch",
-                proposer_ctx=proposer_ctx,
-                session=None if dry_run else session,
-                default_effective_from=default_effective_from,
-                dry_run=dry_run,
-            )
-            return _batch_to_response(report)
+        try:
+            with _assertion_repository_session() as session:
+                pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+                report = pipeline.ingest_raw_json_batch(
+                    raw_bytes,
+                    source_id=safe_source,
+                    transport="rest_batch",
+                    proposer_ctx=proposer_ctx,
+                    session=None if dry_run else session,
+                    default_effective_from=default_effective_from,
+                    dry_run=dry_run,
+                )
+                result = _batch_to_response(report)
+        except BaseException:
+            if normalized_idem_key is not None:
+                ingestion_idempotency_store.abort(
+                    scope="grac_ingest_batch",
+                    actor=current_user.username,
+                    key=normalized_idem_key,
+                )
+            raise
 
-    try:
-        response = await asyncio.to_thread(_run_batch_sync)
-    except Exception:
         if normalized_idem_key is not None:
-            ingestion_idempotency_store.abort(
+            ingestion_idempotency_store.complete(
                 scope="grac_ingest_batch",
                 actor=current_user.username,
                 key=normalized_idem_key,
+                fingerprint=req_fingerprint,
+                response=result,
             )
-        raise
+        return result
 
-    if normalized_idem_key is not None:
-        ingestion_idempotency_store.complete(
-            scope="grac_ingest_batch",
-            actor=current_user.username,
-            key=normalized_idem_key,
-            fingerprint=req_fingerprint,
-            response=response,
-        )
-    return response
+    return await asyncio.to_thread(_run_batch_sync)
 
 
 @router.post("/api/ingestion/packets/stream", response_model=IngestionBatchResponse)
