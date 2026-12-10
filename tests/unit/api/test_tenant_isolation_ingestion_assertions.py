@@ -46,8 +46,9 @@ def _reset_state_and_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     """Reset singleton ingestion state and settings cache around every test."""
     reset_ingestion_runtime_state()
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin")
-    monkeypatch.setenv("ENFORCE_TENANT_ISOLATION", "true")
+    monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "true")
     get_settings.cache_clear()
+    assert get_settings().tenant_isolation_enforced is True
     yield
     reset_ingestion_runtime_state()
     get_settings.cache_clear()
@@ -194,20 +195,24 @@ class TestIngestionTenantIsolation:
         """WebSocket ingestion accepts matching X-Tenant-ID and closes with 1008 on cross-tenant/malformed headers."""
         alpha_token = _tenant_token("proposer_a", "tenant-alpha")
 
-        with pytest.raises(WebSocketDisconnect) as cross_exc:
-            with client.websocket_connect(
+        with (
+            pytest.raises(WebSocketDisconnect) as cross_exc,
+            client.websocket_connect(
                 "/api/ingestion/ws/packets?source_id=ws_tenant",
                 headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-beta"},
-            ):
-                pass
+            ),
+        ):
+            pass
         assert cross_exc.value.code == 1008
 
-        with pytest.raises(WebSocketDisconnect) as malformed_exc:
-            with client.websocket_connect(
+        with (
+            pytest.raises(WebSocketDisconnect) as malformed_exc,
+            client.websocket_connect(
                 "/api/ingestion/ws/packets?source_id=ws_tenant",
                 headers={**_headers(alpha_token), "X-Tenant-ID": "bad tenant!!"},
-            ):
-                pass
+            ),
+        ):
+            pass
         assert malformed_exc.value.code == 1008
 
         with client.websocket_connect(
@@ -297,11 +302,13 @@ class TestAssertionCommandTenantIsolation:
         client,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When ENFORCE_TENANT_ISOLATION=false, omitted X-Tenant-ID works while mismatched X-Tenant-ID still 403s."""
-        monkeypatch.setenv("ENFORCE_TENANT_ISOLATION", "false")
+        """When TENANT_ISOLATION_ENFORCED=false, omitted X-Tenant-ID works while mismatched X-Tenant-ID still 403s."""
+        monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "false")
         get_settings.cache_clear()
+        assert get_settings().tenant_isolation_enforced is False
 
         default_token = create_access_token({"sub": "proposer_a"})
+        admin_default_token = create_access_token({"sub": "admin"})
         assertion_id = str(uuid4())
 
         ok_resp = client.post(
@@ -317,3 +324,58 @@ class TestAssertionCommandTenantIsolation:
             headers={**_headers(default_token), "X-Tenant-ID": "tenant-beta"},
         )
         assert denied_resp.status_code == 403
+
+        # Ingestion routes also preserve default-tenant behavior (including idempotency replay) when disabled.
+        batch_payload = [
+            {
+                "subject": "AAPL_BOND_2030",
+                "object": "AAPL",
+                "predicate": "bond_issuer",
+                "effective_from": "2026-12-01T00:00:00Z",
+            }
+        ]
+        idem_headers = {**_headers(default_token), "Idempotency-Key": "default-tenant-idem-001"}
+        batch_ok = client.post(
+            "/api/ingestion/batches?source_id=default_batch&dry_run=true",
+            json=batch_payload,
+            headers=idem_headers,
+        )
+        assert batch_ok.status_code == 200
+        batch_replay = client.post(
+            "/api/ingestion/batches?source_id=default_batch&dry_run=true",
+            json=batch_payload,
+            headers=idem_headers,
+        )
+        assert batch_replay.status_code == 200
+        assert batch_replay.json() == batch_ok.json()
+        batch_denied = client.post(
+            "/api/ingestion/batches?source_id=default_batch&dry_run=true",
+            json=batch_payload,
+            headers={**_headers(default_token), "X-Tenant-ID": "tenant-beta"},
+        )
+        assert batch_denied.status_code == 403
+
+        stream_body = (
+            b'{"subject": "AAPL_BOND_2030", "object": "AAPL", '
+            b'"predicate": "bond_issuer", "effective_from": "2026-12-01T00:00:00Z"}\n'
+        )
+        stream_ok = client.post(
+            "/api/ingestion/packets/stream?source_id=default_stream&dry_run=true",
+            content=stream_body,
+            headers={**_headers(default_token), "Content-Type": "application/x-ndjson"},
+        )
+        assert stream_ok.status_code == 200
+        stream_denied = client.post(
+            "/api/ingestion/packets/stream?source_id=default_stream&dry_run=true",
+            content=stream_body,
+            headers={**_headers(default_token), "X-Tenant-ID": "tenant-beta", "Content-Type": "application/x-ndjson"},
+        )
+        assert stream_denied.status_code == 403
+
+        quarantine_ok = client.get("/api/ingestion/quarantine", headers=_headers(admin_default_token))
+        assert quarantine_ok.status_code == 200
+        quarantine_denied = client.get(
+            "/api/ingestion/quarantine",
+            headers={**_headers(admin_default_token), "X-Tenant-ID": "tenant-beta"},
+        )
+        assert quarantine_denied.status_code == 403

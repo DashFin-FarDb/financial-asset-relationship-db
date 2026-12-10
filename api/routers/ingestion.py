@@ -21,7 +21,6 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from jwt import InvalidTokenError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -51,8 +50,7 @@ from ..auth import (
     User,
     _build_credentials_exception,
     _build_expired_exception,
-    _decode_jwt_payload,
-    _decode_username_from_token,
+    _decode_token_claims,
     _log_security_event,
     _SecurityAuditEvent,
     enforce_assertion_proposer_rbac,
@@ -492,7 +490,7 @@ def _authenticate_websocket_proposer(websocket: WebSocket, settings: Settings) -
         return None
     token = match.group("token")
     try:
-        username = _decode_username_from_token(
+        username, token_payload = _decode_token_claims(
             token=token,
             credentials_exception=_build_credentials_exception(),
             expired_exception=_build_expired_exception(),
@@ -501,13 +499,9 @@ def _authenticate_websocket_proposer(websocket: WebSocket, settings: Settings) -
         user = get_user(username)
         if user is None or user.disabled:
             return None
-        try:
-            token_payload = _decode_jwt_payload(token)
-            token_tenant = token_payload.get("tenant_id")
-            if isinstance(token_tenant, str) and token_tenant.strip():
-                user = user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
-        except InvalidTokenError:
-            return None
+        token_tenant = token_payload.get("tenant_id")
+        if isinstance(token_tenant, str) and token_tenant.strip():
+            user = user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
         get_tenant_context(
             current_user=user,
             settings=settings,

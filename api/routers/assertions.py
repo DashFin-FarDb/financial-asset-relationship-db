@@ -12,7 +12,6 @@ from typing import Annotated, NoReturn, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
-from jwt import InvalidTokenError
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
@@ -63,8 +62,7 @@ from ..auth import (
     User,
     _build_credentials_exception,
     _build_expired_exception,
-    _decode_jwt_payload,
-    _decode_username_from_token,
+    _decode_token_claims,
     enforce_assertion_proposer_rbac,
     get_current_active_user,
     get_current_rebuild_operator_user,
@@ -373,7 +371,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
     """Resolve and validate the separately authenticated supersession proposer."""
-    username = _decode_username_from_token(
+    username, token_payload = _decode_token_claims(
         token=token,
         credentials_exception=_build_credentials_exception(),
         expired_exception=_build_expired_exception(),
@@ -386,13 +384,9 @@ def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
             detail="Invalid proposal bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    try:
-        token_payload = _decode_jwt_payload(token)
-        token_tenant = token_payload.get("tenant_id")
-        if isinstance(token_tenant, str) and token_tenant.strip():
-            return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
-    except InvalidTokenError:
-        pass
+    token_tenant = token_payload.get("tenant_id")
+    if isinstance(token_tenant, str) and token_tenant.strip():
+        return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
     return user
 
 
