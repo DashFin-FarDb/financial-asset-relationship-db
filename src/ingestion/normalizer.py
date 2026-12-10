@@ -339,6 +339,7 @@ def canonicalize_record_headers(raw_record: Mapping[str, Any]) -> tuple[dict[str
             working.extend(nested.items())
 
     mapped: dict[str, Any] = {}
+    cleaned_seen: dict[str, Any] = {}
     repairs: list[str] = []
     for raw_key, raw_val in working:
         key_str = str(raw_key)
@@ -346,29 +347,38 @@ def canonicalize_record_headers(raw_record: Mapping[str, Any]) -> tuple[dict[str
         if canonical is None:
             continue
         cleaned_val = raw_val if isinstance(raw_val, datetime) else clean_lexical_text(raw_val)
-        if canonical in mapped and mapped[canonical] is not None and cleaned_val is not None:
-            if str(mapped[canonical]) != str(cleaned_val):
+        prev_cleaned = cleaned_seen.get(canonical)
+        if prev_cleaned is not None and cleaned_val is not None:
+            if str(prev_cleaned) != str(cleaned_val):
                 raise NormalizationFailure(
                     "conflicting_duplicate_field_aliases",
                     (f"field:{canonical}",),
                 )
             continue
-        if cleaned_val is not None or canonical not in mapped:
+        if cleaned_val is not None:
             mapped[canonical] = raw_val
+            cleaned_seen[canonical] = cleaned_val
+        elif canonical not in mapped:
+            mapped[canonical] = None
         if repaired:
             repairs.append(f"{sanitize_field_path(key_str)}->{canonical}")
 
     return mapped, tuple(sorted(repairs))
 
 
+_MAX_EPOCH_SECONDS = 4_102_444_800.0  # 2100-01-01T00:00:00Z
+_MIN_UNAMBIGUOUS_EPOCH_MS = 631_152_000_000.0  # 1990-01-01T00:00:00Z (12 digits)
+_MAX_EPOCH_MS = 4_102_444_800_000.0  # 2100-01-01T00:00:00Z (13 digits)
+
+
 def _parse_epoch_timestamp_utc(raw_value: int | float, safe_field: str) -> datetime:
-    """Convert bounded epoch seconds or milliseconds into timezone-aware UTC."""
+    """Convert unambiguous epoch seconds [1970..2100] or 12/13-digit milliseconds [1990..2100] to UTC."""
     epoch = float(raw_value)
-    if epoch > 4_102_444_800:
-        epoch /= 1000.0
-    if not (0.0 <= epoch <= 4_102_444_800.0):  # 1970-01-01 .. 2100-01-01
-        raise NormalizationFailure("epoch_timestamp_out_of_bounds", (f"field:{safe_field}",))
-    return datetime.fromtimestamp(epoch, tz=UTC)
+    if 0.0 <= epoch <= _MAX_EPOCH_SECONDS:
+        return datetime.fromtimestamp(epoch, tz=UTC)
+    if _MIN_UNAMBIGUOUS_EPOCH_MS <= epoch <= _MAX_EPOCH_MS:
+        return datetime.fromtimestamp(epoch / 1000.0, tz=UTC)
+    raise NormalizationFailure("epoch_timestamp_out_of_bounds", (f"field:{safe_field}",))
 
 
 def _normalize_iso_datetime_string(cleaned: str) -> str:

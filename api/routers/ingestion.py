@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -39,6 +40,7 @@ from src.ingestion.security import (
     SignatureVerificationError,
     SignedPacketVerificationRequest,
     compute_raw_sha256,
+    is_json_batch_document,
     validate_source_identifier,
     verify_hmac_envelope,
 )
@@ -295,7 +297,8 @@ async def ingest_json_batch(
         current_user.username,
         correlation_id=request.headers.get("x-correlation-id"),
     )
-    try:
+
+    def _run_batch_sync() -> IngestionBatchResponse:
         with _assertion_repository_session() as session:
             pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
             report = pipeline.ingest_raw_json_batch(
@@ -307,7 +310,10 @@ async def ingest_json_batch(
                 default_effective_from=default_effective_from,
                 dry_run=dry_run,
             )
-            response = _batch_to_response(report)
+            return _batch_to_response(report)
+
+    try:
+        response = await asyncio.to_thread(_run_batch_sync)
     except Exception:
         if normalized_idem_key is not None:
             ingestion_idempotency_store.abort(
@@ -353,18 +359,22 @@ async def ingest_ndjson_packet_stream(
         current_user.username,
         correlation_id=request.headers.get("x-correlation-id"),
     )
-    with _assertion_repository_session() as session:
-        pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
-        report = pipeline.ingest_ndjson_lines(
-            lines,
-            source_id=safe_source,
-            transport="ndjson_stream",
-            proposer_ctx=proposer_ctx,
-            session=None if dry_run else session,
-            default_effective_from=default_effective_from,
-            dry_run=dry_run,
-        )
-        return _batch_to_response(report)
+
+    def _run_ndjson_sync() -> IngestionBatchResponse:
+        with _assertion_repository_session() as session:
+            pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+            report = pipeline.ingest_ndjson_lines(
+                lines,
+                source_id=safe_source,
+                transport="ndjson_stream",
+                proposer_ctx=proposer_ctx,
+                session=None if dry_run else session,
+                default_effective_from=default_effective_from,
+                dry_run=dry_run,
+            )
+            return _batch_to_response(report)
+
+    return await asyncio.to_thread(_run_ndjson_sync)
 
 
 @router.post("/api/ingestion/webhooks/{source_id}", response_model=IngestionBatchResponse)
@@ -431,35 +441,39 @@ async def ingest_signed_webhook(
         correlation_id=request.headers.get("x-correlation-id"),
     )
     stripped = raw_bytes.lstrip()
-    with _assertion_repository_session() as session:
-        pipeline = build_runtime_pipeline(session, settings)
-        if stripped.startswith(b"[") or (stripped.startswith(b"{") and b'"records"' in stripped[:256]):
-            report = pipeline.ingest_raw_json_batch(
-                raw_bytes,
-                source_id=safe_source,
-                transport="webhook",
-                proposer_ctx=proposer_ctx,
-                session=session,
-            )
-        else:
-            item = pipeline.ingest_raw_packet(
-                raw_bytes,
-                source_id=safe_source,
-                transport="webhook",
-                proposer_ctx=proposer_ctx,
-                session=session,
-            )
-            report = IngestionBatchReport(
-                source_id=safe_source,
-                transport="webhook",
-                total_count=1,
-                proposed_count=1 if item.outcome == "proposed" else 0,
-                idempotent_reuse_count=1 if item.outcome == "idempotent_reuse" else 0,
-                dry_run_valid_count=0,
-                quarantined_count=1 if item.outcome == "quarantined" else 0,
-                items=(item,),
-            )
-        return _batch_to_response(report)
+
+    def _run_webhook_sync() -> IngestionBatchResponse:
+        with _assertion_repository_session() as session:
+            pipeline = build_runtime_pipeline(session, settings)
+            if stripped.startswith(b"[") or is_json_batch_document(raw_bytes):
+                report = pipeline.ingest_raw_json_batch(
+                    raw_bytes,
+                    source_id=safe_source,
+                    transport="webhook",
+                    proposer_ctx=proposer_ctx,
+                    session=session,
+                )
+            else:
+                item = pipeline.ingest_raw_packet(
+                    raw_bytes,
+                    source_id=safe_source,
+                    transport="webhook",
+                    proposer_ctx=proposer_ctx,
+                    session=session,
+                )
+                report = IngestionBatchReport(
+                    source_id=safe_source,
+                    transport="webhook",
+                    total_count=1,
+                    proposed_count=1 if item.outcome == "proposed" else 0,
+                    idempotent_reuse_count=1 if item.outcome == "idempotent_reuse" else 0,
+                    dry_run_valid_count=0,
+                    quarantined_count=1 if item.outcome == "quarantined" else 0,
+                    items=(item,),
+                )
+            return _batch_to_response(report)
+
+    return await asyncio.to_thread(_run_webhook_sync)
 
 
 def _authenticate_websocket_proposer(websocket: WebSocket, settings: Settings) -> User | None:
@@ -512,17 +526,17 @@ async def ingest_websocket_packets(
         correlation_id=websocket.headers.get("x-correlation-id"),
     )
 
-    with _assertion_repository_session() as init_session:
-        ws_resolver = build_entity_resolver_from_session(init_session, settings)
-    ws_pipeline = IngestionAirlockPipeline(
-        entity_resolver=ws_resolver,
-        normalizer=DirtyRecordNormalizer(),
-        quarantine_ledger=get_shared_quarantine_ledger(settings),
-        max_packet_bytes=settings.grac_ingestion_max_packet_bytes,
-        max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
-        max_batch_records=settings.grac_ingestion_max_batch_records,
-        allow_fuzzy=allow_fuzzy,
-    )
+    def _run_ws_packet_sync(packet_bytes: bytes) -> dict[str, object]:
+        with _assertion_repository_session() as session:
+            ws_pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+            outcome = ws_pipeline.ingest_raw_packet(
+                packet_bytes,
+                source_id=safe_source,
+                transport="websocket",
+                proposer_ctx=proposer_ctx,
+                session=session,
+            )
+            return _item_to_response(outcome).model_dump()
 
     window_started = time.monotonic()
     packets_in_window = 0
@@ -530,12 +544,11 @@ async def ingest_websocket_packets(
     try:
         while True:
             message = await websocket.receive()
-            msg_type = message.get("type")
-            if msg_type == "websocket.disconnect":
+            if message.get("type") == "websocket.disconnect":
                 break
 
             # Re-verify token expiry/revocation and proposer RBAC before processing each packet.
-            if _authenticate_websocket_proposer(websocket, settings) is None:
+            if await asyncio.to_thread(_authenticate_websocket_proposer, websocket, settings) is None:
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
@@ -555,15 +568,8 @@ async def ingest_websocket_packets(
             else:
                 continue
 
-            with _assertion_repository_session() as session:
-                outcome = ws_pipeline.ingest_raw_packet(
-                    raw_packet,
-                    source_id=safe_source,
-                    transport="websocket",
-                    proposer_ctx=proposer_ctx,
-                    session=session,
-                )
-            await websocket.send_json(_item_to_response(outcome).model_dump())
+            payload = await asyncio.to_thread(_run_ws_packet_sync, raw_packet)
+            await websocket.send_json(payload)
     except WebSocketDisconnect:
         return
 

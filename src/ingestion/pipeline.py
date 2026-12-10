@@ -318,6 +318,14 @@ class IngestionAirlockPipeline:
             if len(effective_bytes) > self.max_packet_bytes:
                 raise PacketFramingError("packet_exceeds_max_bytes")
             raw_sha256 = compute_raw_sha256(effective_bytes)
+        except UnicodeEncodeError:
+            fallback_bytes = raw_bytes if raw_bytes is not None else b""
+            return self._quarantine(
+                source_id=source_id[:32] if source_id else "invalid_source",
+                transport=transport,
+                raw_packet_sha256=compute_raw_sha256(fallback_bytes),
+                reason_code="invalid_unicode_surrogate",
+            )
         except IngestionSecurityError as exc:
             fallback_bytes = raw_bytes if raw_bytes is not None else b""
             return self._quarantine(
@@ -341,6 +349,63 @@ class IngestionAirlockPipeline:
             freshness_sla=freshness_sla,
             dry_run=dry_run,
         )
+
+    @staticmethod
+    def _evaluate_freshness_sla(observed_at: datetime | None, freshness_sla: FreshnessSLA | None) -> str:
+        """Return a quarantine reason code when ``observed_at`` violates ``freshness_sla``, else empty string."""
+        if freshness_sla is None:
+            return ""
+        if observed_at is None:
+            return "missing_observed_at_for_freshness"
+        age_seconds = (datetime.now(tz=UTC) - observed_at).total_seconds()
+        if age_seconds > freshness_sla.max_staleness_seconds:
+            return "stale_observation"
+        if age_seconds < -freshness_sla.max_future_skew_seconds:
+            return "future_observation"
+        return ""
+
+    def _persist_proposal_and_evidence(
+        self,
+        *,
+        session: Session,
+        proposal: AssertionProposal,
+        proposer_ctx: AuthorityContext,
+        evidence_id: str,
+        raw_sha256: str,
+        media_type: str,
+        custody_id: str,
+        normalized: Any,
+    ) -> tuple[bool, str | None]:
+        """Persist ``proposal`` and link ``evidence_id`` inside a nested transaction."""
+        repo = RelationshipAssertionRepository(session)
+        linked_evidence_id: str | None = None
+        with session.begin_nested():
+            candidate_event_id = str(uuid4())
+            _assertion, propose_event = repo.propose(proposal, proposer_ctx, event_id=candidate_event_id)
+            idempotent_reuse = propose_event.event_id != candidate_event_id
+
+            if repo.current_state(proposal.assertion_id) in EVIDENCE_LINK_STATES:
+                evidence_rec = EvidenceRecord(
+                    evidence_id=evidence_id,
+                    source_ref=normalized.source_ref,
+                    content_sha256=raw_sha256,
+                    media_type=media_type[:128],
+                    visibility=normalized.visibility,
+                    custody_id=custody_id,
+                    recorded_at=datetime.now(tz=UTC),
+                    observed_at=normalized.observed_at,
+                    issued_at=normalized.issued_at,
+                )
+                repo.register_evidence(
+                    RegisterEvidenceRequest(
+                        assertion_id=proposal.assertion_id,
+                        evidence=evidence_rec,
+                        polarity=normalized.polarity,
+                        ctx=proposer_ctx,
+                    )
+                )
+                linked_evidence_id = evidence_id
+        return idempotent_reuse, linked_evidence_id
 
     def _process_parsed_record(
         self,
@@ -375,6 +440,13 @@ class IngestionAirlockPipeline:
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
             )
+        except UnicodeEncodeError:
+            return self._quarantine(
+                source_id=source_id,
+                transport=transport,
+                raw_packet_sha256=raw_sha256,
+                reason_code="invalid_unicode_surrogate",
+            )
         except IngestionSecurityError as exc:
             return self._quarantine(
                 source_id=source_id,
@@ -384,23 +456,14 @@ class IngestionAirlockPipeline:
                 diagnostics=exc.diagnostics,
             )
 
-        if freshness_sla is not None:
-            if normalized.observed_at is None:
-                reason = "missing_observed_at_for_freshness"
-            else:
-                age_seconds = (datetime.now(tz=UTC) - normalized.observed_at).total_seconds()
-                reason = (
-                    "stale_observation"
-                    if age_seconds > freshness_sla.max_staleness_seconds
-                    else "future_observation" if age_seconds < -freshness_sla.max_future_skew_seconds else ""
-                )
-            if reason:
-                return self._quarantine(
-                    source_id=source_id,
-                    transport=transport,
-                    raw_packet_sha256=raw_sha256,
-                    reason_code=reason,
-                )
+        freshness_reason = self._evaluate_freshness_sla(normalized.observed_at, freshness_sla)
+        if freshness_reason:
+            return self._quarantine(
+                source_id=source_id,
+                transport=transport,
+                raw_packet_sha256=raw_sha256,
+                reason_code=freshness_reason,
+            )
 
         spec = normalized.predicate_spec
         try:
@@ -459,8 +522,6 @@ class IngestionAirlockPipeline:
             "proposition": proposition_text,
             "subject_id": subject_id,
         }
-        assertion_id = derive_deterministic_assertion_id(proposer_ctx.actor_id, proposal_identity_fields)
-
         custody_id = f"airlock:{source_id}"[:128]
         evidence_identity_fields = {
             "content_sha256": raw_sha256,
@@ -473,7 +534,16 @@ class IngestionAirlockPipeline:
             "source_ref": normalized.source_ref,
             "visibility": normalized.visibility,
         }
-        evidence_id = derive_deterministic_evidence_id(evidence_identity_fields)
+        try:
+            assertion_id = derive_deterministic_assertion_id(proposer_ctx.actor_id, proposal_identity_fields)
+            evidence_id = derive_deterministic_evidence_id(evidence_identity_fields)
+        except UnicodeEncodeError:
+            return self._quarantine(
+                source_id=source_id,
+                transport=transport,
+                raw_packet_sha256=raw_sha256,
+                reason_code="invalid_unicode_surrogate",
+            )
 
         proposal = AssertionProposal(
             assertion_id=assertion_id,
@@ -505,37 +575,17 @@ class IngestionAirlockPipeline:
                 header_repairs=normalized.header_repairs,
             )
 
-        repo = RelationshipAssertionRepository(session)
-        linked_evidence_id: str | None = None
         try:
-            with session.begin_nested():
-                candidate_event_id = str(uuid4())
-                _assertion, propose_event = repo.propose(proposal, proposer_ctx, event_id=candidate_event_id)
-                idempotent_reuse = propose_event.event_id != candidate_event_id
-
-                current_state = repo.current_state(assertion_id)
-                if current_state in EVIDENCE_LINK_STATES:
-                    placeholder_stamp = datetime.now(tz=UTC)
-                    evidence_rec = EvidenceRecord(
-                        evidence_id=evidence_id,
-                        source_ref=normalized.source_ref,
-                        content_sha256=raw_sha256,
-                        media_type=media_type[:128],
-                        visibility=normalized.visibility,
-                        custody_id=custody_id,
-                        recorded_at=placeholder_stamp,
-                        observed_at=normalized.observed_at,
-                        issued_at=normalized.issued_at,
-                    )
-                    repo.register_evidence(
-                        RegisterEvidenceRequest(
-                            assertion_id=assertion_id,
-                            evidence=evidence_rec,
-                            polarity=normalized.polarity,
-                            ctx=proposer_ctx,
-                        )
-                    )
-                    linked_evidence_id = evidence_id
+            idempotent_reuse, linked_evidence_id = self._persist_proposal_and_evidence(
+                session=session,
+                proposal=proposal,
+                proposer_ctx=proposer_ctx,
+                evidence_id=evidence_id,
+                raw_sha256=raw_sha256,
+                media_type=media_type,
+                custody_id=custody_id,
+                normalized=normalized,
+            )
         except RelationshipAssertionError as exc:
             return self._quarantine(
                 source_id=source_id,
@@ -677,6 +727,40 @@ class IngestionAirlockPipeline:
         self._observe_duration(transport, time.monotonic() - started)
         return self._summarize_outcomes(source_id, transport, outcomes)
 
+    @staticmethod
+    def _parse_csv_rows(csv_text: str, max_records: int) -> tuple[str | None, list[tuple[dict[str, Any], bytes]]]:
+        """Parse CSV text into ``(error_reason, [(row_dict, raw_row_bytes), ...])``."""
+        import csv
+        import io
+
+        reader = csv.DictReader(io.StringIO(csv_text, newline=""))
+        try:
+            fieldnames = reader.fieldnames
+        except csv.Error:
+            return "malformed_csv", []
+        if not fieldnames:
+            return "missing_csv_headers", []
+        if len(set(fieldnames)) != len(fieldnames):
+            return "duplicate_csv_headers", []
+
+        raw_lines = io.StringIO(csv_text, newline="").readlines()
+        previous_line = reader.line_num
+        rows: list[tuple[dict[str, Any], bytes]] = []
+        try:
+            for row in reader:
+                if None in row or any(v is None for k, v in row.items() if k is not None):
+                    return "malformed_csv", []
+                row_bytes = "".join(raw_lines[previous_line : reader.line_num]).encode("utf-8")
+                previous_line = reader.line_num
+                rows.append(({str(k): v for k, v in row.items() if k is not None}, row_bytes))
+                if len(rows) > max_records:
+                    break
+        except csv.Error:
+            return "malformed_csv", []
+        if not rows:
+            return "empty_batch_records", []
+        return None, rows
+
     def ingest_csv_bytes(
         self,
         raw_csv_bytes: bytes,
@@ -690,9 +774,6 @@ class IngestionAirlockPipeline:
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Parse and ingest a messy CSV payload (hashing each raw CSV row line before normalization)."""
-        import csv
-        import io
-
         started = time.monotonic()
         if not raw_csv_bytes or len(raw_csv_bytes) > self.max_batch_bytes:
             reason = "empty_batch" if not raw_csv_bytes else "batch_exceeds_max_bytes"
@@ -719,63 +800,13 @@ class IngestionAirlockPipeline:
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
 
-        reader = csv.DictReader(io.StringIO(csv_text, newline=""))
-        try:
-            fieldnames = reader.fieldnames
-        except csv.Error:
+        csv_err, rows = self._parse_csv_rows(csv_text, self.max_batch_records)
+        if csv_err is not None:
             outcome = self._quarantine(
                 source_id=safe_source,
                 transport=transport,
                 raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
-                reason_code="malformed_csv",
-            )
-            self._observe_duration(transport, time.monotonic() - started)
-            return self._summarize_outcomes(safe_source, transport, (outcome,))
-        if not fieldnames:
-            outcome = self._quarantine(
-                source_id=safe_source,
-                transport=transport,
-                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
-                reason_code="missing_csv_headers",
-            )
-            self._observe_duration(transport, time.monotonic() - started)
-            return self._summarize_outcomes(safe_source, transport, (outcome,))
-
-        if len(set(fieldnames)) != len(fieldnames):
-            outcome = self._quarantine(
-                source_id=safe_source,
-                transport=transport,
-                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
-                reason_code="duplicate_csv_headers",
-            )
-            self._observe_duration(transport, time.monotonic() - started)
-            return self._summarize_outcomes(safe_source, transport, (outcome,))
-
-        raw_lines = io.StringIO(csv_text, newline="").readlines()
-        previous_line = reader.line_num
-        rows: list[tuple[dict[str, Any], bytes]] = []
-        try:
-            for row in reader:
-                row_bytes = "".join(raw_lines[previous_line : reader.line_num]).encode("utf-8")
-                previous_line = reader.line_num
-                rows.append(({str(k): v for k, v in row.items() if k is not None}, row_bytes))
-                if len(rows) > self.max_batch_records:
-                    break
-        except csv.Error:
-            outcome = self._quarantine(
-                source_id=safe_source,
-                transport=transport,
-                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
-                reason_code="malformed_csv",
-            )
-            self._observe_duration(transport, time.monotonic() - started)
-            return self._summarize_outcomes(safe_source, transport, (outcome,))
-        if not rows:
-            outcome = self._quarantine(
-                source_id=safe_source,
-                transport=transport,
-                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
-                reason_code="empty_batch_records",
+                reason_code=csv_err,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(safe_source, transport, (outcome,))

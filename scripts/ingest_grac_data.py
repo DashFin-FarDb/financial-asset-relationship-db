@@ -51,7 +51,12 @@ def _optional_db_session(database_url: str | None) -> Iterator[Session | None]:
         engine.dispose()
 
 
-def _load_entities(session: Session | None, entities_json_path: Path | None) -> list[CanonicalEntity]:
+def _load_entities(
+    session: Session | None,
+    entities_json_path: Path | None,
+    *,
+    dry_run: bool,
+) -> list[CanonicalEntity]:
     by_id: dict[str, CanonicalEntity] = {}
     if entities_json_path:
         raw = json.loads(entities_json_path.read_text(encoding="utf-8"))
@@ -80,6 +85,8 @@ def _load_entities(session: Session | None, entities_json_path: Path | None) -> 
             )
 
     if not by_id:
+        if not dry_run:
+            raise RuntimeError("no_governed_entities_in_database")
         sample_graph = create_sample_database()
         return [
             CanonicalEntity(
@@ -208,7 +215,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.verify_quarantine:
-        valid, count, err = verify_quarantine_spool_file(args.verify_quarantine)
+        valid, count, err = verify_quarantine_spool_file(
+            args.verify_quarantine,
+            require_exists=True,
+        )
         summary = {"chain_valid": valid, "verified_receipt_count": count, "verification_error": err}
         print(json.dumps(summary, indent=2, sort_keys=True))
         return 0 if valid else 2
@@ -226,9 +236,9 @@ def main(argv: list[str] | None = None) -> int:
     min_tie_margin_bp = (
         args.min_tie_margin_bp if args.min_tie_margin_bp is not None else settings.grac_ingestion_min_tie_margin_bp
     )
-    ledger = QuarantineLedger(spool_path=args.quarantine_spool or settings.grac_ingestion_quarantine_spool_path)
-
     try:
+        spool_target = args.quarantine_spool or settings.grac_ingestion_quarantine_spool_path
+        ledger = QuarantineLedger(spool_path=spool_target)
         entities_path = (
             validate_confined_file_path(args.entities_json, allowed_root=args.allowed_root)
             if args.entities_json
@@ -239,7 +249,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     with _optional_db_session(args.database_url) as session:
-        entities = _load_entities(session, entities_path)
+        try:
+            entities = _load_entities(session, entities_path, dry_run=args.dry_run)
+        except RuntimeError as exc:
+            print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
+            return 2
         resolver = DeterministicEntityResolver(
             entities,
             min_confidence_bp=min_confidence_bp,
@@ -280,18 +294,23 @@ def main(argv: list[str] | None = None) -> int:
                 pipeline=pipeline,
                 max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
             )
-            default_eff = (
-                parse_strict_bitemporal_utc(args.default_effective_from, field_name="default_effective_from")
-                if args.default_effective_from
-                else None
-            )
-            report = connector.pull_and_ingest(
-                args.pull_api,
-                proposer_ctx=build_proposer_authority_context(args.proposer),
-                session=session,
-                default_effective_from=default_eff,
-                dry_run=args.dry_run,
-            )
+            try:
+                default_eff = (
+                    parse_strict_bitemporal_utc(args.default_effective_from, field_name="default_effective_from")
+                    if args.default_effective_from
+                    else None
+                )
+                report = connector.pull_and_ingest(
+                    args.pull_api,
+                    proposer_ctx=build_proposer_authority_context(args.proposer),
+                    session=session,
+                    default_effective_from=default_eff,
+                    dry_run=args.dry_run,
+                )
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                reason = getattr(exc, "reason_code", type(exc).__name__)
+                print(json.dumps({"error": str(reason)}, sort_keys=True), file=sys.stderr)
+                return 2
 
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0

@@ -56,50 +56,30 @@ class FetchedHTTPPayload:
 HttpTransportCallable = Callable[[str, Mapping[str, str], tuple[float, float], int], FetchedHTTPPayload]
 
 
-def _default_requests_transport(
-    url: str,
-    headers: Mapping[str, str],
+def _fetch_from_pinned_address(
+    *,
+    address: str,
+    port: int,
+    scheme: str,
+    ascii_host: str,
+    target: str,
+    request_headers: Mapping[str, str],
     timeout: tuple[float, float],
     max_bytes: int,
 ) -> FetchedHTTPPayload:
-    """Connect to a vetted address while retaining hostname-based TLS verification."""
-    parsed = urlsplit(url)
-    hostname = parsed.hostname
-    if hostname is None:
-        raise SSRFBlockedError("invalid_outbound_url")
-    resolved: list[Any] = []
-
-    def capture_addresses(host: str, port: int, **kwargs: Any) -> list[Any]:
-        addresses = socket.getaddrinfo(host, port, **kwargs)
-        resolved.extend(addresses)
-        return addresses
-
-    # Validate the exact addresses used to connect, rather than relying on an earlier DNS lookup.
-    validate_outbound_url(
-        url,
-        allowed_hosts=frozenset({hostname}),
-        allow_http_loopback=parsed.scheme == "http",
-        resolver=capture_addresses,
-    )
-    address = resolved[0][4][0]
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    """Open a single pinned connection to ``address`` while verifying TLS against ``ascii_host``."""
     pool: urllib3.HTTPConnectionPool
-    if parsed.scheme == "https":
+    if scheme == "https":
         pool = urllib3.HTTPSConnectionPool(
             address,
             port=port,
             cert_reqs="CERT_REQUIRED",
             ca_certs=certifi.where(),
-            assert_hostname=hostname,
-            server_hostname=hostname,
+            assert_hostname=ascii_host,
+            server_hostname=ascii_host,
         )
     else:
         pool = urllib3.HTTPConnectionPool(address, port=port)
-    request_headers = {key: value for key, value in headers.items() if key.lower() != "host"}
-    request_headers["Host"] = parsed.netloc
-    target = parsed.path or "/"
-    if parsed.query:
-        target += "?" + parsed.query
     try:
         resp = pool.urlopen(
             "GET",
@@ -136,6 +116,71 @@ def _default_requests_transport(
             resp.close()
     finally:
         pool.close()
+
+
+def _default_requests_transport(
+    url: str,
+    headers: Mapping[str, str],
+    timeout: tuple[float, float],
+    max_bytes: int,
+) -> FetchedHTTPPayload:
+    """Connect across vetted DNS addresses in order while retaining IDNA TLS hostname verification."""
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    if hostname is None:
+        raise SSRFBlockedError("invalid_outbound_url")
+    try:
+        ascii_host = hostname.encode("idna").decode("ascii")
+    except UnicodeError as exc:
+        raise SSRFBlockedError("invalid_outbound_url") from exc
+
+    resolved: list[Any] = []
+
+    def capture_addresses(host: str, port: int, **kwargs: Any) -> list[Any]:
+        addresses = socket.getaddrinfo(host, port, **kwargs)
+        resolved.extend(addresses)
+        return addresses
+
+    # Validate the exact addresses used to connect, rather than relying on an earlier DNS lookup.
+    validate_outbound_url(
+        url,
+        allowed_hosts=frozenset({hostname.lower(), ascii_host.lower()}),
+        allow_http_loopback=parsed.scheme == "http",
+        resolver=capture_addresses,
+    )
+    validated_addresses = list(dict.fromkeys(str(info[4][0]) for info in resolved))
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    host_header = f"[{ascii_host}]" if ":" in ascii_host and not ascii_host.startswith("[") else ascii_host
+    if parsed.port is not None:
+        host_header = f"{host_header}:{parsed.port}"
+    request_headers = {key: value for key, value in headers.items() if key.lower() != "host"}
+    request_headers["Host"] = host_header
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
+
+    last_conn_err: Exception | None = None
+    for address in validated_addresses:
+        try:
+            return _fetch_from_pinned_address(
+                address=address,
+                port=port,
+                scheme=parsed.scheme,
+                ascii_host=ascii_host,
+                target=target,
+                request_headers=request_headers,
+                timeout=timeout,
+                max_bytes=max_bytes,
+            )
+        except (SSRFBlockedError, PacketFramingError, requests.HTTPError):
+            raise
+        except (urllib3.exceptions.HTTPError, OSError) as exc:
+            last_conn_err = exc
+            continue
+
+    if last_conn_err is not None:
+        raise last_conn_err
+    raise SSRFBlockedError("outbound_dns_resolution_empty")
 
 
 class ResilientGRACAPIConnector:

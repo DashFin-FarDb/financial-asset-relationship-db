@@ -664,3 +664,55 @@ class TestOperatorCLI:
         outside.write_text("subject,object\nA,B\n", encoding="utf-8")
         escape_rc = cli_main(["--file", str(outside), "--allowed-root", str(drops), "--dry-run"])
         assert escape_rc == 2
+
+        # Missing quarantine spool file must fail closed with exit code 2
+        missing_rc = cli_main(["--verify-quarantine", str(tmp_path / "does_not_exist.ndjson")])
+        assert missing_rc == 2
+        capsys.readouterr()
+
+    @staticmethod
+    def test_lone_surrogate_extra_csv_columns_and_mcp_error_flag_fail_closed() -> None:
+        from types import SimpleNamespace
+
+        from src.data.sample_data import create_sample_database
+        from src.ingestion.connectors.mcp_connector import _extract_mcp_text_payload
+
+        with pytest.raises(PacketFramingError, match="mcp_tool_error_result"):
+            _extract_mcp_text_payload(
+                SimpleNamespace(isError=True, content=[SimpleNamespace(text='{"subject":"AAPL"}')]),
+                max_bytes=4096,
+            )
+
+        sample = create_sample_database()
+        resolver = DeterministicEntityResolver.from_fardb_assets(sample.assets.values())
+        pipeline = IngestionAirlockPipeline(entity_resolver=resolver)
+        ctx = build_proposer_authority_context("test:actor")
+
+        # Batch containing lone surrogate \ud800 quarantines fail-closed without UnicodeEncodeError crash
+        surrogate_batch = b'[{"subject":"AAPL_BOND_2030","object":"AAPL","predicate":"bond_issuer","effective_from":"2026-12-09T00:00:00Z","source_ref":"\\ud800"}]'
+        batch_rep = pipeline.ingest_raw_json_batch(
+            surrogate_batch,
+            source_id="test_feed",
+            transport="rest_batch",
+            proposer_ctx=ctx,
+            session=None,
+            dry_run=True,
+        )
+        assert batch_rep.quarantined_count == 1
+        assert batch_rep.items[0].quarantine_reason == "invalid_unicode_surrogate"
+
+        # CSV row with extra unheadered column quarantines batch as malformed_csv
+        extra_col_csv = (
+            b"subject,object,predicate,effective_from\n"
+            b"AAPL_BOND_2030,AAPL,bond_issuer,2026-12-09T00:00:00Z,EXTRA_UNHEADERED\n"
+        )
+        csv_rep = pipeline.ingest_csv_bytes(
+            extra_col_csv,
+            source_id="test_feed",
+            transport="cli_file",
+            proposer_ctx=ctx,
+            session=None,
+            dry_run=True,
+        )
+        assert csv_rep.quarantined_count == 1
+        assert csv_rep.items[0].quarantine_reason == "malformed_csv"

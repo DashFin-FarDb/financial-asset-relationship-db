@@ -30,7 +30,7 @@ MAX_NONCE_CACHE_ENTRIES = 16_384
 
 
 def looks_like_ndjson(raw: bytes) -> bool:
-    """Distinguish a multiline JSON document from a sequence of JSON objects."""
+    """Distinguish a multiline JSON document from a sequence of JSON records."""
     lines = [line for line in raw.splitlines() if line.strip()]
     if len(lines) < 2:
         return False
@@ -38,13 +38,16 @@ def looks_like_ndjson(raw: bytes) -> bool:
         json.loads(raw)
         return False
     except (ValueError, UnicodeDecodeError, RecursionError):
+        parsed_lines = 0
         for line in lines:
             try:
-                if isinstance(json.loads(line), dict):
-                    return True
+                parsed = json.loads(line)
             except (ValueError, UnicodeDecodeError, RecursionError):
                 continue
-        return False
+            if isinstance(parsed, dict):
+                return True
+            parsed_lines += 1
+        return parsed_lines >= 2
 
 
 def is_json_batch_document(raw: bytes) -> bool:
@@ -127,16 +130,30 @@ def compute_raw_sha256(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+def has_secret_pattern(text: str) -> bool:
+    """Return True when ``text`` matches any high-confidence credential/token detector."""
+    if len(text) < 16:
+        return False
+    return any(pattern.search(text) is not None for _name, pattern in _SECRET_VALUE_PATTERNS)
+
+
 def validate_source_identifier(source_id: str) -> str:
     """Validate and return a bounded alphanumeric source/channel identifier."""
     cleaned = (source_id or "").strip()
     if not _SOURCE_ID_PATTERN.fullmatch(cleaned):
         raise PacketFramingError("invalid_source_identifier")
+    if has_secret_pattern(cleaned):
+        raise SecretLeakDetectedError("suspected_secret_in_source_id")
     return cleaned
 
 
+def _contains_lone_surrogate(text: str) -> bool:
+    """Return True if ``text`` contains any unpaired UTF-16 surrogate code point."""
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
 def decode_strict_utf8_no_nulls(raw_bytes: bytes) -> str:
-    """Decode strict UTF-8 (stripping an optional leading BOM) and reject null/control bytes."""
+    """Decode strict UTF-8 (stripping an optional leading BOM) and reject null/control/surrogate chars."""
     try:
         text = raw_bytes.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
@@ -147,6 +164,8 @@ def decode_strict_utf8_no_nulls(raw_bytes: bytes) -> str:
 
     for ch in text:
         code = ord(ch)
+        if 0xD800 <= code <= 0xDFFF:
+            raise PacketFramingError("invalid_unicode_surrogate")
         if (code < 0x20 and ch not in ("\t", "\n", "\r")) or (0x7F <= code <= 0x9F):
             raise PacketFramingError("control_character_forbidden")
     return text
@@ -207,8 +226,21 @@ def _is_forbidden_credential_key(key: str) -> bool:
     )
 
 
+def _scan_string_for_surrogates_or_secrets(value: str, cur_path: str) -> None:
+    """Reject unpaired surrogates or high-confidence secret tokens inside string values."""
+    if _contains_lone_surrogate(value):
+        raise PacketFramingError("invalid_unicode_surrogate", (f"path:{cur_path}",))
+    if len(value) >= 16:
+        for detector_name, pattern in _SECRET_VALUE_PATTERNS:
+            if pattern.search(value):
+                raise SecretLeakDetectedError(
+                    "suspected_secret_in_payload",
+                    (f"detector:{detector_name}", f"path:{cur_path}"),
+                )
+
+
 def assert_no_embedded_credentials(payload: Any, *, path: str = "$") -> None:
-    """Scan all keys and bounded string values for embedded credentials; never echo matched values."""
+    """Scan all keys and string values for lone surrogates and embedded credentials; never echo values."""
     stack: list[tuple[Any, str]] = [(payload, path)]
     while stack:
         current, cur_path = stack.pop()
@@ -216,26 +248,17 @@ def assert_no_embedded_credentials(payload: Any, *, path: str = "$") -> None:
             for key, val in current.items():
                 key_str = str(key)
                 child_path = f"{cur_path}.{sanitize_field_path(key_str)}"
+                if _contains_lone_surrogate(key_str):
+                    raise PacketFramingError("invalid_unicode_surrogate", (f"path:{child_path}",))
                 if _is_forbidden_credential_key(key_str):
                     raise SecretLeakDetectedError("suspected_secret_in_payload", (f"forbidden_key:{child_path}",))
-                if len(key_str) >= 16:
-                    for detector_name, pattern in _SECRET_VALUE_PATTERNS:
-                        if pattern.search(key_str):
-                            raise SecretLeakDetectedError(
-                                "suspected_secret_in_payload",
-                                (f"detector:{detector_name}", f"path:{child_path}"),
-                            )
+                _scan_string_for_surrogates_or_secrets(key_str, child_path)
                 stack.append((val, child_path))
         elif isinstance(current, list):
             for idx, item in enumerate(current):
                 stack.append((item, f"{cur_path}[{idx}]"))
-        elif isinstance(current, str) and len(current) >= 16:
-            for detector_name, pattern in _SECRET_VALUE_PATTERNS:
-                if pattern.search(current):
-                    raise SecretLeakDetectedError(
-                        "suspected_secret_in_payload",
-                        (f"detector:{detector_name}", f"path:{cur_path}"),
-                    )
+        elif isinstance(current, str):
+            _scan_string_for_surrogates_or_secrets(current, cur_path)
 
 
 def parse_untrusted_json_packet(
@@ -311,7 +334,10 @@ def _batch_item_byte_slices(text: str) -> list[bytes]:
     while text[index] != "]":
         start = index
         _, index = decoder.raw_decode(text, index)
-        slices.append(text[start:index].encode("utf-8"))
+        try:
+            slices.append(text[start:index].encode("utf-8", errors="strict"))
+        except UnicodeEncodeError as exc:
+            raise PacketFramingError("invalid_unicode_surrogate") from exc
         index = skip_space(index)
         if text[index] == ",":
             index = skip_space(index + 1)

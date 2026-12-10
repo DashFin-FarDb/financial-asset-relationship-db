@@ -147,3 +147,24 @@ class TestQuarantineLedger:
         tamper_valid, _tamper_count, tamper_err = verify_quarantine_spool_file(spool)
         assert tamper_valid is False
         assert tamper_err == "receipt_hash_tampered_at_seq_2"
+
+    @staticmethod
+    def test_unterminated_spool_and_credential_source_id_are_guarded(tmp_path: Path) -> None:
+        spool = tmp_path / "unterminated.ndjson"
+        ledger = QuarantineLedger(spool_path=spool)
+        pat_like = "ghp_" + ("A" * 36)
+        rec = ledger.record(
+            source_id=pat_like,
+            transport="webhook",
+            raw_packet_sha256=compute_raw_sha256(b"{}"),
+            reason_code="invalid_packet",
+        )
+        assert rec.source_id == "redacted_secret_source"
+        assert pat_like not in spool.read_text(encoding="utf-8")
+
+        # Strip trailing newline and verify fail-closed detection
+        raw_no_nl = spool.read_bytes().rstrip(b"\n")
+        spool.write_bytes(raw_no_nl)
+        assert verify_quarantine_spool_file(spool)[0] is False
+        with pytest.raises(RuntimeError, match="spool_missing_trailing_newline"):
+            QuarantineLedger(spool_path=spool)

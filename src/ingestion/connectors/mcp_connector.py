@@ -85,6 +85,10 @@ def validate_allowlisted_stdio_command(
 
 def _extract_mcp_text_payload(result: Any, *, max_bytes: int) -> bytes:
     """Extract UTF-8 payload bytes from MCP ``CallToolResult`` or ``ReadResourceResult`` shapes."""
+    if getattr(result, "isError", False) is True or getattr(result, "is_error", False) is True:
+        raise PacketFramingError("mcp_tool_error_result")
+    if isinstance(result, Mapping) and (result.get("isError") is True or result.get("is_error") is True):
+        raise PacketFramingError("mcp_tool_error_result")
     if isinstance(result, bytes):
         raw = result
     elif isinstance(result, str):

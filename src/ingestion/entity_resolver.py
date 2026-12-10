@@ -344,6 +344,9 @@ class DeterministicEntityResolver:
             alias_key = cleaned_alias.lower()
             if target_ent not in self._alias_map[alias_key]:
                 self._alias_map[alias_key].append(target_ent)
+            compact_alias = _compact_id_key(cleaned_alias)
+            if compact_alias and compact_alias != alias_key and target_ent not in self._alias_map[compact_alias]:
+                self._alias_map[compact_alias].append(target_ent)
 
     @classmethod
     def from_fardb_assets(

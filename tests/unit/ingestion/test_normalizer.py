@@ -29,6 +29,36 @@ class TestDirtyRecordNormalizer:
         assert result.effective_from == datetime(2000, 1, 1, tzinfo=UTC)
 
     @staticmethod
+    def test_out_of_range_epoch_seconds_rejected_not_reinterpreted_as_1970_ms() -> None:
+        with pytest.raises(NormalizationFailure) as exc_info:
+            DirtyRecordNormalizer().normalize(
+                {
+                    "subject": "AAPL_BOND_2030",
+                    "object": "AAPL",
+                    "predicate": "bond_issuer",
+                    "effective_from": 4_102_444_801,
+                },
+                fallback_source_ref="test://source",
+            )
+        assert exc_info.value.reason_code == "epoch_timestamp_out_of_bounds"
+
+    @staticmethod
+    def test_whitespace_equivalent_envelope_and_wrapper_fields_do_not_conflict() -> None:
+        res = DirtyRecordNormalizer().normalize(
+            {
+                "subject": "  AAPL_BOND_2030  ",
+                "record": {
+                    "subject": "AAPL_BOND_2030",
+                    "object": "AAPL",
+                    "predicate": "bond_issuer",
+                    "effective_from": "2026-12-09T00:00:00Z",
+                },
+            },
+            fallback_source_ref="test://source",
+        )
+        assert res.raw_subject == "AAPL_BOND_2030"
+
+    @staticmethod
     def test_conflicting_envelope_and_nested_field_is_rejected() -> None:
         normalizer = DirtyRecordNormalizer()
         with pytest.raises(NormalizationFailure, match="conflicting"):
