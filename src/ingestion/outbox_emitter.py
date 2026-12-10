@@ -167,6 +167,7 @@ def validate_sha256_hex(value: str, field_name: str) -> str:
 
 
 def _require_non_empty(value: str, field_name: str) -> str:
+    """Validate and return a stripped non-empty string field."""
     if not isinstance(value, str) or not value.strip():
         raise OutboxValidationError(f"{field_name} must be a non-empty string")
     return value.strip()
@@ -196,7 +197,7 @@ def compute_envelope_digest(
 
 
 def derive_deterministic_assertion_id(tenant_id: str, delivery_key: str) -> str:
-    """Derive a stable 36-char RFC 4122-formatted assertion ID from ``(tenant_id, delivery_key)``."""
+    """Derive a stable 36-char RFC 9562 UUIDv8 assertion ID from ``(tenant_id, delivery_key)``."""
     clean_tenant = _require_non_empty(tenant_id, "tenant_id")
     clean_key = _require_non_empty(delivery_key, "delivery_key")
     payload = json.dumps(
@@ -210,8 +211,8 @@ def derive_deterministic_assertion_id(tenant_id: str, delivery_key: str) -> str:
         ensure_ascii=True,
     ).encode("utf-8")
     digest = bytearray(hashlib.sha256(payload).digest()[:16])
-    # Set RFC 4122 version 5 and variant 1 bits for canonical UUID string compatibility.
-    digest[6] = (digest[6] & 0x0F) | 0x50
+    # Set RFC 9562 version 8 (custom SHA-256 hash) and variant 1 bits for canonical UUID formatting.
+    digest[6] = (digest[6] & 0x0F) | 0x80
     digest[8] = (digest[8] & 0x3F) | 0x80
     hex_str = bytes(digest).hex()
     return f"{hex_str[0:8]}-{hex_str[8:12]}-{hex_str[12:16]}-{hex_str[16:20]}-{hex_str[20:32]}"

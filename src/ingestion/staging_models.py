@@ -42,18 +42,38 @@ MAX_SOURCE_ID_LEN = 128
 MAX_ACTOR_ID_LEN = 128
 MAX_RATIONALE_LEN = 4096
 MAX_PAYLOAD_METADATA_JSON_BYTES = 16384
+MAX_METADATA_SCALAR_STR_LEN = 512
 
-_FORBIDDEN_RAW_BODY_KEYS: frozenset[str] = frozenset(
+ALLOWED_PAYLOAD_METADATA_KEYS: frozenset[str] = frozenset(
     {
-        "body_bytes",
-        "content_bytes",
-        "evidence_body",
-        "payload_bytes",
-        "raw_body",
-        "raw_bytes",
-        "raw_payload",
-        "raw_text",
-        "transcript_body",
+        "confidence_bp",
+        "confidence_method",
+        "confidence_status",
+        "confidence_type",
+        "content_sha256",
+        "correlation_id",
+        "custody_id",
+        "delivery_channel",
+        "effective_from",
+        "effective_to",
+        "entity_candidates_count",
+        "issued_at",
+        "licensing",
+        "media_type",
+        "method_id",
+        "object_id",
+        "observed_at",
+        "predicate_id",
+        "retention_class",
+        "reuse_policy",
+        "schema",
+        "schema_version",
+        "source_ref",
+        "subject_id",
+        "triage_route",
+        "triage_score_bp",
+        "vault_ref",
+        "visibility",
     }
 )
 
@@ -62,13 +82,18 @@ STAGING_STATE_CHECK = f"state IN ({_STAGING_STATES_SQL})"
 SHA256_HEX_CHECK = "length({column}) = 64 AND {column} = lower({column}) AND ltrim({column}, '0123456789abcdef') = ''"
 REVIEWER_SEPARATION_CHECK = "reviewer_id IS NULL OR reviewer_id <> actor_id"
 EMITTED_ASSERTION_CHECK = (
-    "(state <> 'EMITTED') OR (emitted_assertion_id IS NOT NULL AND length(emitted_assertion_id) > 0)"
+    "(state <> 'EMITTED') OR ("
+    "emitted_assertion_id IS NOT NULL "
+    "AND length(emitted_assertion_id) = 36 "
+    "AND emitted_assertion_id = lower(emitted_assertion_id))"
 )
 
 __all__ = [
     "AIRLOCK_STAGING_STATES",
     "AIRLOCK_TABLE_NAMES",
+    "ALLOWED_PAYLOAD_METADATA_KEYS",
     "EMITTED_ASSERTION_CHECK",
+    "MAX_METADATA_SCALAR_STR_LEN",
     "MAX_PAYLOAD_METADATA_JSON_BYTES",
     "REVIEWER_SEPARATION_CHECK",
     "SHA256_HEX_CHECK",
@@ -142,8 +167,8 @@ class AirlockStagingItemORM(AirlockBase):
         Index("ix_airlock_staging_tenant_emitted_assertion", "tenant_id", "emitted_assertion_id"),
     )
 
+    tenant_id: Mapped[str] = mapped_column(String(MAX_TENANT_ID_LEN), primary_key=True)
     staging_id: Mapped[str] = mapped_column(String(MAX_STAGING_ID_LEN), primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String(MAX_TENANT_ID_LEN), nullable=False)
     delivery_key: Mapped[str] = mapped_column(String(MAX_DELIVERY_KEY_LEN), nullable=False)
     state: Mapped[str] = mapped_column(String(32), nullable=False, default="PROPOSED")
     envelope_digest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -170,31 +195,44 @@ def validate_bounded_str(value: str, field_name: str, max_len: int) -> str:
     return cleaned
 
 
-def _reject_raw_bodies(obj: Any, *, depth: int = 0) -> None:
-    """Recursively reject raw evidence body keys or binary byte values."""
-    if depth > 8:
-        raise AirlockValidationError("payload_metadata nesting depth exceeds maximum allowed (8)")
+def _validate_metadata_only(obj: Any, *, depth: int = 0) -> None:
+    """Recursively enforce fail-closed metadata allowlist and bounded scalar values."""
+    if depth > 4:
+        raise AirlockValidationError("payload_metadata nesting depth exceeds maximum allowed (4)")
     if isinstance(obj, (bytes, bytearray, memoryview)):
         raise AirlockValidationError("payload_metadata must not contain raw binary bytes")
+    if isinstance(obj, str):
+        if len(obj) > MAX_METADATA_SCALAR_STR_LEN:
+            raise AirlockValidationError(
+                f"payload_metadata string value exceeds maximum length {MAX_METADATA_SCALAR_STR_LEN} "
+                "(raw evidence bodies are forbidden)"
+            )
+        return
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return
     if isinstance(obj, Mapping):
         for key, value in obj.items():
             if not isinstance(key, str):
                 raise AirlockValidationError("payload_metadata keys must be strings")
-            if key.strip().lower() in _FORBIDDEN_RAW_BODY_KEYS:
+            normalized_key = key.strip().lower()
+            if normalized_key not in ALLOWED_PAYLOAD_METADATA_KEYS:
                 raise AirlockValidationError(
-                    f"payload_metadata forbids raw evidence body key {key!r} (digests/metadata only)"
+                    f"payload_metadata key {key!r} is not in ALLOWED_PAYLOAD_METADATA_KEYS (metadata/digests only)"
                 )
-            _reject_raw_bodies(value, depth=depth + 1)
-    elif isinstance(obj, (list, tuple)):
+            _validate_metadata_only(value, depth=depth + 1)
+        return
+    if isinstance(obj, (list, tuple)):
         for item in obj:
-            _reject_raw_bodies(item, depth=depth + 1)
+            _validate_metadata_only(item, depth=depth + 1)
+        return
+    raise AirlockValidationError(f"payload_metadata contains unsupported value type: {type(obj).__name__}")
 
 
 def serialize_payload_metadata(metadata: Mapping[str, Any]) -> str:
     """Validate and canonically serialize metadata-only JSON (never raw evidence bodies)."""
     if not isinstance(metadata, Mapping):
         raise AirlockValidationError("payload_metadata must be a mapping")
-    _reject_raw_bodies(metadata)
+    _validate_metadata_only(metadata)
     try:
         serialized = json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     except (TypeError, ValueError) as exc:

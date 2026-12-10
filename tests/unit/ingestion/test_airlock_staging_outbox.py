@@ -6,10 +6,12 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -49,10 +51,13 @@ UTC = timezone.utc
 
 
 def _sha256(data: bytes) -> str:
+    """Return the lowercase hex SHA-256 digest of ``data``."""
     return hashlib.sha256(data).hexdigest()
 
 
 class _SteppingClock:
+    """Deterministic UTC clock that advances one second per call."""
+
     def __init__(self, start: datetime | None = None) -> None:
         self._current = start or datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC)
 
@@ -63,6 +68,7 @@ class _SteppingClock:
 
 
 def _build_graph_repo(tmp_path: Path) -> tuple[Session, RelationshipAssertionRepository]:
+    """Create an isolated SQLite ``grac.v1`` graph database and repository."""
     graph_db = tmp_path / "graph_grac_v1.db"
     graph_engine = configure_sqlite_engine(create_engine(f"sqlite:///{graph_db}"))
     Base.metadata.create_all(graph_engine)
@@ -72,6 +78,7 @@ def _build_graph_repo(tmp_path: Path) -> tuple[Session, RelationshipAssertionRep
 
 
 def _build_staging_repo(tmp_path: Path) -> AirlockStagingRepository:
+    """Create an isolated SQLite ``coordination`` airlock staging database and repository."""
     coord_db = tmp_path / "coordination_airlock.db"
     coord_engine = create_engine(f"sqlite:///{coord_db}")
     repo = AirlockStagingRepository(coord_engine, clock=_SteppingClock())
@@ -80,6 +87,7 @@ def _build_staging_repo(tmp_path: Path) -> AirlockStagingRepository:
 
 
 def _sample_proposal(item: AirlockStagingItem, assertion_id: str) -> AssertionProposal:
+    """Build a deterministic ``AssertionProposal`` from a staged airlock item."""
     meta = item.payload_metadata
     return AssertionProposal(
         assertion_id=assertion_id,
@@ -93,11 +101,23 @@ def _sample_proposal(item: AirlockStagingItem, assertion_id: str) -> AssertionPr
 
 
 def _proposer_ctx(actor_id: str = "ingest-svc-alpha") -> AuthorityContext:
+    """Build an authenticated upstream proposer ``AuthorityContext``."""
     return AuthorityContext(
         actor_id=actor_id,
         roles=frozenset({"proposer"}),
         policy_version="grac.v1.policy.2026-12",
         correlation_id="corr-airlock-001",
+    )
+
+
+def _reviewer_ctx(actor_id: str = "reviewer-bob", roles: frozenset[str] | None = None) -> AuthorityContext:
+    """Build an authenticated reviewer ``AuthorityContext``."""
+    resolved_roles = roles if roles is not None else frozenset({"acceptor"})
+    return AuthorityContext(
+        actor_id=actor_id,
+        roles=cast(frozenset[Any], resolved_roles),
+        policy_version="grac.v1.policy.2026-12",
+        correlation_id="corr-airlock-review-001",
     )
 
 
@@ -107,6 +127,7 @@ class TestOutboxEmitterPureStateMachine:
 
     @staticmethod
     def test_envelope_digest_is_deterministic_and_sensitive() -> None:
+        """Verify envelope digest stability and tenant sensitivity."""
         raw_hash = _sha256(b'{"event":"corp_filing"}')
         d1 = compute_envelope_digest(
             tenant_id="tenant-a",
@@ -138,6 +159,7 @@ class TestOutboxEmitterPureStateMachine:
 
     @staticmethod
     def test_deterministic_assertion_id_is_tenant_scoped_and_uuid_formatted() -> None:
+        """Verify deterministic assertion IDs are tenant-scoped RFC 9562 UUIDv8 strings."""
         id_a1 = derive_deterministic_assertion_id("tenant-a", "k-100")
         id_a2 = derive_deterministic_assertion_id("tenant-a", "k-100")
         id_b1 = derive_deterministic_assertion_id("tenant-b", "k-100")
@@ -145,9 +167,11 @@ class TestOutboxEmitterPureStateMachine:
         assert id_a1 != id_b1
         assert len(id_a1) == 36
         assert id_a1.count("-") == 4
+        assert id_a1[14] == "8"
 
     @staticmethod
     def test_staging_transition_matrix_and_terminal_states() -> None:
+        """Verify allowed and forbidden staging state transitions."""
         assert set(AIRLOCK_STAGING_STATES) == {
             "PROPOSED",
             "ESCALATED",
@@ -170,6 +194,7 @@ class TestOutboxEmitterPureStateMachine:
 
     @staticmethod
     def test_reviewer_separation_rejects_self_approval() -> None:
+        """Verify reviewer_id must be non-empty and distinct from proposer_id."""
         validate_reviewer_separation("proposer-1", "reviewer-2")
         with pytest.raises(OutboxAuthorityError):
             validate_reviewer_separation("alice", "alice")
@@ -178,6 +203,7 @@ class TestOutboxEmitterPureStateMachine:
 
     @staticmethod
     def test_verify_idempotent_delivery_detects_conflicting_replays() -> None:
+        """Verify idempotent delivery matching and conflicting replay rejection."""
         raw_hash = _sha256(b"pkt-1")
         digest = _sha256(b"env-1")
         existing = OutboxEnvelope(
@@ -221,6 +247,7 @@ class TestOutboxEmitterPureStateMachine:
 
     @staticmethod
     def test_plan_two_step_emission_modes() -> None:
+        """Verify emit, idempotent_ack, conflict, and already_emitted planning modes."""
         digest = _sha256(b"env")
         raw_hash = _sha256(b"raw")
         target_id = derive_deterministic_assertion_id("tenant-a", "dk-emit")
@@ -276,6 +303,7 @@ class TestSchemaIsolationAndZeroBodyCustody:
 
     @staticmethod
     def test_zero_grac_schema_modification_and_zero_foreign_keys() -> None:
+        """Verify airlock tables stay isolated from Base and hold zero foreign keys."""
         # Airlock tables must never pollute src.data.base.Base (grac.v1 registry).
         assert "airlock_staging_items" not in Base.metadata.tables
         assert set(AirlockBase.metadata.tables.keys()) == {"airlock_staging_items"}
@@ -292,11 +320,14 @@ class TestSchemaIsolationAndZeroBodyCustody:
 
     @staticmethod
     def test_rejects_raw_evidence_bodies_in_payload_metadata() -> None:
+        """Verify unlisted keys, raw body fields, binary bytes, and oversized strings fail closed."""
         bad_payloads: list[dict[str, Any]] = [
             {"raw_body": "sensitive transcript"},
-            {"nested": {"evidence_body": "pii-blob"}},
+            {"filing_text": "unlisted key attempting to store raw document"},
+            {"body": "arbitrary raw body"},
+            {"vault_ref": "x" * 600},
             {"raw_payload": "bytes-here"},
-            {"chunk": b"binary-bytes"},
+            {"vault_ref": b"binary-bytes"},
         ]
         for bad in bad_payloads:
             with pytest.raises(AirlockValidationError):
@@ -311,7 +342,8 @@ class TestSchemaIsolationAndZeroBodyCustody:
 
     @staticmethod
     def test_postgresql_runtime_ddl_fails_closed() -> None:
-        pg_engine = create_engine("postgresql+psycopg2://user:pass@localhost:5432/fardb_coord")
+        """Verify PostgreSQL runtime DDL is rejected without requiring a DB driver or credentials."""
+        pg_engine = cast(Engine, SimpleNamespace(url="postgresql://localhost:5432/fardb_coord"))
         repo = AirlockStagingRepository(pg_engine)
         with pytest.raises(RuntimeError, match="coordination Supabase ledger"):
             repo.ensure_sqlite_schema()
@@ -323,12 +355,14 @@ class TestAirlockStagingRepositorySQLite:
 
     @staticmethod
     def test_idempotent_stage_and_conflict_rejection(tmp_path: Path) -> None:
+        """Verify idempotent staging, conflict rejection, and tenant-scoped staging_id isolation."""
         staging_repo = _build_staging_repo(tmp_path)
         raw_hash = _sha256(b'{"subject":"EQ_A","object":"EQ_B"}')
 
         create_req = AirlockStagingCreate(
             tenant_id="tenant-alpha",
             delivery_key="webhook-001",
+            staging_id="evt-shared-001",
             raw_packet_sha256=raw_hash,
             source_id="bloomberg-feed",
             actor_id="ingest-svc-alpha",
@@ -352,10 +386,24 @@ class TestAirlockStagingRepositorySQLite:
         with pytest.raises(AirlockConflictError, match="envelope digest mismatch"):
             staging_repo.stage_item(conflicting)
 
-        # Same delivery_key in a different tenant is isolated and allowed.
+        # Same-tenant staging_id collision with a new delivery_key raises AirlockConflictError (not IntegrityError).
+        same_tenant_sid_collision = AirlockStagingCreate(
+            tenant_id="tenant-alpha",
+            delivery_key="webhook-002",
+            staging_id="evt-shared-001",
+            raw_packet_sha256=raw_hash,
+            source_id="bloomberg-feed",
+            actor_id="ingest-svc-alpha",
+            payload_metadata={"predicate_id": "owns_stake", "subject_id": "EQ_A", "object_id": "EQ_B"},
+        )
+        with pytest.raises(AirlockConflictError):
+            staging_repo.stage_item(same_tenant_sid_collision)
+
+        # Same delivery_key and staging_id in a different tenant is isolated and allowed.
         other_tenant = AirlockStagingCreate(
             tenant_id="tenant-beta",
             delivery_key="webhook-001",
+            staging_id="evt-shared-001",
             raw_packet_sha256=raw_hash,
             source_id="bloomberg-feed",
             actor_id="ingest-svc-beta",
@@ -363,10 +411,11 @@ class TestAirlockStagingRepositorySQLite:
         )
         beta_item = staging_repo.stage_item(other_tenant)
         assert beta_item.tenant_id == "tenant-beta"
-        assert beta_item.staging_id != first.staging_id
+        assert beta_item.staging_id == "evt-shared-001"
 
     @staticmethod
     def test_strict_tenant_isolation_on_queries_and_mutations(tmp_path: Path) -> None:
+        """Verify mandatory tenant_id isolation on reads and mutations."""
         staging_repo = _build_staging_repo(tmp_path)
         item_a = staging_repo.stage_item(
             AirlockStagingCreate(
@@ -407,7 +456,7 @@ class TestAirlockStagingRepositorySQLite:
             staging_repo.approve_for_emission(
                 tenant_id="tenant-beta",
                 staging_id=item_a.staging_id,
-                reviewer_id="reviewer-b",
+                reviewer_ctx=_reviewer_ctx("reviewer-b"),
                 rationale="cross-tenant approval",
             )
 
@@ -417,6 +466,7 @@ class TestAirlockStagingRepositorySQLite:
 
     @staticmethod
     def test_proposer_reviewer_separation_enforced(tmp_path: Path) -> None:
+        """Verify reviewer authority role binding and proposer/reviewer separation."""
         staging_repo = _build_staging_repo(tmp_path)
         staged = staging_repo.stage_item(
             AirlockStagingCreate(
@@ -435,20 +485,29 @@ class TestAirlockStagingRepositorySQLite:
         )
         assert escalated.state == "ESCALATED"
 
+        # Reviewer lacking acceptor role must be blocked.
+        with pytest.raises(AirlockAuthorityError, match="lacks required role"):
+            staging_repo.approve_for_emission(
+                tenant_id="tenant-alpha",
+                staging_id=staged.staging_id,
+                reviewer_ctx=_reviewer_ctx("reviewer-bob", roles=frozenset({"proposer"})),
+                rationale="unauthorized role attempt",
+            )
+
         # Self-approval must be blocked.
         with pytest.raises(AirlockAuthorityError, match="distinct from proposer_id"):
             staging_repo.approve_for_emission(
                 tenant_id="tenant-alpha",
                 staging_id=staged.staging_id,
-                reviewer_id="analyst-alice",
+                reviewer_ctx=_reviewer_ctx("analyst-alice"),
                 rationale="self approval attempt",
             )
 
-        # Distinct reviewer succeeds.
+        # Distinct authorized reviewer succeeds.
         approved = staging_repo.approve_for_emission(
             tenant_id="tenant-alpha",
             staging_id=staged.staging_id,
-            reviewer_id="reviewer-bob",
+            reviewer_ctx=_reviewer_ctx("reviewer-bob"),
             rationale="verified against filing digest",
         )
         assert approved.state == "APPROVED_PENDING_EMIT"
@@ -456,6 +515,7 @@ class TestAirlockStagingRepositorySQLite:
 
     @staticmethod
     def test_two_step_outbox_emission_crash_recovery_and_idempotency(tmp_path: Path) -> None:
+        """Verify durable graph commit ordering, crash recovery, and idempotent replay."""
         staging_repo = _build_staging_repo(tmp_path)
         graph_session, graph_repo = _build_graph_repo(tmp_path)
         try:
@@ -482,12 +542,13 @@ class TestAirlockStagingRepositorySQLite:
                     proposal_builder=_sample_proposal,
                     proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
                     graph_repo=graph_repo,
+                    commit_graph=graph_session.commit,
                 )
 
             staging_repo.approve_for_emission(
                 tenant_id="tenant-alpha",
                 staging_id=staged.staging_id,
-                reviewer_id="reviewer-carol",
+                reviewer_ctx=_reviewer_ctx("reviewer-carol"),
                 rationale="human review passed",
             )
             pending = staging_repo.list_pending_emissions(tenant_id="tenant-alpha")
@@ -501,6 +562,7 @@ class TestAirlockStagingRepositorySQLite:
                     proposal_builder=_sample_proposal,
                     proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
                     graph_repo=graph_repo,
+                    commit_graph=graph_session.commit,
                     expected_digest_sha256=_sha256(b"wrong-digest"),
                 )
 
@@ -512,11 +574,32 @@ class TestAirlockStagingRepositorySQLite:
                     proposal_builder=_sample_proposal,
                     proposer_ctx=_proposer_ctx("impostor-actor"),
                     graph_repo=graph_repo,
+                    commit_graph=graph_session.commit,
                 )
 
-            # Simulate crash AFTER Step 1 (graph_repo.propose) and BEFORE Step 2 (outbox ack).
+            # If graph commit fails, staging must remain APPROVED_PENDING_EMIT (never acknowledged).
+            def _failing_graph_commit() -> None:
+                """Roll back the graph session and simulate a commit failure."""
+                graph_session.rollback()
+                raise RuntimeError("simulated graph commit failure")
+
+            with pytest.raises(RuntimeError, match="simulated graph commit failure"):
+                staging_repo.emit_approved_to_grac(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-outbox-42",
+                    proposal_builder=_sample_proposal,
+                    proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                    graph_repo=graph_repo,
+                    commit_graph=_failing_graph_commit,
+                    expected_digest_sha256=staged.envelope_digest_sha256,
+                )
+            after_commit_fail = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key="dk-outbox-42")
+            assert after_commit_fail is not None
+            assert after_commit_fail.state == "APPROVED_PENDING_EMIT"
+
+            # Simulate crash AFTER Step 1 (graph_repo.propose + commit_graph) and BEFORE Step 2 (outbox ack).
             def _simulate_crash_after_graph_commit(_assertion_id: str) -> None:
-                graph_session.commit()
+                """Raise after graph commit to simulate a worker crash before staging ack."""
                 raise RuntimeError("simulated worker crash before outbox ack")
 
             with pytest.raises(RuntimeError, match="simulated worker crash"):
@@ -526,6 +609,7 @@ class TestAirlockStagingRepositorySQLite:
                     proposal_builder=_sample_proposal,
                     proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
                     graph_repo=graph_repo,
+                    commit_graph=graph_session.commit,
                     expected_digest_sha256=staged.envelope_digest_sha256,
                     on_graph_committed=_simulate_crash_after_graph_commit,
                 )
@@ -543,9 +627,9 @@ class TestAirlockStagingRepositorySQLite:
                 proposal_builder=_sample_proposal,
                 proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
                 graph_repo=graph_repo,
+                commit_graph=graph_session.commit,
                 expected_digest_sha256=staged.envelope_digest_sha256,
             )
-            graph_session.commit()
             assert emitted_item.state == "EMITTED"
             assert emitted_item.emitted_assertion_id == assertion_1.assertion_id
             assert emitted_item.emitted_event_id == event_1.event_id
@@ -559,6 +643,7 @@ class TestAirlockStagingRepositorySQLite:
                 proposal_builder=_sample_proposal,
                 proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
                 graph_repo=graph_repo,
+                commit_graph=graph_session.commit,
                 expected_digest_sha256=staged.envelope_digest_sha256,
             )
             assert replayed_item.state == "EMITTED"
@@ -569,6 +654,7 @@ class TestAirlockStagingRepositorySQLite:
 
     @staticmethod
     def test_sqlite_immutability_triggers_block_envelope_tampering_and_deletes(tmp_path: Path) -> None:
+        """Verify SQLite triggers block updates to immutable envelope columns and row deletes."""
         coord_db = tmp_path / "coord_triggers.db"
         engine = create_engine(f"sqlite:///{coord_db}")
         repo = AirlockStagingRepository(engine, clock=_SteppingClock())
@@ -586,17 +672,60 @@ class TestAirlockStagingRepositorySQLite:
         )
 
         # Updating an immutable envelope column must abort via SQLite trigger.
-        with pytest.raises(IntegrityError, match="envelope fields are immutable"):
-            with engine.begin() as conn:
-                conn.execute(
-                    text("UPDATE airlock_staging_items SET actor_id = 'tampered' WHERE staging_id = :sid"),
-                    {"sid": staged.staging_id},
-                )
+        with pytest.raises(IntegrityError, match="envelope fields are immutable"), engine.begin() as conn:
+            conn.execute(
+                text("UPDATE airlock_staging_items SET actor_id = 'tampered' WHERE staging_id = :sid"),
+                {"sid": staged.staging_id},
+            )
 
         # Deleting a staging row must abort via SQLite trigger.
-        with pytest.raises(IntegrityError, match="cannot be deleted"):
-            with engine.begin() as conn:
-                conn.execute(
-                    text("DELETE FROM airlock_staging_items WHERE staging_id = :sid"),
-                    {"sid": staged.staging_id},
+        with pytest.raises(IntegrityError, match="cannot be deleted"), engine.begin() as conn:
+            conn.execute(
+                text("DELETE FROM airlock_staging_items WHERE staging_id = :sid"),
+                {"sid": staged.staging_id},
+            )
+
+    @staticmethod
+    def test_revoked_item_blocks_emission_and_load_for_update_requires_key(tmp_path: Path) -> None:
+        """Verify revoked items cannot emit to grac.v1 and _load_for_update requires a lookup key."""
+        staging_repo = _build_staging_repo(tmp_path)
+        graph_session, graph_repo = _build_graph_repo(tmp_path)
+        try:
+            staged = staging_repo.stage_item(
+                AirlockStagingCreate(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-revoke-1",
+                    raw_packet_sha256=_sha256(b"revoke-1"),
+                    source_id="sec-13d",
+                    actor_id="ingest-svc-alpha",
+                    payload_metadata={"predicate_id": "owns_stake", "subject_id": "EQ_1", "object_id": "EQ_2"},
                 )
+            )
+            staging_repo.approve_for_emission(
+                tenant_id="tenant-alpha",
+                staging_id=staged.staging_id,
+                reviewer_ctx=_reviewer_ctx("reviewer-carol"),
+                rationale="approved initially",
+            )
+            revoked = staging_repo.revoke_item(
+                tenant_id="tenant-alpha",
+                staging_id=staged.staging_id,
+                reviewer_ctx=_reviewer_ctx("reviewer-dave", roles=frozenset({"retractor"})),
+                rationale="filing withdrawn before emit",
+            )
+            assert revoked.state == "REVOKED_STAGING"
+
+            with pytest.raises(AirlockStateTransitionError):
+                staging_repo.emit_approved_to_grac(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-revoke-1",
+                    proposal_builder=_sample_proposal,
+                    proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                    graph_repo=graph_repo,
+                    commit_graph=graph_session.commit,
+                )
+
+            with staging_repo._read_session() as session, pytest.raises(AirlockValidationError):
+                staging_repo._load_for_update(session, tenant_id="tenant-alpha")
+        finally:
+            graph_session.close()

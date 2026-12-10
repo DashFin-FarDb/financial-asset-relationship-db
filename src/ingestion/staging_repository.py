@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select, text
 from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.data.relationship_assertion_repository import RelationshipAssertionRepository
@@ -29,6 +30,7 @@ from src.governance.relationship_assertion import (
     AssertionEvent,
     AssertionProposal,
     AuthorityContext,
+    AuthorityRole,
 )
 from src.ingestion.outbox_emitter import (
     AirlockStagingState,
@@ -72,10 +74,12 @@ __all__ = [
 
 
 def _utcnow() -> datetime:
+    """Return the current UTC timestamp."""
     return datetime.now(tz=UTC)
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
+    """Normalize an optional datetime to timezone-aware UTC."""
     if value is None:
         return None
     if value.tzinfo is None:
@@ -84,6 +88,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 
 def _require_utc(value: datetime | None, field_name: str) -> datetime:
+    """Normalize a required datetime to UTC or raise ``AirlockValidationError``."""
     normalized = _as_utc(value)
     if normalized is None:
         raise AirlockValidationError(f"{field_name} timestamp is missing")
@@ -91,6 +96,7 @@ def _require_utc(value: datetime | None, field_name: str) -> datetime:
 
 
 def _orm_to_item(row: AirlockStagingItemORM) -> AirlockStagingItem:
+    """Convert an ``AirlockStagingItemORM`` row into an immutable domain snapshot."""
     return AirlockStagingItem(
         staging_id=row.staging_id,
         tenant_id=row.tenant_id,
@@ -126,6 +132,7 @@ class AirlockStagingRepository:
         self._backend = make_url(str(engine.url)).get_backend_name()
 
     def _now(self) -> datetime:
+        """Read and validate the repository's timezone-aware UTC clock."""
         stamp = self._clock()
         if not isinstance(stamp, datetime) or stamp.tzinfo is None or stamp.utcoffset() is None:
             raise AirlockValidationError("repository clock must return a timezone-aware datetime")
@@ -178,7 +185,7 @@ class AirlockStagingRepository:
                     session.flush()
                     conn.exec_driver_sql("COMMIT")
                 except Exception:
-                    session.rollback()
+                    # Roll back the explicit BEGIN IMMEDIATE transaction on the AUTOCOMMIT connection.
                     try:
                         conn.exec_driver_sql("ROLLBACK")
                     except Exception:  # noqa: S110
@@ -188,9 +195,8 @@ class AirlockStagingRepository:
                     session.close()
             return
 
-        with Session(self._engine, expire_on_commit=False) as session:
-            with session.begin():
-                yield session
+        with Session(self._engine, expire_on_commit=False) as session, session.begin():
+            yield session
 
     @contextmanager
     def _read_session(self) -> Iterator[Session]:
@@ -206,6 +212,9 @@ class AirlockStagingRepository:
         staging_id: str | None = None,
         delivery_key: str | None = None,
     ) -> AirlockStagingItemORM | None:
+        """Load a single tenant-scoped staging row with a write lock on PostgreSQL."""
+        if staging_id is None and delivery_key is None:
+            raise AirlockValidationError("_load_for_update requires at least one of staging_id or delivery_key")
         stmt = select(AirlockStagingItemORM).where(AirlockStagingItemORM.tenant_id == tenant_id)
         if staging_id is not None:
             stmt = stmt.where(AirlockStagingItemORM.staging_id == staging_id)
@@ -242,45 +251,65 @@ class AirlockStagingRepository:
             )
         digest = payload.envelope_digest_sha256 or computed_digest
 
-        with self._write_session() as session:
-            existing = self._load_for_update(session, tenant_id=tenant_id, delivery_key=delivery_key)
-            if existing is not None:
-                existing_item = _orm_to_item(existing)
+        try:
+            with self._write_session() as session:
+                existing = self._load_for_update(session, tenant_id=tenant_id, delivery_key=delivery_key)
+                if existing is not None:
+                    existing_item = _orm_to_item(existing)
+                    try:
+                        verify_idempotent_delivery(
+                            existing_item.to_outbox_envelope(),
+                            tenant_id=tenant_id,
+                            delivery_key=delivery_key,
+                            envelope_digest_sha256=digest,
+                            raw_packet_sha256=payload.raw_packet_sha256,
+                            actor_id=actor_id,
+                        )
+                    except OutboxConflictError as exc:
+                        raise AirlockConflictError(str(exc)) from exc
+                    return existing_item
+
+                now = self._now()
+                row = AirlockStagingItemORM(
+                    staging_id=(payload.staging_id.strip() if payload.staging_id else str(uuid4())),
+                    tenant_id=tenant_id,
+                    delivery_key=delivery_key,
+                    state=payload.initial_state,
+                    envelope_digest_sha256=digest,
+                    raw_packet_sha256=payload.raw_packet_sha256,
+                    source_id=source_id,
+                    actor_id=actor_id,
+                    reviewer_id=None,
+                    decision_rationale=None,
+                    payload_metadata_json=metadata_json,
+                    emitted_assertion_id=None,
+                    emitted_event_id=None,
+                    created_at=now,
+                    updated_at=now,
+                    emitted_at=None,
+                )
+                session.add(row)
+                session.flush()
+                return _orm_to_item(row)
+        except IntegrityError as exc:
+            # Handle concurrent first-delivery insert races (e.g., PostgreSQL) and same-tenant staging_id collisions.
+            raced_item = self.get_by_delivery_key(tenant_id=tenant_id, delivery_key=delivery_key)
+            if raced_item is not None:
                 try:
                     verify_idempotent_delivery(
-                        existing_item.to_outbox_envelope(),
+                        raced_item.to_outbox_envelope(),
                         tenant_id=tenant_id,
                         delivery_key=delivery_key,
                         envelope_digest_sha256=digest,
                         raw_packet_sha256=payload.raw_packet_sha256,
                         actor_id=actor_id,
                     )
-                except OutboxConflictError as exc:
-                    raise AirlockConflictError(str(exc)) from exc
-                return existing_item
-
-            now = self._now()
-            row = AirlockStagingItemORM(
-                staging_id=(payload.staging_id.strip() if payload.staging_id else str(uuid4())),
-                tenant_id=tenant_id,
-                delivery_key=delivery_key,
-                state=payload.initial_state,
-                envelope_digest_sha256=digest,
-                raw_packet_sha256=payload.raw_packet_sha256,
-                source_id=source_id,
-                actor_id=actor_id,
-                reviewer_id=None,
-                decision_rationale=None,
-                payload_metadata_json=metadata_json,
-                emitted_assertion_id=None,
-                emitted_event_id=None,
-                created_at=now,
-                updated_at=now,
-                emitted_at=None,
-            )
-            session.add(row)
-            session.flush()
-            return _orm_to_item(row)
+                except OutboxConflictError as conflict_exc:
+                    raise AirlockConflictError(str(conflict_exc)) from exc
+                return raced_item
+            raise AirlockConflictError(
+                f"staging conflict for tenant_id={tenant_id!r}, delivery_key={delivery_key!r}"
+            ) from exc
 
     def escalate_item(
         self,
@@ -315,13 +344,21 @@ class AirlockStagingRepository:
         *,
         tenant_id: str,
         staging_id: str,
-        reviewer_id: str,
+        reviewer_ctx: AuthorityContext,
+        required_roles: frozenset[AuthorityRole],
         rationale: str,
         target_state: AirlockStagingState,
     ) -> AirlockStagingItem:
+        """Apply an authorized reviewer state transition bound to ``reviewer_ctx``."""
+        if not isinstance(reviewer_ctx, AuthorityContext):
+            raise AirlockAuthorityError("reviewer_ctx must be an AuthorityContext")
+        if not (reviewer_ctx.roles & required_roles):
+            raise AirlockAuthorityError(
+                f"reviewer_ctx lacks required role {sorted(required_roles)} for transition to {target_state}"
+            )
         clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
-        clean_reviewer = validate_bounded_str(reviewer_id, "reviewer_id", MAX_ACTOR_ID_LEN)
+        clean_reviewer = validate_bounded_str(reviewer_ctx.actor_id, "reviewer_ctx.actor_id", MAX_ACTOR_ID_LEN)
         clean_rationale = validate_bounded_str(rationale, "rationale", MAX_RATIONALE_LEN)
 
         with self._write_session() as session:
@@ -351,14 +388,15 @@ class AirlockStagingRepository:
         *,
         tenant_id: str,
         staging_id: str,
-        reviewer_id: str,
+        reviewer_ctx: AuthorityContext,
         rationale: str,
     ) -> AirlockStagingItem:
-        """Approve a staged item for outbox emission (enforcing ``reviewer_id != proposer_id``)."""
+        """Approve a staged item for outbox emission (enforcing reviewer role and separation)."""
         return self._apply_reviewer_decision(
             tenant_id=tenant_id,
             staging_id=staging_id,
-            reviewer_id=reviewer_id,
+            reviewer_ctx=reviewer_ctx,
+            required_roles=frozenset({"acceptor"}),
             rationale=rationale,
             target_state="APPROVED_PENDING_EMIT",
         )
@@ -368,14 +406,15 @@ class AirlockStagingRepository:
         *,
         tenant_id: str,
         staging_id: str,
-        reviewer_id: str,
+        reviewer_ctx: AuthorityContext,
         rationale: str,
     ) -> AirlockStagingItem:
-        """Reject a staged item under a reviewer distinct from the proposer."""
+        """Reject a staged item under an authorized reviewer distinct from the proposer."""
         return self._apply_reviewer_decision(
             tenant_id=tenant_id,
             staging_id=staging_id,
-            reviewer_id=reviewer_id,
+            reviewer_ctx=reviewer_ctx,
+            required_roles=frozenset({"acceptor"}),
             rationale=rationale,
             target_state="REJECTED",
         )
@@ -385,14 +424,15 @@ class AirlockStagingRepository:
         *,
         tenant_id: str,
         staging_id: str,
-        reviewer_id: str,
+        reviewer_ctx: AuthorityContext,
         rationale: str,
     ) -> AirlockStagingItem:
-        """Revoke a staged item prior to emission under a reviewer distinct from the proposer."""
+        """Revoke a staged item prior to emission under an authorized reviewer distinct from the proposer."""
         return self._apply_reviewer_decision(
             tenant_id=tenant_id,
             staging_id=staging_id,
-            reviewer_id=reviewer_id,
+            reviewer_ctx=reviewer_ctx,
+            required_roles=frozenset({"acceptor", "retractor"}),
             rationale=rationale,
             target_state="REVOKED_STAGING",
         )
@@ -402,14 +442,15 @@ class AirlockStagingRepository:
         *,
         tenant_id: str,
         staging_id: str,
-        reviewer_id: str,
+        reviewer_ctx: AuthorityContext,
         rationale: str,
     ) -> AirlockStagingItem:
-        """Mark a staged item superseded prior to emission under a reviewer distinct from the proposer."""
+        """Mark a staged item superseded prior to emission under an authorized reviewer distinct from proposer."""
         return self._apply_reviewer_decision(
             tenant_id=tenant_id,
             staging_id=staging_id,
-            reviewer_id=reviewer_id,
+            reviewer_ctx=reviewer_ctx,
+            required_roles=frozenset({"acceptor"}),
             rationale=rationale,
             target_state="SUPERSEDED_STAGING",
         )
@@ -420,12 +461,13 @@ class AirlockStagingRepository:
         *,
         graph_repo: RelationshipAssertionRepository,
         expected_digest_sha256: str | None,
-    ) -> OutboxEmissionPlan:
+    ) -> tuple[OutboxEmissionPlan, str | None]:
+        """Compute the two-step emission plan together with any existing graph assertion ID."""
         deterministic_id = derive_deterministic_assertion_id(item.tenant_id, item.delivery_key)
         existing_graph = graph_repo.get_as_of(deterministic_id, known_at=_MAX_KNOWN_AT)
         existing_graph_id = existing_graph.assertion.assertion_id if existing_graph is not None else None
         try:
-            return plan_two_step_emission(
+            plan = plan_two_step_emission(
                 item.to_outbox_envelope(),
                 expected_digest_sha256=expected_digest_sha256,
                 existing_graph_assertion_id=existing_graph_id,
@@ -438,43 +480,7 @@ class AirlockStagingRepository:
             raise AirlockStateTransitionError(str(exc)) from exc
         except OutboxValidationError as exc:
             raise AirlockValidationError(str(exc)) from exc
-
-    def _acknowledge_emitted(
-        self,
-        *,
-        tenant_id: str,
-        delivery_key: str,
-        expected_digest_sha256: str,
-        assertion_id: str,
-        event_id: str,
-    ) -> AirlockStagingItem:
-        with self._write_session() as session:
-            row = self._load_for_update(session, tenant_id=tenant_id, delivery_key=delivery_key)
-            if row is None:
-                raise AirlockNotFoundError(
-                    f"airlock staging item for delivery_key={delivery_key!r} disappeared during emission ack"
-                )
-            if row.envelope_digest_sha256 != expected_digest_sha256:
-                raise AirlockConflictError("envelope digest changed before outbox acknowledgement")
-            if row.state == "EMITTED":
-                if row.emitted_assertion_id != assertion_id:
-                    raise AirlockConflictError(
-                        f"concurrent emission recorded conflicting assertion_id {row.emitted_assertion_id!r}"
-                    )
-                return _orm_to_item(row)
-            try:
-                validate_staging_transition(cast(AirlockStagingState, row.state), "EMITTED")
-            except OutboxTransitionError as exc:
-                raise AirlockStateTransitionError(str(exc)) from exc
-
-            now = self._now()
-            row.state = "EMITTED"
-            row.emitted_assertion_id = assertion_id
-            row.emitted_event_id = event_id
-            row.emitted_at = now
-            row.updated_at = now
-            session.flush()
-            return _orm_to_item(row)
+        return plan, existing_graph_id
 
     def emit_approved_to_grac(
         self,
@@ -484,59 +490,74 @@ class AirlockStagingRepository:
         proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
         proposer_ctx: AuthorityContext,
         graph_repo: RelationshipAssertionRepository,
+        commit_graph: Callable[[], None],
         expected_digest_sha256: str | None = None,
         on_graph_committed: Callable[[str], None] | None = None,
     ) -> tuple[AirlockStagingItem, Assertion, AssertionEvent]:
         """Execute the idempotent two-step outbox handoff (``APPROVED_PENDING_EMIT -> EMITTED``).
 
-        Step 1 submits (or idempotently verifies on retry) the ``AssertionProposal`` via
-        ``RelationshipAssertionRepository.propose`` under the upstream proposer's
-        ``AuthorityContext``. Step 2 acknowledges the staging row to ``EMITTED`` only
-        after the graph-side effect succeeds.
+        Holds the staging row write lock across Step 1 (graph proposal + mandatory durable
+        ``commit_graph()``) and Step 2 (staging ``EMITTED`` commit) so concurrent reviewer
+        cancellations cannot race with emission and staging is never acknowledged before the
+        graph transaction commits durably.
         """
+        if not callable(commit_graph):
+            raise AirlockValidationError(
+                "commit_graph callable is required to enforce durable graph commit before outbox acknowledgement"
+            )
         clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
         clean_key = validate_bounded_str(delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
 
-        item = self.get_by_delivery_key(tenant_id=clean_tenant, delivery_key=clean_key)
-        if item is None:
-            raise AirlockNotFoundError(
-                f"airlock staging item for delivery_key={clean_key!r} not found for tenant {clean_tenant!r}"
+        with self._write_session() as session:
+            row = self._load_for_update(session, tenant_id=clean_tenant, delivery_key=clean_key)
+            if row is None:
+                raise AirlockNotFoundError(
+                    f"airlock staging item for delivery_key={clean_key!r} not found for tenant {clean_tenant!r}"
+                )
+            item = _orm_to_item(row)
+            if proposer_ctx.actor_id.strip() != item.actor_id:
+                raise AirlockAuthorityError(
+                    f"proposer_ctx.actor_id ({proposer_ctx.actor_id!r}) does not match "
+                    f"staged upstream actor_id ({item.actor_id!r})"
+                )
+
+            plan, existing_graph_id = self._build_emission_plan(
+                item,
+                graph_repo=graph_repo,
+                expected_digest_sha256=expected_digest_sha256,
             )
-        if proposer_ctx.actor_id.strip() != item.actor_id:
-            raise AirlockAuthorityError(
-                f"proposer_ctx.actor_id ({proposer_ctx.actor_id!r}) does not match "
-                f"staged upstream actor_id ({item.actor_id!r})"
-            )
+            proposal = proposal_builder(item, plan.target_assertion_id)
+            if proposal.assertion_id != plan.target_assertion_id:
+                raise AirlockValidationError(
+                    f"proposal_builder returned assertion_id={proposal.assertion_id!r}, "
+                    f"expected deterministic target {plan.target_assertion_id!r}"
+                )
 
-        plan = self._build_emission_plan(
-            item,
-            graph_repo=graph_repo,
-            expected_digest_sha256=expected_digest_sha256,
-        )
-        proposal = proposal_builder(item, plan.target_assertion_id)
-        if proposal.assertion_id != plan.target_assertion_id:
-            raise AirlockValidationError(
-                f"proposal_builder returned assertion_id={proposal.assertion_id!r}, "
-                f"expected deterministic target {plan.target_assertion_id!r}"
-            )
+            if plan.action == "already_emitted":
+                if existing_graph_id is None:
+                    raise AirlockConflictError(
+                        f"EMITTED staging item for delivery_key={clean_key!r} has no matching assertion "
+                        f"({plan.target_assertion_id!r}) in grac.v1"
+                    )
+                assertion, event = graph_repo.propose(proposal, proposer_ctx)
+                return item, assertion, event
 
-        # Step 1: Commit (or idempotently verify on retry) the graph-side proposal in grac.v1.
-        assertion, event = graph_repo.propose(proposal, proposer_ctx)
-        if plan.action == "already_emitted":
-            return item, assertion, event
+            # Step 1: Propose (or idempotently verify on retry) and DURABLY commit in grac.v1.
+            assertion, event = graph_repo.propose(proposal, proposer_ctx)
+            commit_graph()
 
-        if on_graph_committed is not None:
-            on_graph_committed(assertion.assertion_id)
+            if on_graph_committed is not None:
+                on_graph_committed(assertion.assertion_id)
 
-        # Step 2: Acknowledge the staging outbox ONLY after Step 1 succeeds.
-        updated_item = self._acknowledge_emitted(
-            tenant_id=clean_tenant,
-            delivery_key=clean_key,
-            expected_digest_sha256=plan.envelope_digest_sha256,
-            assertion_id=assertion.assertion_id,
-            event_id=event.event_id,
-        )
-        return updated_item, assertion, event
+            # Step 2: Acknowledge the staging outbox ONLY after Step 1 is durably committed.
+            now = self._now()
+            row.state = "EMITTED"
+            row.emitted_assertion_id = assertion.assertion_id
+            row.emitted_event_id = event.event_id
+            row.emitted_at = now
+            row.updated_at = now
+            session.flush()
+            return _orm_to_item(row), assertion, event
 
     def get_item(self, *, tenant_id: str, staging_id: str) -> AirlockStagingItem | None:
         """Fetch a single staging item by ID, strictly scoped to ``tenant_id``."""
