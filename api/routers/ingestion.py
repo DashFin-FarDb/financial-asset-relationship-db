@@ -215,8 +215,8 @@ def _maybe_isolate_sqlite_staging_url(
     *,
     explicit_staging_configured: bool,
 ) -> str:
-    """Isolate fallback SQLite staging into a sibling file to avoid graph-DB writer-lock deadlocks."""
-    if explicit_staging_configured or not hosted_graph_url:
+    """Prevent SQLite two-connection BEGIN IMMEDIATE deadlocks against the graph database."""
+    if not hosted_graph_url:
         return resolved_staging_url
     staging_sqlite_path = _sqlite_file_path(resolved_staging_url)
     if staging_sqlite_path is None:
@@ -233,6 +233,14 @@ def _maybe_isolate_sqlite_staging_url(
 
     graph_sqlite_path = _sqlite_file_path(resolved_graph_url)
     if graph_sqlite_path is not None and graph_sqlite_path == staging_sqlite_path:
+        if explicit_staging_configured:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=(
+                    "SQLite COORDINATION_DATABASE_URL must use a separate file from "
+                    "ASSET_GRAPH_DATABASE_URL to avoid writer-lock deadlocks"
+                ),
+            )
         suffix = staging_sqlite_path.suffix or ".db"
         sibling_path = staging_sqlite_path.with_name(f"{staging_sqlite_path.stem}_airlock_staging{suffix}")
         return f"sqlite:///{sibling_path.as_posix()}"
