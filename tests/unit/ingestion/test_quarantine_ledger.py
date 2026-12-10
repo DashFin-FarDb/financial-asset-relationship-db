@@ -36,6 +36,19 @@ class TestQuarantineLedger:
     """Verify hash-chained receipts, tamper detection, file permissions, and zero raw-value leakage."""
 
     @staticmethod
+    def test_verifier_detects_truncation_after_receipt(tmp_path: Path) -> None:
+        spool = tmp_path / "truncated.ndjson"
+        ledger = QuarantineLedger(spool_path=spool)
+        ledger.record(
+            source_id="feed",
+            transport="udp_packet",
+            raw_packet_sha256=compute_raw_sha256(b"{}"),
+            reason_code="invalid_packet",
+        )
+        spool.write_bytes(b"")
+        assert ledger.verify_integrity() == (False, 1, "spool_changed_or_corrupted")
+
+    @staticmethod
     def test_separate_processes_serialize_spool_chain(tmp_path: Path) -> None:
         spool = tmp_path / "process-shared.ndjson"
         with ProcessPoolExecutor(max_workers=2) as executor:

@@ -38,10 +38,24 @@ def looks_like_ndjson(raw: bytes) -> bool:
         json.loads(raw)
         return False
     except (ValueError, UnicodeDecodeError, RecursionError):
-        try:
-            return isinstance(json.loads(lines[0]), dict)
-        except (ValueError, UnicodeDecodeError, RecursionError):
-            return False
+        for line in lines:
+            try:
+                if isinstance(json.loads(line), dict):
+                    return True
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                continue
+        return False
+
+
+def is_json_batch_document(raw: bytes) -> bool:
+    """Recognize a complete JSON array or records envelope without substring guesses."""
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
+    return isinstance(value, list) or (
+        isinstance(value, dict) and set(value) <= {"records", "source_ref"} and isinstance(value.get("records"), list)
+    )
 
 
 _NONCE_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -270,6 +284,40 @@ def canonicalize_record_bytes(record: Mapping[str, Any]) -> bytes:
     )
 
 
+def _batch_item_byte_slices(text: str) -> list[bytes]:
+    """Return original UTF-8 slices for records in an already-validated JSON batch."""
+    decoder = json.JSONDecoder()
+
+    def skip_space(index: int) -> int:
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        return index
+
+    index = skip_space(0)
+    if text[index] == "{":
+        index += 1
+        while True:
+            index = skip_space(index)
+            key, index = decoder.raw_decode(text, index)
+            index = skip_space(index)
+            index = skip_space(index + 1)  # colon
+            if key == "records":
+                break
+            _, index = decoder.raw_decode(text, index)
+            index = skip_space(index)
+            index += 1  # comma
+    index = skip_space(index + 1)  # opening array bracket
+    slices: list[bytes] = []
+    while text[index] != "]":
+        start = index
+        _, index = decoder.raw_decode(text, index)
+        slices.append(text[start:index].encode("utf-8"))
+        index = skip_space(index)
+        if text[index] == ",":
+            index = skip_space(index + 1)
+    return slices
+
+
 def parse_untrusted_json_batch(
     raw_bytes: bytes,
     *,
@@ -320,11 +368,11 @@ def parse_untrusted_json_batch(
         raise PacketFramingError("batch_exceeds_max_records", (f"max_records:{max_records}",))
 
     output: list[tuple[bytes, dict[str, Any]]] = []
-    for index, item in enumerate(items):
+    item_slices = _batch_item_byte_slices(text)
+    for index, (item_bytes, item) in enumerate(zip(item_slices, items, strict=True)):
         if not isinstance(item, dict):
             raise PacketFramingError("batch_item_must_be_object", (f"index:{index}",))
         assert_no_embedded_credentials(item, path=f"$[{index}]")
-        item_bytes = canonicalize_record_bytes(item)
         if len(item_bytes) > max_packet_bytes:
             raise PacketFramingError("packet_exceeds_max_bytes", (f"index:{index}",))
         output.append((item_bytes, item))

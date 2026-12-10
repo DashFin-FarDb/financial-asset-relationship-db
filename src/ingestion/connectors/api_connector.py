@@ -34,6 +34,7 @@ from src.ingestion.security import (
     DEFAULT_MAX_BATCH_BYTES,
     PacketFramingError,
     SSRFBlockedError,
+    is_json_batch_document,
     looks_like_ndjson,
     validate_outbound_url,
     validate_source_identifier,
@@ -198,7 +199,6 @@ class ResilientGRACAPIConnector:
 
         fetched = self._fetch_with_resilience(validated_url, safe_headers, cancel_event=cancel_event)
         raw = fetched.raw_bytes
-        stripped = raw.lstrip()
 
         if fetched.content_type in {"application/x-ndjson", "application/jsonl"} or looks_like_ndjson(raw):
             return self.pipeline.ingest_ndjson_lines(
@@ -209,10 +209,11 @@ class ResilientGRACAPIConnector:
                 session=None if dry_run else session,
                 fallback_source_ref=validated_url,
                 default_effective_from=default_effective_from,
+                freshness_sla=self.freshness_sla,
                 dry_run=dry_run,
             )
 
-        if stripped.startswith(b"["):
+        if is_json_batch_document(raw):
             return self.pipeline.ingest_raw_json_batch(
                 raw,
                 source_id=self.provider_name,
@@ -221,19 +222,7 @@ class ResilientGRACAPIConnector:
                 session=None if dry_run else session,
                 fallback_source_ref=validated_url,
                 default_effective_from=default_effective_from,
-                dry_run=dry_run,
-            )
-
-        # Check if object is a {"records": [...]} batch envelope vs single packet object
-        if stripped.startswith(b"{") and b'"records"' in stripped[:256]:
-            return self.pipeline.ingest_raw_json_batch(
-                raw,
-                source_id=self.provider_name,
-                transport="api_pull",
-                proposer_ctx=proposer_ctx,
-                session=None if dry_run else session,
-                fallback_source_ref=validated_url,
-                default_effective_from=default_effective_from,
+                freshness_sla=self.freshness_sla,
                 dry_run=dry_run,
             )
 
@@ -245,6 +234,7 @@ class ResilientGRACAPIConnector:
             session=None if dry_run else session,
             fallback_source_ref=validated_url,
             default_effective_from=default_effective_from,
+            freshness_sla=self.freshness_sla,
             dry_run=dry_run,
         )
         return IngestionBatchReport(

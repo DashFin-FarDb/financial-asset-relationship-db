@@ -51,10 +51,10 @@ def _optional_db_session(database_url: str | None) -> Iterator[Session | None]:
         engine.dispose()
 
 
-def _load_entities(session: Session | None, entities_json_path: str | None) -> list[CanonicalEntity]:
+def _load_entities(session: Session | None, entities_json_path: Path | None) -> list[CanonicalEntity]:
     by_id: dict[str, CanonicalEntity] = {}
     if entities_json_path:
-        raw = json.loads(Path(entities_json_path).read_text(encoding="utf-8"))
+        raw = json.loads(entities_json_path.read_text(encoding="utf-8"))
         for entry in raw:
             ent = CanonicalEntity(
                 entity_id=str(entry["entity_id"]),
@@ -179,7 +179,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verify-quarantine", help="Verify hash-chain integrity of an NDJSON quarantine spool file.")
     parser.add_argument("--quarantine-spool", help="Optional path to append 0600 digest-only quarantine receipts.")
     parser.add_argument("--database-url", help="Durable SQLAlchemy database URL (required unless --dry-run).")
-    parser.add_argument("--entities-json", help="Optional JSON file of canonical governed entities.")
+    parser.add_argument("--entities-json", help="Optional canonical entity JSON file within --allowed-root.")
     parser.add_argument("--source-id", default="cli_batch", help="Bounded source identifier (default: cli_batch).")
     parser.add_argument("--proposer", default="cli:operator", help="GRAC proposer principal actor_id.")
     parser.add_argument("--default-effective-from", help="Fallback UTC ISO-8601 effective_from timestamp.")
@@ -228,8 +228,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ledger = QuarantineLedger(spool_path=args.quarantine_spool or settings.grac_ingestion_quarantine_spool_path)
 
-    with _optional_db_session(None if args.dry_run else args.database_url) as session:
-        entities = _load_entities(session, args.entities_json)
+    try:
+        entities_path = (
+            validate_confined_file_path(args.entities_json, allowed_root=args.allowed_root)
+            if args.entities_json
+            else None
+        )
+    except PathConfinementError as exc:
+        print(json.dumps({"error": exc.reason_code}, sort_keys=True), file=sys.stderr)
+        return 2
+
+    with _optional_db_session(args.database_url) as session:
+        entities = _load_entities(session, entities_path)
         resolver = DeterministicEntityResolver(
             entities,
             min_confidence_bp=min_confidence_bp,

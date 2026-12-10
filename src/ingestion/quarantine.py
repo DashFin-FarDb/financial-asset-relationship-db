@@ -434,7 +434,13 @@ class QuarantineLedger:
 
     def verify_integrity(self) -> tuple[bool, int, str | None]:
         """Verify either the backing spool file (if configured) or the in-memory receipt ring."""
-        with self._lock, _locked_spool(self._spool_path):
+        with self._lock, _locked_spool(self._spool_path) as spool_fd:
             if self._spool_path is not None:
+                if spool_fd is None:
+                    raise RuntimeError("Quarantine spool lock is unavailable")
+                try:
+                    self._refresh_spool(spool_fd)
+                except RuntimeError:
+                    return False, self._sequence, "spool_changed_or_corrupted"
                 return verify_quarantine_spool_file(self._spool_path)
             return verify_quarantine_receipts(list(self._recent))

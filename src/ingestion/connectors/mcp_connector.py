@@ -26,6 +26,7 @@ from src.ingestion.security import (
     DEFAULT_MAX_BATCH_BYTES,
     IngestionSecurityError,
     PacketFramingError,
+    is_json_batch_document,
     looks_like_ndjson,
     validate_outbound_url,
     validate_source_identifier,
@@ -202,8 +203,7 @@ class GRACMCPPullConnector:
         default_effective_from: datetime | None,
         dry_run: bool,
     ) -> IngestionBatchReport:
-        stripped = raw_bytes.lstrip()
-        if stripped.startswith(b"[") or (stripped.startswith(b"{") and b'"records"' in stripped[:256]):
+        if is_json_batch_document(raw_bytes):
             return self.pipeline.ingest_raw_json_batch(
                 raw_bytes,
                 source_id=self.source_id,

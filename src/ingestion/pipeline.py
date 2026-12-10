@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from sqlalchemy.orm import Session
 
+from src.data.ingestion_resilience import FreshnessSLA
 from src.data.relationship_assertion_repository import (
     RegisterEvidenceRequest,
     RelationshipAssertionRepository,
@@ -246,6 +247,7 @@ class IngestionAirlockPipeline:
         media_type: str = "application/json",
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
+        freshness_sla: FreshnessSLA | None = None,
         dry_run: bool = False,
     ) -> IngestionItemOutcome:
         """Process one raw byte packet end-to-end; never raises on untrusted data errors."""
@@ -286,6 +288,7 @@ class IngestionAirlockPipeline:
             media_type=media_type,
             fallback_source_ref=fallback_source_ref or f"grac-airlock://{transport}/{safe_source}/{raw_sha256[:16]}",
             default_effective_from=default_effective_from,
+            freshness_sla=freshness_sla,
             dry_run=dry_run,
         )
 
@@ -301,6 +304,7 @@ class IngestionAirlockPipeline:
         media_type: str = "application/json",
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
+        freshness_sla: FreshnessSLA | None = None,
         dry_run: bool = False,
     ) -> IngestionItemOutcome:
         """Process a pre-parsed dict (e.g. CSV row or validated JSON batch element) fail-closed."""
@@ -334,6 +338,7 @@ class IngestionAirlockPipeline:
             media_type=media_type,
             fallback_source_ref=fallback_source_ref or f"grac-airlock://{transport}/{safe_source}/{raw_sha256[:16]}",
             default_effective_from=default_effective_from,
+            freshness_sla=freshness_sla,
             dry_run=dry_run,
         )
 
@@ -349,6 +354,7 @@ class IngestionAirlockPipeline:
         media_type: str,
         fallback_source_ref: str,
         default_effective_from: datetime | None,
+        freshness_sla: FreshnessSLA | None,
         dry_run: bool,
     ) -> IngestionItemOutcome:
         try:
@@ -356,6 +362,10 @@ class IngestionAirlockPipeline:
                 parsed_dict,
                 fallback_source_ref=fallback_source_ref,
                 default_effective_from=default_effective_from,
+            )
+            # Normalization can join characters that previously obscured a credential.
+            assert_no_embedded_credentials(
+                [normalized.raw_subject, normalized.raw_object, normalized.proposition, normalized.source_ref]
             )
         except NormalizationFailure as exc:
             return self._quarantine(
@@ -365,6 +375,32 @@ class IngestionAirlockPipeline:
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
             )
+        except IngestionSecurityError as exc:
+            return self._quarantine(
+                source_id=source_id,
+                transport=transport,
+                raw_packet_sha256=raw_sha256,
+                reason_code=exc.reason_code,
+                diagnostics=exc.diagnostics,
+            )
+
+        if freshness_sla is not None:
+            if normalized.observed_at is None:
+                reason = "missing_observed_at_for_freshness"
+            else:
+                age_seconds = (datetime.now(tz=UTC) - normalized.observed_at).total_seconds()
+                reason = (
+                    "stale_observation"
+                    if age_seconds > freshness_sla.max_staleness_seconds
+                    else "future_observation" if age_seconds < -freshness_sla.max_future_skew_seconds else ""
+                )
+            if reason:
+                return self._quarantine(
+                    source_id=source_id,
+                    transport=transport,
+                    raw_packet_sha256=raw_sha256,
+                    reason_code=reason,
+                )
 
         spec = normalized.predicate_spec
         try:
@@ -470,6 +506,7 @@ class IngestionAirlockPipeline:
             )
 
         repo = RelationshipAssertionRepository(session)
+        linked_evidence_id: str | None = None
         try:
             with session.begin_nested():
                 candidate_event_id = str(uuid4())
@@ -498,6 +535,7 @@ class IngestionAirlockPipeline:
                             ctx=proposer_ctx,
                         )
                     )
+                    linked_evidence_id = evidence_id
         except RelationshipAssertionError as exc:
             return self._quarantine(
                 source_id=source_id,
@@ -513,7 +551,7 @@ class IngestionAirlockPipeline:
             outcome=outcome_kind,
             raw_packet_sha256=raw_sha256,
             assertion_id=assertion_id,
-            evidence_id=evidence_id,
+            evidence_id=linked_evidence_id,
             subject_id=subject_id,
             object_id=object_id,
             predicate_id=spec.id,
@@ -532,6 +570,7 @@ class IngestionAirlockPipeline:
         session: Session | None,
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
+        freshness_sla: FreshnessSLA | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Parse and process a JSON batch body (array or ``{"records": [...]}``) into a report."""
@@ -570,6 +609,7 @@ class IngestionAirlockPipeline:
                     media_type="application/json",
                     fallback_source_ref=ref,
                     default_effective_from=default_effective_from,
+                    freshness_sla=freshness_sla,
                     dry_run=dry_run,
                 )
             )
@@ -587,6 +627,7 @@ class IngestionAirlockPipeline:
         session: Session | None,
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
+        freshness_sla: FreshnessSLA | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Process bounded NDJSON byte lines (each line hashed before parsing/normalization)."""
@@ -628,6 +669,7 @@ class IngestionAirlockPipeline:
                     media_type="application/x-ndjson",
                     fallback_source_ref=ref,
                     default_effective_from=default_effective_from,
+                    freshness_sla=freshness_sla,
                     dry_run=dry_run,
                 )
             )
@@ -677,8 +719,19 @@ class IngestionAirlockPipeline:
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
 
-        reader = csv.DictReader(io.StringIO(csv_text))
-        if not reader.fieldnames:
+        reader = csv.DictReader(io.StringIO(csv_text, newline=""))
+        try:
+            fieldnames = reader.fieldnames
+        except csv.Error:
+            outcome = self._quarantine(
+                source_id=safe_source,
+                transport=transport,
+                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
+                reason_code="malformed_csv",
+            )
+            self._observe_duration(transport, time.monotonic() - started)
+            return self._summarize_outcomes(safe_source, transport, (outcome,))
+        if not fieldnames:
             outcome = self._quarantine(
                 source_id=safe_source,
                 transport=transport,
@@ -688,7 +741,7 @@ class IngestionAirlockPipeline:
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(safe_source, transport, (outcome,))
 
-        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+        if len(set(fieldnames)) != len(fieldnames):
             outcome = self._quarantine(
                 source_id=safe_source,
                 transport=transport,
@@ -698,7 +751,25 @@ class IngestionAirlockPipeline:
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(safe_source, transport, (outcome,))
 
-        rows = list(reader)
+        raw_lines = io.StringIO(csv_text, newline="").readlines()
+        previous_line = reader.line_num
+        rows: list[tuple[dict[str, Any], bytes]] = []
+        try:
+            for row in reader:
+                row_bytes = "".join(raw_lines[previous_line : reader.line_num]).encode("utf-8")
+                previous_line = reader.line_num
+                rows.append(({str(k): v for k, v in row.items() if k is not None}, row_bytes))
+                if len(rows) > self.max_batch_records:
+                    break
+        except csv.Error:
+            outcome = self._quarantine(
+                source_id=safe_source,
+                transport=transport,
+                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
+                reason_code="malformed_csv",
+            )
+            self._observe_duration(transport, time.monotonic() - started)
+            return self._summarize_outcomes(safe_source, transport, (outcome,))
         if not rows:
             outcome = self._quarantine(
                 source_id=safe_source,
@@ -720,9 +791,7 @@ class IngestionAirlockPipeline:
             return self._summarize_outcomes(safe_source, transport, (outcome,))
 
         outcomes: list[IngestionItemOutcome] = []
-        for idx, row in enumerate(rows):
-            clean_row: dict[str, Any] = {str(k): v for k, v in row.items() if k is not None}
-            row_bytes = canonicalize_record_bytes(clean_row)
+        for idx, (clean_row, row_bytes) in enumerate(rows):
             ref = f"{fallback_source_ref}#row={idx + 1}" if fallback_source_ref else None
             outcomes.append(
                 self.ingest_structured_record(

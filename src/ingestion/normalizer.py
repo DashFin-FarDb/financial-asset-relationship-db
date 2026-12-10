@@ -331,20 +331,16 @@ def _resolve_field_header(raw_key: str) -> tuple[str | None, bool]:
 
 def canonicalize_record_headers(raw_record: Mapping[str, Any]) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Map messy incoming keys to canonical GRAC ingestion fields, rejecting conflicting collisions."""
-    # Flatten common single-level nested wrappers (e.g. {"record": {...}}) when top-level lacks subject.
-    working: dict[str, Any] = dict(raw_record)
+    # Keep duplicate keys as separate pairs so envelope and wrapper conflicts are detected below.
+    working = list(raw_record.items())
     for wrapper_key in ("assertion", "record", "payload"):
-        nested = working.get(wrapper_key)
-        if isinstance(nested, Mapping) and "subject" not in working:
-            merged = {k: v for k, v in working.items() if k != wrapper_key}
-            for nk, nv in nested.items():
-                merged.setdefault(str(nk), nv)
-            working = merged
-            break
+        nested = raw_record.get(wrapper_key)
+        if isinstance(nested, Mapping):
+            working.extend(nested.items())
 
     mapped: dict[str, Any] = {}
     repairs: list[str] = []
-    for raw_key, raw_val in working.items():
+    for raw_key, raw_val in working:
         key_str = str(raw_key)
         canonical, repaired = _resolve_field_header(key_str)
         if canonical is None:
@@ -368,7 +364,7 @@ def canonicalize_record_headers(raw_record: Mapping[str, Any]) -> tuple[dict[str
 def _parse_epoch_timestamp_utc(raw_value: int | float, safe_field: str) -> datetime:
     """Convert bounded epoch seconds or milliseconds into timezone-aware UTC."""
     epoch = float(raw_value)
-    if epoch >= 1_000_000_000_000:
+    if epoch > 4_102_444_800:
         epoch /= 1000.0
     if not (0.0 <= epoch <= 4_102_444_800.0):  # 1970-01-01 .. 2100-01-01
         raise NormalizationFailure("epoch_timestamp_out_of_bounds", (f"field:{safe_field}",))

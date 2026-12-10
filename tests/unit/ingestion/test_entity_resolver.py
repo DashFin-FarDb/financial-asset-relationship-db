@@ -13,6 +13,7 @@ from src.ingestion.entity_resolver import (
     CanonicalEntity,
     DeterministicEntityResolver,
     EntityResolutionFailure,
+    jaro_winkler_bp,
 )
 
 
@@ -64,6 +65,10 @@ def _sample_resolver(
 @pytest.mark.unit
 class TestDeterministicEntityResolver:
     """Verify all 4 resolution tiers, integer basis-point determinism, and fail-closed tie refusals."""
+
+    @staticmethod
+    def test_jaro_winkler_preserves_half_transpositions() -> None:
+        assert jaro_winkler_bp("AAAABC", "AAABCA") == 9417
 
     @staticmethod
     def test_tier1_exact_id_and_case_folded_symbol() -> None:

@@ -1,4 +1,4 @@
-# ruff: noqa: S101, S105, S106
+# ruff: noqa: F811, S101, S105, S106
 """End-to-end integration tests for the GRAC Ingestion Airlock across FastAPI transports & GRAC projector.v2."""
 
 from __future__ import annotations
@@ -19,12 +19,15 @@ from src.governance.relationship_assertion_contract import load_contract_bundle
 from src.ingestion.security import compute_packet_hmac_sha256
 from src.logic.relationship_projection import ProjectRequest, project
 
-# Reuse FarDB's authoritative assertion test fixtures (isolated SQLite DB + seeded users + sample assets)
-pytest_plugins = ("tests.unit.api_assertion_test_support",)
-from tests.unit.api_assertion_test_support import (  # noqa: E402
+# Import fixtures locally so their autouse scope does not extend to the entire test suite.
+from tests.unit.api_assertion_test_support import (  # noqa: F401
     _decision_payload,
     _headers,
     _token,
+    client,
+    configure_graph_persistence,
+    initialize_assertion_store,
+    seed_users,
 )
 
 UTC = timezone.utc
@@ -49,6 +52,31 @@ def _clear_airlock_singletons(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
 @pytest.mark.integration
 class TestGRACIngestionAirlockEndToEnd:
     """Prove dirty-data ingestion -> Proposed assertion + pre-touch SHA-256 evidence -> reviewer acceptance -> projector.v2."""
+
+    @staticmethod
+    def test_reused_rejected_assertion_does_not_report_unlinked_evidence(client) -> None:
+        payload = [
+            {
+                "subject": "AAPL_BOND_2030",
+                "object": "AAPL",
+                "predicate": "bond_issuer",
+                "effective_from": "2026-11-03T00:00:00Z",
+            }
+        ]
+        headers = _headers(_token("proposer_a"))
+        first = client.post("/api/ingestion/batches?source_id=rejected_reuse", json=payload, headers=headers)
+        assert first.status_code == 200
+        assertion_id = first.json()["items"][0]["assertion_id"]
+        rejected = client.post(
+            f"/api/assertions/{assertion_id}/decisions",
+            json=_decision_payload("Rejected", 1, "Not verified"),
+            headers=_headers(_token("admin")),
+        )
+        assert rejected.status_code == 200
+        reused = client.post("/api/ingestion/batches?source_id=rejected_reuse", json=payload, headers=headers)
+        assert reused.status_code == 200
+        assert reused.json()["items"][0]["outcome"] == "idempotent_reuse"
+        assert reused.json()["items"][0]["evidence_id"] is None
 
     @staticmethod
     def test_rest_batch_idempotency_authority_separation_and_projection(client) -> None:

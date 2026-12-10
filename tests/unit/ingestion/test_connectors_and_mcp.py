@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import pytest
 
 from mcp_server import _build_mcp_app, graph
 from scripts.ingest_grac_data import main as cli_main
-from src.data.ingestion_resilience import RetryPolicy
+from src.data.ingestion_resilience import FreshnessSLA, RetryPolicy
 from src.ingestion.connectors.api_connector import (
     FetchedHTTPPayload,
     ResilientGRACAPIConnector,
@@ -28,7 +29,7 @@ from src.ingestion.connectors.mcp_connector import (
 from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
 from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
 from src.ingestion.quarantine import QuarantineLedger
-from src.ingestion.security import PacketFramingError, SSRFBlockedError
+from src.ingestion.security import PacketFramingError, SSRFBlockedError, compute_raw_sha256
 from src.models.financial_models import AssetClass, Bond, Equity
 
 
@@ -49,6 +50,169 @@ def _public_dns(_host: str, port: int, **_kw):
 @pytest.mark.unit
 class TestOutboundAPIConnector:
     """Verify SSRF enforcement, transient retry recovery, and messy feed ingestion on API pulls."""
+
+    @staticmethod
+    def test_cli_rejects_entity_file_outside_allowed_root(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        root = tmp_path / "allowed"
+        root.mkdir()
+        source = root / "feed.json"
+        source.write_text("[]", encoding="utf-8")
+        outside = tmp_path / "outside.json"
+        outside.write_text("[]", encoding="utf-8")
+        assert (
+            cli_main(["--file", str(source), "--allowed-root", str(root), "--entities-json", str(outside), "--dry-run"])
+            == 2
+        )
+        assert json.loads(capsys.readouterr().err)["error"] == "batch_file_escapes_allowed_root"
+
+    @staticmethod
+    def test_configured_freshness_quarantines_missing_stale_and_future_observations() -> None:
+        now = datetime.now(timezone.utc)
+        base = {
+            "subject": "AAPL_BOND_2030",
+            "object": "AAPL",
+            "predicate": "bond_issuer",
+            "effective_from": "2026-12-09T00:00:00Z",
+        }
+        records = [
+            base,
+            {**base, "observed_at": (now - timedelta(hours=1)).isoformat()},
+            {**base, "observed_at": (now + timedelta(hours=1)).isoformat()},
+            {**base, "observed_at": now.isoformat()},
+        ]
+        raw = json.dumps(records).encode()
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            freshness_sla=FreshnessSLA(max_staleness_seconds=60),
+            transport_fn=lambda *_: FetchedHTTPPayload(raw, "application/json", 200),
+            dns_resolver=_public_dns,
+        )
+        report = connector.pull_and_ingest(
+            "https://partner.example.com/feed",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert [item.quarantine_reason for item in report.items] == [
+            "missing_observed_at_for_freshness",
+            "stale_observation",
+            "future_observation",
+            None,
+        ]
+        assert report.dry_run_valid_count == 1
+
+    @staticmethod
+    def test_cli_dry_run_resolves_from_requested_database(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+        from sqlalchemy.orm import Session
+
+        from src.data.database import create_engine_from_url, init_db
+        from src.data.db_models import AssetORM
+
+        url = f"sqlite:///{tmp_path / 'assets.db'}"
+        engine = create_engine_from_url(url)
+        init_db(engine)
+        with Session(engine) as session:
+            session.add_all(
+                [
+                    AssetORM(
+                        id="CUSTOM_BOND",
+                        symbol="CBOND",
+                        name="Custom bond",
+                        asset_class="Bond",
+                        sector="Test",
+                        price=100,
+                        currency="USD",
+                    ),
+                    AssetORM(
+                        id="CUSTOM_ISSUER",
+                        symbol="CISSUER",
+                        name="Custom issuer",
+                        asset_class="Equity",
+                        sector="Test",
+                        price=100,
+                        currency="USD",
+                    ),
+                ]
+            )
+            session.commit()
+        engine.dispose()
+        packet = tmp_path / "feed.json"
+        packet.write_text(
+            json.dumps(
+                [
+                    {
+                        "subject": "CUSTOM_BOND",
+                        "object": "CUSTOM_ISSUER",
+                        "predicate": "bond_issuer",
+                        "effective_from": "2026-12-09T00:00:00Z",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        assert (
+            cli_main(["--file", str(packet), "--allowed-root", str(tmp_path), "--database-url", url, "--dry-run"]) == 0
+        )
+        assert json.loads(capsys.readouterr().out)["dry_run_valid_count"] == 1
+
+    @staticmethod
+    def test_batch_and_multiline_csv_hash_received_record_bytes() -> None:
+        pipeline = _make_pipeline()
+        context = build_proposer_authority_context("connector:partner")
+        item = b'{ "subject" : "AAPL_BOND_2030", "object":"AAPL", "predicate":"bond_issuer", "effective_from":"2026-12-09T00:00:00Z" }'
+        json_report = pipeline.ingest_raw_json_batch(
+            b'{"source_ref":"batch", "records": [ ' + item + b" ]}",
+            source_id="partner_feed",
+            transport="api_pull",
+            proposer_ctx=context,
+            session=None,
+            dry_run=True,
+        )
+        assert json_report.items[0].raw_packet_sha256 == compute_raw_sha256(item)
+
+        row = b'AAPL_BOND_2030,AAPL,bond_issuer,2026-12-09T00:00:00Z,"issuer\r\nrecord"\r\n'
+        csv_report = pipeline.ingest_csv_bytes(
+            b"subject,object,predicate,effective_from,proposition\r\n" + row,
+            source_id="partner_feed",
+            transport="csv",
+            proposer_ctx=context,
+            session=None,
+            dry_run=True,
+        )
+        assert csv_report.items[0].raw_packet_sha256 == compute_raw_sha256(row)
+
+    @staticmethod
+    def test_oversized_csv_field_is_quarantined() -> None:
+        report = _make_pipeline().ingest_csv_bytes(
+            b"subject\n" + b"x" * 140_000,
+            source_id="partner_feed",
+            transport="csv",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert report.items[0].quarantine_reason == "malformed_csv"
+
+    @staticmethod
+    def test_normalized_credentials_are_quarantined_before_persistence() -> None:
+        outcome = _make_pipeline().ingest_structured_record(
+            {
+                "subject": "AAPL_BOND_2030",
+                "object": "AAPL",
+                "predicate": "bond_issuer",
+                "effective_from": "2026-12-09T00:00:00Z",
+                "proposition": "AKIA\u200b" + "A" * 16,
+            },
+            source_id="partner_feed",
+            transport="api_pull",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert outcome.outcome == "quarantined"
+        assert outcome.quarantine_reason == "suspected_secret_in_payload"
 
     @staticmethod
     def test_pinned_transport_handles_real_response_and_refuses_redirect() -> None:
@@ -161,6 +325,56 @@ class TestOutboundAPIConnector:
         assert report.total_count == 2
         assert report.dry_run_valid_count == 1
         assert report.quarantined_count == 1
+
+    @staticmethod
+    def test_malformed_first_ndjson_line_does_not_hide_following_record() -> None:
+        raw = (
+            b"{broken}\n"
+            b'{"subject":"AAPL_BOND_2030","object":"AAPL","predicate":"bond_issuer",'
+            b'"effective_from":"2026-12-09T00:00:00Z"}\n'
+        )
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            transport_fn=lambda *_: FetchedHTTPPayload(raw, "application/json", 200),
+            dns_resolver=_public_dns,
+        )
+        report = connector.pull_and_ingest(
+            "https://partner.example.com/feed",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert report.total_count == 2
+        assert report.dry_run_valid_count == 1
+        assert report.quarantined_count == 1
+
+    @staticmethod
+    def test_single_record_with_records_string_is_not_treated_as_batch() -> None:
+        raw = json.dumps(
+            {
+                "subject": "AAPL_BOND_2030",
+                "object": "AAPL",
+                "predicate": "bond_issuer",
+                "effective_from": "2026-12-09T00:00:00Z",
+                "proposition": "records",
+            }
+        ).encode()
+        connector = ResilientGRACAPIConnector(
+            provider_name="partner_feed",
+            allowed_hosts=frozenset({"partner.example.com"}),
+            pipeline=_make_pipeline(),
+            transport_fn=lambda *_: FetchedHTTPPayload(raw, "application/json", 200),
+            dns_resolver=_public_dns,
+        )
+        report = connector.pull_and_ingest(
+            "https://partner.example.com/feed",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert report.dry_run_valid_count == 1
 
     @staticmethod
     def test_duplicate_csv_headers_are_quarantined() -> None:

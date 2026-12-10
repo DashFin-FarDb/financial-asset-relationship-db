@@ -194,12 +194,11 @@ def jaro_winkler_bp(left: str, right: str) -> int:
             transpositions_x2 += 1
         k += 1
 
-    transpositions = transpositions_x2 // 2
     # Exact integer scaled Jaro in [0, 10_000_000] to eliminate float nondeterminism:
     SCALE = 10_000_000
     term1 = (matches * SCALE) // len_l
     term2 = (matches * SCALE) // len_r
-    term3 = ((matches - transpositions) * SCALE) // matches
+    term3 = ((2 * matches - transpositions_x2) * SCALE) // (2 * matches)
     jaro_scaled = (term1 + term2 + term3) // 3
 
     prefix_len = 0

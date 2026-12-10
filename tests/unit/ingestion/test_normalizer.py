@@ -21,6 +21,31 @@ class TestDirtyRecordNormalizer:
     """Verify structural and lexical dirty-data normalization and fail-closed refusals."""
 
     @staticmethod
+    def test_pre_2001_epoch_milliseconds_are_supported() -> None:
+        result = DirtyRecordNormalizer().normalize(
+            {"subject": "AAPL_BOND_2030", "object": "AAPL", "predicate": "bond_issuer", "effective_from": 946684800000},
+            fallback_source_ref="test://source",
+        )
+        assert result.effective_from == datetime(2000, 1, 1, tzinfo=UTC)
+
+    @staticmethod
+    def test_conflicting_envelope_and_nested_field_is_rejected() -> None:
+        normalizer = DirtyRecordNormalizer()
+        with pytest.raises(NormalizationFailure, match="conflicting"):
+            normalizer.normalize(
+                {
+                    "subject": "AAPL_BOND_2030",
+                    "record": {
+                        "subject": "OTHER",
+                        "object": "AAPL",
+                        "predicate": "bond_issuer",
+                        "effective_from": "2026-12-09T00:00:00Z",
+                    },
+                },
+                fallback_source_ref="test://source",
+            )
+
+    @staticmethod
     def test_repairs_misspelt_headers_and_resolves_predicate_alias() -> None:
         normalizer = DirtyRecordNormalizer()
         messy = {
