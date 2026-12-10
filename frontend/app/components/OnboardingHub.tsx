@@ -97,8 +97,7 @@ function PillarBadge({ pillar }: Readonly<{ pillar: string }>) {
     AGC: "bg-indigo-100 text-indigo-800 border-indigo-200",
     Governance: "bg-amber-100 text-amber-800 border-amber-200",
   };
-  const cls =
-    styles[pillar] ?? "bg-slate-100 text-slate-800 border-slate-200";
+  const cls = styles[pillar] ?? "bg-slate-100 text-slate-800 border-slate-200";
   return (
     <span
       className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold ${cls}`}
@@ -741,9 +740,8 @@ export default function OnboardingHub() {
                   {status.ingestion_airlock_readiness.chain_valid
                     ? "Chain Valid"
                     : "Chain Degraded"}{" "}
-                  (Sequence:{" "}
-                  {status.ingestion_airlock_readiness.total_sequence}) |
-                  Payloads &amp; Digests Redacted
+                  (Sequence: {status.ingestion_airlock_readiness.total_sequence}
+                  ) | Payloads &amp; Digests Redacted
                 </p>
               </div>
               <button

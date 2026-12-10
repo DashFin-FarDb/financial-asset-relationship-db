@@ -12,11 +12,7 @@ import AssetList from "./components/AssetList";
 import type { Metrics, VisualizationData } from "./types/api";
 
 type HomeTab =
-  | "demonstrator"
-  | "visualization"
-  | "onboarding"
-  | "metrics"
-  | "assets";
+  "demonstrator" | "visualization" | "onboarding" | "metrics" | "assets";
 
 type HomeContentProps = Readonly<{
   activeTab: HomeTab;
