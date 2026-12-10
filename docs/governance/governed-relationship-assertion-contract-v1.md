@@ -332,8 +332,10 @@ Disputed, rejected, withdrawn, retracted, and superseded assertions do not emit 
 7. **Legacy overlay:** Legacy edges inside an established scope must not reappear merely because the governed
    revision emits zero edges. Scopes from failed, orphaned, or merely persisted candidates have no overlay authority.
    When predicates for the same purpose share an edge type, an overlay must refuse to replace existing relationships
-   of that type until all those predicates have established scopes. If no existing relationship has that type, the
-   incomplete shared group does not prevent the overlay. Predicates in other purposes do not affect this check.
+   of that type unless the candidate declares scopes for all those predicates. A candidate's new scopes become
+   established only upon successful publication. If no existing relationship has that type, an incomplete shared
+   group does not prevent the overlay. Predicates in other purposes do not affect this check. See
+   [ADR 0015](../adr/0015-shared-edge-legacy-overlay.md) for the compatibility decision.
 
 ### Publication
 
