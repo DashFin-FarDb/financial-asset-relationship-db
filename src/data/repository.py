@@ -1332,11 +1332,24 @@ class AssetGraphRepository:
         if len(failure_message) > 512:
             raise ValueError("failure_message must not exceed 512 characters")
 
+    @staticmethod
+    def _normalize_rebuild_tenant_id(tenant_id: str | None) -> str:
+        """Normalize and validate a rebuild job tenant identifier."""
+        if tenant_id is None:
+            return "default"
+        cleaned = tenant_id.strip().lower()
+        if not cleaned:
+            raise ValueError("tenant_id must not be empty")
+        if len(cleaned) > 128:
+            raise ValueError("tenant_id must not exceed 128 characters")
+        return cleaned
+
     def create_rebuild_job(
         self,
         *,
         requested_by: str,
         source: str | None = None,
+        tenant_id: str | None = None,
     ) -> str:
         """
         Create a new rebuild job record in pending status.
@@ -1344,23 +1357,27 @@ class AssetGraphRepository:
         Args:
             requested_by: Bounded username of the rebuild operator (max 64 chars).
             source: Optional rebuild source identifier (max 32 chars).
+            tenant_id: Optional owning tenant identifier (defaults to "default", max 128 chars).
 
         Returns:
             str: The generated job_id (UUID format).
 
         Raises:
-            ValueError: If requested_by exceeds 64 characters or source exceeds 32 characters.
+            ValueError: If requested_by exceeds 64 characters, source exceeds 32 characters,
+                or tenant_id is empty / exceeds 128 characters.
         """
         if len(requested_by) > 64:
             raise ValueError("requested_by must not exceed 64 characters")
         if source is not None and len(source) > 32:
             raise ValueError("source must not exceed 32 characters")
+        normalized_tenant_id = self._normalize_rebuild_tenant_id(tenant_id)
 
         job_id = str(uuid4())
         now = datetime.now(timezone.utc)  # noqa: UP017
 
         job = RebuildJobORM(
             job_id=job_id,
+            tenant_id=normalized_tenant_id,
             requested_by=requested_by,
             status=RebuildJobStatus.PENDING,
             source=source,
@@ -1527,16 +1544,19 @@ class AssetGraphRepository:
                 raise ValueError(f"Execution identity mismatch: {job.execution_id} != {execution_id}")
             raise ValueError(f"Failed to mark job {job_id} as succeeded")
 
-    def mark_rebuild_job_cancel_requested(self, job_id: str) -> None:
+    def mark_rebuild_job_cancel_requested(self, job_id: str, *, tenant_id: str | None = None) -> None:
         """
         Transition rebuild job to cancel_requested status.
 
         Args:
             job_id: The job identifier to update.
+            tenant_id: Optional owning tenant filter; when provided, only cancels a job owned by this tenant.
 
         Raises:
-            ValueError: If the job does not exist or is not in a cancellable status.
+            ValueError: If the job does not exist (or is not owned by tenant_id) or is not in a cancellable status.
         """
+        normalized_tenant = self._normalize_rebuild_tenant_id(tenant_id) if tenant_id is not None else None
+
         # Flush any pending ORM changes to ensure UPDATE sees current state
         self.session.flush()
 
@@ -1557,13 +1577,15 @@ class AssetGraphRepository:
                 updated_at=now,
             )
         )
+        if normalized_tenant is not None:
+            stmt = stmt.where(RebuildJobORM.tenant_id == normalized_tenant)
         result = self.session.execute(stmt)
 
         # If no rows were updated, check why
         if result.rowcount == 0:  # type: ignore[attr-defined]
             # Refresh to get current state (re-fetch from DB if needed)
             job = self.session.get(RebuildJobORM, job_id)
-            if job is None:
+            if job is None or (normalized_tenant is not None and job.tenant_id != normalized_tenant):
                 raise ValueError(f"Rebuild job {job_id} not found")
 
             if job.status == RebuildJobStatus.CANCEL_REQUESTED:
@@ -1696,17 +1718,25 @@ class AssetGraphRepository:
 
             raise ValueError(f"Failed to mark job {job_id} as failed")
 
-    def get_rebuild_job(self, job_id: str) -> RebuildJobORM | None:
+    def get_rebuild_job(self, job_id: str, *, tenant_id: str | None = None) -> RebuildJobORM | None:
         """
-        Retrieve a rebuild job by its ID.
+        Retrieve a rebuild job by its ID, optionally scoped to a tenant.
 
         Args:
             job_id: The job identifier to retrieve.
+            tenant_id: Optional tenant filter; when provided, returns None if owned by another tenant.
 
         Returns:
             RebuildJobORM | None: The job record if found, None otherwise.
         """
-        return self.session.get(RebuildJobORM, job_id)
+        if tenant_id is None:
+            return self.session.get(RebuildJobORM, job_id)
+        normalized_tenant = self._normalize_rebuild_tenant_id(tenant_id)
+        stmt = select(RebuildJobORM).where(
+            RebuildJobORM.job_id == job_id,
+            RebuildJobORM.tenant_id == normalized_tenant,
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
 
     def list_rebuild_jobs(
         self,
@@ -1714,6 +1744,7 @@ class AssetGraphRepository:
         limit: int | None = None,
         offset: int | None = None,
         status: str | None = None,
+        tenant_id: str | None = None,
     ) -> list[RebuildJobORM]:
         """
         List rebuild jobs ordered by created_at descending (most recent first).
@@ -1722,12 +1753,13 @@ class AssetGraphRepository:
             limit: Optional maximum number of jobs to return.
             offset: Optional number of jobs to skip.
             status: Optional status filter (pending, running, succeeded, failed, cancelled).
+            tenant_id: Optional tenant filter; when provided, restricts results to this tenant.
 
         Returns:
             list[RebuildJobORM]: List of rebuild job records matching the filters.
 
         Raises:
-            ValueError: If an invalid status value is provided.
+            ValueError: If an invalid status or tenant_id value is provided.
         """
         self._validate_rebuild_job_status(status)
         stmt = select(RebuildJobORM).order_by(
@@ -1736,29 +1768,34 @@ class AssetGraphRepository:
         )
         if status is not None:
             stmt = stmt.where(RebuildJobORM.status == status)
+        if tenant_id is not None:
+            stmt = stmt.where(RebuildJobORM.tenant_id == self._normalize_rebuild_tenant_id(tenant_id))
         if limit is not None:
             stmt = stmt.limit(limit)
         if offset is not None:
             stmt = stmt.offset(offset)
         return list(self.session.execute(stmt).scalars().all())
 
-    def count_rebuild_jobs(self, *, status: str | None = None) -> int:
+    def count_rebuild_jobs(self, *, status: str | None = None, tenant_id: str | None = None) -> int:
         """
-        Count rebuild jobs matching the optional status filter before pagination.
+        Count rebuild jobs matching the optional status and tenant filters before pagination.
 
         Args:
             status: Optional status filter (pending, running, succeeded, failed, cancelled).
+            tenant_id: Optional tenant filter; when provided, counts only jobs owned by this tenant.
 
         Returns:
             int: Total number of rebuild job records matching the filters.
 
         Raises:
-            ValueError: If an invalid status value is provided.
+            ValueError: If an invalid status or tenant_id value is provided.
         """
         self._validate_rebuild_job_status(status)
         stmt = select(func.count()).select_from(RebuildJobORM)
         if status is not None:
             stmt = stmt.where(RebuildJobORM.status == status)
+        if tenant_id is not None:
+            stmt = stmt.where(RebuildJobORM.tenant_id == self._normalize_rebuild_tenant_id(tenant_id))
         return int(self.session.execute(stmt).scalar_one())
 
     @staticmethod
@@ -1768,19 +1805,20 @@ class AssetGraphRepository:
             valid = RebuildJobStatus.values()
             raise ValueError(f"Invalid rebuild job status {status!r}. Must be one of: {valid}")
 
-    def get_latest_successful_rebuild_job(self) -> RebuildJobORM | None:
+    def get_latest_successful_rebuild_job(self, *, tenant_id: str | None = None) -> RebuildJobORM | None:
         """
         Retrieve the most recent successfully completed rebuild job.
+
+        Args:
+            tenant_id: Optional tenant filter.
 
         Returns:
             RebuildJobORM | None: The most recent succeeded job record, or None.
         """
-        stmt = (
-            select(RebuildJobORM)
-            .where(RebuildJobORM.status == RebuildJobStatus.SUCCEEDED)
-            .order_by(RebuildJobORM.completed_at.desc(), RebuildJobORM.job_id.desc())
-            .limit(1)
-        )
+        stmt = select(RebuildJobORM).where(RebuildJobORM.status == RebuildJobStatus.SUCCEEDED)
+        if tenant_id is not None:
+            stmt = stmt.where(RebuildJobORM.tenant_id == self._normalize_rebuild_tenant_id(tenant_id))
+        stmt = stmt.order_by(RebuildJobORM.completed_at.desc(), RebuildJobORM.job_id.desc()).limit(1)
         return self.session.execute(stmt).scalar_one_or_none()
 
     # Stage 5C.1: Recovery state tracking methods

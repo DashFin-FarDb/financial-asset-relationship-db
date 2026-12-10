@@ -16,7 +16,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -29,8 +29,10 @@ UTC = timezone.utc
 QUARANTINE_SCHEMA_VERSION = "grac.ingest.quarantine.v1"
 QUARANTINE_HASH_DOMAIN = "grac.ingest.quarantine.receipt.v1"
 GENESIS_PREV_HASH = "0" * 64
+DEFAULT_TENANT_ID = "default"
 
 _SAFE_REASON_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
+_SAFE_TENANT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MappingOrAny = Any
 
@@ -133,6 +135,18 @@ class QuarantineCandidateSummary:
         }
 
 
+def _normalize_tenant_id(tenant_id: str | None) -> str:
+    """Normalize and validate a quarantine receipt tenant identifier."""
+    if tenant_id is None:
+        return DEFAULT_TENANT_ID
+    if not isinstance(tenant_id, str):
+        raise ValueError("tenant_id must be a string")
+    cleaned = tenant_id.strip().lower()
+    if not cleaned or not _SAFE_TENANT_RE.fullmatch(cleaned) or has_secret_pattern(cleaned):
+        raise ValueError("Invalid tenant_id format: must be 1-128 safe lowercase characters")
+    return cleaned
+
+
 @dataclass(frozen=True, slots=True)
 class QuarantineReceipt:
     """Immutable, domain-separated hash-chained quarantine record."""
@@ -149,10 +163,12 @@ class QuarantineReceipt:
     candidates: tuple[QuarantineCandidateSummary, ...]
     prev_receipt_sha256: str
     receipt_sha256: str
+    tenant_id: str = DEFAULT_TENANT_ID
+    _has_explicit_tenant_id: bool = field(default=True, repr=False, compare=False)
 
     def payload_without_hash(self) -> dict[str, Any]:
         """Return canonical dict representation excluding ``receipt_sha256``."""
-        return {
+        payload: dict[str, Any] = {
             "candidates": [c.to_dict() for c in self.candidates],
             "diagnostics": list(self.diagnostics),
             "prev_receipt_sha256": self.prev_receipt_sha256,
@@ -165,6 +181,9 @@ class QuarantineReceipt:
             "source_id": self.source_id,
             "transport": self.transport,
         }
+        if self._has_explicit_tenant_id:
+            payload["tenant_id"] = self.tenant_id
+        return payload
 
     def to_dict(self) -> dict[str, Any]:
         """Return full canonical dict including ``receipt_sha256``."""
@@ -191,6 +210,14 @@ class QuarantineReceipt:
         raw_diag = raw.get("diagnostics", [])
         if not isinstance(raw_diag, list):
             raise ValueError("Invalid diagnostics list in quarantine receipt")
+        has_explicit_tenant = "tenant_id" in raw
+        if has_explicit_tenant:
+            raw_tenant = raw["tenant_id"]
+            if not isinstance(raw_tenant, str):
+                raise ValueError("Invalid tenant_id in quarantine receipt")
+            tenant_id = _normalize_tenant_id(raw_tenant)
+        else:
+            tenant_id = DEFAULT_TENANT_ID
         return cls(
             schema_version=str(raw["schema_version"]),
             receipt_id=str(raw["receipt_id"]),
@@ -204,6 +231,8 @@ class QuarantineReceipt:
             candidates=candidates,
             prev_receipt_sha256=str(raw["prev_receipt_sha256"]),
             receipt_sha256=str(raw["receipt_sha256"]),
+            tenant_id=tenant_id,
+            _has_explicit_tenant_id=has_explicit_tenant,
         )
 
 
@@ -466,11 +495,13 @@ class QuarantineLedger:
         reason_code: str,
         diagnostics: Sequence[str] = (),
         candidates: Sequence[EntityCandidateScore] = (),
+        tenant_id: str = DEFAULT_TENANT_ID,
     ) -> QuarantineReceipt:
         """Append one digest-only receipt to the hash chain and optional 0600 NDJSON spool."""
         if not _SHA256_RE.fullmatch(raw_packet_sha256):
             raise ValueError("raw_packet_sha256 must be 64 lowercase hex characters")
 
+        safe_tenant = _normalize_tenant_id(tenant_id)
         safe_source = _sanitize_source_id(source_id)
         safe_transport = sanitize_field_path(transport)[:32]
         safe_reason = _sanitize_reason_code(reason_code)
@@ -503,6 +534,7 @@ class QuarantineLedger:
                 "schema_version": QUARANTINE_SCHEMA_VERSION,
                 "sequence": next_seq,
                 "source_id": safe_source,
+                "tenant_id": safe_tenant,
                 "transport": safe_transport,
             }
             digest = compute_quarantine_receipt_hash(draft)
@@ -519,6 +551,8 @@ class QuarantineLedger:
                 candidates=safe_candidates,
                 prev_receipt_sha256=prev_hash,
                 receipt_sha256=digest,
+                tenant_id=safe_tenant,
+                _has_explicit_tenant_id=True,
             )
 
             if spool_fd is not None:
@@ -543,13 +577,29 @@ class QuarantineLedger:
             self._recent.append(receipt)
             return receipt
 
-    def recent_receipts(self, *, limit: int = 50) -> tuple[QuarantineReceipt, ...]:
-        """Return up to ``limit`` most recent receipts (newest first)."""
+    def recent_receipts(
+        self,
+        *,
+        limit: int = 50,
+        tenant_id: str | None = None,
+    ) -> tuple[QuarantineReceipt, ...]:
+        """Return up to ``limit`` most recent receipts (newest first), optionally filtered by ``tenant_id``."""
         capped = max(1, min(int(limit), 500))
+        normalized_tenant = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
         with self._lock:
             items = list(self._recent)
+        if normalized_tenant is not None:
+            items = [item for item in items if item.tenant_id == normalized_tenant]
         items.reverse()
         return tuple(items[:capped])
+
+    def count_receipts(self, *, tenant_id: str | None = None) -> int:
+        """Return the count of in-memory receipts, optionally filtered by ``tenant_id``."""
+        normalized_tenant = _normalize_tenant_id(tenant_id) if tenant_id is not None else None
+        with self._lock:
+            if normalized_tenant is None:
+                return len(self._recent)
+            return sum(1 for item in self._recent if item.tenant_id == normalized_tenant)
 
     def verify_integrity(self) -> tuple[bool, int, str | None]:
         """Verify either the backing spool file (if configured) or the in-memory receipt ring."""

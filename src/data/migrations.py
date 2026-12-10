@@ -97,6 +97,9 @@ def apply_migrations(db_path: Path | str) -> None:
         # Migration 009: Enforce at most one RUNNING rebuild job via partial unique index (H-P2-03)
         _apply_upgrade_009_single_running_rebuild_index(connection)
 
+        # Migration 010: Add row-level tenant_id ownership column on rebuild_jobs (SQLite only)
+        _apply_upgrade_010_rebuild_job_tenant_id(connection)
+
 
 # ---------------------------------------------------------------------------
 # Private helpers for apply_migrations (SQLite)
@@ -337,6 +340,14 @@ def _apply_upgrade_009_single_running_rebuild_index(connection: sqlite3.Connecti
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_rebuild_jobs_single_running "
         "ON rebuild_jobs (status) WHERE status = 'running'"
     )
+
+
+def _apply_upgrade_010_rebuild_job_tenant_id(connection: sqlite3.Connection) -> None:
+    """Add row-level tenant_id ownership column and index to rebuild_jobs on SQLite."""
+    job_columns = {row[1] for row in connection.execute(_REBUILD_JOBS_TABLE_INFO_QUERY)}
+    if "tenant_id" not in job_columns:
+        connection.execute("ALTER TABLE rebuild_jobs ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'")
+    connection.execute("CREATE INDEX IF NOT EXISTS ix_rebuild_jobs_tenant_id ON rebuild_jobs (tenant_id)")
 
 
 # ---------------------------------------------------------------------------
