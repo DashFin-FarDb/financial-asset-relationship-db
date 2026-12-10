@@ -11,7 +11,6 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response, status
 
 from src.config.settings import Settings, get_settings
-from src.data.sample_data import create_sample_database
 from src.governance.relationship_assertion_contract import CONTRACT_VERSION, load_contract_bundle
 from src.logic.snapshot_attestation import ATTESTATION_VERSION_V2
 from src.onboarding import (
@@ -26,6 +25,7 @@ from src.onboarding import (
 
 from ..auth import User, require_roles, resolve_user_roles
 from ..graph_lifecycle import get_graph
+from ..graph_lifecycle_providers import AuthoritativeGraphUnavailableError
 from ..onboarding_models import (
     AGCCertificationSummaryResponse,
     DomainOnboardingReceiptResponse,
@@ -128,13 +128,26 @@ def _apply_no_store_headers(response: Response, *, vary_auth: bool = True) -> No
 
 
 def _evaluate_agc_summary() -> AGCCertificationSummaryResponse:
-    """Evaluate disclosure-safe AGC readiness against the active or sample canonical graph."""
+    """Evaluate disclosure-safe AGC readiness against the active authoritative graph."""
+    verifier = get_active_agc_verifier()
     try:
         target_graph = get_graph()
-    except RuntimeError:
-        target_graph = create_sample_database()
+    except (AuthoritativeGraphUnavailableError, RuntimeError):
+        raw_mode = getattr(verifier, "mode", "jcs_provenance_envelope")
+        mode = "external_agc_plugin" if raw_mode == "external_agc_plugin" else "jcs_provenance_envelope"
+        return AGCCertificationSummaryResponse(
+            verifier_id=verifier.verifier_id,
+            mode=mode,
+            attestation_version=ATTESTATION_VERSION_V2,
+            contract_version=CONTRACT_VERSION,
+            deterministic_canonicalization_ready=False,
+            certificate_status="failed",
+            proprietary_details_redacted=True,
+            disclosure_policy_ref=DISCLOSURE_POLICY_REF,
+            diagnostics=["Authoritative graph is unavailable; AGC readiness cannot be verified."],
+        )
 
-    summary = get_active_agc_verifier().evaluate_graph_readiness(target_graph)
+    summary = verifier.evaluate_graph_readiness(target_graph)
     return AGCCertificationSummaryResponse(
         verifier_id=summary.verifier_id,
         mode=summary.mode,

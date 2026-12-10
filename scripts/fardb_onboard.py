@@ -81,6 +81,13 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
         tenant_slug = args.tenant_id.strip().lower()
         proposer_username = args.proposer_username or f"{tenant_slug}_proposer"
         reviewer_username = args.reviewer_username or f"{tenant_slug}_reviewer"
+        if len(proposer_username) > 64 or len(reviewer_username) > 64:
+            print(
+                "Error: Derived principal usernames exceed the 64-character limit; "
+                "specify --proposer-username and --reviewer-username explicitly.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             seed_res = seed_separation_of_duties_principals(
                 tenant_id=args.tenant_id,

@@ -8,9 +8,11 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+import api.routers.onboarding as onboarding_router_module
 from api.auth import User, get_current_active_user
 from api.routers.onboarding import router as onboarding_router
 from src.config.settings import get_settings
+from src.data.sample_data import create_sample_database
 
 
 def _build_onboarding_client(
@@ -58,6 +60,7 @@ def test_onboarding_status_enforces_tenant_isolation_and_redacts_agc(
     """GET /api/onboarding/status enforces TenantContext and returns disclosure-safe AGC summary."""
     monkeypatch.setenv("ANALYST_USERNAMES", "alice_proposer")
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "bob_reviewer")
+    monkeypatch.setattr(onboarding_router_module, "get_graph", create_sample_database)
 
     alice = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
     client = _build_onboarding_client(alice, tenant_isolation_enforced=True)

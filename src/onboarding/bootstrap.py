@@ -89,13 +89,18 @@ def _check_database_url(label: str, raw_url: str | None, checks: list[Environmen
         )
         return
 
-    scheme = value.split(":", 1)[0].lower()
-    if scheme not in {"sqlite", "postgresql", "postgres"}:
+    lower_value = value.lower()
+    scheme = lower_value.split(":", 1)[0]
+    if not (
+        lower_value.startswith("sqlite:")
+        or lower_value.startswith("postgresql://")
+        or lower_value.startswith("postgres://")
+    ):
         checks.append(
             EnvironmentCheckItem(
                 check_id=f"{label.lower()}_unsupported_scheme",
                 severity="fail",
-                summary=f"{label} uses unsupported database scheme '{scheme}'.",
+                summary=f"{label} uses unsupported or malformed database URL scheme '{scheme}'.",
                 remediation="Use a 'sqlite:', 'postgresql://', or 'postgres://' database URL.",
             )
         )
