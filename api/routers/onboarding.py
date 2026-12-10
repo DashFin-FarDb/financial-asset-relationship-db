@@ -26,7 +26,6 @@ from src.onboarding import (
 
 from ..auth import User, require_roles, resolve_user_roles
 from ..graph_lifecycle import get_graph
-from ..graph_lifecycle_providers import AuthoritativeGraphUnavailableError
 from ..onboarding_models import (
     AGCCertificationSummaryResponse,
     DomainOnboardingReceiptResponse,
@@ -132,7 +131,7 @@ def _evaluate_agc_summary() -> AGCCertificationSummaryResponse:
     """Evaluate disclosure-safe AGC readiness against the active or sample canonical graph."""
     try:
         target_graph = get_graph()
-    except (AuthoritativeGraphUnavailableError, RuntimeError):
+    except RuntimeError:
         target_graph = create_sample_database()
 
     summary = get_active_agc_verifier().evaluate_graph_readiness(target_graph)

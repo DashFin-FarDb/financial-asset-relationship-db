@@ -121,7 +121,9 @@ def inspect_git_workspace(repo_root: Path) -> GitWorkspaceStatus | None:
         return None
 
     porcelain = _run_git_readonly(repo_root, ["status", "--porcelain"])
-    dirty_lines = [line for line in (porcelain or "").splitlines() if line.strip()]
+    if porcelain is None:
+        return None
+    dirty_lines = [line for line in porcelain.splitlines() if line.strip()]
 
     comparison_ref: str | None = None
     behind_main: int | None = None
@@ -164,7 +166,14 @@ def _parse_brief_mapping(raw_text: str) -> dict[str, str]:
         parsed: Any = json.loads(stripped)
         if not isinstance(parsed, dict):
             raise ValueError("JSON task brief root must be an object")
-        return {_normalize_key(str(k)): str(v).strip() for k, v in parsed.items() if v is not None}
+        extracted_json: dict[str, str] = {}
+        for k, v in parsed.items():
+            if v is None:
+                continue
+            if not isinstance(v, str):
+                raise ValueError(f"JSON task brief field '{k}' must be a string")
+            extracted_json[_normalize_key(str(k))] = v.strip()
+        return extracted_json
 
     extracted: dict[str, str] = {}
     current_key: str | None = None
@@ -222,7 +231,7 @@ def verify_gnc_contract_file(repo_root: Path) -> tuple[bool, str | None, str | N
 
     try:
         raw_payload = json.loads(contract_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return False, None, f"Failed to parse GNC contract JSON: {exc}"
 
     try:
@@ -232,7 +241,10 @@ def verify_gnc_contract_file(repo_root: Path) -> tuple[bool, str | None, str | N
 
     try:
         normalized = validate_contract(raw_payload)
-        return True, str(normalized.get("contract_id", "")), None
+        contract_id = str(normalized.get("contract_id", ""))
+        if contract_id != "gnc.phase2-deterministic-advisory":
+            return False, contract_id or None, f"Unexpected GNC contract_id: {contract_id!r}"
+        return True, contract_id, None
     except (GncSchemaError, ValueError, TypeError, KeyError) as exc:
         return False, None, f"GNC contract schema validation failed: {exc}"
 

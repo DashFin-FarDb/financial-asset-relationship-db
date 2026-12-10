@@ -141,8 +141,8 @@ def verify_domain_onboarding(
     try:
         _contract, predicates_doc, _transitions = load_contract_bundle(contracts_dir)
         grac_map = {item.id: item for item in predicates_doc.predicates}
-    except Exception as exc:
-        failures.append(f"GRAC contract bundle load failed: {exc}")
+    except Exception:
+        failures.append("GRAC contract bundle failed to load.")
 
     domain_id = getattr(adapter, "domain_id", "unknown")
     entity_types = tuple(sorted(getattr(adapter, "entity_types", ())))
@@ -217,13 +217,16 @@ def _validate_proposal_identity_fields(proposal: ProposalPreflightInput, errors:
 
 
 def _validate_proposal_temporal_bounds(proposal: ProposalPreflightInput, errors: list[str]) -> None:
-    """Validate bitemporal effective_from / effective_to interval invariants."""
+    """Validate bitemporal effective_from / effective_to UTC interval invariants."""
+    from_offset = proposal.effective_from.utcoffset()
+    if from_offset is None or from_offset.total_seconds() != 0:
+        errors.append("effective_from must be timezone-aware UTC")
+        return
     if proposal.effective_to is None:
         return
-    from_aware = proposal.effective_from.utcoffset() is not None
-    to_aware = proposal.effective_to.utcoffset() is not None
-    if from_aware != to_aware:
-        errors.append("effective_from and effective_to must use matching timezone awareness")
+    to_offset = proposal.effective_to.utcoffset()
+    if to_offset is None or to_offset.total_seconds() != 0:
+        errors.append("effective_to must be timezone-aware UTC")
         return
     if proposal.effective_to < proposal.effective_from:
         errors.append("effective_to must not precede effective_from")
@@ -245,7 +248,11 @@ def _validate_proposal_confidence(proposal: ProposalPreflightInput, errors: list
         errors.append(f"Unsupported confidence_status: {proposal.confidence_status!r}")
         return
 
-    if proposal.confidence_bp is None or isinstance(proposal.confidence_bp, bool):
+    if (
+        proposal.confidence_bp is None
+        or isinstance(proposal.confidence_bp, bool)
+        or not isinstance(proposal.confidence_bp, int)
+    ):
         errors.append("confidence_bp is required as an integer in [0, 10000] when confidence_status is 'assessed'")
     elif not 0 <= proposal.confidence_bp <= 10_000:
         errors.append("confidence_bp must be between 0 and 10000 basis points")
@@ -279,14 +286,15 @@ def preflight_assertion_proposal(
                 "GRAC Invariant #12 violation: proposer_id and intended_acceptor_id must be distinct principals"
             )
     else:
+        separation_ready = False
         warnings.append(
             "Supply intended_acceptor_id distinct from proposer_id before determination to satisfy GRAC Invariant #12."
         )
 
     try:
         _contract, predicates_doc, _transitions = load_contract_bundle(contracts_dir)
-    except Exception as exc:
-        errors.append(f"Failed to load GRAC contract bundle: {exc}")
+    except Exception:
+        errors.append("GRAC contract bundle failed to load.")
         return ProposalPreflightResult(
             valid=False,
             contract_version=CONTRACT_VERSION,

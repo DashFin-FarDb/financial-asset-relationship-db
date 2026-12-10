@@ -316,7 +316,6 @@ def test_verify_gnc_contract_file_reports_distinct_import_error(
 ) -> None:
     """Missing scripts.gnc.schema surfaces a distinct validator-unavailable diagnostic."""
     import builtins
-    from typing import Any
 
     real_import = builtins.__import__
 
@@ -331,3 +330,59 @@ def test_verify_gnc_contract_file_reports_distinct_import_error(
     assert contract_id is None
     assert err is not None
     assert err.startswith("GNC contract validator unavailable:")
+
+
+def test_bootstrap_and_preflight_hardening_invariants() -> None:
+    """Verify unsupported DB schemes, POSTGRES_URL fallback, TENANT_ISOLATION_ENFORCED, and strict preflight checks."""
+    # Unsupported DB scheme fails readiness
+    bad_scheme = inspect_runtime_environment(
+        {
+            "ENV": "production",
+            "DATABASE_URL": "mysql://user:pw@host/db",
+            "ASSET_GRAPH_DATABASE_URL": "sqlite:graph.db",
+            "SECRET_KEY": "short",
+            "TENANT_ISOLATION_ENFORCED": "true",
+        }
+    )
+    assert bad_scheme.ready is False
+    check_ids = {item.check_id: item.severity for item in bad_scheme.checks}
+    assert check_ids["database_url_unsupported_scheme"] == "fail"
+    assert check_ids["secret_key_length"] == "fail"
+    assert check_ids["tenant_isolation_posture"] == "pass"
+
+    # POSTGRES_URL fallback is accepted
+    pg_fallback = inspect_runtime_environment(
+        {
+            "ENV": "development",
+            "POSTGRES_URL": "postgresql://user:pw@localhost/fardb",
+            "ASSET_GRAPH_DATABASE_URL": "sqlite:graph.db",
+            "SECRET_KEY": "a" * 32,
+        }
+    )
+    assert pg_fallback.ready is True
+
+    # Non-UTC effective_from, float confidence_bp, and missing acceptor are rejected
+    bad_proposal = ProposalPreflightInput(
+        assertion_id="grac-v1-bad-01",
+        predicate_id="financial.bond.issuer_reference@1",
+        subject_id="AAPL_BOND",
+        object_id="AAPL",
+        method_id="bond.issuer_id.resolution@1",
+        proposition="Bond references issuer",
+        effective_from=datetime(2026, 8, 1, 0, 0, 0),  # naive non-UTC
+        confidence_status="assessed",
+        confidence_bp=9000.5,  # type: ignore[arg-type]
+        confidence_type="calibrated_probability",
+        confidence_method="manual",
+        proposer_id="alice",
+        intended_acceptor_id=None,
+    )
+    preflight = preflight_assertion_proposal(bad_proposal)
+    assert preflight.valid is False
+    assert preflight.separation_of_duties_ready is False
+    assert any("UTC" in err for err in preflight.errors)
+    assert any("integer" in err for err in preflight.errors)
+
+    # Non-string JSON brief values are rejected
+    with pytest.raises(ValueError, match="must be a string"):
+        validate_task_brief_text(json.dumps({"Goal": []}))

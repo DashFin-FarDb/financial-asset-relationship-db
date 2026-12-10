@@ -17,7 +17,6 @@ from typing import Any, Final, Literal, Protocol, runtime_checkable
 from src.logic.snapshot_attestation import (
     ATTESTATION_VERSION_V2,
     CONTRACT_VERSION_GRAC_V1,
-    CanonicalizationValidationError,
     compute_graph_snapshot_hash,
 )
 
@@ -83,7 +82,7 @@ class JCSAttestationEnvelopeVerifier:
                 attestation_version=ATTESTATION_VERSION_V2,
                 contract_version=CONTRACT_VERSION_GRAC_V1,
             )
-        except (CanonicalizationValidationError, TypeError, ValueError) as exc:
+        except (TypeError, ValueError):
             return AGCCertificationSummary(
                 verifier_id=self.verifier_id,
                 mode="jcs_provenance_envelope",
@@ -93,7 +92,7 @@ class JCSAttestationEnvelopeVerifier:
                 certificate_status="failed",
                 proprietary_details_redacted=True,
                 disclosure_policy_ref=DISCLOSURE_POLICY_REF,
-                diagnostics=(f"Canonical snapshot precheck failed: {exc}",),
+                diagnostics=("Canonical snapshot precheck failed under RFC 8785 JCS validation.",),
             )
 
         is_deterministic = bool(first_digest) and len(first_digest) == 64 and first_digest == second_digest

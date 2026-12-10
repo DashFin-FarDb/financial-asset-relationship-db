@@ -182,9 +182,11 @@ function AGCReadinessCard({
 function DomainConformanceSection({
   domains,
   token,
+  canPropose,
 }: Readonly<{
   domains: string[];
   token: string | null;
+  canPropose: boolean;
 }>) {
   const [selectedDomain, setSelectedDomain] = useState(
     domains[0] ?? "financial",
@@ -194,7 +196,7 @@ function DomainConformanceSection({
   const [loading, setLoading] = useState(false);
 
   async function handleVerify() {
-    if (!token) return;
+    if (!token || !canPropose) return;
     setLoading(true);
     setError("");
     try {
@@ -239,7 +241,10 @@ function DomainConformanceSection({
           <select
             id="onboarding-domain-select"
             value={selectedDomain}
-            onChange={(e) => setSelectedDomain(e.target.value)}
+            onChange={(e) => {
+              setSelectedDomain(e.target.value);
+              setReceipt(null);
+            }}
             className="mt-1 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900"
           >
             {domains.map((domainId) => (
@@ -252,7 +257,7 @@ function DomainConformanceSection({
 
         <button
           type="button"
-          disabled={!token || loading}
+          disabled={!token || !canPropose || loading}
           onClick={() => void handleVerify()}
           className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300"
         >
@@ -260,7 +265,7 @@ function DomainConformanceSection({
         </button>
       </div>
 
-      {!token && (
+      {(!token || !canPropose) && (
         <p className="mt-3 text-xs text-slate-500">
           Requires an authenticated analyst, operator, or admin session.
         </p>
@@ -301,7 +306,8 @@ function DomainConformanceSection({
 
 function ProposalPreflightSection({
   token,
-}: Readonly<{ token: string | null }>) {
+  canPropose,
+}: Readonly<{ token: string | null; canPropose: boolean }>) {
   const [assertionId, setAssertionId] = useState(
     "grac-v1-onboard-aapl-bond-01",
   );
@@ -319,7 +325,7 @@ function ProposalPreflightSection({
 
   async function handlePreflight(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!token) return;
+    if (!token || !canPropose) return;
     setLoading(true);
     setError("");
     try {
@@ -378,7 +384,10 @@ function ProposalPreflightSection({
             id="preflight-assertion-id"
             type="text"
             value={assertionId}
-            onChange={(e) => setAssertionId(e.target.value)}
+            onChange={(e) => {
+              setAssertionId(e.target.value);
+              setResult(null);
+            }}
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -393,7 +402,10 @@ function ProposalPreflightSection({
             id="preflight-predicate-id"
             type="text"
             value={predicateId}
-            onChange={(e) => setPredicateId(e.target.value)}
+            onChange={(e) => {
+              setPredicateId(e.target.value);
+              setResult(null);
+            }}
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -408,7 +420,10 @@ function ProposalPreflightSection({
             id="preflight-method-id"
             type="text"
             value={methodId}
-            onChange={(e) => setMethodId(e.target.value)}
+            onChange={(e) => {
+              setMethodId(e.target.value);
+              setResult(null);
+            }}
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -423,7 +438,10 @@ function ProposalPreflightSection({
             id="preflight-subject-id"
             type="text"
             value={subjectId}
-            onChange={(e) => setSubjectId(e.target.value)}
+            onChange={(e) => {
+              setSubjectId(e.target.value);
+              setResult(null);
+            }}
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -438,7 +456,10 @@ function ProposalPreflightSection({
             id="preflight-object-id"
             type="text"
             value={objectId}
-            onChange={(e) => setObjectId(e.target.value)}
+            onChange={(e) => {
+              setObjectId(e.target.value);
+              setResult(null);
+            }}
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -453,7 +474,10 @@ function ProposalPreflightSection({
             id="preflight-acceptor-id"
             type="text"
             value={intendedAcceptor}
-            onChange={(e) => setIntendedAcceptor(e.target.value)}
+            onChange={(e) => {
+              setIntendedAcceptor(e.target.value);
+              setResult(null);
+            }}
             className="mt-1 w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm"
           />
         </div>
@@ -461,7 +485,7 @@ function ProposalPreflightSection({
         <div className="sm:col-span-3">
           <button
             type="submit"
-            disabled={!token || loading}
+            disabled={!token || !canPropose || loading}
             className="rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300"
           >
             {loading ? "Validating..." : "Validate GRAC Proposal Preflight"}
@@ -782,12 +806,18 @@ export default function OnboardingHub() {
 
       {/* Stage 2: Domain Conformance */}
       <DomainConformanceSection
+        key={`domain-${token ?? "signed-out"}`}
         domains={blueprint.registered_domains}
         token={token}
+        canPropose={Boolean(status?.can_propose_assertions)}
       />
 
       {/* Stage 3: GRAC Proposal Preflight */}
-      <ProposalPreflightSection token={token} />
+      <ProposalPreflightSection
+        key={`preflight-${token ?? "signed-out"}`}
+        token={token}
+        canPropose={Boolean(status?.can_propose_assertions)}
+      />
 
       {/* Stage 4: AGC Gate */}
       <AGCReadinessCard

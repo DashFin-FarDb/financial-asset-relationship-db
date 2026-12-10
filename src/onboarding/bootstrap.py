@@ -90,6 +90,17 @@ def _check_database_url(label: str, raw_url: str | None, checks: list[Environmen
         return
 
     scheme = value.split(":", 1)[0].lower()
+    if scheme not in {"sqlite", "postgresql", "postgres"}:
+        checks.append(
+            EnvironmentCheckItem(
+                check_id=f"{label.lower()}_unsupported_scheme",
+                severity="fail",
+                summary=f"{label} uses unsupported database scheme '{scheme}'.",
+                remediation="Use a 'sqlite:', 'postgresql://', or 'postgres://' database URL.",
+            )
+        )
+        return
+
     checks.append(
         EnvironmentCheckItem(
             check_id=f"{label.lower()}_configured",
@@ -105,7 +116,8 @@ def inspect_runtime_environment(env: Mapping[str, str] | None = None) -> Bootstr
     checks: list[EnvironmentCheckItem] = []
 
     env_mode = (source.get("ENV") or "development").strip().lower()
-    _check_database_url("DATABASE_URL", source.get("DATABASE_URL"), checks)
+    effective_db_url = source.get("DATABASE_URL") or source.get("POSTGRES_URL")
+    _check_database_url("DATABASE_URL", effective_db_url, checks)
     _check_database_url("ASSET_GRAPH_DATABASE_URL", source.get("ASSET_GRAPH_DATABASE_URL"), checks)
 
     secret_key = (source.get("SECRET_KEY") or "").strip()
@@ -122,7 +134,7 @@ def inspect_runtime_environment(env: Mapping[str, str] | None = None) -> Bootstr
         checks.append(
             EnvironmentCheckItem(
                 check_id="secret_key_length",
-                severity="warn",
+                severity="fail" if env_mode == "production" else "warn",
                 summary="SECRET_KEY is shorter than the recommended 32-character minimum.",
                 remediation="Rotate SECRET_KEY to at least 32 high-entropy bytes.",
             )
@@ -172,7 +184,10 @@ def inspect_runtime_environment(env: Mapping[str, str] | None = None) -> Bootstr
             )
         )
 
-    tenant_enforced = (source.get("ENFORCE_TENANT_ISOLATION") or "false").strip().lower() in {
+    raw_tenant_enforced = source.get("TENANT_ISOLATION_ENFORCED")
+    if raw_tenant_enforced is None:
+        raw_tenant_enforced = source.get("ENFORCE_TENANT_ISOLATION")
+    tenant_enforced = (raw_tenant_enforced or "false").strip().lower() in {
         "1",
         "true",
         "yes",
@@ -182,8 +197,10 @@ def inspect_runtime_environment(env: Mapping[str, str] | None = None) -> Bootstr
         EnvironmentCheckItem(
             check_id="tenant_isolation_posture",
             severity="pass" if tenant_enforced or env_mode != "production" else "warn",
-            summary=f"ENFORCE_TENANT_ISOLATION is {'enabled' if tenant_enforced else 'disabled'} (ENV={env_mode}).",
-            remediation=None if tenant_enforced else "Set ENFORCE_TENANT_ISOLATION=true for multi-tenant deployments.",
+            summary=f"TENANT_ISOLATION_ENFORCED is {'enabled' if tenant_enforced else 'disabled'} (ENV={env_mode}).",
+            remediation=(
+                None if tenant_enforced else "Set TENANT_ISOLATION_ENFORCED=true for multi-tenant deployments."
+            ),
         )
     )
 
@@ -254,8 +271,13 @@ def seed_separation_of_duties_principals(
     if upsert_user_fn is None:
         from api.auth import user_repository
         from api.database import initialize_schema
+        from src.data.database import SchemaCompatibilityError
 
-        initialize_schema()
+        try:
+            initialize_schema()
+        except SchemaCompatibilityError:
+            # PostgreSQL auth schemas are managed via Alembic migrations rather than SQLite DDL.
+            pass
         upserter = user_repository.create_or_update_user
     else:
         upserter = upsert_user_fn

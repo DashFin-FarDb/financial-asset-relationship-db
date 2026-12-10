@@ -71,12 +71,15 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        tenant_slug = args.tenant_id.strip().lower()
+        proposer_username = args.proposer_username or f"{tenant_slug}_proposer"
+        reviewer_username = args.reviewer_username or f"{tenant_slug}_reviewer"
         try:
             seed_res = seed_separation_of_duties_principals(
                 tenant_id=args.tenant_id,
-                proposer_username=args.proposer_username,
+                proposer_username=proposer_username,
                 proposer_password=proposer_pw,
-                reviewer_username=args.reviewer_username,
+                reviewer_username=reviewer_username,
                 reviewer_password=reviewer_pw,
                 environment_mode=report.environment_mode,
                 allow_production_bootstrap=args.allow_production_bootstrap,
@@ -89,6 +92,9 @@ def _cmd_bootstrap(args: argparse.Namespace) -> int:
             f"  + Seeded distinct GRAC principals for tenant '{seed_res.tenant_id}': "
             f"proposer='{seed_res.proposer_username}', reviewer='{seed_res.reviewer_username}'"
         )
+        lines.append("  + Recommended environment exports:")
+        for env_key, env_val in seed_res.recommended_env_exports.items():
+            lines.append(f"      export {env_key}='{env_val}'")
 
     _emit(output_payload, as_json=args.json, lines=lines)
     return exit_code
@@ -159,8 +165,16 @@ def build_parser() -> argparse.ArgumentParser:
     boot.add_argument("--json", action="store_true", help="Emit JSON output.")
     boot.add_argument("--seed-principals", action="store_true", help="Idempotently seed proposer & reviewer users.")
     boot.add_argument("--tenant-id", default="default", help="Target tenant slug for seeded principals.")
-    boot.add_argument("--proposer-username", default="grac_proposer", help="Proposer principal username.")
-    boot.add_argument("--reviewer-username", default="grac_reviewer", help="Reviewer/operator principal username.")
+    boot.add_argument(
+        "--proposer-username",
+        default=None,
+        help="Proposer principal username (defaults to '<tenant_id>_proposer').",
+    )
+    boot.add_argument(
+        "--reviewer-username",
+        default=None,
+        help="Reviewer/operator principal username (defaults to '<tenant_id>_reviewer').",
+    )
     boot.add_argument(
         "--allow-production-bootstrap",
         action="store_true",
