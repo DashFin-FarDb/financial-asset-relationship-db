@@ -126,6 +126,11 @@ see the [Hosted UI, API, and Supabase Data Path runbook](docs/runbooks/hosted-ui
 For the full enterprise-readiness package, see
 [docs/enterprise-readiness-index.md](./docs/enterprise-readiness-index.md).
 
+### FarDb-GRAC-AGC Onboarding, Ingestion Airlock & ADR 0014 Outbox
+
+For the complete architecture walkthrough, dependency/dependent file matrix, and operator/developer/agent runbook covering the unified Onboarding Hub (`Onboarding` tab, `/api/onboarding/*`, `scripts/fardb_onboard.py`), the fail-closed GRAC Ingestion Airlock (`/api/ingestion/*`, `scripts/ingest_grac_data.py`), Tenant Isolation parity, and the ADR 0014 durable `airlock_staging_items` two-step outbox, see
+[docs/fardb-grac-agc-onboarding-and-airlock-guide.md](./docs/fardb-grac-agc-onboarding-and-airlock-guide.md).
+
 For dated product strategy, current-versus-target claims, and the long-range FarDB platform
 direction, see [docs/strategy/README.md](./docs/strategy/README.md). Strategy material is
 subordinate to code, accepted ADRs, and release evidence.
