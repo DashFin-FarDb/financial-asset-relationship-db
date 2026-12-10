@@ -368,6 +368,12 @@ class TestQuarantineLedgerTenantOwnership:
 
         assert verify_quarantine_spool_file(spool) == (False, 1, "receipt_hash_tampered_at_seq_1")
 
+        # Noncanonical case/whitespace tampering of tenant_id in spool must be rejected fail-closed
+        tampered["tenant_id"] = "Tenant-Alpha"
+        lines[0] = json.dumps(tampered, sort_keys=True)
+        spool.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        assert verify_quarantine_spool_file(spool) == (False, 0, "spool_parse_error:ValueError")
+
         # Stripping tenant_id from a newly recorded v2 receipt must fail closed
         del tampered["tenant_id"]
         lines[0] = json.dumps(tampered, sort_keys=True)

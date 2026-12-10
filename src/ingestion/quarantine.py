@@ -221,6 +221,8 @@ class QuarantineReceipt:
             if not isinstance(raw_tenant, str):
                 raise ValueError("Invalid tenant_id in quarantine receipt")
             tenant_id = _normalize_tenant_id(raw_tenant)
+            if tenant_id != raw_tenant:
+                raise ValueError("Noncanonical tenant_id in quarantine receipt")
         else:
             tenant_id = DEFAULT_TENANT_ID
         return cls(

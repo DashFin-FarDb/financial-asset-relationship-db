@@ -100,7 +100,7 @@
       "components": [
         "graph"
       ],
-      "catalog_sha256": "3c8e6890b2eda985f6240537e8132df53a8bc33286f8a4b3426a80ce6eedcd38"
+      "catalog_sha256": "69830e8a494d4a14bd0196fcf45ccaa1f7c0fcfcc1c44433b873a5b060691be5"
     },
     "coordination": {
       "components": [
@@ -114,7 +114,7 @@
         "graph",
         "coordination"
       ],
-      "catalog_sha256": "fcf0076f5b94de7b083f1ef78496e5b55c95ad2a8f23574d6cc5c84c063fde1f"
+      "catalog_sha256": "3d587306145f8c5f8ff71c90746cc0a7abbea4c308f01728dc260cb0e7012372"
     }
   },
   "lineages": {
