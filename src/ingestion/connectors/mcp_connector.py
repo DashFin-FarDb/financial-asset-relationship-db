@@ -16,7 +16,6 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -77,8 +76,7 @@ def validate_allowlisted_stdio_command(
     cleaned = (command or "").strip()
     if not cleaned or any(ch in cleaned for ch in (";", "&", "|", "`", "$", "\n", "\r", "\x00")):
         raise PacketFramingError("invalid_mcp_stdio_command")
-    exe_name = Path(cleaned).name
-    if cleaned not in allowed_executables and exe_name not in allowed_executables:
+    if cleaned not in allowed_executables:
         raise PacketFramingError("mcp_stdio_command_not_allowlisted")
     return cleaned
 

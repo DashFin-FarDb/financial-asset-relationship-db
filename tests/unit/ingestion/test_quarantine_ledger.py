@@ -24,6 +24,20 @@ class TestQuarantineLedger:
     """Verify hash-chained receipts, tamper detection, file permissions, and zero raw-value leakage."""
 
     @staticmethod
+    def test_untrusted_diagnostic_values_are_not_persisted(tmp_path: Path) -> None:
+        spool = tmp_path / "quarantine.ndjson"
+        ledger = QuarantineLedger(spool_path=spool)
+        receipt = ledger.record(
+            source_id="feed_one",
+            transport="webhook",
+            raw_packet_sha256=compute_raw_sha256(b"{}"),
+            reason_code="duplicate_json_key",
+            diagnostics=("key:sensitive_value", "slot:subject", "line:12"),
+        )
+        assert receipt.diagnostics == ("slot:subject", "line:12")
+        assert "sensitive_value" not in spool.read_text(encoding="utf-8")
+
+    @staticmethod
     def test_hash_chain_continuity_spool_permissions_and_tamper_detection(tmp_path: Path) -> None:
         spool = tmp_path / "quarantine.ndjson"
         ledger = QuarantineLedger(spool_path=spool)

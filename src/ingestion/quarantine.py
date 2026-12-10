@@ -212,13 +212,16 @@ def _sanitize_reason_code(reason_code: str) -> str:
 
 
 def _sanitize_diagnostic_tag(tag: str) -> str:
-    """Allow only bounded structural ``label:path`` diagnostic tokens (zero free-form values)."""
+    """Keep only fixed diagnostic labels and bounded numeric or known slot values."""
     parts = (tag or "").split(":", 1)
     if len(parts) == 2:
-        left = sanitize_field_path(parts[0])[:32]
-        right = sanitize_field_path(parts[1])[:64]
-        return f"{left}:{right}"
-    return sanitize_field_path(parts[0])[:64]
+        label, value = parts
+        if label in {"line", "col", "index", "max_depth", "max_bytes", "max_batch_bytes", "max_records"}:
+            if value.isascii() and value.isdecimal() and len(value) <= 12:
+                return f"{label}:{value}"
+        if label == "slot" and value in {"subject", "object", "predicate"}:
+            return f"{label}:{value}"
+    return ""
 
 
 class QuarantineLedger:
@@ -299,7 +302,7 @@ class QuarantineLedger:
         safe_source = sanitize_field_path(source_id)[:64]
         safe_transport = sanitize_field_path(transport)[:32]
         safe_reason = _sanitize_reason_code(reason_code)
-        safe_diags = tuple(_sanitize_diagnostic_tag(d) for d in diagnostics[:12] if d)
+        safe_diags = tuple(safe for d in diagnostics[:12] if (safe := _sanitize_diagnostic_tag(d)))
         safe_candidates = tuple(
             QuarantineCandidateSummary(
                 entity_id=sanitize_field_path(c.entity_id)[:64],

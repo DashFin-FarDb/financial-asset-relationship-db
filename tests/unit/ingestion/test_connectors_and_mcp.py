@@ -45,6 +45,19 @@ class TestOutboundAPIConnector:
     """Verify SSRF enforcement, transient retry recovery, and messy feed ingestion on API pulls."""
 
     @staticmethod
+    def test_duplicate_csv_headers_are_quarantined() -> None:
+        report = _make_pipeline().ingest_csv_bytes(
+            b"subject,subject,object,predicate\nAAPL_BOND_2030,other,AAPL,bond_issuer\n",
+            source_id="partner_feed",
+            transport="csv",
+            proposer_ctx=build_proposer_authority_context("connector:partner"),
+            session=None,
+            dry_run=True,
+        )
+        assert report.quarantined_count == 1
+        assert report.items[0].quarantine_reason == "duplicate_csv_headers"
+
+    @staticmethod
     def test_retries_transient_failure_then_ingests_messy_feed() -> None:
         attempts = {"count": 0}
 
@@ -122,9 +135,13 @@ class TestMCPConnectorsAndFastMCPTools:
         assert set(clean_env.keys()) == {"PATH", "LANG"}
 
         assert (
-            validate_allowlisted_stdio_command("/usr/bin/mcp-bonds", allowed_executables=frozenset({"mcp-bonds"}))
+            validate_allowlisted_stdio_command(
+                "/usr/bin/mcp-bonds", allowed_executables=frozenset({"/usr/bin/mcp-bonds"})
+            )
             == "/usr/bin/mcp-bonds"
         )
+        with pytest.raises(PacketFramingError):
+            validate_allowlisted_stdio_command("/tmp/mcp-bonds", allowed_executables=frozenset({"mcp-bonds"}))
         with pytest.raises(PacketFramingError):
             validate_allowlisted_stdio_command("mcp-bonds; rm -rf /", allowed_executables=frozenset({"mcp-bonds"}))
 

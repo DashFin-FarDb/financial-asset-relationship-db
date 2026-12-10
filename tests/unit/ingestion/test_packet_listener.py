@@ -42,6 +42,19 @@ class TestPacketListeners:
     """Verify HMAC-signed UDP and framed TCP packet listeners fail closed on unsigned/forged traffic."""
 
     @staticmethod
+    def test_udp_retains_only_bounded_recent_outcomes() -> None:
+        ledger = QuarantineLedger()
+        proto = SignedUDPDatagramProtocol(
+            pipeline_factory=lambda _s: _make_dry_pipeline(ledger),
+            session_provider=_null_session,
+            secrets_by_id={"desk_1": "test-" + "x" * 32},
+            dry_run=True,
+        )
+        for _ in range(1025):
+            proto.datagram_received(b"{}", ("127.0.0.1", 1234))
+        assert len(proto.processed_outcomes) == 1024
+
+    @staticmethod
     def test_refuses_unsigned_udp_and_non_tls_public_tcp_at_startup() -> None:
         ledger = QuarantineLedger()
         with pytest.raises(ValueError, match="unsigned packets forbidden"):
@@ -68,7 +81,7 @@ class TestPacketListeners:
     @staticmethod
     def test_signed_udp_accepts_authentic_messy_packet_and_quarantines_spoofed() -> None:
         ledger = QuarantineLedger()
-        secret = "0123456789abcdef0123456789abcdef_udp_secret"
+        secret = "test-" + "x" * 32
         proto = SignedUDPDatagramProtocol(
             pipeline_factory=lambda _s: _make_dry_pipeline(ledger),
             session_provider=_null_session,

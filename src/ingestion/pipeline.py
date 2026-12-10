@@ -688,6 +688,16 @@ class IngestionAirlockPipeline:
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(safe_source, transport, (outcome,))
 
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            outcome = self._quarantine(
+                source_id=safe_source,
+                transport=transport,
+                raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
+                reason_code="duplicate_csv_headers",
+            )
+            self._observe_duration(transport, time.monotonic() - started)
+            return self._summarize_outcomes(safe_source, transport, (outcome,))
+
         rows = list(reader)
         if not rows:
             outcome = self._quarantine(

@@ -16,6 +16,7 @@ import contextlib
 import json
 import ssl
 import struct
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -150,7 +151,7 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
         self._replay_cache = replay_cache or NonceReplayCache()
         self._config = config or PacketListenerConfig()
         self._dry_run = dry_run
-        self.processed_outcomes: list[IngestionItemOutcome] = []
+        self.processed_outcomes: deque[IngestionItemOutcome] = deque(maxlen=1024)
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:  # noqa: ARG002
         """Verify and process a single UDP datagram fail-closed."""
