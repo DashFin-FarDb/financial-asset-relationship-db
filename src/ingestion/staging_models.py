@@ -1,0 +1,283 @@
+"""Standalone ADR 0014 SQLAlchemy ORM and frozen domain models for ``airlock_*`` staging tables.
+
+Strictly isolated upstream of ``grac.v1``:
+
+- Uses a dedicated ``AirlockBase`` declarative registry (never registers tables
+  on ``src.data.base.Base``).
+- Holds ZERO foreign keys into ``relationship_*`` tables.
+- Stores metadata and cryptographic digests only — raw evidence body keys or
+  byte payloads are rejected fail-closed.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import CheckConstraint, DateTime, Index, String, Text, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from src.ingestion.outbox_emitter import (
+    AIRLOCK_STAGING_STATES,
+    INITIAL_STAGING_STATES,
+    AirlockStagingState,
+    OutboxAuthorityError,
+    OutboxConflictError,
+    OutboxEmitterError,
+    OutboxEnvelope,
+    OutboxTransitionError,
+    OutboxValidationError,
+    validate_sha256_hex,
+)
+
+AIRLOCK_TABLE_NAMES: tuple[str, ...] = ("airlock_staging_items",)
+
+MAX_STAGING_ID_LEN = 64
+MAX_TENANT_ID_LEN = 128
+MAX_DELIVERY_KEY_LEN = 128
+MAX_SOURCE_ID_LEN = 128
+MAX_ACTOR_ID_LEN = 128
+MAX_RATIONALE_LEN = 4096
+MAX_PAYLOAD_METADATA_JSON_BYTES = 16384
+
+_FORBIDDEN_RAW_BODY_KEYS: frozenset[str] = frozenset(
+    {
+        "body_bytes",
+        "content_bytes",
+        "evidence_body",
+        "payload_bytes",
+        "raw_body",
+        "raw_bytes",
+        "raw_payload",
+        "raw_text",
+        "transcript_body",
+    }
+)
+
+_STAGING_STATES_SQL = ", ".join(f"'{state}'" for state in AIRLOCK_STAGING_STATES)
+STAGING_STATE_CHECK = f"state IN ({_STAGING_STATES_SQL})"
+SHA256_HEX_CHECK = "length({column}) = 64 AND {column} = lower({column}) AND ltrim({column}, '0123456789abcdef') = ''"
+REVIEWER_SEPARATION_CHECK = "reviewer_id IS NULL OR reviewer_id <> actor_id"
+EMITTED_ASSERTION_CHECK = (
+    "(state <> 'EMITTED') OR (emitted_assertion_id IS NOT NULL AND length(emitted_assertion_id) > 0)"
+)
+
+__all__ = [
+    "AIRLOCK_STAGING_STATES",
+    "AIRLOCK_TABLE_NAMES",
+    "EMITTED_ASSERTION_CHECK",
+    "MAX_PAYLOAD_METADATA_JSON_BYTES",
+    "REVIEWER_SEPARATION_CHECK",
+    "SHA256_HEX_CHECK",
+    "STAGING_STATE_CHECK",
+    "AirlockAuthorityError",
+    "AirlockBase",
+    "AirlockConflictError",
+    "AirlockNotFoundError",
+    "AirlockStagingCreate",
+    "AirlockStagingError",
+    "AirlockStagingItem",
+    "AirlockStagingItemORM",
+    "AirlockStagingState",
+    "AirlockStateTransitionError",
+    "AirlockValidationError",
+    "serialize_payload_metadata",
+    "validate_bounded_str",
+]
+
+
+class AirlockBase(DeclarativeBase):
+    """Dedicated SQLAlchemy declarative base for ADR 0014 ``airlock_*`` tables."""
+
+
+class AirlockStagingError(OutboxEmitterError):
+    """Base error for ADR 0014 airlock staging persistence and validation."""
+
+
+class AirlockValidationError(OutboxValidationError, AirlockStagingError):
+    """Raised when staging inputs violate schema, size, or zero-body-custody rules."""
+
+
+class AirlockStateTransitionError(OutboxTransitionError, AirlockStagingError):
+    """Raised when a staging state transition is illegal."""
+
+
+class AirlockAuthorityError(OutboxAuthorityError, AirlockStagingError):
+    """Raised when proposer/reviewer separation or actor binding is violated."""
+
+
+class AirlockConflictError(OutboxConflictError, AirlockStagingError):
+    """Raised on conflicting delivery-key replay or digest mismatch."""
+
+
+class AirlockNotFoundError(LookupError, AirlockStagingError):
+    """Raised when a tenant-scoped airlock staging item does not exist."""
+
+
+class AirlockStagingItemORM(AirlockBase):
+    """SQLAlchemy ORM model for durable ``airlock_staging_items`` rows.
+
+    Holds NO foreign keys into ``relationship_*`` tables.
+    """
+
+    __tablename__ = "airlock_staging_items"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "delivery_key", name="uq_airlock_staging_tenant_delivery_key"),
+        CheckConstraint(STAGING_STATE_CHECK, name="ck_airlock_staging_state"),
+        CheckConstraint(
+            SHA256_HEX_CHECK.format(column="envelope_digest_sha256"),
+            name="ck_airlock_staging_envelope_digest_sha256",
+        ),
+        CheckConstraint(
+            SHA256_HEX_CHECK.format(column="raw_packet_sha256"),
+            name="ck_airlock_staging_raw_packet_sha256",
+        ),
+        CheckConstraint(REVIEWER_SEPARATION_CHECK, name="ck_airlock_staging_reviewer_distinct"),
+        CheckConstraint(EMITTED_ASSERTION_CHECK, name="ck_airlock_staging_emitted_assertion"),
+        Index("ix_airlock_staging_tenant_state_created", "tenant_id", "state", "created_at"),
+        Index("ix_airlock_staging_tenant_source", "tenant_id", "source_id"),
+        Index("ix_airlock_staging_tenant_emitted_assertion", "tenant_id", "emitted_assertion_id"),
+    )
+
+    staging_id: Mapped[str] = mapped_column(String(MAX_STAGING_ID_LEN), primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String(MAX_TENANT_ID_LEN), nullable=False)
+    delivery_key: Mapped[str] = mapped_column(String(MAX_DELIVERY_KEY_LEN), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False, default="PROPOSED")
+    envelope_digest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    raw_packet_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(MAX_SOURCE_ID_LEN), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(MAX_ACTOR_ID_LEN), nullable=False)
+    reviewer_id: Mapped[str | None] = mapped_column(String(MAX_ACTOR_ID_LEN), nullable=True)
+    decision_rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payload_metadata_json: Mapped[str] = mapped_column(Text, nullable=False)
+    emitted_assertion_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    emitted_event_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    emitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+def validate_bounded_str(value: str, field_name: str, max_len: int) -> str:
+    """Validate a required, non-empty, bounded string field."""
+    if not isinstance(value, str) or not value.strip():
+        raise AirlockValidationError(f"{field_name} must be a non-empty string")
+    cleaned = value.strip()
+    if len(cleaned) > max_len:
+        raise AirlockValidationError(f"{field_name} exceeds maximum length {max_len}")
+    return cleaned
+
+
+def _reject_raw_bodies(obj: Any, *, depth: int = 0) -> None:
+    """Recursively reject raw evidence body keys or binary byte values."""
+    if depth > 8:
+        raise AirlockValidationError("payload_metadata nesting depth exceeds maximum allowed (8)")
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        raise AirlockValidationError("payload_metadata must not contain raw binary bytes")
+    if isinstance(obj, Mapping):
+        for key, value in obj.items():
+            if not isinstance(key, str):
+                raise AirlockValidationError("payload_metadata keys must be strings")
+            if key.strip().lower() in _FORBIDDEN_RAW_BODY_KEYS:
+                raise AirlockValidationError(
+                    f"payload_metadata forbids raw evidence body key {key!r} (digests/metadata only)"
+                )
+            _reject_raw_bodies(value, depth=depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _reject_raw_bodies(item, depth=depth + 1)
+
+
+def serialize_payload_metadata(metadata: Mapping[str, Any]) -> str:
+    """Validate and canonically serialize metadata-only JSON (never raw evidence bodies)."""
+    if not isinstance(metadata, Mapping):
+        raise AirlockValidationError("payload_metadata must be a mapping")
+    _reject_raw_bodies(metadata)
+    try:
+        serialized = json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    except (TypeError, ValueError) as exc:
+        raise AirlockValidationError(f"payload_metadata must be JSON-serializable: {exc}") from exc
+    if len(serialized.encode("utf-8")) > MAX_PAYLOAD_METADATA_JSON_BYTES:
+        raise AirlockValidationError(
+            f"payload_metadata_json exceeds maximum size of {MAX_PAYLOAD_METADATA_JSON_BYTES} bytes"
+        )
+    return serialized
+
+
+@dataclass(frozen=True, slots=True)
+class AirlockStagingCreate:
+    """Validated input contract for creating a staged airlock item."""
+
+    tenant_id: str
+    delivery_key: str
+    raw_packet_sha256: str
+    source_id: str
+    actor_id: str
+    payload_metadata: Mapping[str, Any]
+    envelope_digest_sha256: str | None = None
+    staging_id: str | None = None
+    initial_state: AirlockStagingState = "PROPOSED"
+
+    def __post_init__(self) -> None:
+        """Validate bounded identifiers, SHA-256 digests, initial state, and metadata-only payload."""
+        validate_bounded_str(self.tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        validate_bounded_str(self.delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
+        validate_bounded_str(self.source_id, "source_id", MAX_SOURCE_ID_LEN)
+        validate_bounded_str(self.actor_id, "actor_id", MAX_ACTOR_ID_LEN)
+        try:
+            validate_sha256_hex(self.raw_packet_sha256, "raw_packet_sha256")
+            if self.envelope_digest_sha256 is not None:
+                validate_sha256_hex(self.envelope_digest_sha256, "envelope_digest_sha256")
+        except OutboxValidationError as exc:
+            raise AirlockValidationError(str(exc)) from exc
+        if self.staging_id is not None:
+            validate_bounded_str(self.staging_id, "staging_id", MAX_STAGING_ID_LEN)
+        if self.initial_state not in INITIAL_STAGING_STATES:
+            raise AirlockValidationError(
+                f"initial_state must be one of {sorted(INITIAL_STAGING_STATES)}, got {self.initial_state!r}"
+            )
+        serialize_payload_metadata(self.payload_metadata)
+
+
+@dataclass(frozen=True, slots=True)
+class AirlockStagingItem:
+    """Immutable domain snapshot of one ``airlock_staging_items`` row."""
+
+    staging_id: str
+    tenant_id: str
+    delivery_key: str
+    state: AirlockStagingState
+    envelope_digest_sha256: str
+    raw_packet_sha256: str
+    source_id: str
+    actor_id: str
+    payload_metadata_json: str
+    created_at: datetime
+    updated_at: datetime
+    reviewer_id: str | None = None
+    decision_rationale: str | None = None
+    emitted_assertion_id: str | None = None
+    emitted_event_id: str | None = None
+    emitted_at: datetime | None = None
+
+    @property
+    def payload_metadata(self) -> dict[str, Any]:
+        """Parse and return the stored metadata-only JSON payload."""
+        parsed = json.loads(self.payload_metadata_json)
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+
+    def to_outbox_envelope(self) -> OutboxEnvelope:
+        """Convert this staging item into a pure ``OutboxEnvelope`` for state-machine checks."""
+        return OutboxEnvelope(
+            tenant_id=self.tenant_id,
+            delivery_key=self.delivery_key,
+            envelope_digest_sha256=self.envelope_digest_sha256,
+            raw_packet_sha256=self.raw_packet_sha256,
+            source_id=self.source_id,
+            actor_id=self.actor_id,
+            state=self.state,
+            reviewer_id=self.reviewer_id,
+            emitted_assertion_id=self.emitted_assertion_id,
+        )
