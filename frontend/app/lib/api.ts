@@ -11,6 +11,11 @@ import type {
   VisualizationData,
   PublishedEdgeExplanationResponse,
   InstitutionalSLAReport,
+  OnboardingBlueprintResponse,
+  TenantOnboardingStatus,
+  DomainOnboardingReceipt,
+  OnboardingProposalPreflightRequest,
+  OnboardingProposalPreflightResponse,
 } from "../types/api";
 
 const envUrl = process.env.NEXT_PUBLIC_API_URL;
@@ -192,5 +197,63 @@ export const api = {
       `/api/publications/${encodeURIComponent(publicationId)}/edges/${encodeURIComponent(projectionEdgeId)}/explanation`,
       { signal },
     );
+  },
+
+  // FarDb-GRAC-AGC Onboarding
+  getOnboardingBlueprint: (
+    signal?: AbortSignal,
+  ): Promise<OnboardingBlueprintResponse> => {
+    return getData<OnboardingBlueprintResponse>("/api/onboarding/blueprint", {
+      signal,
+    });
+  },
+
+  getOnboardingStatus: (
+    token: string,
+    tenantId?: string,
+    signal?: AbortSignal,
+  ): Promise<TenantOnboardingStatus> => {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${token}`,
+    };
+    if (tenantId) {
+      headers["X-Tenant-ID"] = tenantId;
+    }
+    return getData<TenantOnboardingStatus>("/api/onboarding/status", {
+      headers,
+      signal,
+    });
+  },
+
+  verifyDomainOnboarding: async (
+    token: string,
+    domainId: string,
+    signal?: AbortSignal,
+  ): Promise<DomainOnboardingReceipt> => {
+    const response = await apiClient.post<DomainOnboardingReceipt>(
+      `/api/onboarding/domains/${encodeURIComponent(domainId)}/verify`,
+      undefined,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal,
+      },
+    );
+    return response.data;
+  },
+
+  preflightAssertionProposal: async (
+    token: string,
+    payload: OnboardingProposalPreflightRequest,
+    signal?: AbortSignal,
+  ): Promise<OnboardingProposalPreflightResponse> => {
+    const response = await apiClient.post<OnboardingProposalPreflightResponse>(
+      "/api/onboarding/preflight-proposal",
+      payload,
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        signal,
+      },
+    );
+    return response.data;
   },
 };
