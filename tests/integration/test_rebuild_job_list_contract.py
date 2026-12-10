@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from api.auth import User, get_current_rebuild_operator_user
+from api.auth import User, get_current_active_user, get_current_rebuild_operator_user
 from api.main import app
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url
@@ -35,12 +35,14 @@ def db_setup(
     engine = create_engine_from_url(db_url)
     init_db(engine)
     session_factory = create_session_factory(engine)
-    app.dependency_overrides[get_current_rebuild_operator_user] = lambda: User(username="admin", disabled=False)
+    operator_user = User(username="admin", disabled=False)
+    app.dependency_overrides[get_current_active_user] = lambda: operator_user
+    app.dependency_overrides[get_current_rebuild_operator_user] = lambda: operator_user
     try:
         yield session_factory
     finally:
-        if get_current_rebuild_operator_user in app.dependency_overrides:
-            del app.dependency_overrides[get_current_rebuild_operator_user]
+        app.dependency_overrides.pop(get_current_active_user, None)
+        app.dependency_overrides.pop(get_current_rebuild_operator_user, None)
         engine.dispose()
         get_settings.cache_clear()
 
