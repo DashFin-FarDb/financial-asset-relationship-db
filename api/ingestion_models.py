@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Self
 
 from src.governance.relationship_assertion import LifecycleState
 from src.ingestion.outbox_emitter import AirlockStagingState
+from src.ingestion.staging_models import AirlockValidationError, serialize_payload_metadata
 
 
 class IngestionItemResponse(BaseModel):
@@ -101,6 +102,31 @@ class AirlockStageItemRequest(BaseModel):
     staging_id: str | None = Field(default=None, min_length=1, max_length=64)
     initial_state: Literal["PROPOSED", "ESCALATED"] = "PROPOSED"
 
+    @field_validator("delivery_key", "staging_id")
+    @classmethod
+    def validate_path_safe_identifier(cls, value: str | None) -> str | None:
+        """Ensure path-addressed identifiers are stripped and contain no path separators or control chars."""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("identifier must not be blank")
+        if cleaned in {".", ".."} or "/" in cleaned or "\\" in cleaned:
+            raise ValueError("identifier must not contain path separators or dot-segment traversal")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("identifier must not contain control characters")
+        return cleaned
+
+    @field_validator("payload_metadata")
+    @classmethod
+    def validate_payload_metadata_allowlist(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """Enforce the canonical ADR 0014 fail-closed metadata allowlist at the API boundary."""
+        try:
+            serialize_payload_metadata(value)
+        except AirlockValidationError as exc:
+            raise ValueError(str(exc)) from exc
+        return value
+
 
 class AirlockStageItemResponse(BaseModel):
     """Tenant-scoped snapshot of a staged ADR 0014 airlock item."""
@@ -165,14 +191,13 @@ class AirlockStagingEmitRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_effective_interval(self) -> Self:
-        """Reject mixed-awareness and inverted effective intervals."""
+        """Require timezone-aware UTC datetimes and reject inverted effective intervals."""
+        if self.effective_from.utcoffset() != timedelta(0):
+            raise ValueError("effective_from must be a timezone-aware UTC datetime")
         if self.effective_to is None:
             return self
-
-        from_is_aware = self.effective_from.utcoffset() is not None
-        to_is_aware = self.effective_to.utcoffset() is not None
-        if from_is_aware != to_is_aware:
-            raise ValueError("effective_from and effective_to must use matching timezone awareness")
+        if self.effective_to.utcoffset() != timedelta(0):
+            raise ValueError("effective_to must be a timezone-aware UTC datetime")
         if self.effective_to < self.effective_from:
             raise ValueError("effective_to must not precede effective_from")
         return self

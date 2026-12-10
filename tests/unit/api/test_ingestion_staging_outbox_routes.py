@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.engine import make_url
 
 from api.auth import create_access_token
 from api.main import app
@@ -17,6 +18,7 @@ from api.routers import ingestion as ingestion_router
 from api.routers.ingestion import get_airlock_staging_repository, reset_ingestion_runtime_state
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url
+from src.governance.relationship_assertion import UnauthorizedTransition
 from src.ingestion.outbox_emitter import derive_deterministic_assertion_id
 from src.ingestion.staging_repository import AirlockStagingRepository
 
@@ -354,6 +356,38 @@ class TestAirlockStagingSeparationOfDutiesAndRBAC:
         )
         assert decide_resp.status_code == 403
 
+    @staticmethod
+    def test_list_and_get_enforce_proposer_rbac_under_strict_mode(
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Under strict proposer RBAC, unauthorized users receive 403 on staging list and get."""
+        monkeypatch.setenv("STRICT_ASSERTION_PROPOSER_RBAC", "true")
+        monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a")
+        get_settings.cache_clear()
+
+        proposer_a = _tenant_headers("proposer_a", "tenant-alpha")
+        proposer_b = _tenant_headers("proposer_b", "tenant-alpha")
+        reviewer_a = _tenant_headers("admin", "tenant-alpha")
+
+        stage_resp = client.post(
+            "/api/ingestion/staging",
+            json=_stage_payload(delivery_key="dk-strict-rbac-001"),
+            headers=proposer_a,
+        )
+        assert stage_resp.status_code == 200
+        staging_id = stage_resp.json()["staging_id"]
+
+        assert client.get("/api/ingestion/staging", headers=proposer_b).status_code == 403
+        assert client.get(f"/api/ingestion/staging/{staging_id}", headers=proposer_b).status_code == 403
+        assert client.get("/api/ingestion/staging", headers=proposer_a).status_code == 200
+        assert client.get(f"/api/ingestion/staging/{staging_id}", headers=reviewer_a).status_code == 200
+
+    @staticmethod
+    def test_unauthorized_transition_maps_to_403() -> None:
+        """UnauthorizedTransition maps to HTTP 403 Forbidden, not 409 Conflict."""
+        assert ingestion_router._AIRLOCK_ERROR_STATUSES[UnauthorizedTransition] == 403
+
 
 class TestAirlockStagingFailClosedValidation:
     """Verify fail-closed metadata allowlist, strict Pydantic extra-forbid, and digest conflict checks."""
@@ -439,6 +473,133 @@ class TestAirlockStagingFailClosedValidation:
         )
         assert bad_emit.status_code == 409
 
+    @staticmethod
+    def test_emit_rejects_metadata_substitution_with_409(client: TestClient) -> None:
+        """Emit rejects any proposal field that contradicts approved staging metadata (409)."""
+        proposer_headers = _tenant_headers("proposer_a", "tenant-alpha")
+        reviewer_headers = _tenant_headers("admin", "tenant-alpha")
+        delivery_key = "dk-metadata-binding-001"
+
+        stage_resp = client.post(
+            "/api/ingestion/staging",
+            json=_stage_payload(delivery_key=delivery_key),
+            headers=proposer_headers,
+        )
+        assert stage_resp.status_code == 200
+        staging_id = stage_resp.json()["staging_id"]
+
+        approve_resp = client.post(
+            f"/api/ingestion/staging/{staging_id}/decision",
+            json={"decision": "approve", "rationale": "Approved AAPL_BOND_2030 -> AAPL"},
+            headers=reviewer_headers,
+        )
+        assert approve_resp.status_code == 200
+
+        tampered = {**_emit_payload(), "object_id": "MSFT"}
+        emit_resp = client.post(
+            f"/api/ingestion/staging/{delivery_key}/emit",
+            json=tampered,
+            headers=proposer_headers,
+        )
+        assert emit_resp.status_code == 409
+        assert "object_id" in emit_resp.json()["detail"]
+
+    @staticmethod
+    def test_emit_replay_rejects_mismatched_proposition_and_reports_live_state(client: TestClient) -> None:
+        """Emit replay rejects mismatched propositions (409) and reports current GRAC assertion state."""
+        proposer_headers = _tenant_headers("proposer_a", "tenant-alpha")
+        reviewer_headers = _tenant_headers("admin", "tenant-alpha")
+        delivery_key = "dk-replay-verify-001"
+
+        stage_resp = client.post(
+            "/api/ingestion/staging",
+            json=_stage_payload(delivery_key=delivery_key),
+            headers=proposer_headers,
+        )
+        assert stage_resp.status_code == 200
+        staging_id = stage_resp.json()["staging_id"]
+
+        approve_resp = client.post(
+            f"/api/ingestion/staging/{staging_id}/decision",
+            json={"decision": "approve", "rationale": "Approved for replay verification"},
+            headers=reviewer_headers,
+        )
+        assert approve_resp.status_code == 200
+
+        first_emit = client.post(
+            f"/api/ingestion/staging/{delivery_key}/emit",
+            json=_emit_payload(),
+            headers=proposer_headers,
+        )
+        assert first_emit.status_code == 200
+        assertion_id = first_emit.json()["assertion_id"]
+        assert first_emit.json()["idempotent_replay"] is False
+        assert first_emit.json()["assertion_state"] == "Proposed"
+
+        # Mismatched proposition on replay must fail closed with 409.
+        mismatched_replay = client.post(
+            f"/api/ingestion/staging/{delivery_key}/emit",
+            json={**_emit_payload(), "proposition": "Different proposition text"},
+            headers=proposer_headers,
+        )
+        assert mismatched_replay.status_code == 409
+
+        # Accept the assertion in GRAC, then verify replay reports live "Accepted" state.
+        accept_resp = client.post(
+            f"/api/assertions/{assertion_id}/decisions",
+            json={"to_state": "Accepted", "expected_sequence": 1, "rationale": "Accepted in GRAC"},
+            headers=reviewer_headers,
+        )
+        assert accept_resp.status_code == 200
+
+        live_replay = client.post(
+            f"/api/ingestion/staging/{delivery_key}/emit",
+            json=_emit_payload(),
+            headers=proposer_headers,
+        )
+        assert live_replay.status_code == 200
+        assert live_replay.json()["idempotent_replay"] is True
+        assert live_replay.json()["assertion_state"] == "Accepted"
+
+    @staticmethod
+    def test_emit_rejects_naive_and_non_utc_effective_from_with_422(client: TestClient) -> None:
+        """Emit request rejects naive and non-UTC effective_from datetimes at the Pydantic boundary."""
+        proposer_headers = _tenant_headers("proposer_a", "tenant-alpha")
+
+        naive_resp = client.post(
+            "/api/ingestion/staging/dk-utc-check/emit",
+            json={**_emit_payload(), "effective_from": "2026-12-01T00:00:00"},
+            headers=proposer_headers,
+        )
+        assert naive_resp.status_code == 422
+
+        non_utc_tz = timezone(timedelta(hours=2))
+        non_utc_resp = client.post(
+            "/api/ingestion/staging/dk-utc-check/emit",
+            json={**_emit_payload(), "effective_from": datetime(2026, 12, 1, 2, 0, tzinfo=non_utc_tz).isoformat()},
+            headers=proposer_headers,
+        )
+        assert non_utc_resp.status_code == 422
+
+    @staticmethod
+    def test_stage_rejects_path_unsafe_identifiers_with_422(client: TestClient) -> None:
+        """Path separators in delivery_key or staging_id fail closed with 422."""
+        proposer_headers = _tenant_headers("proposer_a", "tenant-alpha")
+
+        slash_dk = client.post(
+            "/api/ingestion/staging",
+            json=_stage_payload(delivery_key="bad/delivery/key"),
+            headers=proposer_headers,
+        )
+        assert slash_dk.status_code == 422
+
+        slash_sid = client.post(
+            "/api/ingestion/staging",
+            json={**_stage_payload(delivery_key="dk-ok-001"), "staging_id": "bad/staging"},
+            headers=proposer_headers,
+        )
+        assert slash_sid.status_code == 422
+
 
 class TestAirlockStagingDialectWiring:
     """Verify SQLite bootstrap vs PostgreSQL verify-only repository initialization."""
@@ -475,7 +636,7 @@ class TestAirlockStagingDialectWiring:
             ddl_called = True
 
         fake_pg_engine = SimpleNamespace(
-            url="postgresql+psycopg://user:pass@localhost:5432/coord",
+            url=make_url("postgresql+psycopg://user:pass@localhost:5432/coord"),
             dispose=lambda: None,
         )
         monkeypatch.setattr(ingestion_router, "create_engine_from_url", lambda _url: fake_pg_engine)
@@ -494,3 +655,44 @@ class TestAirlockStagingDialectWiring:
         pg_repo = ingestion_router.get_airlock_staging_repository()
         assert isinstance(pg_repo, AirlockStagingRepository)
         assert ddl_called is False
+
+    @staticmethod
+    def test_sqlite_fallback_isolates_staging_file_from_graph_file_and_emits_without_lock(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When staging falls back to a SQLite graph file, a sibling staging file avoids writer-lock deadlock."""
+        graph_path = tmp_path / "shared_graph.db"
+        graph_url = f"sqlite:///{graph_path.as_posix()}"
+        monkeypatch.delenv("COORDINATION_DATABASE_URL", raising=False)
+        monkeypatch.setattr(
+            ingestion_router,
+            "get_graph_lifecycle_settings",
+            lambda: SimpleNamespace(
+                coordination_database_url=None,
+                asset_graph_database_url=graph_url,
+                database_url=None,
+                env="development",
+                vercel_env=None,
+            ),
+        )
+        resolved_staging = ingestion_router._resolve_airlock_staging_persistence_url()
+        assert resolved_staging != graph_url
+        assert resolved_staging.endswith("shared_graph_airlock_staging.db")
+
+        # Also verify when coordination_database_url equals database_url (settings.py default fallback),
+        # staging prefers asset_graph_database_url (isolated to sibling) rather than auth DATABASE_URL.
+        auth_url = f"sqlite:///{(tmp_path / 'auth.db').as_posix()}"
+        monkeypatch.setattr(
+            ingestion_router,
+            "get_graph_lifecycle_settings",
+            lambda: SimpleNamespace(
+                coordination_database_url=auth_url,
+                asset_graph_database_url=graph_url,
+                database_url=auth_url,
+                env="development",
+                vercel_env=None,
+            ),
+        )
+        resolved_with_auth_fallback = ingestion_router._resolve_airlock_staging_persistence_url()
+        assert resolved_with_auth_fallback.endswith("shared_graph_airlock_staging.db")
