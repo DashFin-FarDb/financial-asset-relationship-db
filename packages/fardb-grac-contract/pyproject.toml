@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fardb-grac-contract"
+version = "1.0.0"
+description = "Lightweight, zero-dependency public integration contract for FarDb GRAC v1 and disclosure-safe AGC plugins"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+store = ["sqlalchemy>=2.0.0,<2.1.0"]
+postgres = ["sqlalchemy>=2.0.0,<2.1.0", "psycopg2-binary>=2.9.9"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fardb_grac_contract*"]
