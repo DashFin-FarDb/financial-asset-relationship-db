@@ -648,7 +648,7 @@ async def get_current_user(  # noqa: RUF029  # NOSONAR
     """
     credentials_exception = _build_credentials_exception()
     expired_exception = _build_expired_exception()
-    username = _decode_username_from_token(
+    username, token_payload = _decode_token_claims(
         token=token,
         credentials_exception=credentials_exception,
         expired_exception=expired_exception,
@@ -666,13 +666,11 @@ async def get_current_user(  # noqa: RUF029  # NOSONAR
             )
         )
         raise credentials_exception
-    try:
-        token_payload = _decode_jwt_payload(token)
-        token_tenant = token_payload.get("tenant_id")
-        if isinstance(token_tenant, str) and token_tenant.strip():
-            return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
-    except InvalidTokenError:
-        pass
+    token_tenant = token_payload.get("tenant_id")
+    if token_tenant is not None:
+        if not isinstance(token_tenant, str) or not token_tenant.strip():
+            raise credentials_exception
+        return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
     return user
 
 
@@ -706,27 +704,20 @@ def _build_expired_exception() -> HTTPException:
     )
 
 
-def _decode_username_from_token(
+def _decode_token_claims(
     *,
     token: str,
     credentials_exception: HTTPException,
     expired_exception: HTTPException,
     request: Request | None = None,
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     """
-    Extract the username stored in the token's `sub` claim and validate the token.
-
-    Parameters:
-        token (str): JWT access token expected to contain a `sub` claim.
-        credentials_exception (HTTPException): Exception to raise when the token is invalid or missing `sub`.
-        expired_exception (HTTPException): Exception to raise when the token has expired.
-
-    Returns:
-        username (str): The `sub` claim value from the token.
+    Validate a JWT once and return ``(username, payload)`` from its verified claims.
 
     Raises:
         HTTPException: `expired_exception` if the token has expired.
-        HTTPException: `credentials_exception` if the token is invalid or the `sub` claim is missing.
+        HTTPException: 401 if the token has been revoked.
+        HTTPException: `credentials_exception` if the token is invalid or missing `sub`.
     """
     try:
         payload = _decode_jwt_payload(token)
@@ -756,7 +747,7 @@ def _decode_username_from_token(
                 )
             )
             raise credentials_exception
-        return str(TokenData(username=username).username)
+        return str(TokenData(username=username).username), payload
     except ExpiredSignatureError as e:
         _log_security_event(
             _SecurityAuditEvent(
@@ -777,6 +768,37 @@ def _decode_username_from_token(
             )
         )
         raise credentials_exception from e
+
+
+def _decode_username_from_token(
+    *,
+    token: str,
+    credentials_exception: HTTPException,
+    expired_exception: HTTPException,
+    request: Request | None = None,
+) -> str:
+    """
+    Extract the username stored in the token's `sub` claim and validate the token.
+
+    Parameters:
+        token (str): JWT access token expected to contain a `sub` claim.
+        credentials_exception (HTTPException): Exception to raise when the token is invalid or missing `sub`.
+        expired_exception (HTTPException): Exception to raise when the token has expired.
+
+    Returns:
+        username (str): The `sub` claim value from the token.
+
+    Raises:
+        HTTPException: `expired_exception` if the token has expired.
+        HTTPException: `credentials_exception` if the token is invalid or the `sub` claim is missing.
+    """
+    username, _payload = _decode_token_claims(
+        token=token,
+        credentials_exception=credentials_exception,
+        expired_exception=expired_exception,
+        request=request,
+    )
+    return username
 
 
 async def get_current_active_user(  # noqa: RUF029  # NOSONAR

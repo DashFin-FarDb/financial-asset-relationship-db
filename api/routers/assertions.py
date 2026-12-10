@@ -62,7 +62,7 @@ from ..auth import (
     User,
     _build_credentials_exception,
     _build_expired_exception,
-    _decode_username_from_token,
+    _decode_token_claims,
     enforce_assertion_proposer_rbac,
     get_current_active_user,
     get_current_rebuild_operator_user,
@@ -76,6 +76,8 @@ from ..graph_lifecycle_providers import (
     resolve_durable_graph_persistence_url,
     resolve_hosted_graph_database_url,
 )
+from ..metrics import record_auth_access_denied
+from ..tenant_context import TenantContext, get_tenant_context, require_tenant_access
 
 router = APIRouter()
 _UTC = timezone.utc
@@ -370,7 +372,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
     """Resolve and validate the separately authenticated supersession proposer."""
-    username = _decode_username_from_token(
+    username, token_payload = _decode_token_claims(
         token=token,
         credentials_exception=_build_credentials_exception(),
         expired_exception=_build_expired_exception(),
@@ -383,12 +385,28 @@ def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
             detail="Invalid proposal bearer token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    token_tenant = token_payload.get("tenant_id")
+    if token_tenant is not None:
+        if not isinstance(token_tenant, str) or not token_tenant.strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid proposal bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
+    if get_settings().tenant_isolation_enforced:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant context is required when tenant isolation is enforced.",
+        )
     return user
 
 
 def _supersession_authority_contexts(
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
     proposal_bearer_token: Annotated[str, Depends(_proposal_bearer_token)],
 ) -> SupersessionAuthorityContexts:
     """Authenticate and build the two authority contexts required by supersession."""
@@ -398,6 +416,7 @@ def _supersession_authority_contexts(
         request=request,
     )
     proposer_user = _resolve_proposer_user_from_token(proposal_bearer_token, request)
+    require_tenant_access(proposer_user.tenant_id, tenant_ctx)
     return SupersessionAuthorityContexts(
         proposal=_authority_context(proposer_user.username, "proposer", request),
         determination=_authority_context(reviewer.username, "acceptor", request),
@@ -409,6 +428,7 @@ def create_assertion(
     payload: AssertionProposalRequest,
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> AssertionCommandResponse:
     """Create an assertion proposal or idempotently reuse the same proposer's prior proposal."""
     enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
@@ -448,6 +468,7 @@ def decide_assertion(
     payload: AssertionDecisionRequest,
     request: Request,
     current_user: Annotated[User, Depends(get_current_active_user)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> AssertionCommandResponse:
     """Apply a governed lifecycle decision against an existing assertion."""
     if payload.to_state == "Withdrawn":
@@ -492,6 +513,7 @@ def supersede_assertion(
     assertion_id: str,
     payload: AssertionSupersessionRequest,
     authority: Annotated[SupersessionAuthorityContexts, Depends(_supersession_authority_contexts)],
+    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
 ) -> AssertionCommandResponse:
     """Atomically create a successor assertion and supersede the predecessor."""
     successor = AssertionProposal(
