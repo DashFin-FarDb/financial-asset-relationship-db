@@ -76,6 +76,7 @@ from ..graph_lifecycle_providers import (
     resolve_durable_graph_persistence_url,
     resolve_hosted_graph_database_url,
 )
+from ..metrics import record_auth_access_denied
 from ..tenant_context import TenantContext, get_tenant_context, require_tenant_access
 
 router = APIRouter()
@@ -394,6 +395,7 @@ def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
             )
         return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
     if get_settings().tenant_isolation_enforced:
+        record_auth_access_denied("tenant_boundary")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Tenant context is required when tenant isolation is enforced.",

@@ -667,7 +667,9 @@ async def get_current_user(  # noqa: RUF029  # NOSONAR
         )
         raise credentials_exception
     token_tenant = token_payload.get("tenant_id")
-    if isinstance(token_tenant, str) and token_tenant.strip():
+    if token_tenant is not None:
+        if not isinstance(token_tenant, str) or not token_tenant.strip():
+            raise credentials_exception
         return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
     return user
 
