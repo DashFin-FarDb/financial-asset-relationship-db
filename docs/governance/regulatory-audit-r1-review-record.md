@@ -2,8 +2,9 @@
 
 - Reviewer as recorded: Mohamed Mohamed
 - Date and time as recorded: 11 December 2026, 20:01
-- Statutory source edition: awaiting reviewer confirmation
-- Conflicts declaration: awaiting reviewer confirmation
+- Statutory source edition: [Regulation (EU) 2024/1689, EUR-Lex consolidated text of 27 July 2026](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27/eng)
+- Conflicts declaration: No conflicts to declare
+- Confirmation: [Reviewer reply on PR #2097](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#issuecomment-7637444464)
 
 The table preserves the original observations. It covers the first nine product cases.
 
