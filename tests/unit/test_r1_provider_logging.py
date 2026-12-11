@@ -248,3 +248,16 @@ def test_malformed_retention_does_not_mask_confirmed_failure(assess, reason: str
     expected = Result(State.FALSE, f"{reason}_failed", ("deleted", "future"))
     assert assess(True, SCOPE, {"log": DEADLINE}, records, AS_OF) == expected
     assert assess(True, SCOPE, {"log": DEADLINE}, records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize(
+    ("assess", "reason"),
+    [(assess_provider_retention, "provider_retention"), (assess_deployer_retention, "deployer_retention")],
+)
+@pytest.mark.parametrize("observations", [None, 123, (None,)])
+def test_retention_rejects_malformed_observation_container(assess, reason: str, observations: object) -> None:
+    """Malformed retention evidence leaves both custody assessments unresolved."""
+    evidence = cast(tuple[RetentionObservation, ...], observations)
+    assert assess(True, SCOPE, {"log": DEADLINE}, evidence, AS_OF) == Result(
+        State.UNDETERMINED, f"{reason}_evidence_unsettled"
+    )

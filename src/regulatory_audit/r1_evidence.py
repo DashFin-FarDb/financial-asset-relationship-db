@@ -271,8 +271,13 @@ def _assess_retention(
     if cutoff is None or not (_usable_ref(scope) and deadlines and all(map(_usable_ref, deadlines))):
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
 
+    if not isinstance(observations, tuple):
+        return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled")
+
     by_log: dict[str, list[RetentionObservation]] = {log_id: [] for log_id in deadlines}
     for record in observations:
+        if not isinstance(record, RetentionObservation):
+            return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled")
         if record.scope != scope:
             continue
         if not _usable_ref(record.log_id):
