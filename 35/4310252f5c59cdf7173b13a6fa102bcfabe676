@@ -1,0 +1,21 @@
+src/regulatory_audit/r1_evidence.py
+  s_18b7ac00e135de::t_1217325dc58bf5 274-276,279-280
+tests/unit/test_r1_provider_logging.py
+  s_18b7ac00e135de::t_fee321390e7944 251-263
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "354310252f5c59cdf7173b13a6fa102bcfabe676",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
