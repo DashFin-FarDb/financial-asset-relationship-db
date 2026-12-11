@@ -231,3 +231,11 @@ def test_malformed_retention_log_identity_is_unresolved(bad_id: object) -> None:
     expected = Result(State.UNDETERMINED, "deployer_retention_log_identity_unsettled")
     assert assess_deployer_retention(True, SCOPE, {"log": DEADLINE}, records, AS_OF) == expected
     assert assess_deployer_retention(True, SCOPE, {"log": DEADLINE}, records[::-1], AS_OF) == expected
+
+
+def test_self_contradictory_notice_stays_unresolved() -> None:
+    """An account cannot claim a confirmed miss and include a delivery time."""
+    records = (notice("a"), notice("a", missed=True, ref="contradiction"))
+    expected = Result(State.UNDETERMINED, "applicant_notice_evidence_unsettled", ("a", "contradiction"))
+    assert assess_applicant_notice(True, SCOPE, ("a",), records, AS_OF) == expected
+    assert assess_applicant_notice(True, SCOPE, ("a",), records[::-1], AS_OF) == expected

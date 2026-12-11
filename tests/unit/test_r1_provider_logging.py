@@ -138,3 +138,49 @@ def test_provider_retention(
     """Check established provider custody without crediting deployer evidence."""
     assert assess_provider_retention(applies, SCOPE, deadlines, records, AS_OF) == expected
     assert assess_provider_retention(applies, SCOPE, deadlines, records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        RecordingObservation("screen", SCOPE, "future", AS_OF + timedelta(seconds=1), True),
+        RecordingObservation("screen", SCOPE, "bad-outcome", DEADLINE, cast(bool, "true")),
+        RecordingObservation("screen", SCOPE, "naive-time", DEADLINE.replace(tzinfo=None), False),
+        RecordingObservation("screen", SCOPE, "", DEADLINE, True),
+    ],
+)
+def test_malformed_recording_does_not_disappear(bad_record: RecordingObservation) -> None:
+    """Malformed evidence leaves the event unresolved even alongside a valid trace."""
+    records = (RecordingObservation("screen", SCOPE, "good", DEADLINE, True), bad_record)
+    refs = tuple(sorted(ref for ref in ("good", bad_record.evidence_ref) if ref))
+    expected = Result(State.UNDETERMINED, "provider_recording_evidence_unsettled", refs)
+    assert assess_provider_recording(True, SCOPE, ("screen",), records, AS_OF) == expected
+    assert assess_provider_recording(True, SCOPE, ("screen",), records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_record",
+    [
+        RetentionObservation("log", SCOPE, "future", AS_OF + timedelta(seconds=1), False),
+        RetentionObservation("log", SCOPE, "bad-ended", DEADLINE, cast(bool, "false")),
+        RetentionObservation("log", SCOPE, "", DEADLINE, True),
+    ],
+)
+def test_malformed_retention_does_not_disappear(bad_record: RetentionObservation) -> None:
+    """Malformed evidence cannot settle provider retention in either input order."""
+    good = RetentionObservation("log", SCOPE, "good", DEADLINE, True)
+    refs = tuple(sorted(ref for ref in ("good", bad_record.evidence_ref) if ref))
+    expected = Result(State.UNDETERMINED, "provider_retention_evidence_unsettled", refs)
+    assert assess_provider_retention(True, SCOPE, {"log": DEADLINE}, (good, bad_record), AS_OF) == expected
+    assert assess_provider_retention(True, SCOPE, {"log": DEADLINE}, (bad_record, good), AS_OF) == expected
+
+
+def test_incomplete_recording_does_not_override_confirmed_miss() -> None:
+    """A missing outcome is compatible with a reviewed failure on the same event."""
+    records = (
+        RecordingObservation("screen", SCOPE, "incomplete", DEADLINE, None),
+        RecordingObservation("screen", SCOPE, "confirmed-miss", DEADLINE, False),
+    )
+    assert assess_provider_recording(True, SCOPE, ("screen",), records, AS_OF) == Result(
+        State.FALSE, "provider_recording_failed", ("confirmed-miss", "incomplete")
+    )

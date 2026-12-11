@@ -3,8 +3,16 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum, auto
 
 from src.regulatory_audit.r1 import Result, State
+
+
+class _EvidenceIssue(Enum):
+    MALFORMED = auto()
+
+
+_Outcome = bool | None | _EvidenceIssue
 
 
 @dataclass(frozen=True)
@@ -56,10 +64,12 @@ def _applicability(applies: bool | None, article: str = "article_26") -> Result 
     return None
 
 
-def _summarize(findings: Mapping[str, set[bool | None]], refs: set[str], reason: str) -> Result:
+def _summarize(findings: Mapping[str, set[_Outcome]], refs: set[str], reason: str) -> Result:
     """Report a confirmed miss, otherwise require consistent support across scope."""
     evidence_refs = tuple(sorted(refs))
-    settled = [outcomes - {None} for outcomes in findings.values()]
+    settled = [
+        outcomes - {None} if _EvidenceIssue.MALFORMED not in outcomes else set() for outcomes in findings.values()
+    ]
     if {False} in settled:
         return Result(State.FALSE, f"{reason}_failed", evidence_refs)
     if all(outcomes == {True} for outcomes in settled):
@@ -76,13 +86,13 @@ def _notice_findings(
     scope: str,
     recipients: tuple[str, ...] | None,
     observations: tuple[NoticeObservation, ...],
-    evaluate: Callable[[NoticeObservation], bool | None],
+    evaluate: Callable[[NoticeObservation], _Outcome],
     reason: str,
 ) -> Result:
     """Evaluate only the established recipient cohort and current scope."""
     if not _usable_ref(scope) or not recipients or not all(map(_usable_ref, recipients)):
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
-    findings: dict[str, set[bool | None]] = {recipient: set() for recipient in recipients}
+    findings: dict[str, set[_Outcome]] = {recipient: set() for recipient in recipients}
     refs: set[str] = set()
     for record in observations:
         if record.scope != scope:
@@ -94,17 +104,21 @@ def _notice_findings(
         usable = _usable_ref(record.evidence_ref)
         if usable:
             refs.add(record.evidence_ref)
-        findings[record.recipient].add(evaluate(record) if usable else None)
+        findings[record.recipient].add(evaluate(record) if usable else _EvidenceIssue.MALFORMED)
     return _summarize(findings, refs, reason)
 
 
-def _notice_outcome(record: NoticeObservation, as_of: datetime, before: datetime | None = None) -> bool | None:
+def _notice_outcome(record: NoticeObservation, as_of: datetime, before: datetime | None = None) -> _Outcome:
     """Use an explicit miss or an observed notification, with optional cutoff."""
     if record.confirmed_miss is True:
-        return False if record.notified_at is None else None
-    notified = _utc(record.notified_at)
-    if record.confirmed_miss is not False or notified is None or notified > as_of:
+        return False if record.notified_at is None else _EvidenceIssue.MALFORMED
+    if record.confirmed_miss is not False:
+        return _EvidenceIssue.MALFORMED
+    if record.notified_at is None:
         return None
+    notified = _utc(record.notified_at)
+    if notified is None or notified > as_of:
+        return _EvidenceIssue.MALFORMED
     return before is None or notified < before
 
 
@@ -147,6 +161,15 @@ def assess_worker_notice(
     )
 
 
+def _recording_outcome(record: RecordingObservation, as_of: datetime) -> _Outcome:
+    """Distinguish a missing event outcome from malformed recording evidence."""
+    observed = _utc(record.observed_at)
+    outcome = record.automatically_recorded
+    if observed is None or observed > as_of or (outcome is not None and type(outcome) is not bool):
+        return _EvidenceIssue.MALFORMED
+    return outcome
+
+
 def assess_provider_recording(
     applies: bool | None,
     scope: str,
@@ -162,27 +185,28 @@ def assess_provider_recording(
     if cutoff is None or not (_usable_ref(scope) and expected_events and all(map(_usable_ref, expected_events))):
         return Result(State.UNDETERMINED, "provider_recording_scope_unsettled")
 
-    findings: dict[str, set[bool | None]] = {event_id: set() for event_id in expected_events}
+    findings: dict[str, set[_Outcome]] = {event_id: set() for event_id in expected_events}
     refs: set[str] = set()
     for record in observations:
         if record.scope != scope:
             continue
         if not _usable_ref(record.event_id):
             return Result(State.UNDETERMINED, "provider_recording_event_identity_unsettled")
-        if record.event_id not in findings or not _usable_ref(record.evidence_ref):
+        if record.event_id not in findings:
             continue
-        refs.add(record.evidence_ref)
-        observed = _utc(record.observed_at)
-        if observed is not None and observed <= cutoff and type(record.automatically_recorded) is bool:
-            findings[record.event_id].add(record.automatically_recorded)
+        outcome: _Outcome = _EvidenceIssue.MALFORMED
+        if _usable_ref(record.evidence_ref):
+            refs.add(record.evidence_ref)
+            outcome = _recording_outcome(record, cutoff)
+        findings[record.event_id].add(outcome)
     return _summarize(findings, refs, "provider_recording")
 
 
-def _retention_outcome(record: RetentionObservation, deadline: datetime, as_of: datetime) -> bool | None:
+def _retention_outcome(record: RetentionObservation, deadline: datetime, as_of: datetime) -> _Outcome:
     """Distinguish early deletion from evidence that merely ends before the deadline."""
     retained_until = _utc(record.retained_until)
     if retained_until is None or retained_until > as_of or type(record.ended) is not bool:
-        return None
+        return _EvidenceIssue.MALFORMED
     if retained_until >= deadline:
         return True
     return False if record.ended else None
@@ -206,7 +230,7 @@ def _assess_retention(
     if cutoff is None or not (_usable_ref(scope) and deadlines and all(map(_usable_ref, deadlines))):
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
 
-    findings: dict[str, set[bool | None]] = {log_id: set() for log_id in deadlines}
+    findings: dict[str, set[_Outcome]] = {log_id: set() for log_id in deadlines}
     refs: set[str] = set()
     for record in observations:
         if record.scope != scope:
@@ -219,7 +243,11 @@ def _assess_retention(
         usable = _usable_ref(record.evidence_ref)
         if usable:
             refs.add(record.evidence_ref)
-        outcome = _retention_outcome(record, deadline, cutoff) if usable and deadline is not None else None
+        outcome = (
+            _retention_outcome(record, deadline, cutoff)
+            if usable and deadline is not None
+            else _EvidenceIssue.MALFORMED
+        )
         findings[record.log_id].add(outcome)
     return _summarize(findings, refs, reason)
 
