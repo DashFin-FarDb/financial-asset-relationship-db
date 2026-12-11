@@ -182,7 +182,9 @@ def assess_provider_recording(
     if gate is not None:
         return gate
     cutoff = _utc(as_of)
-    if cutoff is None or not (_usable_ref(scope) and expected_events and all(map(_usable_ref, expected_events))):
+    if cutoff is None:
+        return Result(State.UNDETERMINED, "assessment_time_unsettled")
+    if not (_usable_ref(scope) and expected_events and all(map(_usable_ref, expected_events))):
         return Result(State.UNDETERMINED, "provider_recording_scope_unsettled")
 
     findings: dict[str, set[_Outcome]] = {event_id: set() for event_id in expected_events}

@@ -184,3 +184,9 @@ def test_incomplete_recording_does_not_override_confirmed_miss() -> None:
     assert assess_provider_recording(True, SCOPE, ("screen",), records, AS_OF) == Result(
         State.FALSE, "provider_recording_failed", ("confirmed-miss", "incomplete")
     )
+
+
+def test_provider_recording_reports_unsettled_assessment_time() -> None:
+    """An invalid assessment instant is distinct from an unknown event scope."""
+    result = assess_provider_recording(True, SCOPE, ("screen",), (), AS_OF.replace(tzinfo=None))
+    assert result == Result(State.UNDETERMINED, "assessment_time_unsettled")
