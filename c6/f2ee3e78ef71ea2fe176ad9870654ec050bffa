@@ -1,0 +1,25 @@
+docs/governance/regulatory-audit-first-milestone.md
+  s_18b7ac00e135de::t_566082cd578dbd 52
+src/regulatory_audit/__init__.py
+  s_18b7ac00e135de::t_5ace59a47fe27d 1
+src/regulatory_audit/r1.py
+  s_18b7ac00e135de::t_c0c461541d845c 1-106
+tests/unit/test_r1_product_assertions.py
+  s_18b7ac00e135de::t_e24bf31ab1a2b7 1-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c6f2ee3e78ef71ea2fe176ad9870654ec050bffa",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
