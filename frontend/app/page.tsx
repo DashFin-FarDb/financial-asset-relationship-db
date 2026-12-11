@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState, useCallback, useRef } from "react";
+import Link from "next/link";
 import { api } from "./lib/api";
 import NetworkVisualization from "./components/NetworkVisualization";
 import axios from "axios";
@@ -553,13 +554,31 @@ export default function Home() {
       {/* Header */}
       <header className="bg-white shadow-md">
         <div className="container mx-auto px-4 py-6">
-          <h1 className="text-3xl font-bold text-gray-800">
-            FarDb — Financial Asset Relationship Database
-          </h1>
-          <p className="text-gray-600 mt-2">
-            Governed relationship infrastructure with an institutional
-            demonstration surface
-          </p>
+          <div className="flex flex-wrap items-start justify-between gap-5">
+            <div>
+              <h1 className="text-3xl font-bold text-gray-800">
+                FarDb — Financial Asset Relationship Database
+              </h1>
+              <p className="text-gray-600 mt-2">
+                Governed relationship infrastructure with an institutional
+                demonstration surface
+              </p>
+            </div>
+            <nav aria-label="FarDb workspaces" className="flex flex-wrap gap-2">
+              <Link
+                href="/workspace"
+                className="rounded-md border border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:border-teal-600 hover:text-teal-700"
+              >
+                Intelligence workspace
+              </Link>
+              <Link
+                href="/maintainer"
+                className="rounded-md bg-slate-900 px-3 py-2 text-sm font-medium text-white hover:bg-slate-700"
+              >
+                Operations workspace
+              </Link>
+            </nav>
+          </div>
         </div>
       </header>
 
