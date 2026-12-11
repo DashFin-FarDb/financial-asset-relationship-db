@@ -287,7 +287,7 @@ def _assess_retention(
 
     refs: set[str] = set()
     findings = {
-        log_id: _assess_log_retention(records, _utc(deadlines[log_id]), cutoff, refs)
+        log_id: _assess_log_retention(records, _utc(deadlines.get(log_id)), cutoff, refs)
         for log_id, records in by_log.items()
     }
     return _summarize(findings, refs, reason)

@@ -1,5 +1,6 @@
 """Provisional R1 product checks for provider logging and retention."""
 
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
@@ -260,4 +261,29 @@ def test_retention_rejects_malformed_observation_container(assess, reason: str, 
     evidence = cast(tuple[RetentionObservation, ...], observations)
     assert assess(True, SCOPE, {"log": DEADLINE}, evidence, AS_OF) == Result(
         State.UNDETERMINED, f"{reason}_evidence_unsettled"
+    )
+
+
+class _MissingDeadline(Mapping[str, datetime]):
+    """Enumerate a log whose deadline cannot be retrieved."""
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(("log",))
+
+    def __len__(self) -> int:
+        return 1
+
+    def __getitem__(self, log_id: str) -> datetime:
+        raise KeyError(log_id)
+
+
+@pytest.mark.parametrize(
+    ("assess", "reason"),
+    [(assess_provider_retention, "provider_retention"), (assess_deployer_retention, "deployer_retention")],
+)
+@pytest.mark.parametrize("records", [(), (RetentionObservation("log", SCOPE, "observed", DEADLINE, True),)])
+def test_retention_with_unavailable_deadline(assess, reason: str, records: tuple[RetentionObservation, ...]) -> None:
+    """Preserve usable evidence references while leaving retention unresolved."""
+    assert assess(True, SCOPE, _MissingDeadline(), records, AS_OF) == Result(
+        State.UNDETERMINED, f"{reason}_evidence_unsettled", tuple(record.evidence_ref for record in records)
     )
