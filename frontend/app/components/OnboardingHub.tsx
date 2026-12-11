@@ -162,9 +162,9 @@ function AGCReadinessCard({
           {policyRef}
         </code>
         , proprietary AGC implementation internals and raw graph hashes are
-        excluded from client telemetry. The default check tests deterministic RFC
-        8785 JCS canonicalization. It is not independent AGC certification or
-        proof that all source records were ingested.
+        excluded from client telemetry. The default check tests deterministic
+        RFC 8785 JCS canonicalization. It is not independent AGC certification
+        or proof that all source records were ingested.
       </p>
 
       {summary ? (
