@@ -1,6 +1,7 @@
 """Provisional R1 cases for Article 26 notice and retention evidence."""
 
 from datetime import datetime, timedelta, timezone
+from typing import cast
 
 import pytest
 
@@ -177,3 +178,56 @@ def test_deployer_retention(applies, inventory, records, expected):
     """Check the reviewed deadline, continuity and custody applicability."""
     assert assess_deployer_retention(applies, SCOPE, inventory, records, AS_OF) == expected
     assert assess_deployer_retention(applies, SCOPE, inventory, records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize(
+    ("conclusive", "expected"),
+    [
+        (notice("a"), Result(State.TRUE, "applicant_notice_supported", ("a", "incomplete"))),
+        (notice("a", None, missed=True), Result(State.FALSE, "applicant_notice_failed", ("a", "incomplete"))),
+    ],
+)
+def test_incomplete_notice_does_not_mask_conclusive_evidence(conclusive: NoticeObservation, expected: Result) -> None:
+    """An incomplete account does not contradict a reviewed notification or miss."""
+    records = (conclusive, notice("a", None, ref="incomplete"))
+    assert assess_applicant_notice(True, SCOPE, ("a",), records, AS_OF) == expected
+    assert assess_applicant_notice(True, SCOPE, ("a",), records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize(
+    ("end", "state", "reason"),
+    [
+        (DEADLINE, State.TRUE, "deployer_retention_supported"),
+        (DEADLINE - timedelta(seconds=1), State.FALSE, "deployer_retention_failed"),
+    ],
+)
+def test_incomplete_retention_does_not_mask_conclusive_evidence(end: datetime, state: State, reason: str) -> None:
+    """An earlier observation can coexist with later proof or early deletion."""
+    records = (
+        retained(end - timedelta(seconds=1), ref="earlier"),
+        retained(end, ended=True, ref="conclusive"),
+    )
+    expected = Result(state, reason, ("conclusive", "earlier"))
+    assert assess_deployer_retention(True, SCOPE, {"log": DEADLINE}, records, AS_OF) == expected
+    assert assess_deployer_retention(True, SCOPE, {"log": DEADLINE}, records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize("bad_id", [[], "", 123], ids=["unhashable", "blank", "number"])
+def test_malformed_notice_recipient_is_unresolved(bad_id: object) -> None:
+    """An unbound in-scope observation cannot be assigned to a recipient."""
+    records = (notice("a"), NoticeObservation(cast(str, bad_id), SCOPE, "bad", BEFORE_USE))
+    expected = Result(State.UNDETERMINED, "applicant_notice_recipient_unsettled")
+    assert assess_applicant_notice(True, SCOPE, ("a",), records, AS_OF) == expected
+    assert assess_applicant_notice(True, SCOPE, ("a",), records[::-1], AS_OF) == expected
+    assert assess_worker_notice(True, SCOPE, ("a",), records, AS_OF, FIRST_USE) == Result(
+        State.UNDETERMINED, "worker_notice_recipient_unsettled"
+    )
+
+
+@pytest.mark.parametrize("bad_id", [[], "", 123], ids=["unhashable", "blank", "number"])
+def test_malformed_retention_log_identity_is_unresolved(bad_id: object) -> None:
+    """An unbound in-scope observation cannot be assigned to a log."""
+    records = (retained(), RetentionObservation(cast(str, bad_id), SCOPE, "bad", DEADLINE, False))
+    expected = Result(State.UNDETERMINED, "deployer_retention_log_identity_unsettled")
+    assert assess_deployer_retention(True, SCOPE, {"log": DEADLINE}, records, AS_OF) == expected
+    assert assess_deployer_retention(True, SCOPE, {"log": DEADLINE}, records[::-1], AS_OF) == expected

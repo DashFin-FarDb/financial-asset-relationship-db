@@ -50,9 +50,10 @@ def _applicability(applies: bool | None) -> Result | None:
 def _summarize(findings: Mapping[str, set[bool | None]], refs: set[str], reason: str) -> Result:
     """Report a confirmed miss, otherwise require consistent support across scope."""
     evidence_refs = tuple(sorted(refs))
-    if {False} in findings.values():
+    settled = [outcomes - {None} for outcomes in findings.values()]
+    if {False} in settled:
         return Result(State.FALSE, f"{reason}_failed", evidence_refs)
-    if all(outcomes == {True} for outcomes in findings.values()):
+    if all(outcomes == {True} for outcomes in settled):
         return Result(State.TRUE, f"{reason}_supported", evidence_refs)
     return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled", evidence_refs)
 
@@ -75,7 +76,11 @@ def _notice_findings(
     findings: dict[str, set[bool | None]] = {recipient: set() for recipient in recipients}
     refs: set[str] = set()
     for record in observations:
-        if record.scope != scope or record.recipient not in findings:
+        if record.scope != scope:
+            continue
+        if not _usable_ref(record.recipient):
+            return Result(State.UNDETERMINED, f"{reason}_recipient_unsettled")
+        if record.recipient not in findings:
             continue
         usable = _usable_ref(record.evidence_ref)
         if usable:
@@ -161,7 +166,11 @@ def assess_deployer_retention(
     findings: dict[str, set[bool | None]] = {log_id: set() for log_id in deadlines}
     refs: set[str] = set()
     for record in observations:
-        if record.scope != scope or record.log_id not in findings:
+        if record.scope != scope:
+            continue
+        if not _usable_ref(record.log_id):
+            return Result(State.UNDETERMINED, "deployer_retention_log_identity_unsettled")
+        if record.log_id not in findings:
             continue
         deadline = _utc(deadlines[record.log_id])
         usable = _usable_ref(record.evidence_ref)
