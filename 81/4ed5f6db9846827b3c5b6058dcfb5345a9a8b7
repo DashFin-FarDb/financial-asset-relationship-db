@@ -1,0 +1,23 @@
+docs/governance/regulatory-audit-independent-review.md
+  s_18b7ac00e135de::t_509dd80aa099cd 1,27-28,30
+src/regulatory_audit/r1.py
+  s_18b7ac00e135de::t_1270d262d5fbfc 39,49,53,58-59,100-101,103-113,115,117-118
+tests/unit/test_r1_product_assertions.py
+  s_18b7ac00e135de::t_43c2ef44f809a8 3-4,17-18,44,48,50-56,61,63,66-101
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "814ed5f6db9846827b3c5b6058dcfb5345a9a8b7",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
