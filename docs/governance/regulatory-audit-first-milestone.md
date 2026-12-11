@@ -44,16 +44,16 @@ AGC main inspected at `d19774a5e86e928b671c76a92c7cc15983d9ff0e`. [Verifier sour
 
 These are proposed expectations, awaiting independent ratification and a frozen fixture manifest before execution. The future live proof must exercise evidence upload, independent review, export, permissions and replay.
 
-| ID  | Input change                                                                                  | Expected result                                                                                           |
-| --- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| S01 | In-scope R1, matching supported bundle; positive override fixture                             | Bundle check passes. Review the separately supplied oversight records. Reviewer decision remains pending. |
-| S02 | Alter one contract-valid artefact while holding its manifest and declared digest fixed        | Verification fails with an artefact hash mismatch. Preserve the failed input and result.                  |
-| S03 | Omit oversight assignment record while the bundle remains valid                               | Technical integrity may pass. Oversight remains insufficiently evidenced.                                 |
-| S04 | Switch to a non-EU provider and deployer, with no EU use of output or other modelled EU nexus | Outside the modelled territorial scope. Capture the reason.                                               |
-| S05 | Assess version 2 against evidence bound to version 1                                          | Show stale evidence without discarding the historical result.                                             |
-| S06 | Keep valid artefacts but include a contradictory override record                              | Show the contradiction and both evidence references. Require reviewer disposition.                        |
-| S07 | Remove intended purpose and decision influence facts                                          | Applicability undetermined and technical decision unassessed.                                             |
-| S08-A | A user in tenant B requests tenant A’s dossier export. | Deny the request without disclosing dossier data. Live acceptance only. |
-| S08-B | A proposer attempts to submit a determination on their own assessment. | Deny the request without writing a determination or changing assessment state. Live acceptance only. |
+| ID    | Input change                                                                                  | Expected result                                                                                           |
+| ----- | --------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| S01   | In-scope R1, matching supported bundle; positive override fixture                             | Bundle check passes. Review the separately supplied oversight records. Reviewer decision remains pending. |
+| S02   | Alter one contract-valid artefact while holding its manifest and declared digest fixed        | Verification fails with an artefact hash mismatch. Preserve the failed input and result.                  |
+| S03   | Omit oversight assignment record while the bundle remains valid                               | Technical integrity may pass. Oversight remains insufficiently evidenced.                                 |
+| S04   | Switch to a non-EU provider and deployer, with no EU use of output or other modelled EU nexus | Outside the modelled territorial scope. Capture the reason.                                               |
+| S05   | Assess version 2 against evidence bound to version 1                                          | Show stale evidence without discarding the historical result.                                             |
+| S06   | Keep valid artefacts but include a contradictory override record                              | Show the contradiction and both evidence references. Require reviewer disposition.                        |
+| S07   | Remove intended purpose and decision influence facts                                          | Applicability undetermined and technical decision unassessed.                                             |
+| S08-A | A user in tenant B requests tenant A’s dossier export.                                        | Deny the request without disclosing dossier data. Live acceptance only.                                   |
+| S08-B | A proposer attempts to submit a determination on their own assessment.                        | Deny the request without writing a determination or changing assessment state. Live acceptance only.      |
 
 Before proof execution, pin the source edition, case and fixture digests, exact tool refs, expected outcomes and responsible reviewers. The proceed decision requires independent replay, coverage denominators, zero false positive findings in the agreed suite and successful user tasks. If the integrity check is the only supported verification path, evaluate the narrower evidence-assurance proposition explicitly.
