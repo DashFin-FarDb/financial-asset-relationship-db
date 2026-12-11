@@ -72,7 +72,7 @@ def _summarize(findings: Mapping[str, set[_Outcome]], refs: set[str], reason: st
     ]
     if {False} in settled:
         return Result(State.FALSE, f"{reason}_failed", evidence_refs)
-    if all(outcomes == {True} for outcomes in settled):
+    if settled and all(outcomes == {True} for outcomes in settled):
         return Result(State.TRUE, f"{reason}_supported", evidence_refs)
     return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled", evidence_refs)
 
@@ -184,12 +184,18 @@ def assess_provider_recording(
     cutoff = _utc(as_of)
     if cutoff is None:
         return Result(State.UNDETERMINED, "assessment_time_unsettled")
-    if not (_usable_ref(scope) and expected_events and all(map(_usable_ref, expected_events))):
+    if not _usable_ref(scope) or not isinstance(expected_events, tuple) or not expected_events:
         return Result(State.UNDETERMINED, "provider_recording_scope_unsettled")
+    if not all(map(_usable_ref, expected_events)):
+        return Result(State.UNDETERMINED, "provider_recording_scope_unsettled")
+    if not isinstance(observations, tuple):
+        return Result(State.UNDETERMINED, "provider_recording_evidence_unsettled")
 
     findings: dict[str, set[_Outcome]] = {event_id: set() for event_id in expected_events}
     refs: set[str] = set()
     for record in observations:
+        if not isinstance(record, RecordingObservation):
+            return Result(State.UNDETERMINED, "provider_recording_evidence_unsettled")
         if record.scope != scope:
             continue
         if not _usable_ref(record.event_id):

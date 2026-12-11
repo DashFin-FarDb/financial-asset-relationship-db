@@ -190,3 +190,20 @@ def test_provider_recording_reports_unsettled_assessment_time() -> None:
     """An invalid assessment instant is distinct from an unknown event scope."""
     result = assess_provider_recording(True, SCOPE, ("screen",), (), AS_OF.replace(tzinfo=None))
     assert result == Result(State.UNDETERMINED, "assessment_time_unsettled")
+
+
+@pytest.mark.parametrize("events", [123, iter(("screen",)), ()])
+def test_provider_recording_rejects_unsettled_event_container(events: object) -> None:
+    """Malformed or single-pass scope inputs cannot produce vacuous support."""
+    assert assess_provider_recording(True, SCOPE, cast(tuple[str, ...], events), (), AS_OF) == Result(
+        State.UNDETERMINED, "provider_recording_scope_unsettled"
+    )
+
+
+@pytest.mark.parametrize("observations", [None, 123, (None,)])
+def test_provider_recording_rejects_malformed_observation_container(observations: object) -> None:
+    """Malformed observation input leaves the assessment unresolved."""
+    evidence = cast(tuple[RecordingObservation, ...], observations)
+    assert assess_provider_recording(True, SCOPE, ("screen",), evidence, AS_OF) == Result(
+        State.UNDETERMINED, "provider_recording_evidence_unsettled"
+    )
