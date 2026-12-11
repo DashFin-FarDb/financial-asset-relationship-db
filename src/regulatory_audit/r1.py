@@ -87,6 +87,23 @@ def assess_assignment(
     return Result(State.UNDETERMINED, "assignment_evidence_incomplete")
 
 
+def _is_nonblank_text(value: object) -> bool:
+    """Check an identifier or reference without coercing malformed values."""
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _assess_current_override(observations: tuple[OverrideObservation, ...], refs: tuple[str, ...]) -> Result:
+    """Compare version-matched observations with usable evidence references."""
+    if any(record.succeeded is not True and record.succeeded is not False for record in observations):
+        return Result(State.UNDETERMINED, "invalid_override_outcome", refs)
+    outcomes = {record.succeeded for record in observations}
+    if len(outcomes) > 1:
+        return Result(State.UNDETERMINED, "conflicting_override_observations", refs)
+    if True in outcomes:
+        return Result(State.TRUE, "override_observed", refs)
+    return Result(State.FALSE, "override_failed", refs)
+
+
 def assess_override(
     facts: Applicability,
     version: str,
@@ -97,22 +114,18 @@ def assess_override(
     gate = _gated_result(facts)
     if gate is not None:
         return gate
-    if not isinstance(version, str) or not version.strip() or not isinstance(attempt, str) or not attempt.strip():
+    if not (_is_nonblank_text(version) and _is_nonblank_text(attempt)):
         return Result(State.UNDETERMINED, "override_identity_unsettled")
-    relevant = tuple(record for record in observations if record.attempt == attempt)
-    current = tuple(record for record in relevant if record.version == version)
-    if not current:
-        if not relevant:
-            return Result(State.UNDETERMINED, "override_evidence_missing")
-        prior_refs = tuple(sorted({record.evidence_ref for record in relevant}))
-        return Result(State.UNDETERMINED, "override_evidence_version_mismatch", prior_refs)
 
-    refs = tuple(sorted({record.evidence_ref for record in current}))
-    if any(record.succeeded is not True and record.succeeded is not False for record in current):
-        return Result(State.UNDETERMINED, "invalid_override_outcome", refs)
-    outcomes = {record.succeeded for record in current}
-    if len(outcomes) > 1:
-        return Result(State.UNDETERMINED, "conflicting_override_observations", refs)
-    if True in outcomes:
-        return Result(State.TRUE, "override_observed", refs)
-    return Result(State.FALSE, "override_failed", refs)
+    relevant = tuple(record for record in observations if record.attempt == attempt)
+    if not relevant:
+        return Result(State.UNDETERMINED, "override_evidence_missing")
+    current = tuple(record for record in relevant if record.version == version)
+    selected = current or relevant
+    valid_refs = tuple(record.evidence_ref for record in selected if _is_nonblank_text(record.evidence_ref))
+    refs = tuple(sorted(set(valid_refs)))
+    if len(valid_refs) != len(selected):
+        return Result(State.UNDETERMINED, "invalid_override_evidence_ref", refs)
+    if not current:
+        return Result(State.UNDETERMINED, "override_evidence_version_mismatch", refs)
+    return _assess_current_override(current, refs)

@@ -99,3 +99,32 @@ def test_override_requires_bound_identity(version, attempt):
     assert assess_override(IN_SCOPE, version, attempt, evidence) == Result(
         State.UNDETERMINED, "override_identity_unsettled"
     )
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"], ids=["current", "prior"])
+@pytest.mark.parametrize("bad_ref", ["", " ", None, 123, []], ids=["empty", "blank", "null", "number", "unhashable"])
+def test_override_rejects_malformed_evidence_refs(version, bad_ref):
+    """Return an unresolved result and retain only usable references."""
+    observations = (
+        OverrideObservation("v1", "attempt", True, "valid"),
+        OverrideObservation("v1", "attempt", True, cast(str, bad_ref)),
+    )
+    expected = Result(State.UNDETERMINED, "invalid_override_evidence_ref", ("valid",))
+    assert assess_override(IN_SCOPE, version, "attempt", observations) == expected
+    assert assess_override(IN_SCOPE, version, "attempt", observations[::-1]) == expected
+
+
+@pytest.mark.parametrize(
+    ("succeeded", "expected"),
+    [
+        (True, Result(State.TRUE, "override_observed", ("current",))),
+        (False, Result(State.FALSE, "override_failed", ("current",))),
+    ],
+)
+def test_override_uses_current_evidence_when_available(succeeded, expected):
+    """Usable current observations take precedence over prior-version records."""
+    observations = (
+        OverrideObservation("v1", "attempt", True, ""),
+        OverrideObservation("v2", "attempt", succeeded, "current"),
+    )
+    assert assess_override(IN_SCOPE, "v2", "attempt", observations) == expected
