@@ -36,6 +36,7 @@ class Result:
 
     state: State
     reason: str
+    evidence_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -45,15 +46,17 @@ class OverrideObservation:
     version: str
     attempt: str
     succeeded: bool
+    evidence_ref: str
 
 
 def _gated_result(facts: Applicability) -> Result | None:
+    """Return a settled exclusion or unresolved gate before testing evidence."""
     if facts.eu_nexus is False:
         return Result(State.NOT_APPLICABLE, "outside_eu_scope")
-    if facts.eu_nexus is None:
-        return Result(State.UNDETERMINED, "eu_nexus_unsettled")
     if facts.classification is Classification.EXEMPT:
         return Result(State.NOT_APPLICABLE, "high_risk_exception")
+    if facts.eu_nexus is not True:
+        return Result(State.UNDETERMINED, "eu_nexus_unsettled")
     if facts.classification is not Classification.HIGH_RISK:
         return Result(State.UNDETERMINED, "classification_unsettled")
     return None
@@ -94,13 +97,22 @@ def assess_override(
     gate = _gated_result(facts)
     if gate is not None:
         return gate
+    if not isinstance(version, str) or not version.strip() or not isinstance(attempt, str) or not attempt.strip():
+        return Result(State.UNDETERMINED, "override_identity_unsettled")
     relevant = tuple(record for record in observations if record.attempt == attempt)
-    outcomes = {record.succeeded for record in relevant if record.version == version}
-    if not outcomes:
-        reason = "override_evidence_version_mismatch" if relevant else "override_evidence_missing"
-        return Result(State.UNDETERMINED, reason)
+    current = tuple(record for record in relevant if record.version == version)
+    if not current:
+        if not relevant:
+            return Result(State.UNDETERMINED, "override_evidence_missing")
+        prior_refs = tuple(sorted({record.evidence_ref for record in relevant}))
+        return Result(State.UNDETERMINED, "override_evidence_version_mismatch", prior_refs)
+
+    refs = tuple(sorted({record.evidence_ref for record in current}))
+    if any(record.succeeded is not True and record.succeeded is not False for record in current):
+        return Result(State.UNDETERMINED, "invalid_override_outcome", refs)
+    outcomes = {record.succeeded for record in current}
     if len(outcomes) > 1:
-        return Result(State.UNDETERMINED, "conflicting_override_observations")
+        return Result(State.UNDETERMINED, "conflicting_override_observations", refs)
     if True in outcomes:
-        return Result(State.TRUE, "override_observed")
-    return Result(State.FALSE, "override_failed")
+        return Result(State.TRUE, "override_observed", refs)
+    return Result(State.FALSE, "override_failed", refs)
