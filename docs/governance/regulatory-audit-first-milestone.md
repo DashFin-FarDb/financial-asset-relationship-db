@@ -23,7 +23,6 @@ Source version [EUR-Lex consolidation of 27 July 2026](https://eur-lex.europa.eu
 | R1-CONTROL  | Art. 14(1), (4), particularly (d) | Design allows an assigned human to disregard, override, or reverse a recommendation as appropriate                                     | Demonstrate override and record counterexamples. Review training, procedure, and limitations separately.            |
 | R1-OPERATOR | Art. 26(2)                        | Deployer assigns oversight to people with the necessary competence, training, authority and support                                    | Documentary evidence and reviewer judgement.                                                                        |
 | R1-FRIA     | Art. 27(1)                        | For the assumed ordinary private employer and Annex III 4(a) use, no trigger identified in the modelled facts                          | Confirm employer does not provide public services and no other covered use or actor applies.                        |
-
 | R1-WORKER-NOTICE | Art. 26(7) | Before workplace use, assess the employer’s duty to inform affected workers and their representatives. Identify who is affected and which notification rules apply. | Record recipients, applicable procedures, notice content, and dates relative to first use. |
 | R1-APPLICANT-NOTICE | Art. 26(11) | If R1 is confirmed high-risk under Annex III, assess notice to applicants subject to AI-assisted decisions. | Review the applicant notice and evidence it was delivered to affected applicants. |
 
