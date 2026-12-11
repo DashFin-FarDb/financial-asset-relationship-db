@@ -225,6 +225,34 @@ def _retention_timeline_conflicts(timeline: set[tuple[datetime, bool]]) -> bool:
     return bool(ends) and max(instant for instant, _ in timeline) > min(ends)
 
 
+def _assess_log_retention(
+    records: list[RetentionObservation],
+    deadline: datetime | None,
+    cutoff: datetime,
+    refs: set[str],
+) -> set[_Outcome]:
+    """Assess one log's evidence and check its timeline for contradictions."""
+    outcomes: set[_Outcome] = set()
+    timeline: set[tuple[datetime, bool]] = set()
+    for record in records:
+        usable = _usable_ref(record.evidence_ref)
+        if usable:
+            refs.add(record.evidence_ref)
+        retained_until = _utc(record.retained_until)
+        if not usable or retained_until is None or retained_until > cutoff or type(record.ended) is not bool:
+            outcomes.add(_EvidenceIssue.MALFORMED)
+            continue
+        timeline.add((retained_until, record.ended))
+        outcomes.add(
+            _retention_outcome(retained_until, record.ended, deadline)
+            if deadline is not None
+            else _EvidenceIssue.MALFORMED
+        )
+    if _retention_timeline_conflicts(timeline):
+        outcomes.add(_EvidenceIssue.CONTRADICTORY)
+    return outcomes
+
+
 def _assess_retention(
     applies: bool | None,
     scope: str,
@@ -243,34 +271,20 @@ def _assess_retention(
     if cutoff is None or not (_usable_ref(scope) and deadlines and all(map(_usable_ref, deadlines))):
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
 
-    findings: dict[str, set[_Outcome]] = {log_id: set() for log_id in deadlines}
-    timelines: dict[str, set[tuple[datetime, bool]]] = {log_id: set() for log_id in deadlines}
-    refs: set[str] = set()
+    by_log: dict[str, list[RetentionObservation]] = {log_id: [] for log_id in deadlines}
     for record in observations:
         if record.scope != scope:
             continue
         if not _usable_ref(record.log_id):
             return Result(State.UNDETERMINED, f"{reason}_log_identity_unsettled")
-        if record.log_id not in findings:
-            continue
-        deadline = _utc(deadlines[record.log_id])
-        usable = _usable_ref(record.evidence_ref)
-        if usable:
-            refs.add(record.evidence_ref)
-        retained_until = _utc(record.retained_until)
-        if not usable or retained_until is None or retained_until > cutoff or type(record.ended) is not bool:
-            findings[record.log_id].add(_EvidenceIssue.MALFORMED)
-            continue
-        timelines[record.log_id].add((retained_until, record.ended))
-        outcome = (
-            _retention_outcome(retained_until, record.ended, deadline)
-            if deadline is not None
-            else _EvidenceIssue.MALFORMED
-        )
-        findings[record.log_id].add(outcome)
-    for log_id, timeline in timelines.items():
-        if _retention_timeline_conflicts(timeline):
-            findings[log_id].add(_EvidenceIssue.CONTRADICTORY)
+        if record.log_id in by_log:
+            by_log[record.log_id].append(record)
+
+    refs: set[str] = set()
+    findings = {
+        log_id: _assess_log_retention(records, _utc(deadlines[log_id]), cutoff, refs)
+        for log_id, records in by_log.items()
+    }
     return _summarize(findings, refs, reason)
 
 

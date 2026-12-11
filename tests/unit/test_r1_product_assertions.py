@@ -33,7 +33,7 @@ FUNCTIONS = ("screening", "escalation")
     ],
     ids=["P01", "P02", "P03", "P04", "P07", "P08", "P09"],
 )
-def test_assignment_cases(facts, roster, state, reason):
+def test_assignment_cases(facts: Applicability, roster: dict[str, bool] | None, state: State, reason: str) -> None:
     """Check assignment evidence and applicability gates on repeat evaluation."""
     expected = Result(state, reason)
     assert assess_assignment(facts, FUNCTIONS, roster) == expected
@@ -58,7 +58,9 @@ def test_assignment_cases(facts, roster, state, reason):
     ],
     ids=["P05", "P06"],
 )
-def test_override_cases(version, observations, reason, refs):
+def test_override_cases(
+    version: str, observations: tuple[OverrideObservation, ...], reason: str, refs: tuple[str, ...]
+) -> None:
     """Keep conflicting or version-mismatched observations unresolved."""
     expected = Result(State.UNDETERMINED, reason, refs)
     assert assess_override(IN_SCOPE, version, "attempt", observations) == expected
@@ -73,7 +75,7 @@ def test_override_cases(version, observations, reason, refs):
         (Applicability(cast(bool, "false"), Classification.HIGH_RISK), State.UNDETERMINED, "eu_nexus_unsettled"),
     ],
 )
-def test_applicability_gate_precedence(facts, state, reason):
+def test_applicability_gate_precedence(facts: Applicability, state: State, reason: str) -> None:
     """Preserve settled exclusions and require a real Boolean nexus."""
     expected = Result(state, reason)
     assert assess_assignment(facts, FUNCTIONS, {"screening": True, "escalation": True}) == expected
@@ -81,7 +83,7 @@ def test_applicability_gate_precedence(facts, state, reason):
 
 
 @pytest.mark.parametrize("bad_outcome", [1, 0, "false"])
-def test_override_requires_boolean_observations(bad_outcome):
+def test_override_requires_boolean_observations(bad_outcome: object) -> None:
     """Reject malformed evidence even when a valid observation is also present."""
     observations = (
         OverrideObservation("v1", "attempt", True, "valid"),
@@ -93,7 +95,7 @@ def test_override_requires_boolean_observations(bad_outcome):
 
 
 @pytest.mark.parametrize(("version", "attempt"), [("", "attempt"), ("v1", " "), (" ", "attempt"), ("v1", "")])
-def test_override_requires_bound_identity(version, attempt):
+def test_override_requires_bound_identity(version: str, attempt: str) -> None:
     """Matching blank identifiers do not establish an override."""
     evidence = (OverrideObservation(version, attempt, True, "unbound"),)
     assert assess_override(IN_SCOPE, version, attempt, evidence) == Result(
@@ -103,7 +105,7 @@ def test_override_requires_bound_identity(version, attempt):
 
 @pytest.mark.parametrize("version", ["v1", "v2"], ids=["current", "prior"])
 @pytest.mark.parametrize("bad_ref", ["", " ", None, 123, []], ids=["empty", "blank", "null", "number", "unhashable"])
-def test_override_rejects_malformed_evidence_refs(version, bad_ref):
+def test_override_rejects_malformed_evidence_refs(version: str, bad_ref: object) -> None:
     """Return an unresolved result and retain only usable references."""
     observations = (
         OverrideObservation("v1", "attempt", True, "valid"),
@@ -121,7 +123,7 @@ def test_override_rejects_malformed_evidence_refs(version, bad_ref):
         (False, Result(State.FALSE, "override_failed", ("current",))),
     ],
 )
-def test_override_uses_current_evidence_when_available(succeeded, expected):
+def test_override_uses_current_evidence_when_available(succeeded: bool, expected: Result) -> None:
     """Usable current observations take precedence over prior-version records."""
     observations = (
         OverrideObservation("v1", "attempt", True, ""),

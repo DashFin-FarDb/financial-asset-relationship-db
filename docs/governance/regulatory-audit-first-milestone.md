@@ -6,7 +6,7 @@
 
 ## DAS-118 decision
 
-**Proceed with the next R1 product stage.** The decision is based on the [completed P01–P09 review](regulatory-audit-independent-review.md#copyable-case-record). The next stage will plan which uncovered clauses to map and test. The findings support continuing the bounded assertion work and leave the wider obligation coverage open. Keep the draft PR and R1 fixtures unfrozen while planning.
+**Proceed with the next R1 product stage.** The decision is based on the [completed P01–P09 review](regulatory-audit-r1-review-record.md). The next stage will plan which uncovered clauses to map and test. The findings support continuing the bounded assertion work and leave the wider obligation coverage open. Keep the draft PR and R1 fixtures unfrozen while planning.
 
 ## Reference case R1
 
@@ -118,7 +118,7 @@ gh api 'repos/DashFin-FarDb/agc-grac/contents/verifier/verifier.py?ref=d19774a5e
 
 Compare the command output with the expected Git blob ID `8450714309c1f86f465661810532cfd8516224c4`.
 
-A match completes the access and file identity check. The matching blob ID is already in the [completed review record](regulatory-audit-independent-review.md#copyable-case-record). Use that entry as evidence without rerunning the command or posting a duplicate confirmation.
+A match completes the access and file identity check. Mohamed Mohamed recorded a matching blob ID on 11 December 2026 at 20:01. Use that existing access and file identity evidence without rerunning the command or posting a duplicate confirmation. The Gate 1 replay has its own evidence.
 
 If the ID differs or the command fails, use the [AGC access thread](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#discussion_r4889293616) to resolve the mismatch or access blocker before assessing Gate 1.
 
