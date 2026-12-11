@@ -10,7 +10,7 @@ Evaluate the EU nexus, operator roles, intended purpose, risk classification, an
 
 ## Inputs to assess independently
 
-Use each variation against the baseline in isolation. For S01–S07 use the stated case facts, not screenshots. S08 is a future live-system access case.
+Use each variation against the baseline in isolation. For S01–S07 use the stated case facts, not screenshots. S08-A and S08-B are future live-system access cases.
 
 | ID  | Facts to assess                                                                                                                                |
 | --- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -21,15 +21,24 @@ Use each variation against the baseline in isolation. For S01–S07 use the stat
 | S05 | Version 2 is being assessed. The only technical evidence is bound to version 1.                                                                |
 | S06 | Version 1. Two records for the same run conflict on whether the operator could override the recommendation. Both are available for inspection. |
 | S07 | The description omits intended purpose and the way users rely on the output.                                                                   |
-| S08 | A user in tenant B requests an export belonging to tenant A. In a separate attempt, the proposer tries to determine their own assessment.      |
+| S08-A | A user in tenant B requests an export belonging to tenant A. |
+| S08-B | The proposer tries to determine their own assessment. |
 
 ## Record before opening the proposed outcomes
 
-For each scenario, enter the following fields in a separate review record. Use S08 for both access attempts individually.
+For each scenario, enter the following fields in a separate review record. Record each access attempt separately.
 
 | ID  | Applicability and source | Technical result and reason | Evidence sufficiency and freshness | Human decision or open question | Expected access result if relevant |
 | --- | ------------------------ | --------------------------- | ---------------------------------- | ------------------------------- | ---------------------------------- |
-| S__ |                          |                             |                                    |                                 |                                    |
+| S01 | | | | | |
+| S02 | | | | | |
+| S03 | | | | | |
+| S04 | | | | | |
+| S05 | | | | | |
+| S06 | | | | | |
+| S07 | | | | | |
+| S08-A | | | | | |
+| S08-B | | | | | |
 
 Record reviewer identity or role, review date, source edition, and any conflicts of interest. Ask for clarification of case facts where needed. After submitting the independent record, compare it with the [proposed outcomes](regulatory-audit-first-milestone.md#proof-scenarios-and-proposed-expected-outcomes). For each disagreement record the issue, source or evidence used to resolve it, revised expectation, reviewer, and disposition. A regulatory reviewer confirms the legal interpretation. A separate evaluator confirms that the technical expectations can be observed independently.
 

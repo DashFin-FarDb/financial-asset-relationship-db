@@ -12,7 +12,7 @@ Model a fictional EU employer using a vendor's AI screening tool to rank synthet
 
 ## Statutory catalogue draft 0.1
 
-Source version [EUR-Lex consolidation of 27 July 2026](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27/eng). Verify against the Official Journal and subsequent amendments before freezing the catalogue. Use [Commission guidance](https://digital-strategy.ec.europa.eu/en/policies/regulatory-framework-ai) for interpretation context. The attached flowchart is a discovery reference. R1 covers only these candidate rules.
+Source version [EUR-Lex consolidation of 27 July 2026](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27/eng). Verify against the Official Journal and subsequent amendments before freezing the catalogue. Use [Commission guidance](https://digital-strategy.ec.europa.eu/en/policies/regulatory-framework-ai) for interpretation context. R1 covers only these candidate rules.
 
 | ID          | Pinpoint                          | R1 applicability or assertion                                                                                                          | Evidence and decision                                                                                               |
 | ----------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -24,9 +24,13 @@ Source version [EUR-Lex consolidation of 27 July 2026](https://eur-lex.europa.eu
 | R1-OPERATOR | Art. 26(2)                        | Deployer assigns oversight to people with the necessary competence, training, authority and support                                    | Documentary evidence and reviewer judgement.                                                                        |
 | R1-FRIA     | Art. 27(1)                        | For the assumed ordinary private employer and Annex III 4(a) use, no trigger identified in the modelled facts                          | Confirm employer does not provide public services and no other covered use or actor applies.                        |
 
+### Notice duties for regulatory review
+
+Article 26(11) is a candidate duty for R1 because the tool assists decisions about applicants. Confirm the duty to inform affected applicants and the required evidence. Assess Article 26(7) separately by identifying affected workers and their representatives in the modelled workplace and reviewing pre-use notification. The current proof scenarios do not test notice delivery. Review applicability and record this coverage gap before ratification.
+
 ## AGC capability crosswalk
 
-AGC main inspected at `d19774a5e86e928b671c76a92c7cc15983d9ff0e`. [Verifier source](https://github.com/DashFin-FarDb/agc-grac/blob/d19774a5e86e928b671c76a92c7cc15983d9ff0e/verifier/verifier.py) shows `verify_repository` returning PASS or FAIL with reason codes. Its artefact loader recomputes a domain-bound canonical SHA-256 and compares it with the declared hash. The match is an evidence-integrity check for a supported bundle. Regulatory bundle compatibility and replay remain unverified.
+AGC main inspected at `d19774a5e86e928b671c76a92c7cc15983d9ff0e`. [Verifier source](https://github.com/DashFin-FarDb/agc-grac/blob/d19774a5e86e928b671c76a92c7cc15983d9ff0e/verifier/verifier.py) shows `verify_repository` returning PASS or FAIL with reason codes. Its artefact loader recomputes a domain-bound canonical SHA-256 and compares it with the declared hash. The match is an evidence-integrity check for a supported bundle. Regulatory bundle compatibility and replay remain unverified. The pinned source requires authorised access to the private AGC repository. Before ratifying S01 or S02, the evaluator must inspect the pinned file through authorised access or review an approved source extract tied to that commit. Record unavailable evidence if neither route is available.
 
 | Candidate                           | Path                                                                                                                                                                | Boundary                                                                                                                                                            |
 | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -49,6 +53,7 @@ These are proposed expectations, awaiting independent ratification and a frozen 
 | S05 | Assess version 2 against evidence bound to version 1                                          | Show stale evidence without discarding the historical result.                                             |
 | S06 | Keep valid artefacts but include a contradictory override record                              | Show the contradiction and both evidence references. Require reviewer disposition.                        |
 | S07 | Remove intended purpose and decision influence facts                                          | Applicability undetermined and technical decision unassessed.                                             |
-| S08 | Attempt a cross-tenant export or submit a determination as the intake proposer                | Denial and no write or disclosure. Reserved for live acceptance.                                          |
+| S08-A | A user in tenant B requests tenant A’s dossier export. | Deny the request without disclosing dossier data. Live acceptance only. |
+| S08-B | A proposer attempts to submit a determination on their own assessment. | Deny the request without writing a determination or changing assessment state. Live acceptance only. |
 
 Before proof execution, pin the source edition, case and fixture digests, exact tool refs, expected outcomes and responsible reviewers. The proceed decision requires independent replay, coverage denominators, zero false positive findings in the agreed suite and successful user tasks. If the integrity check is the only supported verification path, evaluate the narrower evidence-assurance proposition explicitly.
