@@ -37,16 +37,16 @@ Complete one row per product case before opening the proposed outcomes.
 
 ```markdown
 | Case | Applicability and source | Expected state and reason | Evidence gap or judgement point |
-| --- | --- | --- | --- |
-| P01 | | | |
-| P02 | | | |
-| P03 | | | |
-| P04 | | | |
-| P05 | | | |
-| P06 | | | |
-| P07 | | | |
-| P08 | | | |
-| P09 | | | |
+| ---- | ------------------------ | ------------------------- | ------------------------------- |
+| P01  |                          |                           |                                 |
+| P02  |                          |                           |                                 |
+| P03  |                          |                           |                                 |
+| P04  |                          |                           |                                 |
+| P05  |                          |                           |                                 |
+| P06  |                          |                           |                                 |
+| P07  |                          |                           |                                 |
+| P08  |                          |                           |                                 |
+| P09  |                          |                           |                                 |
 ```
 
 The earlier S-series review table is superseded by this product record. The separate cross-tenant export and self-approval checks are machinery acceptance cases.
