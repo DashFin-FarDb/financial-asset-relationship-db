@@ -52,7 +52,7 @@ These are proposed expectations, awaiting independent ratification and a frozen 
 | S04   | Switch to a non-EU provider and deployer, with no EU use of output or other modelled EU nexus | Outside the modelled territorial scope. Capture the reason.                                               |
 | S05   | Assess version 2 against evidence bound to version 1                                          | Show stale evidence without discarding the historical result.                                             |
 | S06   | Keep valid artefacts but include a contradictory override record                              | Show the contradiction and both evidence references. Require reviewer disposition.                        |
-| S07   | Remove intended purpose and decision influence facts                                          | Applicability undetermined and technical decision unassessed.                                             |
+| S07 | Omit intended purpose and decision influence. Retain the EU employer and EU use. | EU nexus remains established. AI-system and high-risk classification are undetermined. The technical finding remains unassessed. |
 | S08-A | A user in tenant B requests tenant A’s dossier export.                                        | Deny the request without disclosing dossier data. Live acceptance only.                                   |
 | S08-B | A proposer attempts to submit a determination on their own assessment.                        | Deny the request without writing a determination or changing assessment state. Live acceptance only.      |
 
