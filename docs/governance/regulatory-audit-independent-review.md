@@ -20,7 +20,7 @@ Use each variation against the baseline in isolation. For S01–S07 use the stat
 | S04   | Both actors and the market and use are outside the EU. No output is used in the EU. The stated facts supply no other EU nexus.                 |
 | S05   | Version 2 is being assessed. The only technical evidence is bound to version 1.                                                                |
 | S06   | Version 1. Two records for the same run conflict on whether the operator could override the recommendation. Both are available for inspection. |
-| S07 | The EU employer and EU use are unchanged. The description omits intended purpose and how users rely on the output. |
+| S07   | The EU employer and EU use are unchanged. The description omits intended purpose and how users rely on the output.                             |
 | S08-A | A user in tenant B requests an export belonging to tenant A.                                                                                   |
 | S08-B | The proposer tries to determine their own assessment.                                                                                          |
 
