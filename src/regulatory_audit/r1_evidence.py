@@ -1,12 +1,10 @@
-"""Bounded Article 26 product checks over reviewed R1 facts."""
+"""Bounded notice and logging checks over reviewed R1 facts."""
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from src.regulatory_audit.r1 import Result, State
-
-ARTICLE_26_APPLICABILITY = "article_26_applicability_unsettled"
 
 
 @dataclass(frozen=True)
@@ -18,6 +16,17 @@ class NoticeObservation:
     evidence_ref: str
     notified_at: datetime | None
     confirmed_miss: bool = False
+
+
+@dataclass(frozen=True)
+class RecordingObservation:
+    """Reviewed automatic recording result for one exercised event."""
+
+    event_id: str
+    scope: str
+    evidence_ref: str
+    observed_at: datetime
+    automatically_recorded: bool | None
 
 
 @dataclass(frozen=True)
@@ -38,12 +47,12 @@ def _utc(value: datetime | None) -> datetime | None:
     return None
 
 
-def _applicability(applies: bool | None) -> Result | None:
+def _applicability(applies: bool | None, article: str = "article_26") -> Result | None:
     """Evaluate the recorded applicability decision before evidence."""
     if applies is False:
-        return Result(State.NOT_APPLICABLE, "article_26_duty_excluded")
+        return Result(State.NOT_APPLICABLE, f"{article}_duty_excluded")
     if applies is not True:
-        return Result(State.UNDETERMINED, ARTICLE_26_APPLICABILITY)
+        return Result(State.UNDETERMINED, f"{article}_applicability_unsettled")
     return None
 
 
@@ -138,6 +147,37 @@ def assess_worker_notice(
     )
 
 
+def assess_provider_recording(
+    applies: bool | None,
+    scope: str,
+    expected_events: tuple[str, ...] | None,
+    observations: tuple[RecordingObservation, ...],
+    as_of: datetime,
+) -> Result:
+    """Check automatic recording for the selected Art. 12(1) event exercises."""
+    gate = _applicability(applies, "article_12")
+    if gate is not None:
+        return gate
+    cutoff = _utc(as_of)
+    if cutoff is None or not (_usable_ref(scope) and expected_events and all(map(_usable_ref, expected_events))):
+        return Result(State.UNDETERMINED, "provider_recording_scope_unsettled")
+
+    findings: dict[str, set[bool | None]] = {event_id: set() for event_id in expected_events}
+    refs: set[str] = set()
+    for record in observations:
+        if record.scope != scope:
+            continue
+        if not _usable_ref(record.event_id):
+            return Result(State.UNDETERMINED, "provider_recording_event_identity_unsettled")
+        if record.event_id not in findings or not _usable_ref(record.evidence_ref):
+            continue
+        refs.add(record.evidence_ref)
+        observed = _utc(record.observed_at)
+        if observed is not None and observed <= cutoff and type(record.automatically_recorded) is bool:
+            findings[record.event_id].add(record.automatically_recorded)
+    return _summarize(findings, refs, "provider_recording")
+
+
 def _retention_outcome(record: RetentionObservation, deadline: datetime, as_of: datetime) -> bool | None:
     """Distinguish early deletion from evidence that merely ends before the deadline."""
     retained_until = _utc(record.retained_until)
@@ -148,20 +188,23 @@ def _retention_outcome(record: RetentionObservation, deadline: datetime, as_of: 
     return False if record.ended else None
 
 
-def assess_deployer_retention(
+def _assess_retention(
     applies: bool | None,
     scope: str,
     deadlines: Mapping[str, datetime] | None,
     observations: tuple[RetentionObservation, ...],
     as_of: datetime,
+    *,
+    article: str,
+    reason: str,
 ) -> Result:
-    """Check Art. 26(6) retention against reviewed in-custody deadlines."""
-    gate = _applicability(applies)
+    """Check continuous retention within one reviewed custody scope."""
+    gate = _applicability(applies, article)
     if gate is not None:
         return gate
     cutoff = _utc(as_of)
     if cutoff is None or not (_usable_ref(scope) and deadlines and all(map(_usable_ref, deadlines))):
-        return Result(State.UNDETERMINED, "deployer_retention_scope_unsettled")
+        return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
 
     findings: dict[str, set[bool | None]] = {log_id: set() for log_id in deadlines}
     refs: set[str] = set()
@@ -169,7 +212,7 @@ def assess_deployer_retention(
         if record.scope != scope:
             continue
         if not _usable_ref(record.log_id):
-            return Result(State.UNDETERMINED, "deployer_retention_log_identity_unsettled")
+            return Result(State.UNDETERMINED, f"{reason}_log_identity_unsettled")
         if record.log_id not in findings:
             continue
         deadline = _utc(deadlines[record.log_id])
@@ -178,4 +221,30 @@ def assess_deployer_retention(
             refs.add(record.evidence_ref)
         outcome = _retention_outcome(record, deadline, cutoff) if usable and deadline is not None else None
         findings[record.log_id].add(outcome)
-    return _summarize(findings, refs, "deployer_retention")
+    return _summarize(findings, refs, reason)
+
+
+def assess_deployer_retention(
+    applies: bool | None,
+    scope: str,
+    deadlines: Mapping[str, datetime] | None,
+    observations: tuple[RetentionObservation, ...],
+    as_of: datetime,
+) -> Result:
+    """Check Art. 26(6) retention against reviewed deployer custody deadlines."""
+    return _assess_retention(
+        applies, scope, deadlines, observations, as_of, article="article_26", reason="deployer_retention"
+    )
+
+
+def assess_provider_retention(
+    applies: bool | None,
+    scope: str,
+    deadlines: Mapping[str, datetime] | None,
+    observations: tuple[RetentionObservation, ...],
+    as_of: datetime,
+) -> Result:
+    """Check Art. 19(1) retention against reviewed provider custody deadlines."""
+    return _assess_retention(
+        applies, scope, deadlines, observations, as_of, article="article_19", reason="provider_retention"
+    )

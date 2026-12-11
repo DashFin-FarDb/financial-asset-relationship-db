@@ -87,6 +87,21 @@ python -m pytest --noconftest -o addopts='' -m unit tests/unit/test_r1_product_a
 
 The new cases compare state, reason and evidence references on replay with identical inputs and with reversed evidence order. The synthetic cases remain unfrozen pending review. These checks add clause-level evidence without adding obligation units to the eight-unit denominator.
 
+## Provider logging evidence checks
+
+| Clause | Reviewed inputs | Product assertion and coverage limit |
+| --- | --- | --- |
+| [Article 12(1)](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-12), automatic recording | Review the high-risk applicability decision and the selected event exercise list for an identified system version and configuration. Supply a trace or an equivalent observation showing whether each exercised event was recorded automatically, with its evidence reference and observation time. | Verify automatic recording for the selected exercises. A passing trace set leaves lifetime coverage and the wider event catalogue open. A configuration setting or a manual log entry alone does not establish the outcome. |
+| [Article 19(1)](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-19), provider retention | Review the inventory of automatically generated logs under provider control. Supply a per-log deadline from the applicable period, taking account of the statutory minimum and any applicable Union or national rule. Bind the inventory and continuous retention or deletion evidence to the provider custody scope. | Verify observed retention through each deadline. The evaluator uses the reviewed deadlines and custody decision. A configured policy or a record ending short of the deadline leaves retention unproven. |
+
+The scope identifies the version and exercise or custody determination. Use separate provider and deployer scope IDs. Each check uses an explicit, timezone-aware assessment instant and compares only observations in its scope. Confirmed recording failures or premature deletions yield **False**. Complete consistent observations yield **True**. Incomplete or conflicting evidence remains **Undetermined** where it leaves the predicate unsettled. A settled negative applicability decision yields **Not Applicable**.
+
+The synthetic tests cover these outcomes, including stale scope, conflicting observations, exact retention cutoff and deletion just before it. They compare state, reason and evidence references with evidence order reversed. The eight obligation units remain the denominator. These cases remain provisional and unfrozen.
+
+```sh
+python -m pytest --noconftest -o addopts='' -m unit tests/unit/test_r1_provider_logging.py -q
+```
+
 ## Separate machinery evidence
 
 AGC verification at `d19774a5e86e928b671c76a92c7cc15983d9ff0e` and the synthetic Gate 1 replay address bundle integrity. They contribute no regulatory obligation coverage in DAS-118. Tenant isolation, self-approval rejection and raw evidence consistency checks belong in separate machinery acceptance. The AGC access thread is for any unresolved access or source identity issue.
