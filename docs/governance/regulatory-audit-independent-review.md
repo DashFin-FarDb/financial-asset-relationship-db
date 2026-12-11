@@ -10,16 +10,16 @@ A vendor supplies an AI tool under its own name to an ordinary private EU employ
 
 Derive the expected states before opening the proposed results. Each variation is independent. Unless a row changes a gate, take applicability as settled in favour of the scoped duty. Where a broad duty remains open, assess the stated bounded predicate.
 
-| ID | Facts to assess |
-| --- | --- |
-| P01 | A complete current roster covers all required oversight functions. Every assignment has an accepted current determination of competence, training, authority and support. |
-| P02 | A complete authoritative roster confirms one required oversight function has no assignee. |
-| P03 | No oversight assignment roster is supplied. |
-| P04 | One of two required oversight functions has an evidenced assignment. The record gives no information about the other. |
-| P05 | Two equally applicable records of the same override attempt for version 1 disagree on whether it succeeded. Neither is established as authoritative. |
-| P06 | The assessed system is version 2. The only override observation is bound to version 1. |
-| P07 | Both actors and the market and use are outside the EU. No output is used in the EU and the territorial exclusion is established. |
-| P08 | The EU employer and EU use are unchanged. The description omits intended purpose and how users rely on output. |
+| ID  | Facts to assess                                                                                                                                                                                                      |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P01 | A complete current roster covers all required oversight functions. Every assignment has an accepted current determination of competence, training, authority and support.                                            |
+| P02 | A complete authoritative roster confirms one required oversight function has no assignee.                                                                                                                            |
+| P03 | No oversight assignment roster is supplied.                                                                                                                                                                          |
+| P04 | One of two required oversight functions has an evidenced assignment. The record gives no information about the other.                                                                                                |
+| P05 | Two equally applicable records of the same override attempt for version 1 disagree on whether it succeeded. Neither is established as authoritative.                                                                 |
+| P06 | The assessed system is version 2. The only override observation is bound to version 1.                                                                                                                               |
+| P07 | Both actors and the market and use are outside the EU. No output is used in the EU and the territorial exclusion is established.                                                                                     |
+| P08 | The EU employer and EU use are unchanged. The description omits intended purpose and how users rely on output.                                                                                                       |
 | P09 | The reviewer’s recorded assessment establishes that the high-risk exception applies for this case, including its required conditions and profiling check. Evaluate only the high-risk deployer oversight assignment. |
 
 ## Record on draft PR #2097
