@@ -2,9 +2,7 @@
 
 ## Scope and authority
 
-P-DAS-12 and [GitHub #2095](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/2095) govern the proof. This review covers the reference case, statutory catalogue, AGC capability crosswalk and proposed outcomes for DAS-110 through DAS-112, with inputs for DAS-113 and DAS-116. The review base is FarDb main at `6b6622af81d1bf349009c33ea585e7da9a9fcf56`.
-
-Start with the [independent review brief](regulatory-audit-independent-review.md) and record findings before comparing outcomes below. Keep fixtures unfrozen until reviewers have recorded their findings and resolved disagreements. The UI walkthrough is separate.
+[DAS-118](https://linear.app/dashfin/issue/DAS-118) and [GitHub #2098](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/2098) track the internal assertion expressibility assessment. The review base is FarDb main at `6b6622af81d1bf349009c33ea585e7da9a9fcf56`. Start with the [independent review brief](regulatory-audit-independent-review.md). The R1 cases remain unfrozen pending review and resolution of disagreements.
 
 ## Reference case R1
 
@@ -28,32 +26,55 @@ Source version [EUR-Lex consolidation of 27 July 2026](https://eur-lex.europa.eu
 
 These two entries require independent regulatory review. The current proof scenarios exclude notice delivery, so the proof cannot establish whether either duty was satisfied. See [Article 26 in the Commission’s AI Act Service Desk](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-26).
 
-## AGC capability crosswalk
+## Obligation expressibility matrix 0.1
 
-AGC main inspected at `d19774a5e86e928b671c76a92c7cc15983d9ff0e`. [Verifier source](https://github.com/DashFin-FarDb/agc-grac/blob/d19774a5e86e928b671c76a92c7cc15983d9ff0e/verifier/verifier.py) shows `verify_repository` returning PASS or FAIL with reason codes. Its artefact loader recomputes a domain-bound canonical SHA-256 and compares it with the declared hash. The match is an evidence-integrity check for a supported bundle. Regulatory bundle compatibility and replay remain unverified. The pinned source requires authorised access to the private AGC repository. Before ratifying S01 or S02, the evaluator must inspect the pinned file through authorised access or review an approved source extract tied to that commit. Record unavailable evidence if neither route is available.
+The denominator is eight selected obligation units from the catalogue. Count each unit once, including conditional or inapplicable duties in this scope. Scope, classification and date are prerequisite decisions and do not add to the count. The Article 14 unit covers the bounded override capability in paragraph 4(d). Other oversight duties and articles outside this inventory are outside the denominator. This is a proposed design assessment. No executable coverage is claimed.
 
-| Candidate                           | Path                                                                                                                                                                | Boundary                                                                                                                                                            |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Supported AGC bundle integrity      | Existing check in source. Replay an unmodified supported bundle and a changed artefact in a scratch copy. Record manifest, inputs, tool SHA, exit and reason codes. | Establish expected PASS and FAIL before execution. Confirm the changed input reaches digest comparison. Keep the expected digest anchored outside the changed copy. |
-| R1-LOG                              | Extension or separate check for required event coverage and retention.                                                                                              | Checking artefact digests leaves event completeness, lawful retention and provenance of operational records open.                                                   |
-| R1-CONTROL                          | Extension or separate behavioural harness with allowed and denied override cases.                                                                                   | No current AGC recruitment-control verifier established.                                                                                                            |
-| R1-OPERATOR                         | Documentary and human review.                                                                                                                                       | Technical proofs have no authority to decide staffing or training adequacy.                                                                                         |
-| R1-SCOPE, R1-RISK, R1-DATE, R1-FRIA | Versioned rules and human review.                                                                                                                                   | No AGC legal classification capability established.                                                                                                                 |
+| Obligation and actor | Trigger or exception to settle | Candidate assertion and evidence | Expressibility and remaining gap |
+| --- | --- | --- | --- |
+| R1-LOG-RECORD · Art. 12(1) · Provider | Applicable high-risk system | Event recording enabled for the assessed version. Use configuration and observed event records. | Partially expressible. Selected traces leave lifetime event coverage open. |
+| R1-LOG-PROVIDER · Art. 19(1) · Provider | Logs under provider control. Establish applicable retention window and legal exceptions. | Retention covers the settled window. Use custody determination, inventory and timestamps. | Deterministic given a recorded human determination of custody, applicable period and inventory completeness. |
+| R1-LOG-DEPLOYER · Art. 26(6) · Deployer | Logs under deployer control. Establish applicable retention window and legal exceptions. | Retention covers the settled window. Use the deployer’s custody determination, inventory and timestamps. | Deterministic given a recorded human determination of custody, applicable period and inventory completeness. |
+| R1-CONTROL · Art. 14(4)(d) · Provider design | Applicable high-risk system. Establish appropriate and proportionate oversight for the use. | Authorised operator can override the tested recommendation. Use versioned control observations. | Partially expressible. One working path leaves wider availability and effectiveness open. |
+| R1-OPERATOR · Art. 26(2) · Deployer | Applicable high-risk system. Establish the required oversight functions. | Each required function has an assigned person with a current accepted determination of competence, training, authority and support. Use assignment records and determinations. | Deterministic given a recorded human determination. Recording the determination leaves its substantive adequacy to the reviewer. |
+| R1-WORKER-NOTICE · Art. 26(7) · Employer deployer | Use in the workplace. Identify affected workers, representatives and applicable notice procedures. | Confirmed recipients appear in delivery records dated before first use. Use recipient determinations, notices and delivery records. | Partially expressible. Content adequacy and local procedures require review. |
+| R1-APPLICANT-NOTICE · Art. 26(11) · Deployer | Annex III high-risk system assisting decisions about natural persons. Review any separate Art. 50 duties. | Confirmed affected applicants received the notice. Use decision cohort, notice version and delivery records. | Partially expressible. Completeness of the affected population and adequacy of notice remain open. |
+| R1-FRIA · Art. 27(1) · Covered deployer | Establish covered actor and use, including statutory exclusions. Ordinary private employer status in R1 does not independently establish every trigger fact. | Record the applicability determination and assessment evidence if triggered. | Requires judgement for substantive assessment. Recording its existence gives no coverage credit for adequacy. |
 
-## Proof scenarios and proposed expected outcomes
+Proposed counts: **0 fully deterministic, 3 deterministic given a recorded human determination, 4 partially expressible, 1 requires judgement**. These are obligation-level counts for the selected scope. Notice delivery is not exercised by the cases below.
 
-These are proposed expectations, awaiting independent ratification and a frozen fixture manifest before execution. The future live proof must exercise evidence upload, independent review, export, permissions and replay.
+## Four-state assertion semantics
 
-| ID    | Input change                                                                                  | Expected result                                                                                                                  |
-| ----- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| S01   | In-scope R1, matching supported bundle; positive override fixture                             | Bundle check passes. Review the separately supplied oversight records. Reviewer decision remains pending.                        |
-| S02   | Alter one contract-valid artefact while holding its manifest and declared digest fixed        | Verification fails with an artefact hash mismatch. Preserve the failed input and result.                                         |
-| S03   | Omit oversight assignment record while the bundle remains valid                               | Technical integrity may pass. Oversight remains insufficiently evidenced.                                                        |
-| S04   | Switch to a non-EU provider and deployer, with no EU use of output or other modelled EU nexus | Outside the modelled territorial scope. Capture the reason.                                                                      |
-| S05   | Assess version 2 against evidence bound to version 1                                          | Show stale evidence without discarding the historical result.                                                                    |
-| S06   | Keep valid artefacts but include a contradictory override record                              | Show the contradiction and both evidence references. Require reviewer disposition.                                               |
-| S07   | Omit intended purpose and decision influence. Retain the EU employer and EU use.              | EU nexus remains established. AI-system and high-risk classification are undetermined. The technical finding remains unassessed. |
-| S08-A | A user in tenant B requests tenant A’s dossier export.                                        | Deny the request without disclosing dossier data. Live acceptance only.                                                          |
-| S08-B | A proposer attempts to submit a determination on their own assessment.                        | Deny the request without writing a determination or changing assessment state. Live acceptance only.                             |
+Evaluate the applicability gate first. A supported negative gate yields **Not Applicable**. An unresolved gate yields **Undetermined**. For an applicable assertion, authoritative, sufficiently complete and current facts yield **True** when the predicate holds or **False** when they establish it fails. Missing, partial, conflicting or stale evidence yields **Undetermined** when it leaves the predicate unsettled. A bounded assertion can be True while the wider obligation remains open. Keep the assertion result, input evidence and clause coverage together.
 
-Before proof execution, pin the source edition, case and fixture digests, exact tool refs, expected outcomes and responsible reviewers. The proceed decision requires independent replay, coverage denominators, zero false positive findings in the agreed suite and successful user tasks. If the integrity check is the only supported verification path, evaluate the narrower evidence-assurance proposition explicitly.
+## Proposed product case outcomes
+
+Assess each case independently using the [input brief](regulatory-audit-independent-review.md). Identical facts, recorded determinations, rule version and assessment date must yield the same state and reason on replay. These cases are review specifications. Executable product coverage is pending.
+
+| ID | Assertion under test | Expected state | Expected reason or boundary |
+| --- | --- | --- | --- |
+| P01 | Required oversight functions have current accepted assignments and determinations | True | Evidence covers every function in the settled scope. |
+| P02 | Same assignment predicate | False | A complete authoritative roster establishes one required function is unassigned. |
+| P03 | Same assignment predicate | Undetermined | No assignment roster is supplied. |
+| P04 | Same assignment predicate | Undetermined | The roster establishes only partial coverage. The other function’s status is unknown. |
+| P05 | Bounded override capability for the assessed version | Undetermined | Equally applicable records conflict and neither is established as authoritative. Preserve both references. |
+| P06 | Bounded override capability for the assessed version | Undetermined | The only evidence covers a prior version. Preserve its historical result. |
+| P07 | R1 deployer oversight assignment | Not Applicable | The territorial gate is established as false for this case. |
+| P08 | R1 deployer oversight assignment | Undetermined | EU nexus remains established. AI-system and high-risk classification remain unsettled. |
+| P09 | R1 deployer oversight assignment | Not Applicable | A recorded determination establishes a valid high-risk exception for this specific duty. |
+
+## Separate machinery evidence
+
+AGC verification at `d19774a5e86e928b671c76a92c7cc15983d9ff0e` and the synthetic Gate 1 replay address bundle integrity. They contribute no regulatory obligation coverage in DAS-118. Tenant isolation, self-approval rejection and raw evidence consistency checks belong in separate machinery acceptance. The open AGC access thread tracks evaluator access for that work.
+
+Authorised real-evidence calibration is a later step. Capture reviewers’ fact and judgement records independently before comparing them. Differences in settled facts or interpretations are findings. Different results on identical settled inputs, rule version and assessment date indicate a determinism defect.
+
+### AGC access check for Gate 1
+
+An authorised evaluator can check the pinned verifier without printing private source contents:
+
+```sh
+gh api 'repos/DashFin-FarDb/agc-grac/contents/verifier/verifier.py?ref=d19774a5e86e928b671c76a92c7cc15983d9ff0e' --jq .sha
+```
+
+Expected Git blob ID: `8450714309c1f86f465661810532cfd8516224c4`. Record confirmation or an access blocker in the AGC thread. This check is separate from the DAS-118 review.

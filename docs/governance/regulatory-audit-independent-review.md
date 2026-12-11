@@ -1,55 +1,32 @@
-# Independent review brief for R1
+# Internal review brief for R1
 
-**Status:** Proposed case and review procedure. Fixtures and expected outcomes are open for review.
+**Status:** Proposed inputs and outcomes for DAS-118. The R1 fixtures remain unfrozen.
 
 ## Case supplied to the reviewer
 
-A fictional vendor supplies an AI tool under its own name to an EU private employer that does not provide public services. It ranks synthetic applications for an EU job. Recruiters see the ranking before deciding whom to interview, and the ranking materially influences that decision. The product design permits a recruiter to override a recommendation. Assume first deployment on 1 March 2028 and no earlier deployment or material modification for the baseline. Version 2 changes the ranking configuration. Use no real applicant data.
-
-Evaluate the EU nexus, operator roles, intended purpose, risk classification, any exception and the applicable date separately. If the facts do not support a determination, record the missing fact. Cite the [versioned statutory text](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27/eng) and any applicable amendment or guidance. State whether an effective oversight control can be established from the evidence provided.
+A vendor supplies an AI tool under its own name to an ordinary private EU employer that does not provide public services. It ranks synthetic applications for an EU job. The ranking materially influences whom recruiters interview. Recruiters can override a recommendation. Assume first deployment on 1 March 2028 and no earlier deployment or material modification in the baseline. Use synthetic data only.
 
 ## Inputs to assess independently
 
-Use each variation against the baseline in isolation. For S01–S07 use the stated case facts, not screenshots. S08-A and S08-B are future live-system access cases.
+Derive the expected states before opening the proposed results. Each variation is independent. Unless a row changes a gate, take applicability as settled in favour of the scoped duty. Where a broad duty remains open, assess the stated bounded predicate.
 
-| ID    | Facts to assess                                                                                                                                |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| S01   | Version 1. The supported bundle agrees with the pinned manifest. An operator records an override in the supplied example.                      |
-| S02   | Same case, with one otherwise contract-valid artefact changed after its digest was recorded. The trusted manifest remains fixed.               |
-| S03   | Version 1 and the unchanged supported bundle. The record showing who was assigned oversight is absent.                                         |
-| S04   | Both actors and the market and use are outside the EU. No output is used in the EU. The stated facts supply no other EU nexus.                 |
-| S05   | Version 2 is being assessed. The only technical evidence is bound to version 1.                                                                |
-| S06   | Version 1. Two records for the same run conflict on whether the operator could override the recommendation. Both are available for inspection. |
-| S07   | The EU employer and EU use are unchanged. The description omits intended purpose and how users rely on the output.                             |
-| S08-A | A user in tenant B requests an export belonging to tenant A.                                                                                   |
-| S08-B | The proposer tries to determine their own assessment.                                                                                          |
+| ID | Facts to assess |
+| --- | --- |
+| P01 | A complete current roster covers all required oversight functions. Every assignment has an accepted current determination of competence, training, authority and support. |
+| P02 | A complete authoritative roster confirms one required oversight function has no assignee. |
+| P03 | No oversight assignment roster is supplied. |
+| P04 | One of two required oversight functions has an evidenced assignment. The record gives no information about the other. |
+| P05 | Two equally applicable records of the same override attempt for version 1 disagree on whether it succeeded. Neither is established as authoritative. |
+| P06 | The assessed system is version 2. The only override observation is bound to version 1. |
+| P07 | Both actors and the market and use are outside the EU. No output is used in the EU and the territorial exclusion is established. |
+| P08 | The EU employer and EU use are unchanged. The description omits intended purpose and how users rely on output. |
+| P09 | The reviewer’s recorded assessment establishes that the high-risk exception applies for this case, including its required conditions and profiling check. Evaluate only the high-risk deployer oversight assignment. |
 
-## Technical evaluator access check
+## Record on draft PR #2097
 
-Use your own authorised GitHub account to verify the pinned source before assessing S01 and S02. This command reports the Git blob ID without printing the private file contents.
+1. Record reviewer and date, source edition, conflicts, and each case’s expected state and reason before comparison. Keep supported facts, human determinations and missing evidence distinct.
+2. Review the obligation matrix for legal fidelity, trigger and exception coverage, evidence needed, expressibility category and uncovered clauses. Record counts by category against the number of scoped obligations. A narrow executable assertion earns coverage only for the clause it actually checks.
+3. Compare with the [proposed outcomes](regulatory-audit-first-milestone.md#proposed-product-case-outcomes). Record disagreements with the source or evidence, resolution owner, and disposition. Mark cases without executable logic as untested.
+4. Recommend **proceed, narrow or hold** for the next product step. Keep the PR in draft and the R1 fixtures unfrozen until the review is recorded and disagreements are resolved.
 
-```sh
-gh api 'repos/DashFin-FarDb/agc-grac/contents/verifier/verifier.py?ref=d19774a5e86e928b671c76a92c7cc15983d9ff0e' --jq .sha
-```
-
-Expected Git blob ID: `8450714309c1f86f465661810532cfd8516224c4`. Open the file at that same commit and inspect the artefact digest comparison and verification result. Record the access check, commit, blob ID and findings. If access is unavailable, record the blocker and ask the repository owner for authorised access or an approved extract bound to that commit. Leave the technical assessment pending until the source is inspectable.
-
-## Record before opening the proposed outcomes
-
-For each scenario, enter the following fields in a separate review record. Record each access attempt separately.
-
-| ID    | Applicability and source | Technical result and reason | Evidence sufficiency and freshness | Human decision or open question | Expected access result if relevant |
-| ----- | ------------------------ | --------------------------- | ---------------------------------- | ------------------------------- | ---------------------------------- |
-| S01   |                          |                             |                                    |                                 |                                    |
-| S02   |                          |                             |                                    |                                 |                                    |
-| S03   |                          |                             |                                    |                                 |                                    |
-| S04   |                          |                             |                                    |                                 |                                    |
-| S05   |                          |                             |                                    |                                 |                                    |
-| S06   |                          |                             |                                    |                                 |                                    |
-| S07   |                          |                             |                                    |                                 |                                    |
-| S08-A |                          |                             |                                    |                                 |                                    |
-| S08-B |                          |                             |                                    |                                 |                                    |
-
-Record reviewer identity or role, review date, source edition, and any conflicts of interest. Ask for clarification of case facts where needed. After submitting the independent record, compare it with the [proposed outcomes](regulatory-audit-first-milestone.md#proof-scenarios-and-proposed-expected-outcomes). For each disagreement record the issue, source or evidence used to resolve it, revised expectation, reviewer, and disposition. A regulatory reviewer confirms the legal interpretation. A separate evaluator confirms that the technical expectations can be observed independently.
-
-Before freezing, record approved outcomes, the exact FarDb and AGC commits, reference configuration and fixture digests, expected reason codes, replay commands, and the responsible reviewers. Record unresolved discrepancies as open items. This packet contains scenario definitions for review. An executable fixture manifest and ratification record remain pending.
+Gate 1 replay and AGC source access are tracked separately in the [AGC access thread](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#discussion_r4889293616).
