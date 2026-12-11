@@ -1,0 +1,21 @@
+docs/governance/regulatory-audit-first-milestone.md
+  s_18b7ac00e135de::t_95bd5eb7d60265 5,29-66,68,70,72,74,76-78,80
+docs/governance/regulatory-audit-independent-review.md
+  s_18b7ac00e135de::t_f6f7f181891d11 1,3,7,11,13-23,25,27-30,32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "324a738f2e53b93fbc768e991cf4e47041b66721",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
