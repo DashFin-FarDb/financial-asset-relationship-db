@@ -239,3 +239,14 @@ def test_self_contradictory_notice_stays_unresolved() -> None:
     expected = Result(State.UNDETERMINED, "applicant_notice_evidence_unsettled", ("a", "contradiction"))
     assert assess_applicant_notice(True, SCOPE, ("a",), records, AS_OF) == expected
     assert assess_applicant_notice(True, SCOPE, ("a",), records[::-1], AS_OF) == expected
+
+
+def test_malformed_notice_does_not_mask_confirmed_miss() -> None:
+    """A malformed notice cannot mask an otherwise settled failure."""
+    records = (
+        notice("a", None, missed=True, ref="miss"),
+        notice("a", AS_OF + timedelta(seconds=1), ref="future"),
+    )
+    expected = Result(State.FALSE, "applicant_notice_failed", ("future", "miss"))
+    assert assess_applicant_notice(True, SCOPE, ("a",), records, AS_OF) == expected
+    assert assess_applicant_notice(True, SCOPE, ("a",), records[::-1], AS_OF) == expected

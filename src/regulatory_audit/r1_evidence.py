@@ -9,7 +9,10 @@ from src.regulatory_audit.r1 import Result, State
 
 
 class _EvidenceIssue(Enum):
+    """Distinguish unusable records from conflicts between usable records."""
+
     MALFORMED = auto()
+    CONTRADICTORY = auto()
 
 
 _Outcome = bool | None | _EvidenceIssue
@@ -67,12 +70,11 @@ def _applicability(applies: bool | None, article: str = "article_26") -> Result 
 def _summarize(findings: Mapping[str, set[_Outcome]], refs: set[str], reason: str) -> Result:
     """Report a confirmed miss, otherwise require consistent support across scope."""
     evidence_refs = tuple(sorted(refs))
-    settled = [
-        outcomes - {None} if _EvidenceIssue.MALFORMED not in outcomes else set() for outcomes in findings.values()
-    ]
-    if {False} in settled:
+    # An unusable record cannot contradict a confirmed failure.
+    incomplete = {None, _EvidenceIssue.MALFORMED}
+    if any(outcomes - incomplete == {False} for outcomes in findings.values()):
         return Result(State.FALSE, f"{reason}_failed", evidence_refs)
-    if settled and all(outcomes == {True} for outcomes in settled):
+    if findings and all(outcomes - {None} == {True} for outcomes in findings.values()):
         return Result(State.TRUE, f"{reason}_supported", evidence_refs)
     return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled", evidence_refs)
 
@@ -210,14 +212,17 @@ def assess_provider_recording(
     return _summarize(findings, refs, "provider_recording")
 
 
-def _retention_outcome(record: RetentionObservation, deadline: datetime, as_of: datetime) -> _Outcome:
+def _retention_outcome(retained_until: datetime, ended: bool, deadline: datetime) -> _Outcome:
     """Distinguish early deletion from evidence that merely ends before the deadline."""
-    retained_until = _utc(record.retained_until)
-    if retained_until is None or retained_until > as_of or type(record.ended) is not bool:
-        return _EvidenceIssue.MALFORMED
     if retained_until >= deadline:
         return True
-    return False if record.ended else None
+    return False if ended else None
+
+
+def _retention_timeline_conflicts(timeline: set[tuple[datetime, bool]]) -> bool:
+    """Check for different end times or retention observed after a confirmed end."""
+    ends = {instant for instant, ended in timeline if ended}
+    return bool(ends) and max(instant for instant, _ in timeline) > min(ends)
 
 
 def _assess_retention(
@@ -239,6 +244,7 @@ def _assess_retention(
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
 
     findings: dict[str, set[_Outcome]] = {log_id: set() for log_id in deadlines}
+    timelines: dict[str, set[tuple[datetime, bool]]] = {log_id: set() for log_id in deadlines}
     refs: set[str] = set()
     for record in observations:
         if record.scope != scope:
@@ -251,12 +257,20 @@ def _assess_retention(
         usable = _usable_ref(record.evidence_ref)
         if usable:
             refs.add(record.evidence_ref)
+        retained_until = _utc(record.retained_until)
+        if not usable or retained_until is None or retained_until > cutoff or type(record.ended) is not bool:
+            findings[record.log_id].add(_EvidenceIssue.MALFORMED)
+            continue
+        timelines[record.log_id].add((retained_until, record.ended))
         outcome = (
-            _retention_outcome(record, deadline, cutoff)
-            if usable and deadline is not None
+            _retention_outcome(retained_until, record.ended, deadline)
+            if deadline is not None
             else _EvidenceIssue.MALFORMED
         )
         findings[record.log_id].add(outcome)
+    for log_id, timeline in timelines.items():
+        if _retention_timeline_conflicts(timeline):
+            findings[log_id].add(_EvidenceIssue.CONTRADICTORY)
     return _summarize(findings, refs, reason)
 
 

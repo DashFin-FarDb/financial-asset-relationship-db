@@ -9,6 +9,7 @@ from src.regulatory_audit.r1 import Result, State
 from src.regulatory_audit.r1_evidence import (
     RecordingObservation,
     RetentionObservation,
+    assess_deployer_retention,
     assess_provider_recording,
     assess_provider_retention,
 )
@@ -207,3 +208,43 @@ def test_provider_recording_rejects_malformed_observation_container(observations
     assert assess_provider_recording(True, SCOPE, ("screen",), evidence, AS_OF) == Result(
         State.UNDETERMINED, "provider_recording_evidence_unsettled"
     )
+
+
+@pytest.mark.parametrize(
+    ("assess", "reason"),
+    [(assess_provider_retention, "provider_retention"), (assess_deployer_retention, "deployer_retention")],
+)
+@pytest.mark.parametrize("later_ended", [False, True])
+def test_conflicting_retention_timeline_stays_unresolved(assess, reason: str, later_ended: bool) -> None:
+    """Conflicting end dates and post-deletion observations cannot settle retention."""
+    early_end = RetentionObservation("log", SCOPE, "first-end", DEADLINE - timedelta(days=2), True)
+    later = RetentionObservation("log", SCOPE, "later", DEADLINE - timedelta(days=1), later_ended)
+    expected = Result(State.UNDETERMINED, f"{reason}_evidence_unsettled", ("first-end", "later"))
+    assert assess(True, SCOPE, {"log": DEADLINE}, (early_end, later), AS_OF) == expected
+    assert assess(True, SCOPE, {"log": DEADLINE}, (later, early_end), AS_OF) == expected
+
+
+def test_malformed_recording_does_not_mask_confirmed_miss() -> None:
+    """A malformed observation cannot reverse an otherwise settled recording failure."""
+    records = (
+        RecordingObservation("screen", SCOPE, "confirmed-miss", DEADLINE, False),
+        RecordingObservation("screen", SCOPE, "future", AS_OF + timedelta(seconds=1), True),
+    )
+    expected = Result(State.FALSE, "provider_recording_failed", ("confirmed-miss", "future"))
+    assert assess_provider_recording(True, SCOPE, ("screen",), records, AS_OF) == expected
+    assert assess_provider_recording(True, SCOPE, ("screen",), records[::-1], AS_OF) == expected
+
+
+@pytest.mark.parametrize(
+    ("assess", "reason"),
+    [(assess_provider_retention, "provider_retention"), (assess_deployer_retention, "deployer_retention")],
+)
+def test_malformed_retention_does_not_mask_confirmed_failure(assess, reason: str) -> None:
+    """A malformed observation cannot contradict an otherwise settled early deletion."""
+    records = (
+        RetentionObservation("log", SCOPE, "deleted", DEADLINE - timedelta(seconds=1), True),
+        RetentionObservation("log", SCOPE, "future", AS_OF + timedelta(seconds=1), False),
+    )
+    expected = Result(State.FALSE, f"{reason}_failed", ("deleted", "future"))
+    assert assess(True, SCOPE, {"log": DEADLINE}, records, AS_OF) == expected
+    assert assess(True, SCOPE, {"log": DEADLINE}, records[::-1], AS_OF) == expected
