@@ -36,17 +36,19 @@ One internal reviewer who did not write the proposed mappings or expectations ca
 Complete one row per product case before opening the proposed outcomes.
 
 ```markdown
-| Case | Applicability and source | Expected state and reason | Evidence gap or judgement point |
-| ---- | ------------------------ | ------------------------- | ------------------------------- |
-| P01  |                          |                           |                                 |
-| P02  |                          |                           |                                 |
-| P03  |                          |                           |                                 |
-| P04  |                          |                           |                                 |
-| P05  |                          |                           |                                 |
-| P06  |                          |                           |                                 |
-| P07  |                          |                           |                                 |
-| P08  |                          |                           |                                 |
-| P09  |                          |                           |                                 |
+| Case | Applicability and source   | Expected state and reason                                                                                                                              | Evidence gap or judgement point                                        |
+| ---- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| P01  | Art. 26(2) oversight duty  | True. A complete roster exists and the human determination of competence/training is fully recorded.                                                   | None. Human determination is already settled and recorded.             |
+| P02  | Art. 26(2) oversight duty  | False. The roster is complete and authoritatively proves a required function is unassigned.                                                            | None. The evidence definitively establishes a failure.                 |
+| P03  | Art. 26(2) oversight duty  | Undetermined. No evidence exists to evaluate.                                                                                                          | Missing the oversight assignment roster entirely.                      | 
+| P04  | Art. 26(2) oversight duty  | Undetermined. Partial evidence cannot definitively satisfy or fail the complete requirement.                                                           | Missing assignment record for the second required function.            |
+| P05  | Art. 14 / Art. 26(2)       | Undetermined. The graph engine cannot resolve a contradiction between equally weighted records.                                                        | Human judgement is required to designate which record is authoritative.|
+| P06  | Art. 14 / Art. 26(2)       | Undetermined. Evidence is stale; version 1 records do not prove version 2 state.                                                                       | Missing override observation bound to version 2.                       |
+| P07  | Art. 2(1) territorial scope| Not Applicable. The territorial exclusion is affirmatively established.                                                                                | None.                                                                  |
+| P08  | Art. 6 / Annex III 4(a)    | Undetermined. Risk classification cannot be established.                                                                                               | Missing facts regarding intended purpose and user reliance.            |
+| P09  | Art. 26(2) via Art. 6(3)   | Not Applicable. The established Art. 6(3) exception removes the system from high-risk classification, meaning high-risk deployer duties do not trigger.| None. The human judgement granting the exception was already recorded. |
+
+| Reviewer: Mohamed Mohamed         | Date.Time: 11.12.2026 20:01                                                                                                                            | Blob check: 8450714309c1f86f465661810532cfd8516224c4                   |
 ```
 
 The earlier S-series review table is superseded by this product record. The separate cross-tenant export and self-approval checks are machinery acceptance cases.
