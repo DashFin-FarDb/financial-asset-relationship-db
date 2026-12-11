@@ -1,0 +1,16 @@
+frontend/__tests__/components/OnboardingHub.test.tsx
+  h_f327e6ff3ec3c1 106,160,164,168-169,200-223
+frontend/app/components/OnboardingHub.tsx
+  h_f327e6ff3ec3c1 113-131,165-167,173,175,178-187,197,795-797
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bb0d8f2a27b93b21912dbfd970f8e84d00aacecf",
+  "prompts": {},
+  "humans": {
+    "h_f327e6ff3ec3c1": {
+      "author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
