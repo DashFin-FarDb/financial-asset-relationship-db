@@ -49,7 +49,7 @@ Evaluate the applicability gate first. A supported negative gate yields **Not Ap
 
 ## Proposed product case outcomes
 
-Assess each case independently using the [input brief](regulatory-audit-independent-review.md). Identical facts, recorded determinations, rule version and assessment date must yield the same state and reason on replay. These cases are review specifications. Executable product coverage is pending.
+Assess each case independently using the [input brief](regulatory-audit-independent-review.md). Identical facts, recorded determinations, rule version and assessment date must yield the same state and reason on replay. The nine provisional cases run via `python -m pytest --noconftest -o addopts='' tests/unit/test_r1_product_assertions.py -q`. The evaluator consumes settled applicability and roster or override facts for the assessment date. It leaves legal classification, evidence authority and evidence collection to upstream review.
 
 | ID  | Assertion under test                                                              | Expected state | Expected reason or boundary                                                                                |
 | --- | --------------------------------------------------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------------------- |
