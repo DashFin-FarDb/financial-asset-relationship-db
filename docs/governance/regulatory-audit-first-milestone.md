@@ -32,7 +32,7 @@ These two entries require independent regulatory review. The current proof scena
 
 ## Obligation expressibility matrix 0.1
 
-The denominator is eight selected obligation units from the catalogue. Count each unit once, including conditional or inapplicable duties in this scope. Scope, classification and date are prerequisite decisions and do not add to the count. The Article 14 unit covers the bounded override capability in paragraph 4(d). Other oversight duties and articles outside this inventory are outside the denominator. This is a proposed design assessment. No executable coverage is claimed.
+The denominator is eight selected obligation units from the catalogue. Count each unit once, including conditional or inapplicable duties in this scope. Scope, classification and date are prerequisite decisions and do not add to the count. The Article 14 unit covers the bounded override capability in paragraph 4(d). Other oversight duties and articles outside this inventory are outside the denominator. This is a proposed design assessment. Executable checks cover the bounded predicates listed below.
 
 | Obligation and actor                              | Trigger or exception to settle                                                                                                                               | Candidate assertion and evidence                                                                                                                                               | Expressibility and remaining gap                                                                                                 |
 | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
@@ -45,7 +45,7 @@ The denominator is eight selected obligation units from the catalogue. Count eac
 | R1-APPLICANT-NOTICE · Art. 26(11) · Deployer      | Annex III high-risk system assisting decisions about natural persons. Review any separate Art. 50 duties.                                                    | Confirmed affected applicants received the notice. Use decision cohort, notice version and delivery records.                                                                   | Partially expressible. Completeness of the affected population and adequacy of notice remain open.                               |
 | R1-FRIA · Art. 27(1) · Covered deployer           | Establish covered actor and use, including statutory exclusions. Ordinary private employer status in R1 does not independently establish every trigger fact. | Record the applicability determination and assessment evidence if triggered.                                                                                                   | Requires judgement for substantive assessment. Recording its existence gives no coverage credit for adequacy.                    |
 
-Proposed counts: **0 fully deterministic, 3 deterministic given a recorded human determination, 4 partially expressible, 1 requires judgement**. These are obligation-level counts for the selected scope. Notice delivery is not exercised by the cases below.
+Proposed counts: **0 fully deterministic, 3 deterministic given a recorded human determination, 4 partially expressible, 1 requires judgement**. These are obligation-level counts for the selected scope. The next-stage cases exercise bounded notice and retention evidence. The obligation-level counts remain unchanged.
 
 ## Four-state assertion semantics
 
@@ -66,6 +66,26 @@ Assess each case independently using the [input brief](regulatory-audit-independ
 | P07 | R1 deployer oversight assignment                                                  | Not Applicable | The territorial gate is established as false for this case.                                                |
 | P08 | R1 deployer oversight assignment                                                  | Undetermined   | EU nexus remains established. AI-system and high-risk classification remain unsettled.                     |
 | P09 | R1 deployer oversight assignment                                                  | Not Applicable | A recorded determination establishes a valid high-risk exception for this specific duty.                   |
+
+## Next-stage Article 26 evidence checks
+
+Source: [Article 26, paragraphs 11, 7 and 6](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-26). The checks consume reviewed applicability and evidence facts. Each scope identifies the assessed system version, deployment and applicable procedure or retention determination. Change the scope when any of those bindings changes. Dates and timestamps include a timezone, and the assessment instant is explicit.
+
+| Clause | Reviewed inputs | Product assertion and coverage limit |
+| --- | --- | --- |
+| 26(11), applicant notice | Annex III applicability determination, complete affected cohort, reviewed notice version and procedure, and recipient outcome records. | Every required recipient was informed in the assessed scope. The test checks notification evidence. Cohort selection, notice adequacy and any Article 50 duties remain separate. |
+| 26(7), worker notice | Workplace applicability, complete list of affected workers and applicable representatives, reviewed procedure, notification records and first-use timestamp. | Every required recipient was informed strictly before first workplace use. The test checks recipients and timing. National procedures and notice adequacy require review. |
+| 26(6), deployer retention | Reviewed custody scope and complete in-scope log inventory, per-log deadline reflecting the applicable period and any exception, and evidence of continuous retention or confirmed deletion. | Every in-scope log was retained through its deadline. The test checks observed retention. A configured policy alone supplies no such evidence. The reviewer establishes custody, calculates the deadline and confirms the inventory. |
+
+A settled negative applicability decision gives **Not Applicable**. Evidence covering the whole reviewed cohort or inventory gives **True**. A confirmed missed recipient, late worker notice or early deletion gives **False**. Missing scope, missing or conflicting evidence, and evidence bound to a different scope leave the affected predicate **Undetermined**. A confirmed failure for one established member can establish failure of the whole predicate even if another member's evidence is incomplete. For each notice recipient, supply the reviewed notification outcome for the relevant notice, using the first qualifying notification where reminders were sent. Multiple records for the same recipient are treated as accounts of that outcome. The product does not read or classify arbitrary raw logs or notice records.
+
+Run the existing cases and the three new assertion groups:
+
+```sh
+python -m pytest --noconftest -o addopts='' -m unit tests/unit/test_r1_product_assertions.py tests/unit/test_r1_article_26_evidence.py -q
+```
+
+The new cases compare state, reason and evidence references on replay with identical inputs and with reversed evidence order. The synthetic cases remain unfrozen pending review. These checks add clause-level evidence without adding obligation units to the eight-unit denominator.
 
 ## Separate machinery evidence
 
