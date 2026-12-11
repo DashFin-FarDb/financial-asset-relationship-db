@@ -31,4 +31,24 @@ One internal reviewer who did not write the proposed mappings or expectations ca
 3. Compare with the [proposed outcomes](regulatory-audit-first-milestone.md#proposed-product-case-outcomes). Record disagreements with the source or evidence, resolution owner, and disposition. Mark cases without executable logic as untested.
 4. Recommend **proceed, narrow or hold** for the next product step. Keep the PR in draft and the R1 fixtures unfrozen until the review is recorded and disagreements are resolved.
 
+### Copyable case record
+
+Complete one row per product case before opening the proposed outcomes.
+
+```markdown
+| Case | Applicability and source | Expected state and reason | Evidence gap or judgement point |
+| --- | --- | --- | --- |
+| P01 | | | |
+| P02 | | | |
+| P03 | | | |
+| P04 | | | |
+| P05 | | | |
+| P06 | | | |
+| P07 | | | |
+| P08 | | | |
+| P09 | | | |
+```
+
+The earlier S-series review table is superseded by this product record. The separate cross-tenant export and self-approval checks are machinery acceptance cases.
+
 Gate 1 replay and AGC source access are tracked separately in the [AGC access thread](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#discussion_r4889293616).

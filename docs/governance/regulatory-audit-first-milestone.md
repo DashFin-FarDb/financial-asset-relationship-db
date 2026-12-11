@@ -77,4 +77,10 @@ An authorised evaluator can check the pinned verifier without printing private s
 gh api 'repos/DashFin-FarDb/agc-grac/contents/verifier/verifier.py?ref=d19774a5e86e928b671c76a92c7cc15983d9ff0e' --jq .sha
 ```
 
-Expected Git blob ID: `8450714309c1f86f465661810532cfd8516224c4`. Record confirmation or an access blocker in the AGC thread. This check is separate from the DAS-118 review.
+Compare the command output with the expected Git blob ID `8450714309c1f86f465661810532cfd8516224c4`.
+
+- If it matches, record the evaluator’s access confirmation and the observed blob ID in the AGC thread.
+- If it differs, record the expected and observed IDs in the AGC thread. Stop and leave the Gate 1 technical assessment pending until the pinned source is verified.
+- If the command fails or returns no ID, record the access blocker and leave the assessment pending.
+
+This check is separate from the DAS-118 review.
