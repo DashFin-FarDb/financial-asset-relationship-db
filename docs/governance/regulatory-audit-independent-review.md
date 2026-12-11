@@ -52,7 +52,7 @@ Conflicts declaration:
 | P09  |                          |                           |                                 |
 ```
 
-After recording your findings, see the [completed P01–P09 review](regulatory-audit-r1-review-record.md)
+After recording your findings, see the [P01–P09 self-review](regulatory-audit-r1-review-record.md)
 for the earlier observations and decision.
 
 Gate 1 replay and AGC source access are tracked separately in the [AGC access thread](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#discussion_r4889293616).

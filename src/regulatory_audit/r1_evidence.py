@@ -268,7 +268,13 @@ def _assess_retention(
     if gate is not None:
         return gate
     cutoff = _utc(as_of)
-    if cutoff is None or not (_usable_ref(scope) and deadlines and all(map(_usable_ref, deadlines))):
+    if (
+        cutoff is None
+        or not _usable_ref(scope)
+        or not isinstance(deadlines, Mapping)
+        or not deadlines
+        or not all(map(_usable_ref, deadlines))
+    ):
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
 
     if not isinstance(observations, tuple):

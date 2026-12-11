@@ -287,3 +287,14 @@ def test_retention_with_unavailable_deadline(assess, reason: str, records: tuple
     assert assess(True, SCOPE, _MissingDeadline(), records, AS_OF) == Result(
         State.UNDETERMINED, f"{reason}_evidence_unsettled", tuple(record.evidence_ref for record in records)
     )
+
+
+@pytest.mark.parametrize(
+    ("assess", "reason"),
+    [(assess_provider_retention, "provider_retention"), (assess_deployer_retention, "deployer_retention")],
+)
+@pytest.mark.parametrize("deadlines", [("log",), "log", 123])
+def test_retention_rejects_non_mapping_deadlines(assess, reason: str, deadlines: object) -> None:
+    """A malformed inventory cannot settle the retention scope."""
+    evidence = cast(Mapping[str, datetime], deadlines)
+    assert assess(True, SCOPE, evidence, (), AS_OF) == Result(State.UNDETERMINED, f"{reason}_scope_unsettled")

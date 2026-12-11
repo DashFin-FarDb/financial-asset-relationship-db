@@ -1,4 +1,4 @@
-# Completed DAS-118 review of P01–P09
+# DAS-118 self-review of P01–P09
 
 - Reviewer as recorded: Mohamed Mohamed
 - Date and time as recorded: 11 December 2026, 20:01
@@ -6,7 +6,7 @@
 - Conflicts declaration: No conflicts to declare
 - Confirmation: [Reviewer reply on PR #2097](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#issuecomment-7637444464)
 
-The table preserves the original observations. It covers the first nine product cases.
+The recorded reviewer also authored proposed P01–P09 materials. The table preserves that self-review. Independent review is pending from someone who did not write the proposed mappings or expectations.
 
 | Case | Applicability and source    | Expected state and reason                                                                                                                               | Evidence gap or judgement point                                         |
 | ---- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
