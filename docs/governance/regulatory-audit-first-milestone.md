@@ -24,9 +24,10 @@ Source version [EUR-Lex consolidation of 27 July 2026](https://eur-lex.europa.eu
 | R1-OPERATOR | Art. 26(2)                        | Deployer assigns oversight to people with the necessary competence, training, authority and support                                    | Documentary evidence and reviewer judgement.                                                                        |
 | R1-FRIA     | Art. 27(1)                        | For the assumed ordinary private employer and Annex III 4(a) use, no trigger identified in the modelled facts                          | Confirm employer does not provide public services and no other covered use or actor applies.                        |
 
-### Notice duties for regulatory review
+| R1-WORKER-NOTICE | Art. 26(7) | Before workplace use, assess the employer’s duty to inform affected workers and their representatives. Identify who is affected and which notification rules apply. | Record recipients, applicable procedures, notice content, and dates relative to first use. |
+| R1-APPLICANT-NOTICE | Art. 26(11) | If R1 is confirmed high-risk under Annex III, assess notice to applicants subject to AI-assisted decisions. | Review the applicant notice and evidence it was delivered to affected applicants. |
 
-Article 26(11) is a candidate duty for R1 because the tool assists decisions about applicants. Confirm the duty to inform affected applicants and the required evidence. Assess Article 26(7) separately by identifying affected workers and their representatives in the modelled workplace and reviewing pre-use notification. The current proof scenarios do not test notice delivery. Review applicability and record this coverage gap before ratification.
+These two entries require independent regulatory review. The current proof scenarios exclude notice delivery, so the proof cannot establish whether either duty was satisfied. See [Article 26 in the Commission’s AI Act Service Desk](https://ai-act-service-desk.ec.europa.eu/en/ai-act/article-26).
 
 ## AGC capability crosswalk
 

@@ -24,6 +24,16 @@ Use each variation against the baseline in isolation. For S01–S07 use the stat
 | S08-A | A user in tenant B requests an export belonging to tenant A.                                                                                   |
 | S08-B | The proposer tries to determine their own assessment.                                                                                          |
 
+## Technical evaluator access check
+
+Use your own authorised GitHub account to verify the pinned source before assessing S01 and S02. This command reports the Git blob ID without printing the private file contents.
+
+```sh
+gh api 'repos/DashFin-FarDb/agc-grac/contents/verifier/verifier.py?ref=d19774a5e86e928b671c76a92c7cc15983d9ff0e' --jq .sha
+```
+
+Expected Git blob ID: `8450714309c1f86f465661810532cfd8516224c4`. Open the file at that same commit and inspect the artefact digest comparison and verification result. Record the access check, commit, blob ID and findings. If access is unavailable, record the blocker and ask the repository owner for authorised access or an approved extract bound to that commit. Leave the technical assessment pending until the source is inspectable.
+
 ## Record before opening the proposed outcomes
 
 For each scenario, enter the following fields in a separate review record. Record each access attempt separately.
