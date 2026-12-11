@@ -4,6 +4,10 @@
 
 [DAS-118](https://linear.app/dashfin/issue/DAS-118) and [GitHub #2098](https://github.com/DashFin-FarDb/financial-asset-relationship-db/issues/2098) track the internal assertion expressibility assessment. The review base is FarDb main at `6b6622af81d1bf349009c33ea585e7da9a9fcf56`. Start with the [independent review brief](regulatory-audit-independent-review.md). The R1 cases remain unfrozen pending review and resolution of disagreements.
 
+## DAS-118 decision
+
+**Proceed with the next R1 product stage.** The decision is based on the [completed P01–P09 review](regulatory-audit-independent-review.md#copyable-case-record). The next stage will plan which uncovered clauses to map and test. The findings support continuing the bounded assertion work and leave the wider obligation coverage open. Keep the draft PR and R1 fixtures unfrozen while planning.
+
 ## Reference case R1
 
 Model a fictional EU employer using a vendor's AI screening tool to rank synthetic applications for recruiter review. The vendor supplies the ranking system under its name and the employer uses it in the EU. Recruiters see scores, can override rankings before deciding whom to interview, and retain a review record. Ranking materially influences screening. Assume a new deployment on 1 March 2028 with no pre-existing deployment or subsequent modification in the baseline. Version 2 changes the ranking configuration. The dossier distinguishes a human oversight design claim from a claim about actual use. The case is provisional pending regulatory and independent review.
@@ -65,7 +69,7 @@ Assess each case independently using the [input brief](regulatory-audit-independ
 
 ## Separate machinery evidence
 
-AGC verification at `d19774a5e86e928b671c76a92c7cc15983d9ff0e` and the synthetic Gate 1 replay address bundle integrity. They contribute no regulatory obligation coverage in DAS-118. Tenant isolation, self-approval rejection and raw evidence consistency checks belong in separate machinery acceptance. The open AGC access thread tracks evaluator access for that work.
+AGC verification at `d19774a5e86e928b671c76a92c7cc15983d9ff0e` and the synthetic Gate 1 replay address bundle integrity. They contribute no regulatory obligation coverage in DAS-118. Tenant isolation, self-approval rejection and raw evidence consistency checks belong in separate machinery acceptance. The AGC access thread is for any unresolved access or source identity issue.
 
 Authorised real-evidence calibration is a later step. Capture reviewers’ fact and judgement records independently before comparing them. Differences in settled facts or interpretations are findings. Different results on identical settled inputs, rule version and assessment date indicate a determinism defect.
 
@@ -79,8 +83,8 @@ gh api 'repos/DashFin-FarDb/agc-grac/contents/verifier/verifier.py?ref=d19774a5e
 
 Compare the command output with the expected Git blob ID `8450714309c1f86f465661810532cfd8516224c4`.
 
-- If it matches, record the evaluator’s access confirmation and the observed blob ID in the AGC thread.
-- If it differs, record the expected and observed IDs in the AGC thread. Stop and leave the Gate 1 technical assessment pending until the pinned source is verified.
-- If the command fails or returns no ID, record the access blocker and leave the assessment pending.
+A match completes the access and file identity check. The matching blob ID is already in the [completed review record](regulatory-audit-independent-review.md#copyable-case-record). Use that entry as evidence without rerunning the command or posting a duplicate confirmation.
 
-This check is separate from the DAS-118 review.
+If the ID differs or the command fails, use the [AGC access thread](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#discussion_r4889293616) to resolve the mismatch or access blocker before assessing Gate 1.
+
+A Gate 1 replay is a separate step. If a replay is needed, run `python3 -m verifier` from the pinned AGC checkout using the existing synthetic Gate 1 bundle, then compare the baseline and altered-bundle results with the existing replay evidence. Keep that assessment separate from DAS-118.

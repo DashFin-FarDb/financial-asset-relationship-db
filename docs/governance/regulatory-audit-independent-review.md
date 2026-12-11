@@ -1,6 +1,6 @@
 # Independent internal review brief for R1
 
-**Status:** Proposed inputs and outcomes for DAS-118. The R1 fixtures remain unfrozen.
+**DAS-118 decision: Proceed** with the next R1 product stage based on the completed P01–P09 review below. The scenarios and expected outcomes remain provisional, and the R1 fixtures remain unfrozen.
 
 ## Case supplied to the reviewer
 
@@ -29,7 +29,7 @@ One internal reviewer who did not write the proposed mappings or expectations ca
 1. Record reviewer and date, source edition, conflicts, and each case’s expected state and reason before comparison. Keep supported facts, human determinations and missing evidence distinct.
 2. Cite the [versioned statutory text](https://eur-lex.europa.eu/eli/reg/2024/1689/2026-07-27/eng) and any applicable amendments or guidance. Review the obligation matrix for legal fidelity, trigger and exception coverage, evidence needed, expressibility category and uncovered clauses. Record counts by category against the number of scoped obligations. A narrow executable assertion earns coverage only for the clause it actually checks.
 3. Compare with the [proposed outcomes](regulatory-audit-first-milestone.md#proposed-product-case-outcomes). Record disagreements with the source or evidence, resolution owner, and disposition. Mark cases without executable logic as untested.
-4. Recommend **proceed, narrow or hold** for the next product step. Keep the PR in draft and the R1 fixtures unfrozen until the review is recorded and disagreements are resolved.
+4. The decision for this review is **proceed**. Use the recorded findings when planning the next product stage. Keep the PR in draft and the R1 fixtures unfrozen.
 
 ### Copyable case record
 
