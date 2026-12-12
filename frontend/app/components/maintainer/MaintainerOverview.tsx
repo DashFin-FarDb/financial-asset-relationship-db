@@ -7,7 +7,13 @@ import InstitutionalSLAPanel from "../InstitutionalSLAPanel";
 import ResourceStatus from "../workspace/ResourceStatus";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 
-function resourceLabel({ error, loading }: { error: string | null; loading: boolean }) {
+function resourceLabel({
+  error,
+  loading,
+}: {
+  error: string | null;
+  loading: boolean;
+}) {
   if (error) return "Attention";
   return loading ? "Loading" : "Available";
 }

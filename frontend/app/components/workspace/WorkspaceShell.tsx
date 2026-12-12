@@ -223,7 +223,9 @@ export default function WorkspaceShell({
             </div>
           </header>
           <p className="workspace-section">
-            <Link href={`/regulatory-audit#${active}`}>Regulatory audit walkthrough</Link>
+            <Link href={`/regulatory-audit#${active}`}>
+              Regulatory audit walkthrough
+            </Link>
           </p>
           {children}
         </section>
