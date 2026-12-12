@@ -13,131 +13,140 @@ type Assertion = {
   gap: string;
 };
 
+function auditCase(
+  outcome: Outcome,
+  reason: string,
+  evidence: readonly string[],
+  gap: string,
+) {
+  return { outcome, reason, evidence, gap };
+}
+
 const assertions = [
   {
     id: "R1-OPERATOR",
     label: "Oversight assignments",
     cases: [
-      {
-        outcome: "True",
-        reason: "required_assignments_supported",
-        evidence: ["roster-current", "training-record-1"],
-        gap: "Human determination of competence, training, authority and support remains subject to review.",
-      },
-      {
-        outcome: "False",
-        reason: "required_function_unassigned",
-        evidence: ["roster-current"],
-        gap: "The complete roster identifies an unassigned required function.",
-      },
-      {
-        outcome: "Undetermined",
-        reason: "roster_missing",
-        evidence: [],
-        gap: "No oversight assignment roster was supplied.",
-      },
-      {
-        outcome: "Undetermined",
-        reason: "assignment_evidence_incomplete",
-        evidence: ["assignment-screening"],
-        gap: "The second required assignment has no record.",
-      },
-      {
-        outcome: "Not Applicable",
-        reason: "high_risk_exception",
-        evidence: ["reviewed-exception"],
-        gap: "The reviewed exception determination excludes this high-risk duty.",
-      },
+      auditCase(
+        "True",
+        "required_assignments_supported",
+        ["roster-current", "training-record-1"],
+        "Human determination of competence, training, authority and support remains subject to review.",
+      ),
+      auditCase(
+        "False",
+        "required_function_unassigned",
+        ["roster-current"],
+        "The complete roster identifies an unassigned required function.",
+      ),
+      auditCase(
+        "Undetermined",
+        "roster_missing",
+        [],
+        "No oversight assignment roster was supplied.",
+      ),
+      auditCase(
+        "Undetermined",
+        "assignment_evidence_incomplete",
+        ["assignment-screening"],
+        "The second required assignment has no record.",
+      ),
+      auditCase(
+        "Not Applicable",
+        "high_risk_exception",
+        ["reviewed-exception"],
+        "The reviewed exception determination excludes this high-risk duty.",
+      ),
     ],
   },
   {
     id: "R1-CONTROL",
     label: "Human override observation",
     cases: [
-      {
-        outcome: "Undetermined",
-        reason: "conflicting_override_observations",
-        evidence: ["override-observation-a", "override-observation-b"],
-        gap: "An independent reviewer must determine which record is authoritative.",
-      },
-      {
-        outcome: "Undetermined",
-        reason: "override_evidence_version_mismatch",
-        evidence: ["override-version-1"],
-        gap: "The observation is bound to version 1 while the assessed system is version 2.",
-      },
-      {
-        outcome: "True",
-        reason: "override_observed",
-        evidence: ["override-version-2"],
-        gap: "This confirms the selected observation only. It does not establish broader operational performance.",
-      },
-      {
-        outcome: "False",
-        reason: "override_failed",
-        evidence: ["override-version-2"],
-        gap: "The selected bound observation records an unsuccessful override.",
-      },
+      auditCase(
+        "Undetermined",
+        "conflicting_override_observations",
+        ["override-observation-a", "override-observation-b"],
+        "An independent reviewer must determine which record is authoritative.",
+      ),
+      auditCase(
+        "Undetermined",
+        "override_evidence_version_mismatch",
+        ["override-version-1"],
+        "The observation is bound to version 1 while the assessed system is version 2.",
+      ),
+      auditCase(
+        "True",
+        "override_observed",
+        ["override-version-2"],
+        "This confirms the selected observation only. It does not establish broader operational performance.",
+      ),
+      auditCase(
+        "False",
+        "override_failed",
+        ["override-version-2"],
+        "The selected bound observation records an unsuccessful override.",
+      ),
     ],
   },
   {
     id: "R1-NOTICE",
     label: "Applicant and worker notices",
     cases: [
-      {
-        outcome: "True",
-        reason: "notice_supported",
-        evidence: ["cohort-reviewed", "notice-records"],
-        gap: "The assertion checks reviewed recipients and recorded timing. It does not judge notice adequacy.",
-      },
-      {
-        outcome: "False",
-        reason: "notice_failed",
-        evidence: ["recipient-miss"],
-        gap: "A reviewed record confirms a missed or late required notice.",
-      },
-      {
-        outcome: "Undetermined",
-        reason: "notice_evidence_unsettled",
-        evidence: ["partial-cohort"],
-        gap: "The recipient set or notification evidence is incomplete or conflicting.",
-      },
-      {
-        outcome: "Not Applicable",
-        reason: "article_26_duty_excluded",
-        evidence: ["applicability-review"],
-        gap: "A settled applicability decision excludes the duty.",
-      },
+      auditCase(
+        "True",
+        "notice_supported",
+        ["cohort-reviewed", "notice-records"],
+        "The assertion checks reviewed recipients and recorded timing. It does not judge notice adequacy.",
+      ),
+      auditCase(
+        "False",
+        "notice_failed",
+        ["recipient-miss"],
+        "A reviewed record confirms a missed or late required notice.",
+      ),
+      auditCase(
+        "Undetermined",
+        "notice_evidence_unsettled",
+        ["partial-cohort"],
+        "The recipient set or notification evidence is incomplete or conflicting.",
+      ),
+      auditCase(
+        "Not Applicable",
+        "article_26_duty_excluded",
+        ["applicability-review"],
+        "A settled applicability decision excludes the duty.",
+      ),
     ],
   },
   {
     id: "R1-LOG",
     label: "Provider and deployer logs",
     cases: [
-      {
-        outcome: "True",
-        reason: "retention_supported",
-        evidence: ["log-inventory", "retention-observation"],
-        gap: "The assertion checks reviewed inventory and observed retention through reviewed deadlines.",
-      },
-      {
-        outcome: "False",
-        reason: "retention_failed",
-        evidence: ["early-deletion"],
-        gap: "A record confirms deletion before the applicable deadline.",
-      },
-      {
-        outcome: "Undetermined",
-        reason: "retention_evidence_unsettled",
-        evidence: ["partial-retention"],
-        gap: "Custody, inventory, deadline or continuity evidence remains unresolved.",
-      },
-      {
-        outcome: "Not Applicable",
-        reason: "article_19_duty_excluded",
-        evidence: ["applicability-review"],
-        gap: "A settled applicability decision excludes the duty.",
-      },
+      auditCase(
+        "True",
+        "retention_supported",
+        ["log-inventory", "retention-observation"],
+        "The assertion checks reviewed inventory and observed retention through reviewed deadlines.",
+      ),
+      auditCase(
+        "False",
+        "retention_failed",
+        ["early-deletion"],
+        "A record confirms deletion before the applicable deadline.",
+      ),
+      auditCase(
+        "Undetermined",
+        "retention_evidence_unsettled",
+        ["partial-retention"],
+        "Custody, inventory, deadline or continuity evidence remains unresolved.",
+      ),
+      auditCase(
+        "Not Applicable",
+        "article_19_duty_excluded",
+        ["applicability-review"],
+        "A settled applicability decision excludes the duty.",
+      ),
     ],
   },
 ] as const;
