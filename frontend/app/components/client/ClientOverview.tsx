@@ -178,7 +178,7 @@ export default function ClientOverview() {
             <h2 id="service-title">Review the tenant service report</h2>
           </div>
           <span className="workspace-badge workspace-badge--amber">
-            Authenticated
+            Sign-in required
           </span>
         </div>
         <InstitutionalSLAPanel />
@@ -203,27 +203,32 @@ export default function ClientOverview() {
         <OnboardingHub />
       </section>
 
-      {metricData && (
-        <section
-          className="workspace-section workspace-section--secondary"
-          aria-label="Available graph metrics"
-        >
-          <div className="workspace-section__heading">
-            <div>
-              <span className="workspace-kicker">Analytical detail</span>
-              <h2>Graph profile</h2>
-            </div>
-            <button
-              type="button"
-              className="workspace-text-button"
-              onClick={retryMetrics}
-            >
-              Refresh metrics
-            </button>
+      <section
+        className="workspace-section workspace-section--secondary"
+        aria-label="Available graph metrics"
+      >
+        <div className="workspace-section__heading">
+          <div>
+            <span className="workspace-kicker">Analytical detail</span>
+            <h2>Graph profile</h2>
           </div>
-          <MetricsDashboard metrics={metricData} />
-        </section>
-      )}
+          <button
+            type="button"
+            className="workspace-text-button"
+            onClick={retryMetrics}
+          >
+            Refresh metrics
+          </button>
+        </div>
+        <ResourceStatus
+          label="graph metrics"
+          loading={metrics.loading}
+          error={metrics.error}
+          hasData={Boolean(metricData)}
+          onRetry={retryMetrics}
+        />
+        {metricData && <MetricsDashboard metrics={metricData} />}
+      </section>
     </div>
   );
 }

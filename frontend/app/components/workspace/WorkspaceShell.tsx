@@ -172,6 +172,11 @@ export default function WorkspaceShell({
                 <Link
                   key={item.href}
                   href={item.href}
+                  onNavigate={() => {
+                    if (pathname === itemPath) {
+                      setHash(itemHash ? `#${itemHash}` : "");
+                    }
+                  }}
                   className={
                     isCurrent
                       ? "workspace-nav__item workspace-nav__item--active"

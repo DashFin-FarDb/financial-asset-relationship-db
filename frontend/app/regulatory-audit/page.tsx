@@ -142,13 +142,6 @@ const assertions = [
   },
 ] as const;
 
-const outcomeOrder: Outcome[] = [
-  "True",
-  "False",
-  "Undetermined",
-  "Not Applicable",
-];
-
 function selectAssertion(sectionIndex: number, caseIndex: number): Assertion {
   const section = assertions[sectionIndex];
   const selected = section.cases[caseIndex];
@@ -215,16 +208,11 @@ export default function RegulatoryAuditPage() {
           value={caseIndex}
           onChange={(event) => setCaseIndex(Number(event.target.value))}
         >
-          {outcomeOrder.map((outcome) => {
-            const index = section.cases.findIndex(
-              (item) => item.outcome === outcome,
-            );
-            return index >= 0 ? (
-              <option value={index} key={outcome}>
-                {outcome}
-              </option>
-            ) : null;
-          })}
+          {section.cases.map((item, index) => (
+            <option value={index} key={item.reason}>
+              {item.outcome} · {item.reason}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -240,7 +228,7 @@ export default function RegulatoryAuditPage() {
         </button>
       </nav>
 
-      <div aria-live="polite" className="audit-view-grid">
+      <div className="audit-view-grid">
         <section
           id="client"
           tabIndex={-1}
@@ -250,7 +238,7 @@ export default function RegulatoryAuditPage() {
           <p className="audit-eyebrow">Client view</p>
           <h2 id="client-heading">{section.label}</h2>
           <p>{selected.obligation} · EU recruitment assessment</p>
-          <p className={outcomeClass(selected.outcome)}>{selected.outcome}</p>
+          <p role="status" className={outcomeClass(selected.outcome)}>{selected.outcome}</p>
           <dl>
             <dt>Reason</dt>
             <dd>
