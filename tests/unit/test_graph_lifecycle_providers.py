@@ -192,30 +192,42 @@ def test_build_rebuild_graph_uses_cache_when_available(
     assert source == "cache"
 
 
+@pytest.mark.parametrize("cache_path", [None, "real-data.json"])
 def test_build_rebuild_graph_uses_real_data_when_enabled(
     monkeypatch: pytest.MonkeyPatch,
+    cache_path: str | None,
 ) -> None:
     """build_rebuild_graph must use real data fetcher when enabled."""
     expected_graph = AssetRelationshipGraph()
+    cancel = threading.Event()
+    checkpoint = {"position": 3}
+    callback = MagicMock()
+    persisted: list[object] = []
 
     class MockFetcher:
         """Mock RealDataFetcher for unit testing."""
 
         def __init__(self, *args: object, **kwargs: object) -> None:
-            """Initialize mock fetcher."""
+            """Check network and cache settings without making requests."""
+            assert kwargs == {"cache_path": cache_path, "enable_network": True}
 
         def fetch_raw_data_with_source(self, cancel_event: object = None) -> tuple[dict, list, str]:
             """Return mock raw data."""
+            assert cancel_event is cancel
             return ({}, [], "real_data")
 
         def _persist_cache(self, graph: object) -> None:
-            """Mock cache persistence without disk writes."""
+            """Record cache writes without disk access."""
+            persisted.append(graph)
 
     class MockExecutor:
         """Mock RebuildExecutor for unit testing."""
 
         def run_rebuild(self, **kwargs: object) -> AssetRelationshipGraph:
             """Return the test graph from the mocked executor."""
+            assert kwargs["cancel_event"] is cancel
+            assert kwargs["on_checkpoint"] is callback
+            assert kwargs["initial_checkpoint"] is checkpoint
             return expected_graph
 
     monkeypatch.setattr("src.data.real_data_fetcher.RealDataFetcher", MockFetcher)
@@ -224,9 +236,13 @@ def test_build_rebuild_graph_uses_real_data_when_enabled(
     settings = providers.GraphLifecycleSettings(
         graph_cache_path=None,
         use_real_data_fetcher=True,
+        real_data_cache_path=cache_path,
     )
-    graph, source = providers.build_rebuild_graph(settings)
+    graph, source = providers.build_rebuild_graph(
+        settings, on_checkpoint=callback, initial_checkpoint=checkpoint, cancel_event=cancel
+    )
 
+    assert persisted == ([expected_graph] if cache_path else [])
     assert graph is expected_graph
     assert source == "real_data"
 

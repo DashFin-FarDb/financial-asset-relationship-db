@@ -281,6 +281,36 @@ def resolve_durable_graph_persistence_url(database_url: str | None) -> str:
     return resolved_url
 
 
+def _rebuild_from_real_data(
+    settings: GraphLifecycleSettings,
+    *,
+    on_checkpoint: Callable[[dict[str, Any]], None] | None,
+    initial_checkpoint: dict[str, Any] | None,
+    cancel_event: threading.Event | None,
+) -> tuple[AssetRelationshipGraph, GraphRebuildSource]:
+    """Fetch the configured source, resume the rebuild and cache a completed graph when enabled."""
+    from src.data.real_data_fetcher import RealDataFetcher
+
+    fetcher = RealDataFetcher(cache_path=settings.real_data_cache_path, enable_network=True)
+    assets, events, raw_source = fetcher.fetch_raw_data_with_source(cancel_event=cancel_event)
+    source = cast(GraphRebuildSource, raw_source)
+
+    from src.logic.rebuild_executor import RebuildExecutor
+
+    graph = RebuildExecutor().run_rebuild(
+        assets=assets,
+        regulatory_events=events,
+        on_checkpoint=on_checkpoint,
+        initial_checkpoint=initial_checkpoint,
+        cancel_event=cancel_event,
+    )
+
+    if settings.real_data_cache_path:
+        fetcher._persist_cache(graph)  # pylint: disable=protected-access
+
+    return graph, source
+
+
 def build_rebuild_graph(
     settings: GraphLifecycleSettings,
     *,
@@ -324,27 +354,12 @@ def build_rebuild_graph(
             return graph, source
 
         if settings.use_real_data_fetcher:
-            from src.data.real_data_fetcher import RealDataFetcher
-
-            fetcher = RealDataFetcher(cache_path=settings.real_data_cache_path, enable_network=True)
-            assets, events, raw_source = fetcher.fetch_raw_data_with_source(cancel_event=cancel_event)
-            source = cast(GraphRebuildSource, raw_source)
-
-            from src.logic.rebuild_executor import RebuildExecutor
-
-            graph = RebuildExecutor().run_rebuild(
-                assets=assets,
-                regulatory_events=events,
+            return _rebuild_from_real_data(
+                settings,
                 on_checkpoint=on_checkpoint,
                 initial_checkpoint=initial_checkpoint,
                 cancel_event=cancel_event,
             )
-
-            if settings.real_data_cache_path:
-                # Still persist to cache if configured
-                fetcher._persist_cache(graph)  # pylint: disable=protected-access
-
-            return (graph, source)
 
         raise AuthoritativeGraphUnavailableError("No valid rebuild source available.")
     except DataAcquisitionIncompleteError:
