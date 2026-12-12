@@ -1,0 +1,23 @@
+docs/governance/regulatory-audit-first-milestone.md
+  s_18b7ac00e135de::t_029e68c8de3b4a 17,23-24
+src/regulatory_audit/r1_routing.py
+  s_18b7ac00e135de::t_24901aea3ef381 43-55,69
+tests/unit/test_r1_routing.py
+  s_18b7ac00e135de::t_565be7c4c60579 11,93-111
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8a762ee364ee34c75b438815b4a1c1bde8a88244",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
