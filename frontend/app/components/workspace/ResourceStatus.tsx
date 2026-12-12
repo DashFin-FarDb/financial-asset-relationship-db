@@ -17,7 +17,11 @@ export default function ResourceStatus({
 }: ResourceStatusProps) {
   if (loading && !hasData) {
     return (
-      <div className="resource-status resource-status--loading" role="status" aria-live="polite">
+      <div
+        className="resource-status resource-status--loading"
+        role="status"
+        aria-live="polite"
+      >
         <span className="resource-status__pulse" aria-hidden="true" />
         <span>Loading {label.toLowerCase()}…</span>
       </div>
@@ -27,8 +31,13 @@ export default function ResourceStatus({
   if (error && hasData) {
     return (
       <div className="resource-status resource-status--stale" role="status">
-        <span><strong>Showing retained {label.toLowerCase()}.</strong> Latest refresh did not complete.</span>
-        <button type="button" onClick={onRetry}>Retry</button>
+        <span>
+          <strong>Showing retained {label.toLowerCase()}.</strong> Latest
+          refresh did not complete.
+        </span>
+        <button type="button" onClick={onRetry}>
+          Retry
+        </button>
       </div>
     );
   }
@@ -37,7 +46,9 @@ export default function ResourceStatus({
     return (
       <div className="resource-status resource-status--error" role="alert">
         <span>{error}</span>
-        <button type="button" onClick={onRetry}>Retry</button>
+        <button type="button" onClick={onRetry}>
+          Retry
+        </button>
       </div>
     );
   }

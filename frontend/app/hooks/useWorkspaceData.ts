@@ -75,7 +75,8 @@ export function useWorkspaceData(): WorkspaceData {
           setVisualization((current) => ({
             ...current,
             loading: false,
-            error: "Relationship graph is unavailable. Retry the request to refresh.",
+            error:
+              "Relationship graph is unavailable. Retry the request to refresh.",
           }));
         }
       });

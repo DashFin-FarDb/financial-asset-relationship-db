@@ -35,10 +35,9 @@ describe("/maintainer route", () => {
   it("preserves maintainer section links at the route boundary", () => {
     render(<MaintainerWorkspacePage />);
 
-    expect(screen.getByRole("link", { name: /Graph Diagnostics/ })).toHaveAttribute(
-      "href",
-      "/maintainer#diagnostics",
-    );
+    expect(
+      screen.getByRole("link", { name: /Graph Diagnostics/ }),
+    ).toHaveAttribute("href", "/maintainer#diagnostics");
     expect(screen.getByRole("link", { name: /Governance/ })).toHaveAttribute(
       "href",
       "/maintainer#governance",

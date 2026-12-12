@@ -27,18 +27,18 @@ describe("/workspace route", () => {
       screen.getByRole("heading", { name: "Financial intelligence workspace" }),
     ).toBeInTheDocument();
     expect(screen.getByTestId("client-overview")).toBeInTheDocument();
-    expect(
-      screen.getByRole("link", { name: /^Overview/ }),
-    ).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: /^Overview/ })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
   });
 
   it("preserves client section links at the route boundary", () => {
     render(<ClientWorkspacePage />);
 
-    expect(screen.getByRole("link", { name: /Asset Explorer/ })).toHaveAttribute(
-      "href",
-      "/workspace#assets",
-    );
+    expect(
+      screen.getByRole("link", { name: /Asset Explorer/ }),
+    ).toHaveAttribute("href", "/workspace#assets");
     expect(
       screen.getByRole("link", { name: /Relationship Explorer/ }),
     ).toHaveAttribute("href", "/workspace#relationships");
@@ -55,14 +55,13 @@ describe("/workspace route", () => {
     fireEvent(window, new HashChangeEvent("hashchange"));
 
     await waitFor(() => {
-      expect(screen.getByRole("link", { name: /Asset Explorer/ })).toHaveAttribute(
-        "aria-current",
-        "location",
-      );
+      expect(
+        screen.getByRole("link", { name: /Asset Explorer/ }),
+      ).toHaveAttribute("aria-current", "location");
     });
-    expect(
-      screen.getByRole("link", { name: /^Overview/ }),
-    ).not.toHaveAttribute("aria-current");
+    expect(screen.getByRole("link", { name: /^Overview/ })).not.toHaveAttribute(
+      "aria-current",
+    );
   });
 
   it("activates a client section on initial deep-link load and returns to overview when cleared", async () => {
@@ -79,9 +78,10 @@ describe("/workspace route", () => {
     fireEvent(window, new HashChangeEvent("hashchange"));
 
     await waitFor(() => {
-      expect(
-        screen.getByRole("link", { name: /^Overview/ }),
-      ).toHaveAttribute("aria-current", "page");
+      expect(screen.getByRole("link", { name: /^Overview/ })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
     });
   });
 });
