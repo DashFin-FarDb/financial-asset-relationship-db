@@ -2,12 +2,8 @@
 
 ## Scope
 
-Implemented on branch `design/client-maintainer-workspaces` in the isolated worktree `C:\Users\Mo\far-db-ui-worktree`.
+The workspace surfaces and R1 walkthrough are tracked in draft PR #2099 against `main`.
 
-- Exact base ref: `origin/main`
-- Base SHA: `6b6622af81d1bf349009c33ea585e7da9a9fcf56`
-- Current HEAD SHA: `6b6622af81d1bf349009c33ea585e7da9a9fcf56`
-- Commit status: changes are uncommitted; no commit, merge, pull request, or deployment was performed.
 - Authorized scope: `frontend/**` only.
 - Backend, schema, API contract, authentication, deployment, and privileged-control changes: none.
 
@@ -18,7 +14,9 @@ The existing demonstrator remains available at `/`. Its header now links to the 
 - `/workspace` — FarDb Intelligence, for client analysis and governed relationship investigation.
 - `/maintainer` — FarDb Operations, for read-only system inspection and evidence-oriented diagnosis.
 
-Both routes share a shell, workspace switcher, publication-context ribbon, responsive navigation, typography, color tokens, and resource-state language.
+The `/regulatory-audit` walkthrough shows assertion outcomes in Client, evidence references and coverage gaps in Maintainer, and Gate 1 verification status in the AGC certificate view.
+
+Both workspace routes share a shell, workspace switcher, publication-context ribbon, responsive navigation, typography, color tokens, and resource-state language.
 
 The client workspace composes existing production components for metrics, graph visualization, assets, institutional service reporting, and onboarding. The maintainer workspace composes the same supported read models while making unsupported infrastructure telemetry and administrative controls explicit instead of fabricating them.
 
@@ -34,7 +32,9 @@ Relationship concepts remain separate: relationship strength, assertion confiden
 - `frontend/app/components/maintainer/MaintainerOverview.tsx` — maintainer operations workspace composition.
 - `frontend/app/hooks/useWorkspaceData.ts` — shared independent metrics/visualization loader with retry and retained-data behavior.
 - `frontend/app/workspace/page.tsx` — client route with required Suspense boundary for the existing asset query consumer.
-- `frontend/app/maintainer/page.tsx` — maintainer route with required Suspense boundary.
+- `frontend/app/maintainer/page.tsx` — maintainer route.
+- `frontend/app/regulatory-audit/page.tsx` — R1 walkthrough.
+- `frontend/e2e/r1-ui-walkthrough.spec.ts` — desktop and mobile browser checks.
 - `frontend/UI_IMPLEMENTATION_REPORT.md` — this report.
 
 ## Validation
@@ -50,13 +50,10 @@ Passed:
 
 ## Browser acceptance
 
-Requested responsive browser inspection could not be executed. Both `npm run dev` and `npm start` failed with workstation error `ENOSPC: no space left on device`, and the browser could not reach `http://localhost:3000`.
-
-Therefore no screenshots are claimed and no visual acceptance result is asserted from code inspection alone. The implementation includes responsive rules for small mobile, tablet, laptop, and desktop widths, but those viewports still require executable inspection after disk space is restored.
+The R1 walkthrough spec checks the three views in local Chromium at 1440 × 900 and 390 × 844. It saves screenshots in the Playwright test output directory.
 
 ## Known limitations and deferred work
 
 - `/maintainer` is a presentation and navigation separation only; it is not an authorization boundary.
 - Historical infrastructure monitoring, cross-tenant administration, global asset text search, full ingestion pipeline management, and system-wide maintainer permissions remain unsupported by the existing API contract and are not rendered as controls.
 - Relationship selection remains driven by the existing visualization and `RelationshipExplanationPanel` behavior; the new shell makes the evidence model explicit but does not alter that component’s API.
-- No deployment or pull request was performed.

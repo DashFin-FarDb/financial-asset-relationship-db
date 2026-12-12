@@ -94,7 +94,7 @@ function WorkspaceMark() {
 
 function WorkspaceSwitch({ active }: Readonly<{ active: Workspace }>) {
   return (
-    <div className="workspace-switch" aria-label="Workspace selector">
+    <div className="workspace-switch" role="group" aria-label="Workspace selector">
       <Link
         className={active === "client" ? "workspace-switch__active" : ""}
         href="/workspace"

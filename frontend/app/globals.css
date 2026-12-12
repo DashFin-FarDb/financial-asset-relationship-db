@@ -8,7 +8,7 @@
   --fardb-paper: #f4f7fa;
   --fardb-panel: #ffffff;
   --fardb-line: #d9e2ec;
-  --fardb-teal: #168a82;
+  --fardb-teal: #10736c;
   --fardb-teal-soft: #e4f4f1;
   --fardb-amber: #a96d18;
   --fardb-amber-soft: #fff4dc;
@@ -32,11 +32,6 @@ body {
   text-wrap: pretty;
 }
 button,
-input,
-select {
-  font: inherit;
-}
-button,
 a {
   transition:
     color 160ms ease,
@@ -48,7 +43,7 @@ button:focus-visible,
 a:focus-visible,
 input:focus-visible,
 select:focus-visible {
-  outline: 3px solid rgb(22 138 130 / 35%);
+  outline: 3px solid var(--fardb-teal);
   outline-offset: 2px;
 }
 
@@ -314,7 +309,7 @@ select:focus-visible {
 .workspace-section--intro h2 {
   color: white;
 }
-.workspace-section p {
+.workspace-section p:not(.audit-outcome) {
   margin: 0;
   color: var(--fardb-muted);
   line-height: 1.65;
@@ -628,8 +623,8 @@ select:focus-visible {
   *::before,
   *::after {
     scroll-behavior: auto !important;
-    animation-duration: 0.01ms !important;
-    transition-duration: 0.01ms !important;
+    animation: none !important;
+    transition: none !important;
   }
 }
 /* Synthetic R1 regulatory walkthrough */
@@ -648,7 +643,7 @@ select:focus-visible {
   margin: 0.4rem 0 0.75rem;
 }
 .audit-eyebrow {
-  color: var(--muted-foreground, #53615b);
+  color: var(--fardb-muted);
   font-size: 0.8rem;
   font-weight: 650;
   letter-spacing: 0.08em;
@@ -728,7 +723,7 @@ select:focus-visible {
 }
 .audit-certificate {
   grid-column: 1 / -1;
-  border: 1px solid var(--border, #9ba49d);
+  border: 1px solid var(--fardb-line);
   border-radius: 0.5rem;
 }
 

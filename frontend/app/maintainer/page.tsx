@@ -1,4 +1,4 @@
-import { Suspense } from "react";
+import Link from "next/link";
 import WorkspaceShell from "../components/workspace/WorkspaceShell";
 import MaintainerOverview from "../components/maintainer/MaintainerOverview";
 
@@ -11,17 +11,9 @@ export default function MaintainerWorkspacePage() {
       summary="Inspect graph health, governance coverage, and readiness boundaries."
     >
       <p className="workspace-section">
-        <a href="/regulatory-audit#maintainer">Regulatory audit walkthrough</a>
+        <Link href="/regulatory-audit#maintainer">Regulatory audit walkthrough</Link>
       </p>
-      <Suspense
-        fallback={
-          <div className="workspace-section" role="status">
-            Loading operations workspace…
-          </div>
-        }
-      >
-        <MaintainerOverview />
-      </Suspense>
+      <MaintainerOverview />
     </WorkspaceShell>
   );
 }

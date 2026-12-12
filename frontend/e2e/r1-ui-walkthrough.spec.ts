@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 
-test("R1 walkthrough behavior and responsive layout", async ({ page }) => {
+test("R1 walkthrough behavior and responsive layout", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/regulatory-audit");
   await expect(
@@ -17,6 +17,8 @@ test("R1 walkthrough behavior and responsive layout", async ({ page }) => {
   await expect(
     page.getByText("required_function_unassigned").first(),
   ).toBeVisible();
+  await page.getByLabel("Expected state").selectOption({ label: "Undetermined · assignment_evidence_incomplete" });
+  await expect(page.locator("#client code")).toHaveText("assignment_evidence_incomplete");
   await page.getByLabel("Obligation").selectOption("3");
   await expect(page.getByText("retention_supported").first()).toBeVisible();
   await expect(
@@ -29,7 +31,7 @@ test("R1 walkthrough behavior and responsive layout", async ({ page }) => {
   );
   expect(desktopOverflow).toBe(false);
   await page.screenshot({
-    path: "/tmp/r1-walkthrough-desktop.png",
+    path: testInfo.outputPath("r1-walkthrough-desktop.png"),
     fullPage: true,
   });
 
@@ -49,7 +51,7 @@ test("R1 walkthrough behavior and responsive layout", async ({ page }) => {
   );
   expect(mobileOverflow).toBe(false);
   await page.screenshot({
-    path: "/tmp/r1-walkthrough-mobile.png",
+    path: testInfo.outputPath("r1-walkthrough-mobile.png"),
     fullPage: true,
   });
 });
