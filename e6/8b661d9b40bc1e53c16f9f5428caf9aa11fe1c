@@ -1,0 +1,29 @@
+frontend/UI_IMPLEMENTATION_REPORT.md
+  s_18b7ac00e135de::t_d62f2141cb36dc 5,17-19,35-37,53
+frontend/app/components/workspace/WorkspaceShell.tsx
+  s_18b7ac00e135de::t_fe1bac1321eb0f 97
+frontend/app/globals.css
+  s_18b7ac00e135de::t_baa2e68fb91c46 11,46,312,626-627,646,726
+frontend/app/maintainer/page.tsx
+  s_18b7ac00e135de::t_cc2206cfee8e2d 1,14,16
+frontend/app/workspace/page.tsx
+  s_18b7ac00e135de::t_67294c6d3a1d05 1,15
+frontend/e2e/r1-ui-walkthrough.spec.ts
+  s_18b7ac00e135de::t_2c96c834bc7a0e 3,20-21,34,54
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e68b661d9b40bc1e53c16f9f5428caf9aa11fe1c",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
