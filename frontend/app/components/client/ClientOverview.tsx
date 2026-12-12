@@ -105,7 +105,11 @@ function RelationshipPanel({
       headingId="relationship-title"
       eyebrow="Relationship explorer"
       title="Inspect the network in context"
-      aside={<span className="workspace-badge workspace-badge--neutral">Interactive graph</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--neutral">
+          Interactive graph
+        </span>
+      }
       resource={{
         label: "relationship graph",
         loading: resource.loading,
@@ -130,7 +134,11 @@ function AssetPanel() {
       headingId="asset-title"
       eyebrow="Asset explorer"
       title="Find the instrument behind the relationship"
-      aside={<span className="workspace-badge workspace-badge--teal">API-backed</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--teal">
+          API-backed
+        </span>
+      }
     >
       <AssetList />
     </WorkspaceSection>
@@ -178,7 +186,11 @@ function ServicePanel() {
       headingId="service-title"
       eyebrow="Institutional service"
       title="Review the tenant service report"
-      aside={<span className="workspace-badge workspace-badge--amber">Sign-in required</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--amber">
+          Sign-in required
+        </span>
+      }
     >
       <InstitutionalSLAPanel />
     </WorkspaceSection>
@@ -192,7 +204,11 @@ function OnboardingPanel() {
       headingId="onboarding-title"
       eyebrow="Institutional onboarding"
       title="Establish readiness without mutating the graph"
-      aside={<span className="workspace-badge workspace-badge--neutral">Guided workflow</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--neutral">
+          Guided workflow
+        </span>
+      }
     >
       <OnboardingHub />
     </WorkspaceSection>

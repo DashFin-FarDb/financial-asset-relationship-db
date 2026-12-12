@@ -119,7 +119,11 @@ function DiagnosticsPanel({
       headingId="diagnostics-title"
       eyebrow="Graph diagnostics"
       title="Inspect graph structure and resource health"
-      aside={<span className="workspace-badge workspace-badge--teal">Read model</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--teal">
+          Read model
+        </span>
+      }
       resource={{
         label: "graph metrics",
         loading: metrics.loading,
@@ -148,14 +152,16 @@ function PublicationGraphPanel({
       headingId="ops-graph-title"
       eyebrow="Network surface"
       title="Publication-shaped graph view"
-      aside={revision && (
-        <span
-          className="workspace-badge workspace-badge--neutral workspace-badge--revision"
-          title={`Revision ${revision}`}
-        >
-          Revision {revision}
-        </span>
-      )}
+      aside={
+        revision && (
+          <span
+            className="workspace-badge workspace-badge--neutral workspace-badge--revision"
+            title={`Revision ${revision}`}
+          >
+            Revision {revision}
+          </span>
+        )
+      }
       resource={{
         label: "relationship graph",
         loading: visualization.loading,
@@ -216,7 +222,11 @@ function ServicePanel() {
       headingId="ops-service-title"
       eyebrow="Service reporting"
       title="Coverage is not availability"
-      aside={<span className="workspace-badge workspace-badge--amber">Tenant-scoped</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--amber">
+          Tenant-scoped
+        </span>
+      }
     >
       <InstitutionalSLAPanel />
     </WorkspaceSection>
@@ -230,7 +240,11 @@ function ReadinessPanel() {
       headingId="agc-title"
       eyebrow="AGC and ingestion readiness"
       title="Certification boundary and airlock are inspectable through onboarding"
-      aside={<span className="workspace-badge workspace-badge--neutral">Authenticated workflow</span>}
+      aside={
+        <span className="workspace-badge workspace-badge--neutral">
+          Authenticated workflow
+        </span>
+      }
     >
       <OnboardingHub />
     </WorkspaceSection>
