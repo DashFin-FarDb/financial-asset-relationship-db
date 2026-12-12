@@ -1,0 +1,25 @@
+frontend/app/components/client/ClientOverview.tsx
+  s_18b7ac00e135de::t_384a103b16da02 8,102,105-115,122,128,130-133,136,176,178-181,184,190,192-195,198,207,209-212,220-228,230
+frontend/app/components/maintainer/MaintainerOverview.tsx
+  s_18b7ac00e135de::t_485549e705cb0d 7,117,119-129,132,146,148-165,172,214,216-219,222,228-234,236
+frontend/app/components/workspace/WorkspaceSection.tsx
+  s_18b7ac00e135de::t_1f88637bac17bd 1-48
+frontend/app/components/workspace/WorkspaceShell.tsx
+  s_18b7ac00e135de::t_5ba5ec84320f27 203-204,221
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d7dae4accf83eb0c25ebc2af1bd8d46c04bd56bd",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
