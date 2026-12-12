@@ -54,6 +54,7 @@ def test_agc_binds_applicant_notice_and_rejects_changed_content(tmp_path: Path) 
     python = os.environ.get("FARDB_R1_AGC_PYTHON", sys.executable)
 
     def agc(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        """Run a pinned AGC module or bundle preparation step."""
         if args[0] == "-m":
             args = (*args, "--lock", str(GATE / "gate3.lock.json"))
         return subprocess.run([python, *args], cwd=root, check=check, capture_output=True, text=True, timeout=30)
@@ -74,11 +75,12 @@ def test_agc_binds_applicant_notice_and_rejects_changed_content(tmp_path: Path) 
     gate = root / GATE
     for module in ("control", "engine", "reference"):
         output = gate / module
-        shutil.rmtree(output)
+        if output.exists():
+            shutil.rmtree(output)
         agc("-m", module, "--output-dir", str(output))
     for module, name in (("reconciliation", "reconciliation.json"), ("certificate", "certificate-manifest.json")):
         output = gate / name
-        output.unlink()
+        output.unlink(missing_ok=True)
         agc("-m", module, "--output-path", str(output))
     original = agc("-m", "verifier")
     assert original.stdout.startswith("PASS sha256:")

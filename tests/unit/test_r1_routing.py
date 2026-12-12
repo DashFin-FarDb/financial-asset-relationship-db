@@ -92,8 +92,8 @@ def test_prohibition_screening_is_independent(
     assert result == screening
 
 
-def test_screening_can_be_obtained_when_notice_export_is_invalid() -> None:
-    """A missing notice determination reference does not prevent screening."""
+def test_combined_export_rejects_missing_notice_reference() -> None:
+    """The combined export still requires a settled notice reference."""
     with pytest.raises(ValueError, match="Settled applicability requires"):
         assess_r1_use(
             route=ReviewedRoute("deployer", True, Applicability(True, Classification.EXEMPT), True),
@@ -106,6 +106,10 @@ def test_screening_can_be_obtained_when_notice_export_is_invalid() -> None:
             reviewed_prohibited_use=True,
             prohibition_review_ref="screen-review",
         )
+
+
+def test_standalone_prohibition_screening() -> None:
+    """Evaluate a reviewed prohibition without any notice inputs."""
     assert assess_prohibition_screening(True, "screen-review") == Result(
         State.FALSE, "reviewed_prohibition_found", ("screen-review",)
     )
