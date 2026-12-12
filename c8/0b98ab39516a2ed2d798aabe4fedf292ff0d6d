@@ -1,0 +1,31 @@
+frontend/UI_IMPLEMENTATION_REPORT.md
+  s_18b7ac00e135de::t_090d4fcbd6bdd3 53
+frontend/__tests__/app/useWorkspaceData.test.tsx
+  s_18b7ac00e135de::t_5e913d5cf3c42e 1-31
+frontend/app/components/maintainer/MaintainerOverview.tsx
+  s_18b7ac00e135de::t_3406e97131ecdc 92-94,98-100
+frontend/app/components/workspace/WorkspaceShell.tsx
+  s_18b7ac00e135de::t_bae4f322360c50 104,111
+frontend/app/globals.css
+  s_18b7ac00e135de::t_1c16666a786ec7 317
+frontend/app/hooks/useWorkspaceData.ts
+  s_18b7ac00e135de::t_66ed9250a541ec 24-36,38-39,43-47,50,54,57-62,64-76
+frontend/e2e/r1-ui-walkthrough.spec.ts
+  s_18b7ac00e135de::t_12fc3527167b5c 12,15,18,20,28-29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c80b98ab39516a2ed2d798aabe4fedf292ff0d6d",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
