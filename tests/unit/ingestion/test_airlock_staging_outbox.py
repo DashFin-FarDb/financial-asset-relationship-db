@@ -7,12 +7,13 @@ import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy import event as sql_event
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -518,7 +519,9 @@ class TestAirlockStagingRepositorySQLite:
     @staticmethod
     def test_concurrent_issuer_emissions_persist_one_proposal(tmp_path: Path) -> None:
         """Two workers replaying one approved delivery must observe the same durable effect."""
-        staging = _build_staging_repo(tmp_path)
+        coordination = create_engine(f"sqlite:///{tmp_path / 'issuer-staging.db'}")
+        staging = AirlockStagingRepository(coordination, clock=_SteppingClock())
+        staging.ensure_sqlite_schema()
         staged = staging.stage_item(
             AirlockStagingCreate(
                 tenant_id="tenant-alpha",
@@ -541,12 +544,18 @@ class TestAirlockStagingRepositorySQLite:
         )
         observer, _ = _build_graph_repo(tmp_path)
         engine = observer.get_bind()
-        ready = Barrier(2)
+        both_entered = Event()
+        ready = Barrier(2, action=both_entered.set)
+
+        @sql_event.listens_for(coordination, "before_cursor_execute")
+        def synchronize_writers(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+            """Require both workers to reach the staging write boundary before either can proceed."""
+            if statement == "BEGIN IMMEDIATE":
+                ready.wait(timeout=10)
 
         def emit() -> tuple[str, str, str]:
             """Use a separate graph transaction for each simultaneous request."""
             with Session(engine) as session:
-                ready.wait(timeout=10)
                 item, assertion, event, action = staging.emit_approved_to_grac_with_outcome(
                     tenant_id=staged.tenant_id,
                     delivery_key=staged.delivery_key,
@@ -564,9 +573,11 @@ class TestAirlockStagingRepositorySQLite:
         with observer:
             with ThreadPoolExecutor(max_workers=2) as workers:
                 first, second = [future.result(timeout=20) for future in (workers.submit(emit), workers.submit(emit))]
+            assert both_entered.is_set()
             assert {first[0], second[0]} == {"emit", "already_emitted"}
             assert first[1:] == second[1:]
-            assert observer.scalar(text("SELECT COUNT(*) FROM relationship_assertions")) == 1
+            rows = observer.execute(text("SELECT predicate_id, subject_id, object_id FROM relationship_assertions"))
+            assert rows.all() == [("financial.bond.issuer_reference@1", "BOND_42", "EQ_ISSUER")]
             assert observer.scalar(text("SELECT COUNT(*) FROM relationship_assertion_events")) == 1
             assert staging.list_pending_emissions(tenant_id=staged.tenant_id) == []
 
