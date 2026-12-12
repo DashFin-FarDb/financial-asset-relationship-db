@@ -1,0 +1,27 @@
+frontend/app/globals.css
+  s_18b7ac00e135de::t_ccdab1be9de951 121-167
+frontend/app/maintainer/page.tsx
+  s_18b7ac00e135de::t_1964d84be50410 13-15
+frontend/app/regulatory-audit/page.tsx
+  s_18b7ac00e135de::t_4eae425d73484e 1-165
+frontend/app/workspace/page.tsx
+  s_18b7ac00e135de::t_3eb295136cf693 13-15
+frontend/e2e/r1-ui-walkthrough.spec.ts
+  s_18b7ac00e135de::t_1a68f6ac5407f9 1-27
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9780aa5d4a667fee7e9d4624d1bd7a4fa0af0ced",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
