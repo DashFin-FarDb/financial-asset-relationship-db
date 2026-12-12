@@ -10,6 +10,9 @@ export default function ClientWorkspacePage() {
       title="Financial intelligence workspace"
       summary="Explore relationships. Inspect evidence. Understand provenance."
     >
+      <p className="workspace-section">
+        <a href="/regulatory-audit#client">Regulatory audit walkthrough</a>
+      </p>
       <Suspense
         fallback={
           <div className="workspace-section" role="status">

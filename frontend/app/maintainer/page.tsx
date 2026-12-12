@@ -10,6 +10,9 @@ export default function MaintainerWorkspacePage() {
       title="System operations workspace"
       summary="Inspect graph health, governance coverage, and readiness boundaries."
     >
+      <p className="workspace-section">
+        <a href="/regulatory-audit#maintainer">Regulatory audit walkthrough</a>
+      </p>
       <Suspense
         fallback={
           <div className="workspace-section" role="status">
