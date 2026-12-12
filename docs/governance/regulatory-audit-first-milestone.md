@@ -6,7 +6,11 @@
 
 ## DAS-118 decision
 
-**Proceed with the next R1 product stage.** This decision authorises continued work on bounded product assertions. The [P01–P09 self-review](regulatory-audit-r1-review-record.md) records preliminary findings. Independent review and wider obligation coverage remain open. Keep the PR in draft and the R1 fixtures unfrozen pending independent review and resolution of disagreements.
+**Proceed with GRAC–AGC assertion extraction and testing.** GN-TJ’s P01–P09 verification is deferred and is not a prerequisite for development. The [P01–P09 self-review](regulatory-audit-r1-review-record.md) records preliminary findings. Keep this PR in draft and the R1 fixtures provisional and unfrozen. Gate 1 remains a separate open assessment of bundle integrity.
+
+Start with applicant notice as the first end-to-end product example. Extract the existing assertion result together with the obligation identifier, rule version, assessment date, reviewed scope reference, reason, and evidence references. Carry all four states through the extraction and check that identical settled inputs produce the same result. Include missing and contradictory evidence, a confirmed failure, and a settled exemption. Keep applicability and evidence adequacy decisions traceable to the recorded human determination.
+
+Use the extracted record to check the GRAC–AGC handoff and identify which fields the current certificate contract can represent. Record any unsupported fields or states as gaps. Review the mapping and evidence at that handoff before treating the product result as verified.
 
 ## Reference case R1
 
