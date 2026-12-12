@@ -13,21 +13,69 @@ type NavItem = {
 };
 
 const CLIENT_NAV: readonly NavItem[] = [
-  { label: "Overview", href: "/workspace", description: "Information at a glance" },
-  { label: "Asset Explorer", href: "/workspace#assets", description: "Discover instruments" },
-  { label: "Relationship Explorer", href: "/workspace#relationships", description: "Investigate connections" },
-  { label: "Evidence & Provenance", href: "/workspace#evidence", description: "Understand the basis" },
-  { label: "Service Reporting", href: "/workspace#service", description: "Review your service" },
-  { label: "Onboarding", href: "/workspace#onboarding", description: "Establish readiness" },
+  {
+    label: "Overview",
+    href: "/workspace",
+    description: "Information at a glance",
+  },
+  {
+    label: "Asset Explorer",
+    href: "/workspace#assets",
+    description: "Discover instruments",
+  },
+  {
+    label: "Relationship Explorer",
+    href: "/workspace#relationships",
+    description: "Investigate connections",
+  },
+  {
+    label: "Evidence & Provenance",
+    href: "/workspace#evidence",
+    description: "Understand the basis",
+  },
+  {
+    label: "Service Reporting",
+    href: "/workspace#service",
+    description: "Review your service",
+  },
+  {
+    label: "Onboarding",
+    href: "/workspace#onboarding",
+    description: "Establish readiness",
+  },
 ];
 
 const MAINTAINER_NAV: readonly NavItem[] = [
-  { label: "Operations Overview", href: "/maintainer", description: "Observable system state" },
-  { label: "Graph Diagnostics", href: "/maintainer#diagnostics", description: "Inspect graph structure" },
-  { label: "Governance", href: "/maintainer#governance", description: "Inspect assertions" },
-  { label: "Service Reporting", href: "/maintainer#service", description: "Coverage and availability" },
-  { label: "AGC Readiness", href: "/maintainer#agc", description: "Certification boundary" },
-  { label: "Ingestion Readiness", href: "/maintainer#ingestion", description: "Airlock status" },
+  {
+    label: "Operations Overview",
+    href: "/maintainer",
+    description: "Observable system state",
+  },
+  {
+    label: "Graph Diagnostics",
+    href: "/maintainer#diagnostics",
+    description: "Inspect graph structure",
+  },
+  {
+    label: "Governance",
+    href: "/maintainer#governance",
+    description: "Inspect assertions",
+  },
+  {
+    label: "Service Reporting",
+    href: "/maintainer#service",
+    description: "Coverage and availability",
+  },
+  {
+    label: "AGC Readiness",
+    href: "/maintainer#agc",
+    description: "Certification boundary",
+  },
+  {
+    label: "Ingestion Readiness",
+    href: "/maintainer#ingestion",
+    description: "Airlock status",
+  },
 ];
 
 function useWorkspaceHash() {
@@ -51,7 +99,9 @@ function useWorkspaceHash() {
 function WorkspaceMark() {
   return (
     <Link href="/" className="workspace-mark" aria-label="FarDb home">
-      <span className="workspace-mark__glyph" aria-hidden="true">F</span>
+      <span className="workspace-mark__glyph" aria-hidden="true">
+        F
+      </span>
       <span>
         <span className="workspace-mark__name">FarDb</span>
         <span className="workspace-mark__sub">GRAC / AGC</span>
@@ -86,7 +136,10 @@ function WorkspaceSwitch({
   );
 }
 
-function WorkspaceTopbar({ active, resetHash }: Readonly<{
+function WorkspaceTopbar({
+  active,
+  resetHash,
+}: Readonly<{
   active: Workspace;
   resetHash: () => void;
 }>) {
@@ -116,7 +169,10 @@ function WorkspaceNavigation({
   const navItems = active === "client" ? CLIENT_NAV : MAINTAINER_NAV;
 
   return (
-    <nav aria-label={`${active} workspace navigation`} className="workspace-nav">
+    <nav
+      aria-label={`${active} workspace navigation`}
+      className="workspace-nav"
+    >
       {navItems.map((item) => (
         <WorkspaceNavigationLink
           key={item.href}
@@ -130,14 +186,20 @@ function WorkspaceNavigation({
   );
 }
 
-function WorkspaceNavigationLink({ item, pathname, hash, setHash }: Readonly<{
+function WorkspaceNavigationLink({
+  item,
+  pathname,
+  hash,
+  setHash,
+}: Readonly<{
   item: NavItem;
   pathname: string;
   hash: string;
   setHash: (value: string) => void;
 }>) {
   const [itemPath, itemHash] = item.href.split("#");
-  const isCurrent = pathname === itemPath && (itemHash ? hash === `#${itemHash}` : !hash);
+  const isCurrent =
+    pathname === itemPath && (itemHash ? hash === `#${itemHash}` : !hash);
 
   function handleNavigate() {
     if (pathname === itemPath) {
@@ -149,7 +211,11 @@ function WorkspaceNavigationLink({ item, pathname, hash, setHash }: Readonly<{
     <Link
       href={item.href}
       onNavigate={handleNavigate}
-      className={isCurrent ? "workspace-nav__item workspace-nav__item--active" : "workspace-nav__item"}
+      className={
+        isCurrent
+          ? "workspace-nav__item workspace-nav__item--active"
+          : "workspace-nav__item"
+      }
       aria-current={isCurrent ? (itemHash ? "location" : "page") : undefined}
     >
       <span>{item.label}</span>
@@ -175,7 +241,9 @@ function WorkspaceSidebar({
     <aside className="workspace-sidebar">
       <div className="workspace-sidebar__context">
         <span className="workspace-kicker">Current workspace</span>
-        <strong>{clientActive ? "FarDb Intelligence" : "FarDb Operations"}</strong>
+        <strong>
+          {clientActive ? "FarDb Intelligence" : "FarDb Operations"}
+        </strong>
         <span className="workspace-sidebar__note">
           {clientActive ? "Analytical workspace" : "Inspection workspace"}
         </span>
@@ -193,7 +261,11 @@ function WorkspaceSidebar({
   );
 }
 
-function WorkspaceHero({ eyebrow, title, summary }: Readonly<{
+function WorkspaceHero({
+  eyebrow,
+  title,
+  summary,
+}: Readonly<{
   eyebrow: string;
   title: string;
   summary: string;
@@ -214,7 +286,13 @@ function WorkspaceHero({ eyebrow, title, summary }: Readonly<{
   );
 }
 
-function WorkspaceMain({ active, eyebrow, title, summary, children }: Readonly<{
+function WorkspaceMain({
+  active,
+  eyebrow,
+  title,
+  summary,
+  children,
+}: Readonly<{
   active: Workspace;
   eyebrow: string;
   title: string;
@@ -226,11 +304,16 @@ function WorkspaceMain({ active, eyebrow, title, summary, children }: Readonly<{
       <div className="workspace-publication-ribbon">
         <span>Publication context</span>
         <strong>Current graph view</strong>
-        <span>Revision and temporal context are shown with governed relationships when available.</span>
+        <span>
+          Revision and temporal context are shown with governed relationships
+          when available.
+        </span>
       </div>
       <WorkspaceHero eyebrow={eyebrow} title={title} summary={summary} />
       <p className="workspace-section">
-        <Link href={`/regulatory-audit#${active}`}>Regulatory audit walkthrough</Link>
+        <Link href={`/regulatory-audit#${active}`}>
+          Regulatory audit walkthrough
+        </Link>
       </p>
       {children}
     </section>

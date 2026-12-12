@@ -80,14 +80,21 @@ function AuditViewNavigation({
     <nav aria-label="Walkthrough views" className="audit-tabs">
       <a href="#client">Client</a>
       <a href="#maintainer">Maintainer</a>
-      <button type="button" aria-pressed={showCertificate} onClick={onToggleCertificate}>
+      <button
+        type="button"
+        aria-pressed={showCertificate}
+        onClick={onToggleCertificate}
+      >
         AGC certificate {showCertificate ? "shown" : "hidden"}
       </button>
     </nav>
   );
 }
 
-function ClientAssertionCard({ section, selected }: Readonly<{
+function ClientAssertionCard({
+  section,
+  selected,
+}: Readonly<{
   section: Section;
   selected: Assertion;
 }>) {
@@ -101,10 +108,14 @@ function ClientAssertionCard({ section, selected }: Readonly<{
       <p className="audit-eyebrow">Client view</p>
       <h2 id="client-heading">{section.label}</h2>
       <p>{selected.obligation} · EU recruitment assessment</p>
-      <output className={outcomeClass(selected.outcome)}>{selected.outcome}</output>
+      <output className={outcomeClass(selected.outcome)}>
+        {selected.outcome}
+      </output>
       <dl>
         <dt>Reason</dt>
-        <dd><code>{selected.reason}</code></dd>
+        <dd>
+          <code>{selected.reason}</code>
+        </dd>
         <dt>Reviewer decision</dt>
         <dd>Independent review pending</dd>
       </dl>
@@ -117,12 +128,18 @@ function EvidenceReferences({ evidence }: Readonly<{ evidence: string[] }>) {
 
   return (
     <ul>
-      {evidence.map((ref) => <li key={ref}><code>{ref}</code></li>)}
+      {evidence.map((ref) => (
+        <li key={ref}>
+          <code>{ref}</code>
+        </li>
+      ))}
     </ul>
   );
 }
 
-function MaintainerEvidenceCard({ selected }: Readonly<{ selected: Assertion }>) {
+function MaintainerEvidenceCard({
+  selected,
+}: Readonly<{ selected: Assertion }>) {
   return (
     <section
       id="maintainer"
@@ -137,11 +154,15 @@ function MaintainerEvidenceCard({ selected }: Readonly<{ selected: Assertion }>)
         <dd>{selected.obligation}</dd>
         <dt>State and reason</dt>
         <dd>
-          <span className={outcomeClass(selected.outcome)}>{selected.outcome}</span>{" "}
+          <span className={outcomeClass(selected.outcome)}>
+            {selected.outcome}
+          </span>{" "}
           · <code>{selected.reason}</code>
         </dd>
         <dt>Evidence references</dt>
-        <dd><EvidenceReferences evidence={selected.evidence} /></dd>
+        <dd>
+          <EvidenceReferences evidence={selected.evidence} />
+        </dd>
         <dt>Open gap</dt>
         <dd>{selected.gap}</dd>
       </dl>
@@ -160,21 +181,27 @@ function CertificateCard({ selected }: Readonly<{ selected: Assertion }>) {
       <p className="audit-eyebrow">AGC certificate view · Gate 1</p>
       <h2 id="certificate-heading">Bundle integrity</h2>
       <p>
-        Cryptographic verification is tracked separately from regulatory obligation coverage.
+        Cryptographic verification is tracked separately from regulatory
+        obligation coverage.
       </p>
       <dl>
         <dt>Pinned AGC source</dt>
-        <dd><code>d19774a5e86e928b671c76a92c7cc15983d9ff0e</code></dd>
+        <dd>
+          <code>d19774a5e86e928b671c76a92c7cc15983d9ff0e</code>
+        </dd>
         <dt>Bundle check status</dt>
         <dd>Evaluator access confirmation pending</dd>
         <dt>R1 assertion result</dt>
         <dd>
-          <span className={outcomeClass(selected.outcome)}>{selected.outcome}</span>{" "}
+          <span className={outcomeClass(selected.outcome)}>
+            {selected.outcome}
+          </span>{" "}
           · <code>{selected.reason}</code>
         </dd>
         <dt>Verification status</dt>
         <dd>
-          Gate 1 replay pending. Blob identity alone does not record evaluator confirmation.
+          Gate 1 replay pending. Blob identity alone does not record evaluator
+          confirmation.
         </dd>
       </dl>
     </section>
@@ -201,11 +228,13 @@ export default function RegulatoryAuditPage() {
         <Link href="/maintainer">Maintainer workspace</Link>
       </nav>
       <header className="audit-header">
-        <p className="audit-eyebrow">FarDb / GRAC · Synthetic product assessment</p>
+        <p className="audit-eyebrow">
+          FarDb / GRAC · Synthetic product assessment
+        </p>
         <h1>Regulatory audit walkthrough</h1>
         <p>
-          Sample assertion outcomes for a fictional EU recruitment system. These fixtures are
-          provisional and under independent review.
+          Sample assertion outcomes for a fictional EU recruitment system. These
+          fixtures are provisional and under independent review.
         </p>
       </header>
       <AuditControls

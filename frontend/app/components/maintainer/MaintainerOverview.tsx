@@ -14,7 +14,10 @@ type ResourceView<T> = Readonly<{
   error: string | null;
 }>;
 
-function resourceLabel({ error, loading }: Readonly<{ error: string | null; loading: boolean }>) {
+function resourceLabel({
+  error,
+  loading,
+}: Readonly<{ error: string | null; loading: boolean }>) {
   if (error) return "Attention";
   return loading ? "Loading" : "Available";
 }
@@ -47,18 +50,21 @@ function OperationsIntro() {
     >
       <div>
         <span className="workspace-kicker">Operations centre</span>
-        <h2 id="ops-signal-title">Know what is observable before you intervene.</h2>
+        <h2 id="ops-signal-title">
+          Know what is observable before you intervene.
+        </h2>
         <p>
-          This is an inspection workspace, not an administrative control plane. It reports only read
-          models already exposed by the application and makes missing telemetry explicit.
+          This is an inspection workspace, not an administrative control plane.
+          It reports only read models already exposed by the application and
+          makes missing telemetry explicit.
         </p>
       </div>
       <div className="ops-boundary">
         <span className="status-dot status-dot--amber" aria-hidden="true" />
         <strong>Telemetry boundary</strong>
         <span>
-          Historical infrastructure monitoring and system-wide maintainer permissions are not
-          established by the current API.
+          Historical infrastructure monitoring and system-wide maintainer
+          permissions are not established by the current API.
         </span>
       </div>
     </section>
@@ -73,7 +79,10 @@ function OperationsSummary({
   visualization: ResourceView<VisualizationData>;
 }>) {
   return (
-    <section className="inspection-grid" aria-label="Operations resource status">
+    <section
+      className="inspection-grid"
+      aria-label="Operations resource status"
+    >
       <InspectionCard
         label="Graph metrics"
         value={resourceLabel(metrics)}
@@ -105,13 +114,21 @@ function DiagnosticsPanel({
   onRetry,
 }: Readonly<{ metrics: ResourceView<Metrics>; onRetry: () => void }>) {
   return (
-    <section id="diagnostics" className="workspace-section" aria-labelledby="diagnostics-title">
+    <section
+      id="diagnostics"
+      className="workspace-section"
+      aria-labelledby="diagnostics-title"
+    >
       <div className="workspace-section__heading">
         <div>
           <span className="workspace-kicker">Graph diagnostics</span>
-          <h2 id="diagnostics-title">Inspect graph structure and resource health</h2>
+          <h2 id="diagnostics-title">
+            Inspect graph structure and resource health
+          </h2>
         </div>
-        <span className="workspace-badge workspace-badge--teal">Read model</span>
+        <span className="workspace-badge workspace-badge--teal">
+          Read model
+        </span>
       </div>
       <ResourceStatus
         label="graph metrics"
@@ -128,11 +145,17 @@ function DiagnosticsPanel({
 function PublicationGraphPanel({
   visualization,
   onRetry,
-}: Readonly<{ visualization: ResourceView<VisualizationData>; onRetry: () => void }>) {
+}: Readonly<{
+  visualization: ResourceView<VisualizationData>;
+  onRetry: () => void;
+}>) {
   const revision = visualization.data?.publication?.revision_id;
 
   return (
-    <section className="workspace-section workspace-section--graph" aria-labelledby="ops-graph-title">
+    <section
+      className="workspace-section workspace-section--graph"
+      aria-labelledby="ops-graph-title"
+    >
       <div className="workspace-section__heading">
         <div>
           <span className="workspace-kicker">Network surface</span>
@@ -172,18 +195,28 @@ function GovernancePanel() {
     >
       <div>
         <span className="workspace-kicker">Governance inspection</span>
-        <h2 id="governance-title">Evidence, lifecycle, and provenance remain distinct</h2>
+        <h2 id="governance-title">
+          Evidence, lifecycle, and provenance remain distinct
+        </h2>
         <p>
-          Use the relationship inspector from the graph to examine governed assertions. The interface
-          preserves actual lifecycle states and makes legacy edges visibly different from governed
-          edges.
+          Use the relationship inspector from the graph to examine governed
+          assertions. The interface preserves actual lifecycle states and makes
+          legacy edges visibly different from governed edges.
         </p>
       </div>
       <div className="evidence-ledger">
-        <span><b>Governance</b> Governed / legacy</span>
-        <span><b>Lifecycle</b> Recorded state</span>
-        <span><b>AGC</b> Envelope or plugin mode</span>
-        <span><b>Hashes</b> Publication provenance</span>
+        <span>
+          <b>Governance</b> Governed / legacy
+        </span>
+        <span>
+          <b>Lifecycle</b> Recorded state
+        </span>
+        <span>
+          <b>AGC</b> Envelope or plugin mode
+        </span>
+        <span>
+          <b>Hashes</b> Publication provenance
+        </span>
       </div>
     </section>
   );
@@ -191,13 +224,19 @@ function GovernancePanel() {
 
 function ServicePanel() {
   return (
-    <section id="service" className="workspace-section" aria-labelledby="ops-service-title">
+    <section
+      id="service"
+      className="workspace-section"
+      aria-labelledby="ops-service-title"
+    >
       <div className="workspace-section__heading">
         <div>
           <span className="workspace-kicker">Service reporting</span>
           <h2 id="ops-service-title">Coverage is not availability</h2>
         </div>
-        <span className="workspace-badge workspace-badge--amber">Tenant-scoped</span>
+        <span className="workspace-badge workspace-badge--amber">
+          Tenant-scoped
+        </span>
       </div>
       <InstitutionalSLAPanel />
     </section>
@@ -210,9 +249,14 @@ function ReadinessPanel() {
       <div className="workspace-section__heading">
         <div>
           <span className="workspace-kicker">AGC and ingestion readiness</span>
-          <h2 id="agc-title">Certification boundary and airlock are inspectable through onboarding</h2>
+          <h2 id="agc-title">
+            Certification boundary and airlock are inspectable through
+            onboarding
+          </h2>
         </div>
-        <span className="workspace-badge workspace-badge--neutral">Authenticated workflow</span>
+        <span className="workspace-badge workspace-badge--neutral">
+          Authenticated workflow
+        </span>
       </div>
       <OnboardingHub />
     </section>
@@ -227,25 +271,32 @@ function PipelineBoundary() {
       aria-labelledby="ingestion-title"
     >
       <span className="workspace-kicker">Known limitation</span>
-      <h2 id="ingestion-title">Pipeline control is intentionally out of scope</h2>
+      <h2 id="ingestion-title">
+        Pipeline control is intentionally out of scope
+      </h2>
       <p>
-        The current frontend contract exposes airlock readiness fields through authenticated
-        onboarding, but not full ingestion pipeline management or historical infrastructure
-        telemetry. No unsupported controls are rendered here.
+        The current frontend contract exposes airlock readiness fields through
+        authenticated onboarding, but not full ingestion pipeline management or
+        historical infrastructure telemetry. No unsupported controls are
+        rendered here.
       </p>
     </section>
   );
 }
 
 export default function MaintainerOverview() {
-  const { metrics, visualization, retryMetrics, retryVisualization } = useWorkspaceData();
+  const { metrics, visualization, retryMetrics, retryVisualization } =
+    useWorkspaceData();
 
   return (
     <div className="workspace-stack">
       <OperationsIntro />
       <OperationsSummary metrics={metrics} visualization={visualization} />
       <DiagnosticsPanel metrics={metrics} onRetry={retryMetrics} />
-      <PublicationGraphPanel visualization={visualization} onRetry={retryVisualization} />
+      <PublicationGraphPanel
+        visualization={visualization}
+        onRetry={retryVisualization}
+      />
       <GovernancePanel />
       <ServicePanel />
       <ReadinessPanel />
