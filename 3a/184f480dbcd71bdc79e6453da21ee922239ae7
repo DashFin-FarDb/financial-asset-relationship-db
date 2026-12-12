@@ -1,0 +1,29 @@
+frontend/app/components/client/ClientOverview.tsx
+  s_18b7ac00e135de::t_4072dc745fe019 10-39,55-78,80-83,85-90,92-93,95-106,108-111,113-119,121-126,128-157,159-160,162-167,169-175,177-182,184-193,195-209,211-223
+frontend/app/components/maintainer/MaintainerOverview.tsx
+  s_18b7ac00e135de::t_101c85b08a3db1 9,11-12,14-17,42-66,68-74,76-109,111-112,114-126,128-132,134-146,148-159,161-164,166-190,192-195,197-198,200-205,207-213,215-220,222-238,240-252
+frontend/app/components/workspace/WorkspaceShell.tsx
+  s_18b7ac00e135de::t_c3a6b08a143450 16-21,25-30,33-50,54,63-66,73,81,89-248,263,265-267,271,273-284,286,288
+frontend/app/globals.css
+  s_18b7ac00e135de::t_94824e2062ce79 413,422-424,437-442
+frontend/app/regulatory-audit/page.tsx
+  s_18b7ac00e135de::t_cc3111872911db 8-9,18,32-183,189,204,207-208,211-221,223-225
+frontend/app/workspace/page.tsx
+  s_18b7ac00e135de::t_e6a7df87b2bc01 15
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3a184f480dbcd71bdc79e6453da21ee922239ae7",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
