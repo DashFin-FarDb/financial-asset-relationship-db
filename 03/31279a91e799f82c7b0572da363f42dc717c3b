@@ -1,0 +1,19 @@
+frontend/app/regulatory-audit/page.tsx
+  s_18b7ac00e135de::t_cef9ea7bc71da9 16-24,30-59,66-89,96-119,126-149
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0331279a91e799f82c7b0572da363f42dc717c3b",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
