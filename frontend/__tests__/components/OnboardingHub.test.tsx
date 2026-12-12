@@ -80,6 +80,11 @@ const MOCK_STATUS = {
   },
 };
 
+const GRAPH_UNAVAILABLE = [
+  "Authoritative graph is unavailable; AGC readiness cannot be verified.",
+  "Internal detail",
+];
+
 describe("OnboardingHub", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -244,16 +249,30 @@ describe("OnboardingHub", () => {
       "external_agc_plugin",
       "plugin_verified",
       "External AGC verifier reported verified",
+      [],
     ],
     [
       "jcs_provenance_envelope",
       "plugin_verified",
       "Verification status unavailable",
+      [],
     ],
-    ["external_agc_plugin", "failed", "Verification not established"],
+    ["external_agc_plugin", "failed", "Verification not established", []],
+    [
+      "jcs_provenance_envelope",
+      "failed",
+      "Authoritative graph unavailable",
+      GRAPH_UNAVAILABLE,
+    ],
+    [
+      "external_agc_plugin",
+      "failed",
+      "Authoritative graph unavailable",
+      GRAPH_UNAVAILABLE,
+    ],
   ] as const)(
-    "labels %s / %s without overstating the result",
-    async (mode, certificate_status, label) => {
+    "labels %s / %s as %s",
+    async (mode, certificate_status, label, diagnostics) => {
       mockedApi.signInForSLA.mockResolvedValue({
         access_token: "ephemeral-jwt-token",
       });
@@ -262,6 +281,7 @@ describe("OnboardingHub", () => {
         agc_readiness: {
           ...MOCK_STATUS.agc_readiness,
           mode,
+          diagnostics: [...diagnostics],
           certificate_status,
           deterministic_canonicalization_ready: certificate_status !== "failed",
         },
@@ -279,8 +299,32 @@ describe("OnboardingHub", () => {
       );
 
       expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.queryByText(/Internal detail/)).not.toBeInTheDocument();
     },
   );
+
+  it("revokes the token and shows no verification on status timeout", async () => {
+    mockedApi.signInForSLA.mockResolvedValue({ access_token: "timed-out" });
+    mockedApi.getOnboardingStatus.mockRejectedValue({
+      isAxiosError: true,
+      code: "ECONNABORTED",
+    });
+    mockedApi.signOutForSLA.mockResolvedValue(undefined);
+    render(<OnboardingHub />);
+    fireEvent.change(screen.getByLabelText("Username"), {
+      target: { value: "alice_proposer" },
+    });
+    fireEvent.change(screen.getByLabelText("Password (in-memory only)"), {
+      target: { value: "test-secret" },
+    });
+    fireEvent.click(screen.getByText("Inspect Tenant Readiness"));
+
+    expect(
+      await screen.findByText("Unable to establish tenant onboarding session."),
+    ).toBeInTheDocument();
+    expect(mockedApi.signOutForSLA).toHaveBeenCalledWith("timed-out");
+    expect(screen.queryByText("Verification Result")).not.toBeInTheDocument();
+  });
 
   it("revokes freshly issued token and caps oversized error detail when status fetch fails", async () => {
     mockedApi.getOnboardingBlueprint.mockResolvedValue(MOCK_BLUEPRINT);

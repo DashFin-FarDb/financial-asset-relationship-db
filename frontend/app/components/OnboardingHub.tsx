@@ -120,6 +120,13 @@ function isVerifiedEnvelope(summary: AGCCertificationSummary): boolean {
 
 function getAGCVerificationLabel(summary: AGCCertificationSummary): string {
   if (summary.certificate_status === "failed") {
+    if (
+      summary.diagnostics?.includes(
+        "Authoritative graph is unavailable; AGC readiness cannot be verified.",
+      )
+    ) {
+      return "Authoritative graph unavailable";
+    }
     return "Verification not established";
   }
   if (isVerifiedEnvelope(summary)) {
