@@ -1,0 +1,21 @@
+frontend/__tests__/components/OnboardingHub.test.tsx
+  s_a327abbc5ecc04::t_5acd2536460208 83-87,252,258-271,274-275,284,302,306-328
+frontend/app/components/OnboardingHub.tsx
+  s_a327abbc5ecc04::t_3c3f196c377814 123-129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7522eb22ee900c4824a5f92a165d80c8c4d578fd",
+  "prompts": {},
+  "sessions": {
+    "s_a327abbc5ecc04": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269e9-5f76-73b0-be1d-6b627de20cef",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
