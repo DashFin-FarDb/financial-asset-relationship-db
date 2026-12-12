@@ -314,7 +314,7 @@ select:focus-visible {
   color: var(--fardb-muted);
   line-height: 1.65;
 }
-.workspace-section--intro p {
+.workspace-section.workspace-section--intro p {
   max-width: 700px;
   color: #b9c8d9;
 }

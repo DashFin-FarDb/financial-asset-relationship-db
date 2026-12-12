@@ -101,12 +101,14 @@ function WorkspaceSwitch({ active }: Readonly<{ active: Workspace }>) {
     >
       <Link
         className={active === "client" ? "workspace-switch__active" : ""}
+        aria-current={active === "client" ? "page" : undefined}
         href="/workspace"
       >
         Intelligence
       </Link>
       <Link
         className={active === "maintainer" ? "workspace-switch__active" : ""}
+        aria-current={active === "maintainer" ? "page" : undefined}
         href="/maintainer"
       >
         Operations

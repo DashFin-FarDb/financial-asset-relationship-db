@@ -89,15 +89,15 @@ export default function MaintainerOverview() {
           tone={visualization.error ? "amber" : "teal"}
         />
         <InspectionCard
-          label="Auth boundary"
-          value="Established"
-          detail="Authenticated routes remain unchanged"
+          label="Workspace design"
+          value="Read-only view"
+          detail="This workspace presents existing application data"
           tone="neutral"
         />
         <InspectionCard
-          label="Admin controls"
-          value="Not exposed"
-          detail="No presentation-only privilege escalation"
+          label="Operations controls"
+          value="Outside this workspace"
+          detail="Use the applicable operator workflow for administrative actions"
           tone="neutral"
         />
       </section>

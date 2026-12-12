@@ -21,74 +21,58 @@ function initialState<T>(): ResourceState<T> {
   return { data: null, loading: true, error: null };
 }
 
-/** Shared read-only dashboard loader. Each resource can succeed, fail, or retry independently. */
-export function useWorkspaceData(): WorkspaceData {
-  const [metrics, setMetrics] = useState<ResourceState<Metrics>>(initialState);
-  const [visualization, setVisualization] =
-    useState<ResourceState<VisualizationData>>(initialState);
-  const metricsRequest = useRef(0);
-  const visualizationRequest = useRef(0);
-  const mounted = useRef(true);
+/** Load one resource, keeping its last successful value during retries. */
+function useWorkspaceResource<T>(
+  load: (signal: AbortSignal) => Promise<T>,
+  errorMessage: string,
+): [ResourceState<T>, () => void] {
+  const [resource, setResource] = useState<ResourceState<T>>(initialState);
+  const activeRequest = useRef<AbortController | null>(null);
+  const retry = useCallback(() => {
+    activeRequest.current?.abort();
+    const controller = new AbortController();
+    activeRequest.current = controller;
+    setResource((current) => ({ ...current, loading: true, error: null }));
+    void load(controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setResource({ data, loading: false, error: null });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          if (process.env.NODE_ENV !== "production") {
+            console.error(errorMessage, error);
+          }
+          setResource((current) => ({
+            ...current,
+            loading: false,
+            error: errorMessage,
+          }));
+        }
+      });
+  }, [load, errorMessage]);
 
   useEffect(() => {
-    mounted.current = true;
+    const timer = window.setTimeout(retry, 0);
     return () => {
-      mounted.current = false;
+      window.clearTimeout(timer);
+      activeRequest.current?.abort();
     };
-  }, []);
+  }, [retry]);
 
-  const retryMetrics = useCallback(() => {
-    const requestId = ++metricsRequest.current;
-    setMetrics((current) => ({ ...current, loading: true, error: null }));
-    void api
-      .getMetrics()
-      .then((data) => {
-        if (mounted.current && requestId === metricsRequest.current) {
-          setMetrics({ data, loading: false, error: null });
-        }
-      })
-      .catch((error: unknown) => {
-        if (mounted.current && requestId === metricsRequest.current) {
-          console.error("Error loading workspace metrics:", error);
-          setMetrics((current) => ({
-            ...current,
-            loading: false,
-            error: "Metrics are unavailable. Retry the request to refresh.",
-          }));
-        }
-      });
-  }, []);
+  return [resource, retry];
+}
 
-  const retryVisualization = useCallback(() => {
-    const requestId = ++visualizationRequest.current;
-    setVisualization((current) => ({ ...current, loading: true, error: null }));
-    void api
-      .getVisualizationData()
-      .then((data) => {
-        if (mounted.current && requestId === visualizationRequest.current) {
-          setVisualization({ data, loading: false, error: null });
-        }
-      })
-      .catch((error: unknown) => {
-        if (mounted.current && requestId === visualizationRequest.current) {
-          console.error("Error loading workspace visualization:", error);
-          setVisualization((current) => ({
-            ...current,
-            loading: false,
-            error:
-              "Relationship graph is unavailable. Retry the request to refresh.",
-          }));
-        }
-      });
-  }, []);
-
-  useEffect(() => {
-    const requestTimer = window.setTimeout(() => {
-      retryMetrics();
-      retryVisualization();
-    }, 0);
-    return () => window.clearTimeout(requestTimer);
-  }, [retryMetrics, retryVisualization]);
-
+/** Load workspace resources independently with separate retry controls. */
+export function useWorkspaceData(): WorkspaceData {
+  const [metrics, retryMetrics] = useWorkspaceResource(
+    api.getMetrics,
+    "Metrics are unavailable. Retry the request to refresh.",
+  );
+  const [visualization, retryVisualization] = useWorkspaceResource(
+    api.getVisualizationData,
+    "Relationship graph is unavailable. Retry the request to refresh.",
+  );
   return { metrics, visualization, retryMetrics, retryVisualization };
 }

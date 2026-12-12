@@ -9,15 +9,15 @@ test("R1 walkthrough behavior and responsive layout", async ({
     page.getByRole("heading", { name: "Regulatory audit walkthrough" }),
   ).toBeVisible();
   await expect(
-    page.getByRole("paragraph").filter({ hasText: /^True$/ }),
+    page.locator("#client").getByRole("status").filter({ hasText: /^True$/ }),
   ).toBeVisible();
   await expect(
-    page.getByText("required_assignments_supported").first(),
+    page.locator("#client code").filter({ hasText: "required_assignments_supported" }),
   ).toBeVisible();
   await expect(page.getByText("training-record-1")).toBeVisible();
-  await page.getByLabel("Expected state").selectOption("1");
+  await page.getByLabel("Expected state").selectOption({ label: "False · required_function_unassigned" });
   await expect(
-    page.getByText("required_function_unassigned").first(),
+    page.locator("#client code").filter({ hasText: "required_function_unassigned" }),
   ).toBeVisible();
   await page
     .getByLabel("Expected state")
@@ -25,8 +25,8 @@ test("R1 walkthrough behavior and responsive layout", async ({
   await expect(page.locator("#client code")).toHaveText(
     "assignment_evidence_incomplete",
   );
-  await page.getByLabel("Obligation").selectOption("3");
-  await expect(page.getByText("retention_supported").first()).toBeVisible();
+  await page.getByLabel("Obligation").selectOption({ label: "R1-LOG · Provider and deployer logs" });
+  await expect(page.locator("#client code").filter({ hasText: "retention_supported" })).toBeVisible();
   await expect(
     page.getByText(
       "Gate 1 replay pending. Blob identity alone does not record evaluator confirmation.",

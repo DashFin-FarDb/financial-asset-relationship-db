@@ -50,7 +50,7 @@ Passed:
 
 ## Browser acceptance
 
-The R1 walkthrough spec checks the three views in local Chromium at 1440 × 900 and 390 × 844. It saves screenshots in the Playwright test output directory.
+The R1 walkthrough passed in local Chromium at 1440 × 900 and 390 × 844 against the production static export. It saves screenshots in the Playwright test output directory.
 
 ## Known limitations and deferred work
 
