@@ -1,0 +1,19 @@
+tests/unit/test_graph_lifecycle_providers.py
+  s_a327abbc5ecc04::t_a75611d4bdbdbf 205-206,219,230-231
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6a7914bdf720c0979c8a3605a798556990dd580b",
+  "prompts": {},
+  "sessions": {
+    "s_a327abbc5ecc04": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269e9-5f76-73b0-be1d-6b627de20cef",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
