@@ -410,6 +410,7 @@ select:focus-visible {
 }
 .workspace-section__heading {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   gap: 16px;
@@ -417,6 +418,9 @@ select:focus-visible {
 }
 .workspace-section__heading h2 {
   margin-bottom: 0;
+}
+.workspace-section__heading > div {
+  min-width: 0;
 }
 .workspace-badge {
   display: inline-flex;
@@ -429,6 +433,12 @@ select:focus-visible {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   white-space: nowrap;
+}
+.workspace-badge--revision {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 .workspace-badge--teal {
   color: #146b64;

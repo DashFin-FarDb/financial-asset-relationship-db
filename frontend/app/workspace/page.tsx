@@ -12,7 +12,7 @@ export default function ClientWorkspacePage() {
     >
       <Suspense
         fallback={
-          <output className="workspace-section">
+          <output className="workspace-section block">
             Loading intelligence workspace…
           </output>
         }
