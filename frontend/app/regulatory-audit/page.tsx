@@ -238,7 +238,9 @@ export default function RegulatoryAuditPage() {
           <p className="audit-eyebrow">Client view</p>
           <h2 id="client-heading">{section.label}</h2>
           <p>{selected.obligation} · EU recruitment assessment</p>
-          <p role="status" className={outcomeClass(selected.outcome)}>{selected.outcome}</p>
+          <p role="status" className={outcomeClass(selected.outcome)}>
+            {selected.outcome}
+          </p>
           <dl>
             <dt>Reason</dt>
             <dd>
