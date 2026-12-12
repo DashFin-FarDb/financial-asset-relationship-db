@@ -57,6 +57,7 @@ jobs:
           path: test-results/pytest
       - qlty-orb/coverage_publish:
           files: reports/lcov.info
+          total-parts-count: 2
   python-security:
     executor: dummy-executor
     steps: [dummy-step]
