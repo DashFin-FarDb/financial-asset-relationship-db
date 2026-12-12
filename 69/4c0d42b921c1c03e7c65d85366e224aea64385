@@ -1,0 +1,31 @@
+docs/governance/regulatory-audit-first-milestone.md
+  s_18b7ac00e135de::t_1c936142ef5a7e 9,17,119
+docs/governance/regulatory-audit-r1-review-record.md
+  s_18b7ac00e135de::t_0cd95ce61b1940 36
+src/regulatory_audit/r1_evidence.py
+  s_18b7ac00e135de::t_fa8f8da082f535 95-100,102-103
+src/regulatory_audit/r1_extraction.py
+  s_18b7ac00e135de::t_68336b16fbd65b 19,36,38-46,57
+src/regulatory_audit/r1_routing.py
+  s_18b7ac00e135de::t_b74a25cc248733 19,27,35,56,59
+tests/unit/test_r1_article_26_evidence.py
+  s_18b7ac00e135de::t_c79934a161f5ff 49-60,98
+tests/unit/test_r1_routing.py
+  s_18b7ac00e135de::t_9dc23d06baab4d 5,21-23,72-73,81
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "694c0d42b921c1c03e7c65d85366e224aea64385",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
