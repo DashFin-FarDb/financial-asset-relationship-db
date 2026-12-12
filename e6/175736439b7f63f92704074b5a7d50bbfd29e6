@@ -1,0 +1,23 @@
+frontend/app/components/client/ClientOverview.tsx
+  s_18b7ac00e135de::t_d2f7ea6c166d9f 181,206-213,215-231
+frontend/app/components/workspace/WorkspaceShell.tsx
+  s_18b7ac00e135de::t_89b87e57bc7a86 175-179
+frontend/app/regulatory-audit/page.tsx
+  s_18b7ac00e135de::t_59df5d22337948 211-215,231,241
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e6175736439b7f63f92704074b5a7d50bbfd29e6",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
