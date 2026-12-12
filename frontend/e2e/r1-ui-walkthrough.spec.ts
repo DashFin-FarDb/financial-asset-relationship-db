@@ -134,6 +134,7 @@ test("workspace navigation clears its hash and revision badges fit on mobile", a
 
   await page.goto("/workspace#assets");
   await page.getByRole("link", { name: "Intelligence" }).click();
+  await expect(page).toHaveURL(/\/workspace$/);
   await expect(page.getByRole("link", { name: /^Overview/ })).toHaveAttribute(
     "aria-current",
     "page",
