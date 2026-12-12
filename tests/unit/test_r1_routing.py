@@ -1,0 +1,87 @@
+"""Exercise flowchart routing over synthetic reviewed R1 facts."""
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+
+from src.regulatory_audit.r1 import Applicability, Classification, Result, State
+from src.regulatory_audit.r1_evidence import NoticeObservation
+from src.regulatory_audit.r1_routing import ReviewedRoute, assess_r1_use
+
+pytestmark = pytest.mark.unit
+AS_OF = datetime(2028, 9, 2, tzinfo=timezone.utc)
+SCOPE = "recruitment-deployment-v2"
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        (ReviewedRoute("deployer", True, Applicability(True, Classification.HIGH_RISK)), State.TRUE),
+        (ReviewedRoute("provider", True, Applicability(True, Classification.HIGH_RISK)), State.NOT_APPLICABLE),
+        (ReviewedRoute("deployer", False, Applicability(True, Classification.HIGH_RISK)), State.NOT_APPLICABLE),
+        (ReviewedRoute("deployer", True, Applicability(True, Classification.EXEMPT)), State.NOT_APPLICABLE),
+        (ReviewedRoute("deployer", True, Applicability(None, Classification.HIGH_RISK)), State.UNDETERMINED),
+        (ReviewedRoute("deployer", True, Applicability(True, Classification.UNDETERMINED)), State.UNDETERMINED),
+    ],
+)
+def test_notice_route_and_export(route: ReviewedRoute, expected: State) -> None:
+    """Keep deterministic exports, excluded duties and unsettled routing distinct."""
+    a = NoticeObservation("applicant-a", SCOPE, "notice-a", AS_OF)
+    b = NoticeObservation("applicant-b", SCOPE, "notice-b", AS_OF)
+    first, _ = assess_r1_use(
+        route=route,
+        rule_version="r1-notice-v1",
+        assessed_at=AS_OF,
+        scope_ref=SCOPE,
+        applicability_ref="route-review",
+        recipients=("applicant-a", "applicant-b"),
+        observations=(a, b),
+        reviewed_prohibited_use=None,
+        prohibition_review_ref=None,
+    )
+    replay, _ = assess_r1_use(
+        route=route,
+        rule_version="r1-notice-v1",
+        assessed_at=AS_OF,
+        scope_ref=SCOPE,
+        applicability_ref="route-review",
+        recipients=("applicant-a", "applicant-b"),
+        observations=(b, a),
+        reviewed_prohibited_use=None,
+        prohibition_review_ref=None,
+    )
+    assert json.dumps(first) == json.dumps(replay)
+    assert json.loads(json.dumps(first))["outcome"] == expected.value
+    assert first["evidence_refs"] == (["notice-a", "notice-b"] if expected is State.TRUE else [])
+
+
+@pytest.mark.parametrize(
+    ("classification", "notice_state"),
+    [(Classification.HIGH_RISK, State.UNDETERMINED), (Classification.EXEMPT, State.NOT_APPLICABLE)],
+)
+@pytest.mark.parametrize(
+    ("found", "screening"),
+    [
+        (True, Result(State.FALSE, "reviewed_prohibition_found", ("screen-review",))),
+        (False, Result(State.TRUE, "reviewed_prohibition_absent", ("screen-review",))),
+        (None, Result(State.UNDETERMINED, "prohibition_review_unsettled")),
+    ],
+)
+def test_prohibition_screening_is_independent(
+    classification: Classification, notice_state: State, found: bool | None, screening: Result
+) -> None:
+    """Duty exclusion never skips or supplies a result for the prohibition check."""
+    notice, result = assess_r1_use(
+        route=ReviewedRoute("deployer", True, Applicability(True, classification)),
+        rule_version="r1-notice-v1",
+        assessed_at=AS_OF,
+        scope_ref=SCOPE,
+        applicability_ref="route-review",
+        recipients=("applicant-a",),
+        observations=(),
+        reviewed_prohibited_use=found,
+        prohibition_review_ref="screen-review" if found is not None else None,
+    )
+    assert notice["outcome"] is notice_state
+    assert result == screening
