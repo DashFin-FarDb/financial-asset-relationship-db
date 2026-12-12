@@ -1178,15 +1178,19 @@ def _run_cli(
         raise SupabaseCliError("Supabase CLI execution failed") from exc
 
 
+def _decode_cli_error(stdout: str) -> Mapping[str, object]:
+    """Read the CLI error object, treating malformed or unexpected output as empty."""
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
 def _bounded_cli_failure_reason(result: subprocess.CompletedProcess[str]) -> str:
     """Return only non-sensitive structured failure identifiers from CLI JSON output."""
-    try:
-        payload = json.loads(result.stdout)
-    except (TypeError, json.JSONDecodeError):
-        return "unclassified"
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if not isinstance(error, dict):
-        return "unclassified"
+    error = _decode_cli_error(result.stdout)
     identifiers: list[str] = []
     code = error.get("code")
     if isinstance(code, str) and _SAFE_CLI_ERROR_CODE.fullmatch(code):

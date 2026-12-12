@@ -702,6 +702,48 @@ def test_profile_application_uses_pinned_cli_fixed_command_and_clean_environment
     assert not projected_workdir.exists()
 
 
+@pytest.mark.parametrize("case", ["valid", "stale", "malformed"])
+def test_validate_command_output(case: str, tmp_path: Path, monkeypatch, capsys) -> None:
+    """Pin exit status and public output without leaking manifest or migration content."""
+    path = _copy_manifest(tmp_path)
+    if case == "stale":
+        _migration_path(path, "auth").write_bytes(b"-- protected replacement\n")
+    elif case == "malformed":
+        path.write_text("protected invalid JSON", encoding="utf-8")
+    load = ledger.load_and_validate_manifest
+    monkeypatch.setattr(ledger, "load_and_validate_manifest", lambda: load(path))
+
+    status = ledger.main(["validate"])
+    captured = capsys.readouterr()
+    if case == "valid":
+        assert status == 0
+        assert captured.out == f"PostgreSQL ledger manifest valid: {ledger.sha256_bytes(path.read_bytes())}\n"
+        assert captured.err == ""
+    else:
+        assert status == 1
+        assert captured.out == ""
+        assert captured.err == "PostgreSQL ledger validation failed (LedgerContractError)\n"
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        (None, "unclassified"),
+        ("protected invalid JSON", "unclassified"),
+        ("[]", "unclassified"),
+        ('{"error":"protected"}', "unclassified"),
+        ('{"error":{"code":42,"message":false}}', "unclassified"),
+        ('{"error":{"code":"PushError","message":"SQLSTATE 220000"}}', "PushError"),
+        ('{"error":{"code":"unsafe:code","message":"SQLSTATE 23505 SQLSTATE 42501"}}', "SQLSTATE 23505"),
+        ('{"error":{"code":"PushError","message":"protected SQLSTATE 25P01"}}', "PushError; SQLSTATE 25P01"),
+    ],
+)
+def test_bounded_cli_failure_reason(stdout: str | None, expected: str) -> None:
+    """Keep only the safe error code and first SQLSTATE in the original order."""
+    result = subprocess.CompletedProcess(["supabase"], 1, stdout=stdout, stderr="protected SQLSTATE 99999")
+    assert ledger._bounded_cli_failure_reason(result) == expected
+
+
 def test_profile_application_reports_only_bounded_cli_failure_identifiers(monkeypatch) -> None:
     """CLI failures expose a safe error class and SQLSTATE without raw target or statement text."""
     manifest = ledger.load_and_validate_manifest()
