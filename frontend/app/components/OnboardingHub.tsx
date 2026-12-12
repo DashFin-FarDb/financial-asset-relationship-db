@@ -110,6 +110,30 @@ function PillarBadge({ pillar }: Readonly<{ pillar: string }>) {
   );
 }
 
+function isVerifiedEnvelope(summary: AGCCertificationSummary): boolean {
+  return (
+    summary.mode === "jcs_provenance_envelope" &&
+    summary.certificate_status === "envelope_verified" &&
+    summary.deterministic_canonicalization_ready === true
+  );
+}
+
+function getAGCVerificationLabel(summary: AGCCertificationSummary): string {
+  if (summary.certificate_status === "failed") {
+    return "Verification not established";
+  }
+  if (isVerifiedEnvelope(summary)) {
+    return "Provenance envelope verified";
+  }
+  if (
+    summary.mode === "external_agc_plugin" &&
+    summary.certificate_status === "plugin_verified"
+  ) {
+    return "External AGC verifier reported verified";
+  }
+  return "Verification status unavailable";
+}
+
 function AGCReadinessCard({
   summary,
   policyRef,
@@ -143,26 +167,27 @@ function AGCReadinessCard({
           {policyRef}
         </code>
         , proprietary AGC implementation internals and raw graph hashes are
-        excluded from client telemetry. Onboarding verifies deterministic RFC
-        8785 JCS canonicalization readiness through an open provenance envelope.
+        excluded from client telemetry. The default check tests deterministic
+        RFC 8785 JCS canonicalization. It is not independent AGC certification
+        or proof that all source records were ingested.
       </p>
 
       {summary ? (
         <dl className="mt-4 grid gap-3 sm:grid-cols-3 text-sm">
           <div className="rounded-lg bg-white p-3 border border-indigo-100">
-            <dt className="text-xs text-slate-500">Certificate Status</dt>
+            <dt className="text-xs text-slate-500">Verification Result</dt>
             <dd className="mt-1 font-semibold text-slate-900">
-              {summary.certificate_status}
+              {getAGCVerificationLabel(summary)}
             </dd>
           </div>
-          <div className="rounded-lg bg-white p-3 border border-indigo-100">
-            <dt className="text-xs text-slate-500">JCS Determinism</dt>
-            <dd className="mt-1 font-semibold text-slate-900">
-              {summary.deterministic_canonicalization_ready
-                ? "Verified (v2)"
-                : "Not Ready"}
-            </dd>
-          </div>
+          {summary.mode === "jcs_provenance_envelope" && (
+            <div className="rounded-lg bg-white p-3 border border-indigo-100">
+              <dt className="text-xs text-slate-500">JCS Determinism</dt>
+              <dd className="mt-1 font-semibold text-slate-900">
+                {isVerifiedEnvelope(summary) ? "Verified (v2)" : "Not Ready"}
+              </dd>
+            </div>
+          )}
           <div className="rounded-lg bg-white p-3 border border-indigo-100">
             <dt className="text-xs text-slate-500">Proprietary Redaction</dt>
             <dd className="mt-1 font-semibold text-emerald-700">
@@ -172,7 +197,7 @@ function AGCReadinessCard({
         </dl>
       ) : (
         <p className="mt-4 text-xs text-slate-600">
-          Sign in during Stage 1 to evaluate live tenant AGC envelope readiness.
+          Verification status unavailable until sign-in.
         </p>
       )}
     </section>
@@ -770,10 +795,9 @@ export default function OnboardingHub() {
                 <p className="mt-1 text-xs text-emerald-900">
                   Ingestion Airlock:{" "}
                   {status.ingestion_airlock_readiness.chain_valid
-                    ? "Chain Valid"
-                    : "Chain Degraded"}{" "}
-                  (Sequence: {status.ingestion_airlock_readiness.total_sequence}
-                  ) | Payloads &amp; Digests Redacted
+                    ? "Shared ledger chain valid"
+                    : "Shared ledger chain degraded"}{" "}
+                  | Payloads &amp; Digests Redacted
                 </p>
               </div>
               <button
