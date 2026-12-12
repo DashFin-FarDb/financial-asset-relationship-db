@@ -1,0 +1,29 @@
+docs/enterprise-readiness-index.md
+  s_7ba58b209ab063::t_6be50ad8b3c2ae 12
+docs/roadmap/production-delivery-matrix.md
+  s_a327abbc5ecc04::t_b0292661476832 4-6,16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a23fc05533be443ccff5cefc2e9917e350afd660",
+  "prompts": {},
+  "sessions": {
+    "s_7ba58b209ab063": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26a37-6d49-7d83-9c31-d09382f45017",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    },
+    "s_a327abbc5ecc04": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269e9-5f76-73b0-be1d-6b627de20cef",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
