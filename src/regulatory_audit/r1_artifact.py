@@ -17,7 +17,14 @@ def write_assertion_artifact(record: AssertionRecord, path: Path) -> str:
     content = (payload + "\n").encode("utf-8")
     with TemporaryDirectory(dir=path.parent) as directory:
         staged = Path(directory) / "artifact"
-        if staged.write_bytes(content) != len(content):
-            raise OSError("Incomplete assertion artifact write")
+        with staged.open("wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.link(staged, path)
+    parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
     return hashlib.sha256(content).hexdigest()

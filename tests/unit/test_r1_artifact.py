@@ -1,6 +1,7 @@
 """Test artifact publication without an AGC checkout."""
 
 import hashlib
+import os
 from pathlib import Path
 from typing import cast
 
@@ -54,16 +55,14 @@ def test_assertion_artifact_rejects_bad_shape(tmp_path: Path, malformed: object)
 def test_assertion_artifact_failed_write_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Discard partial staging bytes and publish successfully on retry."""
     path = tmp_path / "notice.json"
-    original_write = Path.write_bytes
 
-    def partial_write(staged: Path, data: bytes) -> int:
-        """Write a prefix before simulating a device error."""
-        original_write(staged, data[:5])
-        raise OSError("simulated write failure")
+    def fail_sync(_descriptor: int) -> None:
+        """Simulate a device failure before the artifact is published."""
+        raise OSError("simulated sync failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "write_bytes", partial_write)
-        with pytest.raises(OSError, match="simulated write failure"):
+        patch.setattr(os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="simulated sync failure"):
             write_assertion_artifact(RECORD, path)
     assert not list(tmp_path.iterdir())
     assert write_assertion_artifact(RECORD, path) == hashlib.sha256(CONTENTS).hexdigest()
