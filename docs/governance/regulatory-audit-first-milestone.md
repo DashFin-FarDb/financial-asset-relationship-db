@@ -98,6 +98,23 @@ The scope identifies the version and exercise or custody determination. Use sepa
 
 The synthetic tests cover these outcomes, including stale scope, conflicting observations, exact retention cutoff and deletion just before it. They compare state, reason and evidence references with evidence order reversed. The eight obligation units remain the denominator. These cases remain provisional and unfrozen.
 
+### Executable coverage ledger
+
+This ledger maps the eight scoped obligation units to the current product assertions and focused tests. It reports clause-level expressibility in the selected R1 model. It does not establish complete legal coverage or satisfy human determinations that the assertions consume as inputs. The coverage and gap statements remain provisional pending independent review.
+
+| Obligation unit | Executable assertion and focused tests | Expressible result | Remaining coverage gap |
+| --- | --- | --- | --- |
+| R1-LOG-RECORD · Article 12(1), provider | `assess_provider_recording`; `tests/unit/test_r1_provider_logging.py` | Four-state result for the reviewed event exercise set, assessed version, scope, time and observation evidence. | The selected event set does not establish that all events required for the system and intended purpose are recorded throughout operation. Event inventory completeness and legal applicability are human-reviewed inputs. |
+| R1-LOG-PROVIDER · Article 19(1), provider | `assess_provider_retention`; `tests/unit/test_r1_provider_logging.py` | Four-state result for reviewed provider custody, per-log deadlines, inventory and retention observations. | The assertion does not determine legal retention periods, exceptions, custody or inventory completeness. Those arrive as reviewed determinations. |
+| R1-LOG-DEPLOYER · Article 26(6), deployer | `assess_deployer_retention`; `tests/unit/test_r1_provider_logging.py` and `tests/unit/test_r1_article_26_evidence.py` | Four-state result for reviewed deployer custody, per-log deadlines, inventory and retention observations. | The assertion does not determine the applicable period, exceptions, custody or inventory completeness. Those arrive as reviewed determinations. |
+| R1-CONTROL · Article 14(4)(d), provider design | `assess_override`; `tests/unit/test_r1_product_assertions.py` | Four-state result for a version-bound override observation, including stale and conflicting evidence. | A synthetic observation does not establish that oversight is appropriate and proportionate, that override remains practically available across uses, or that the broader oversight design is effective. |
+| R1-OPERATOR · Article 26(2), deployer | `assess_assignment`; `tests/unit/test_r1_product_assertions.py` | Four-state result for roster completeness and recorded determinations of competence, training, authority and support. | The assertion checks recorded determinations and assignment coverage. It does not judge the substantive adequacy of a person's competence, training, authority or support. |
+| R1-WORKER-NOTICE · Article 26(7), employer deployer | `assess_worker_notice`; `tests/unit/test_r1_article_26_evidence.py` | Four-state result for a reviewed worker and representative cohort, notice records and strict pre-first-use timing. | The assertion does not identify the affected population, determine applicable national procedures or judge notice content and adequacy. |
+| R1-APPLICANT-NOTICE · Article 26(11), deployer | `assess_applicant_notice`; `tests/unit/test_r1_article_26_evidence.py` | Four-state result for a reviewed applicant cohort and notification records without imposing a pre-use deadline. | The assertion does not establish cohort completeness, judge notice content or adequacy, or cover separate Article 50 transparency duties. |
+| R1-FRIA · Article 27(1), covered deployer | No executable assertion or synthetic product test is present. | Requires judgement. The tests do not return a coverage result for this unit. | Establishing the trigger, actor and use, and performing the fundamental-rights impact assessment remain outside current executable coverage. |
+
+Counts remain at the obligation-level denominator of eight: **0 fully deterministic, 3 deterministic given recorded human determinations, 4 partially expressible and 1 requiring judgement**. The executable column identifies which bounded predicates have code and focused tests. The remaining-gap column identifies where that implementation stops. Neither counts additional obligation units nor treats prerequisite scope, classification or date decisions as automated legal conclusions.
+
 ```sh
 python -m pytest --noconftest -o addopts='' -m unit tests/unit/test_r1_provider_logging.py -q
 ```
