@@ -3,153 +3,15 @@
 import Link from "next/link";
 import { useState } from "react";
 
-type Outcome = "True" | "False" | "Undetermined" | "Not Applicable";
+import assertions from "./audit-cases.json";
 
 type Assertion = {
   obligation: string;
-  outcome: Outcome;
+  outcome: string;
   reason: string;
   evidence: string[];
   gap: string;
 };
-
-function auditCase(
-  outcome: Outcome,
-  reason: string,
-  evidence: readonly string[],
-  gap: string,
-) {
-  return { outcome, reason, evidence, gap };
-}
-
-const assertions = [
-  {
-    id: "R1-OPERATOR",
-    label: "Oversight assignments",
-    cases: [
-      auditCase(
-        "True",
-        "required_assignments_supported",
-        ["roster-current", "training-record-1"],
-        "Human determination of competence, training, authority and support remains subject to review.",
-      ),
-      auditCase(
-        "False",
-        "required_function_unassigned",
-        ["roster-current"],
-        "The complete roster identifies an unassigned required function.",
-      ),
-      auditCase(
-        "Undetermined",
-        "roster_missing",
-        [],
-        "No oversight assignment roster was supplied.",
-      ),
-      auditCase(
-        "Undetermined",
-        "assignment_evidence_incomplete",
-        ["assignment-screening"],
-        "The second required assignment has no record.",
-      ),
-      auditCase(
-        "Not Applicable",
-        "high_risk_exception",
-        ["reviewed-exception"],
-        "The reviewed exception determination excludes this high-risk duty.",
-      ),
-    ],
-  },
-  {
-    id: "R1-CONTROL",
-    label: "Human override observation",
-    cases: [
-      auditCase(
-        "Undetermined",
-        "conflicting_override_observations",
-        ["override-observation-a", "override-observation-b"],
-        "An independent reviewer must determine which record is authoritative.",
-      ),
-      auditCase(
-        "Undetermined",
-        "override_evidence_version_mismatch",
-        ["override-version-1"],
-        "The observation is bound to version 1 while the assessed system is version 2.",
-      ),
-      auditCase(
-        "True",
-        "override_observed",
-        ["override-version-2"],
-        "This confirms the selected observation only. It does not establish broader operational performance.",
-      ),
-      auditCase(
-        "False",
-        "override_failed",
-        ["override-version-2"],
-        "The selected bound observation records an unsuccessful override.",
-      ),
-    ],
-  },
-  {
-    id: "R1-NOTICE",
-    label: "Applicant and worker notices",
-    cases: [
-      auditCase(
-        "True",
-        "notice_supported",
-        ["cohort-reviewed", "notice-records"],
-        "The assertion checks reviewed recipients and recorded timing. It does not judge notice adequacy.",
-      ),
-      auditCase(
-        "False",
-        "notice_failed",
-        ["recipient-miss"],
-        "A reviewed record confirms a missed or late required notice.",
-      ),
-      auditCase(
-        "Undetermined",
-        "notice_evidence_unsettled",
-        ["partial-cohort"],
-        "The recipient set or notification evidence is incomplete or conflicting.",
-      ),
-      auditCase(
-        "Not Applicable",
-        "article_26_duty_excluded",
-        ["applicability-review"],
-        "A settled applicability decision excludes the duty.",
-      ),
-    ],
-  },
-  {
-    id: "R1-LOG",
-    label: "Provider and deployer logs",
-    cases: [
-      auditCase(
-        "True",
-        "retention_supported",
-        ["log-inventory", "retention-observation"],
-        "The assertion checks reviewed inventory and observed retention through reviewed deadlines.",
-      ),
-      auditCase(
-        "False",
-        "retention_failed",
-        ["early-deletion"],
-        "A record confirms deletion before the applicable deadline.",
-      ),
-      auditCase(
-        "Undetermined",
-        "retention_evidence_unsettled",
-        ["partial-retention"],
-        "Custody, inventory, deadline or continuity evidence remains unresolved.",
-      ),
-      auditCase(
-        "Not Applicable",
-        "article_19_duty_excluded",
-        ["applicability-review"],
-        "A settled applicability decision excludes the duty.",
-      ),
-    ],
-  },
-] as const;
 
 function selectAssertion(sectionIndex: number, caseIndex: number): Assertion {
   const section = assertions[sectionIndex];
@@ -163,7 +25,7 @@ function selectAssertion(sectionIndex: number, caseIndex: number): Assertion {
   };
 }
 
-function outcomeClass(outcome: Outcome): string {
+function outcomeClass(outcome: string): string {
   return `audit-outcome audit-outcome-${outcome.toLowerCase().replaceAll(" ", "-")}`;
 }
 
