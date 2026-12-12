@@ -319,6 +319,9 @@ select:focus-visible {
   color: #b9c8d9;
 }
 .workspace-signal-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
   display: grid;
   align-content: center;
   gap: 13px;
@@ -392,7 +395,7 @@ select:focus-visible {
   align-content: center;
   gap: 5px 9px;
   padding: 16px;
-  background: rgb(255 255 255 / 7%);
+  background: #1f344b;
   border: 1px solid rgb(255 255 255 / 15%);
   color: #d4e0ed;
   font-size: 11px;

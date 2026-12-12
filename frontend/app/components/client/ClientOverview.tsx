@@ -45,20 +45,20 @@ export default function ClientOverview() {
             into one invented trust score.
           </p>
         </div>
-        <div
+        <ul
           className="workspace-signal-list"
           aria-label="Workspace principles"
         >
-          <span>
+          <li>
             <b>01</b> Analytical conclusion first
-          </span>
-          <span>
+          </li>
+          <li>
             <b>02</b> Evidence close to the edge
-          </span>
-          <span>
+          </li>
+          <li>
             <b>03</b> Temporal context retained
-          </span>
-        </div>
+          </li>
+        </ul>
       </section>
 
       <section

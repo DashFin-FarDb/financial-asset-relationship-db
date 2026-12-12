@@ -7,6 +7,11 @@ import InstitutionalSLAPanel from "../InstitutionalSLAPanel";
 import ResourceStatus from "../workspace/ResourceStatus";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 
+function resourceLabel({ error, loading }: { error: string | null; loading: boolean }) {
+  if (error) return "Attention";
+  return loading ? "Loading" : "Available";
+}
+
 function InspectionCard({
   label,
   value,
@@ -66,25 +71,13 @@ export default function MaintainerOverview() {
       >
         <InspectionCard
           label="Graph metrics"
-          value={
-            metrics.error
-              ? "Attention"
-              : metrics.loading
-                ? "Loading"
-                : "Available"
-          }
+          value={resourceLabel(metrics)}
           detail={metrics.error ?? "Independent graph resource"}
           tone={metrics.error ? "amber" : "teal"}
         />
         <InspectionCard
           label="Visualization"
-          value={
-            visualization.error
-              ? "Attention"
-              : visualization.loading
-                ? "Loading"
-                : "Available"
-          }
+          value={resourceLabel(visualization)}
           detail={visualization.error ?? "Independent graph resource"}
           tone={visualization.error ? "amber" : "teal"}
         />

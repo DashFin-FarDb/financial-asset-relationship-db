@@ -94,11 +94,7 @@ function WorkspaceMark() {
 
 function WorkspaceSwitch({ active }: Readonly<{ active: Workspace }>) {
   return (
-    <div
-      className="workspace-switch"
-      role="group"
-      aria-label="Workspace selector"
-    >
+    <nav className="workspace-switch" aria-label="Workspace selector">
       <Link
         className={active === "client" ? "workspace-switch__active" : ""}
         aria-current={active === "client" ? "page" : undefined}
@@ -113,7 +109,7 @@ function WorkspaceSwitch({ active }: Readonly<{ active: Workspace }>) {
       >
         Operations
       </Link>
-    </div>
+    </nav>
   );
 }
 
@@ -148,7 +144,7 @@ export default function WorkspaceShell({
         <WorkspaceSwitch active={active} />
         <div className="workspace-topbar__meta">
           <span className="status-dot status-dot--teal" aria-hidden="true" />
-          Read-only inspection surface
+          <span>Read-only inspection surface</span>
         </div>
       </header>
 
@@ -174,6 +170,7 @@ export default function WorkspaceShell({
               const isCurrent =
                 pathname === itemPath &&
                 (itemHash ? hash === `#${itemHash}` : !hash);
+              const currentType = itemHash ? "location" : "page";
               return (
                 <Link
                   key={item.href}
@@ -188,9 +185,7 @@ export default function WorkspaceShell({
                       ? "workspace-nav__item workspace-nav__item--active"
                       : "workspace-nav__item"
                   }
-                  aria-current={
-                    isCurrent ? (itemHash ? "location" : "page") : undefined
-                  }
+                  aria-current={isCurrent ? currentType : undefined}
                 >
                   <span>{item.label}</span>
                   <small>{item.description}</small>
@@ -227,6 +222,9 @@ export default function WorkspaceShell({
               <small>No privileged controls exposed</small>
             </div>
           </header>
+          <p className="workspace-section">
+            <Link href={`/regulatory-audit#${active}`}>Regulatory audit walkthrough</Link>
+          </p>
           {children}
         </section>
       </div>
