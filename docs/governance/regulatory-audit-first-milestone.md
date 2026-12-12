@@ -12,9 +12,21 @@ Start with applicant notice as the first end-to-end product example. Extract the
 
 Use the extracted record to check the GRAC–AGC handoff and identify which fields the current certificate contract can represent. Record any unsupported fields or states as gaps. Review the mapping and evidence at that handoff before treating the product result as verified.
 
-The FarDb extraction entry point is `extract_applicant_notice` in `src/regulatory_audit/r1_extraction.py`. The Article 26 test cases exercise all four outcomes, reverse evidence order, and round-trip the extracted record through JSON. At the pinned AGC revision, `GovernedAssertionRecord` carries graph incidence, purpose, lifecycle, validity and authority fields. It has no fields for the regulatory outcome, reason, evidence references, applicability determination, rule version or assessment timestamp. These stay in the FarDb record. Binding that record to an artifact the AGC verifies is the next integration gap.
+The FarDb extraction entry point is `extract_applicant_notice` in `src/regulatory_audit/r1_extraction.py`. The Article 26 test cases exercise all four outcomes, reverse evidence order, and round-trip the extracted record through JSON. At the pinned AGC revision, `GovernedAssertionRecord` carries graph incidence, purpose, lifecycle, validity and authority fields. It has no fields for the regulatory outcome, reason, evidence references, applicability determination, rule version or assessment timestamp. These stay in the FarDb record. The artifact integration below binds the exported record to the AGC snapshot as evidence.
 
 The supplied *AI Act Compliance Checker Flowchart*, version 1.0, guides the order of the routing questions. For R1, `assess_r1_use` routes one reviewed system use and role to applicant notice using the recruitment use, EU nexus, date applicability and risk classification decisions. It returns the notice export and the independently reviewed prohibition result. Changing the notice route cannot suppress or settle that screening result. Classification and identification of prohibited practices remain reviewed inputs. The executable scope is tested in `tests/unit/test_r1_routing.py`.
+
+### Applicant notice artifact verification
+
+FarDb writes the extracted record as deterministic UTF-8 JSON and hashes the exact bytes. The integration test places that hash in the evidence entries of a temporary copy of the pinned AGC Gate 3 baseline while preserving its duplicate evidence relationship. It regenerates the control, engine and reference outputs, reconciles them, issues a manifest and runs the AGC verifier. The original passes. After changing only the reason and substituting the digest recomputed from the presented file, the verifier rejects the snapshot with `input_hash_mismatch` against the original lock and certificate. The handoff must recompute the digest from the presented file because AGC receives the digest in the snapshot. The result covers integrity of the binding. Regulatory validity and Gate 1 evidence are separate.
+
+Run the integration test with an authorized local AGC Git checkout and a Python environment containing the pinned control dependency (`pydantic==2.13.4`):
+
+```sh
+FARDB_R1_AGC_REPOSITORY=/path/to/agc-grac \
+FARDB_R1_AGC_PYTHON=/path/to/agc-python \
+python -m pytest --noconftest -o addopts='' tests/unit/test_r1_agc_artifact.py -q
+```
 
 ## Reference case R1
 
