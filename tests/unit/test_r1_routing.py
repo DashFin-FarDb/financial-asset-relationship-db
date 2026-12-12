@@ -8,7 +8,7 @@ import pytest
 
 from src.regulatory_audit.r1 import Applicability, Classification, Result, State
 from src.regulatory_audit.r1_evidence import NoticeObservation
-from src.regulatory_audit.r1_routing import ReviewedRoute, assess_r1_use
+from src.regulatory_audit.r1_routing import ReviewedRoute, assess_prohibition_screening, assess_r1_use
 
 pytestmark = pytest.mark.unit
 AS_OF = datetime(2028, 9, 2, tzinfo=timezone.utc)
@@ -90,3 +90,22 @@ def test_prohibition_screening_is_independent(
     )
     assert notice["outcome"] is notice_state
     assert result == screening
+
+
+def test_screening_can_be_obtained_when_notice_export_is_invalid() -> None:
+    """A missing notice determination reference does not prevent screening."""
+    with pytest.raises(ValueError, match="Settled applicability requires"):
+        assess_r1_use(
+            route=ReviewedRoute("deployer", True, Applicability(True, Classification.EXEMPT), True),
+            rule_version="r1-notice-v1",
+            assessed_at=AS_OF,
+            scope_ref=SCOPE,
+            applicability_ref=None,
+            recipients=None,
+            observations=(),
+            reviewed_prohibited_use=True,
+            prohibition_review_ref="screen-review",
+        )
+    assert assess_prohibition_screening(True, "screen-review") == Result(
+        State.FALSE, "reviewed_prohibition_found", ("screen-review",)
+    )

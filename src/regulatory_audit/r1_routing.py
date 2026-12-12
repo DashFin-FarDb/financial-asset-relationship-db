@@ -40,6 +40,19 @@ class ReviewedRoute:
         return None
 
 
+def assess_prohibition_screening(reviewed_prohibited_use: bool | None, prohibition_review_ref: str | None) -> Result:
+    """Evaluate reviewed prohibition screening independently of notice export."""
+    if reviewed_prohibited_use is not True and reviewed_prohibited_use is not False:
+        return Result(State.UNDETERMINED, "prohibition_review_unsettled")
+    if not isinstance(prohibition_review_ref, str) or not prohibition_review_ref.strip():
+        raise ValueError("Settled prohibition screening requires a review reference")
+    return Result(
+        State.FALSE if reviewed_prohibited_use else State.TRUE,
+        "reviewed_prohibition_found" if reviewed_prohibited_use else "reviewed_prohibition_absent",
+        (prohibition_review_ref,),
+    )
+
+
 def assess_r1_use(
     *,
     route: ReviewedRoute,
@@ -53,16 +66,7 @@ def assess_r1_use(
     prohibition_review_ref: str | None,
 ) -> tuple[AssertionRecord, Result]:
     """Return notice evidence and an independent reviewed prohibition result."""
-    if reviewed_prohibited_use is not True and reviewed_prohibited_use is not False:
-        screening = Result(State.UNDETERMINED, "prohibition_review_unsettled")
-    else:
-        if not isinstance(prohibition_review_ref, str) or not prohibition_review_ref.strip():
-            raise ValueError("Settled prohibition screening requires a review reference")
-        screening = Result(
-            State.FALSE if reviewed_prohibited_use else State.TRUE,
-            "reviewed_prohibition_found" if reviewed_prohibited_use else "reviewed_prohibition_absent",
-            (prohibition_review_ref,),
-        )
+    screening = assess_prohibition_screening(reviewed_prohibited_use, prohibition_review_ref)
 
     notice = extract_applicant_notice(
         rule_version=rule_version,
