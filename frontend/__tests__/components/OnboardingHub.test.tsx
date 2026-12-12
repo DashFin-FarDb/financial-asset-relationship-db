@@ -202,6 +202,42 @@ describe("OnboardingHub", () => {
   });
 
   it.each([
+    ["plugin_verified", true, "Verification status unavailable"],
+    ["envelope_verified", false, "Verification status unavailable"],
+    ["failed", true, "Verification not established"],
+  ] as const)(
+    "does not show affirmative envelope verification for %s with readiness %s",
+    async (certificate_status, deterministic_canonicalization_ready, label) => {
+      mockedApi.signInForSLA.mockResolvedValue({
+        access_token: "ephemeral-jwt-token",
+      });
+      mockedApi.getOnboardingStatus.mockResolvedValue({
+        ...MOCK_STATUS,
+        agc_readiness: {
+          ...MOCK_STATUS.agc_readiness,
+          certificate_status,
+          deterministic_canonicalization_ready,
+        },
+      });
+      render(<OnboardingHub />);
+
+      fireEvent.change(screen.getByLabelText("Username"), {
+        target: { value: "alice_proposer" },
+      });
+      fireEvent.change(screen.getByLabelText("Password (in-memory only)"), {
+        target: { value: "test-secret" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Inspect Tenant Readiness" }),
+      );
+
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.queryByText("Provenance envelope verified")).not.toBeInTheDocument();
+      expect(screen.queryByText("Verified (v2)")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
     [
       "external_agc_plugin",
       "plugin_verified",

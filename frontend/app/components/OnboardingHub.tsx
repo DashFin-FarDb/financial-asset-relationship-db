@@ -110,14 +110,19 @@ function PillarBadge({ pillar }: Readonly<{ pillar: string }>) {
   );
 }
 
+function isVerifiedEnvelope(summary: AGCCertificationSummary): boolean {
+  return (
+    summary.mode === "jcs_provenance_envelope" &&
+    summary.certificate_status === "envelope_verified" &&
+    summary.deterministic_canonicalization_ready === true
+  );
+}
+
 function getAGCVerificationLabel(summary: AGCCertificationSummary): string {
   if (summary.certificate_status === "failed") {
     return "Verification not established";
   }
-  if (
-    summary.mode === "jcs_provenance_envelope" &&
-    summary.certificate_status === "envelope_verified"
-  ) {
+  if (isVerifiedEnvelope(summary)) {
     return "Provenance envelope verified";
   }
   if (
@@ -179,9 +184,7 @@ function AGCReadinessCard({
             <div className="rounded-lg bg-white p-3 border border-indigo-100">
               <dt className="text-xs text-slate-500">JCS Determinism</dt>
               <dd className="mt-1 font-semibold text-slate-900">
-                {summary.deterministic_canonicalization_ready
-                  ? "Verified (v2)"
-                  : "Not Ready"}
+                {isVerifiedEnvelope(summary) ? "Verified (v2)" : "Not Ready"}
               </dd>
             </div>
           )}
