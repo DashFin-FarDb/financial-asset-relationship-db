@@ -1,0 +1,21 @@
+api/graph_lifecycle_providers.py
+  s_42e976c687583f::t_4f345e9adf4ac3 284-313,357-358
+tests/unit/test_graph_lifecycle_providers.py
+  s_42e976c687583f::t_0107857e4fb455 195,198,202-205,211-212,216,220-221,228-230,239-242,245
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "066118a0e75151aca4c84dac9dc18e3ae1fe0a14",
+  "prompts": {},
+  "sessions": {
+    "s_42e976c687583f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26a36-42c3-76e2-a495-7a3e2418279a",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
