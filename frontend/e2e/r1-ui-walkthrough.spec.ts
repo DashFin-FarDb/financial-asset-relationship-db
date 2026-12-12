@@ -1,6 +1,8 @@
 import { test, expect } from "@playwright/test";
 
-test("R1 walkthrough behavior and responsive layout", async ({ page }, testInfo) => {
+test("R1 walkthrough behavior and responsive layout", async ({
+  page,
+}, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/regulatory-audit");
   await expect(
@@ -17,8 +19,12 @@ test("R1 walkthrough behavior and responsive layout", async ({ page }, testInfo)
   await expect(
     page.getByText("required_function_unassigned").first(),
   ).toBeVisible();
-  await page.getByLabel("Expected state").selectOption({ label: "Undetermined · assignment_evidence_incomplete" });
-  await expect(page.locator("#client code")).toHaveText("assignment_evidence_incomplete");
+  await page
+    .getByLabel("Expected state")
+    .selectOption({ label: "Undetermined · assignment_evidence_incomplete" });
+  await expect(page.locator("#client code")).toHaveText(
+    "assignment_evidence_incomplete",
+  );
   await page.getByLabel("Obligation").selectOption("3");
   await expect(page.getByText("retention_supported").first()).toBeVisible();
   await expect(

@@ -12,7 +12,9 @@ export default function ClientWorkspacePage() {
       summary="Explore relationships. Inspect evidence. Understand provenance."
     >
       <p className="workspace-section">
-        <Link href="/regulatory-audit#client">Regulatory audit walkthrough</Link>
+        <Link href="/regulatory-audit#client">
+          Regulatory audit walkthrough
+        </Link>
       </p>
       <Suspense
         fallback={

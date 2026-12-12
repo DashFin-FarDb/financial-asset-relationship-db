@@ -11,7 +11,9 @@ export default function MaintainerWorkspacePage() {
       summary="Inspect graph health, governance coverage, and readiness boundaries."
     >
       <p className="workspace-section">
-        <Link href="/regulatory-audit#maintainer">Regulatory audit walkthrough</Link>
+        <Link href="/regulatory-audit#maintainer">
+          Regulatory audit walkthrough
+        </Link>
       </p>
       <MaintainerOverview />
     </WorkspaceShell>
