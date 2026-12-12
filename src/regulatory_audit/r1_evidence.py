@@ -92,8 +92,15 @@ def _notice_findings(
     reason: str,
 ) -> Result:
     """Evaluate only the established recipient cohort and current scope."""
-    if not _usable_ref(scope) or not recipients or not all(map(_usable_ref, recipients)):
+    if (
+        not _usable_ref(scope)
+        or not isinstance(recipients, tuple)
+        or not recipients
+        or not all(map(_usable_ref, recipients))
+    ):
         return Result(State.UNDETERMINED, f"{reason}_scope_unsettled")
+    if not isinstance(observations, tuple) or any(not isinstance(record, NoticeObservation) for record in observations):
+        return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled")
     findings: dict[str, set[_Outcome]] = {recipient: set() for recipient in recipients}
     refs: set[str] = set()
     for record in observations:

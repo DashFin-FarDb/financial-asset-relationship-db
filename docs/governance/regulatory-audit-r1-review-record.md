@@ -33,6 +33,6 @@ The recorded reviewer also authored proposed P01–P09 materials. The table pres
 The recorded decision was to proceed with bounded R1 product work. The PR remains
 in draft and the fixtures remain unfrozen. This record covers P01–P09 only.
 
-GN-TJ’s verification is deferred. Assertion extraction and testing may proceed
+Independent P01–P09 product review is deferred. Assertion extraction and testing may proceed
 under the [DAS-118 decision](regulatory-audit-first-milestone.md#das-118-decision).
 The P01–P09 observations remain preliminary.

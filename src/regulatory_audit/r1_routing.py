@@ -16,6 +16,7 @@ class ReviewedRoute:
     role: Literal["provider", "deployer"] | None
     recruitment_use: bool | None
     applicability: Applicability
+    date_applies: bool | None = None
 
     def applicant_notice_applies(self) -> bool | None:
         """Select the bounded R1 deployer check from reviewed facts."""
@@ -23,6 +24,7 @@ class ReviewedRoute:
         if (
             self.role == "provider"
             or self.recruitment_use is False
+            or self.date_applies is False
             or facts.eu_nexus is False
             or facts.classification is Classification.EXEMPT
         ):
@@ -30,6 +32,7 @@ class ReviewedRoute:
         if (
             self.role == "deployer"
             and self.recruitment_use is True
+            and self.date_applies is True
             and facts.eu_nexus is True
             and facts.classification is Classification.HIGH_RISK
         ):
@@ -50,10 +53,10 @@ def assess_r1_use(
     prohibition_review_ref: str | None,
 ) -> tuple[AssertionRecord, Result]:
     """Return notice evidence and an independent reviewed prohibition result."""
-    if reviewed_prohibited_use is None:
+    if reviewed_prohibited_use is not True and reviewed_prohibited_use is not False:
         screening = Result(State.UNDETERMINED, "prohibition_review_unsettled")
     else:
-        if prohibition_review_ref is None or not prohibition_review_ref.strip():
+        if not isinstance(prohibition_review_ref, str) or not prohibition_review_ref.strip():
             raise ValueError("Settled prohibition screening requires a review reference")
         screening = Result(
             State.FALSE if reviewed_prohibited_use else State.TRUE,

@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from typing import cast
 
 import pytest
 
@@ -17,7 +18,9 @@ SCOPE = "recruitment-deployment-v2"
 @pytest.mark.parametrize(
     ("route", "expected"),
     [
-        (ReviewedRoute("deployer", True, Applicability(True, Classification.HIGH_RISK)), State.TRUE),
+        (ReviewedRoute("deployer", True, Applicability(True, Classification.HIGH_RISK), True), State.TRUE),
+        (ReviewedRoute("deployer", True, Applicability(True, Classification.HIGH_RISK)), State.UNDETERMINED),
+        (ReviewedRoute("deployer", True, Applicability(True, Classification.HIGH_RISK), False), State.NOT_APPLICABLE),
         (ReviewedRoute("provider", True, Applicability(True, Classification.HIGH_RISK)), State.NOT_APPLICABLE),
         (ReviewedRoute("deployer", False, Applicability(True, Classification.HIGH_RISK)), State.NOT_APPLICABLE),
         (ReviewedRoute("deployer", True, Applicability(True, Classification.EXEMPT)), State.NOT_APPLICABLE),
@@ -66,6 +69,8 @@ def test_notice_route_and_export(route: ReviewedRoute, expected: State) -> None:
         (True, Result(State.FALSE, "reviewed_prohibition_found", ("screen-review",))),
         (False, Result(State.TRUE, "reviewed_prohibition_absent", ("screen-review",))),
         (None, Result(State.UNDETERMINED, "prohibition_review_unsettled")),
+        (cast(bool, 0), Result(State.UNDETERMINED, "prohibition_review_unsettled")),
+        (cast(bool, "false"), Result(State.UNDETERMINED, "prohibition_review_unsettled")),
     ],
 )
 def test_prohibition_screening_is_independent(
@@ -73,7 +78,7 @@ def test_prohibition_screening_is_independent(
 ) -> None:
     """Duty exclusion never skips or supplies a result for the prohibition check."""
     notice, result = assess_r1_use(
-        route=ReviewedRoute("deployer", True, Applicability(True, classification)),
+        route=ReviewedRoute("deployer", True, Applicability(True, classification), True),
         rule_version="r1-notice-v1",
         assessed_at=AS_OF,
         scope_ref=SCOPE,

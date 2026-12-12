@@ -46,6 +46,18 @@ def notice(recipient, timestamp=BEFORE_USE, *, missed=False, scope=SCOPE, ref=No
             Result(State.FALSE, "applicant_notice_failed", ("a", "b")),
         ),
         (True, ("a", "b"), (notice("a"),), Result(State.UNDETERMINED, "applicant_notice_evidence_unsettled", ("a",))),
+        (
+            True,
+            cast(tuple[str, ...], "ab"),
+            (notice("a"), notice("b")),
+            Result(State.UNDETERMINED, "applicant_notice_scope_unsettled"),
+        ),
+        (
+            True,
+            ("a",),
+            cast(tuple[NoticeObservation, ...], (object(),)),
+            Result(State.UNDETERMINED, "applicant_notice_evidence_unsettled"),
+        ),
         (True, None, (notice("a"),), Result(State.UNDETERMINED, "applicant_notice_scope_unsettled")),
         (
             True,
@@ -83,6 +95,7 @@ def test_applicant_notice(applies, cohort, records, expected):
         "assessed_at": AS_OF.isoformat(),
         "scope_ref": SCOPE,
         "applicability_ref": params["applicability_ref"],
+        "applies": applies,
         "outcome": expected.state.value,
         "reason": expected.reason,
         "evidence_refs": list(expected.evidence_refs),
