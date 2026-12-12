@@ -12,6 +12,8 @@ Start with applicant notice as the first end-to-end product example. Extract the
 
 Use the extracted record to check the GRAC–AGC handoff and identify which fields the current certificate contract can represent. Record any unsupported fields or states as gaps. Review the mapping and evidence at that handoff before treating the product result as verified.
 
+The FarDb extraction entry point is `extract_applicant_notice` in `src/regulatory_audit/r1_extraction.py`. The Article 26 test cases exercise all four outcomes, reverse evidence order, and round-trip the extracted record through JSON. At the pinned AGC revision, `GovernedAssertionRecord` carries graph incidence, purpose, lifecycle, validity and authority fields. It has no fields for the regulatory outcome, reason, evidence references, applicability determination, rule version or assessment timestamp. These stay in the FarDb record. Binding that record to an artifact the AGC verifies is the next integration gap.
+
 ## Reference case R1
 
 Model a fictional EU employer using a vendor's AI screening tool to rank synthetic applications for recruiter review. The vendor supplies the ranking system under its name and the employer uses it in the EU. Recruiters see scores, can override rankings before deciding whom to interview, and retain a review record. Ranking materially influences screening. Assume a new deployment on 1 March 2028 with no pre-existing deployment or subsequent modification in the baseline. Version 2 changes the ranking configuration. The dossier distinguishes a human oversight design claim from a claim about actual use. The case is provisional pending regulatory and independent review.

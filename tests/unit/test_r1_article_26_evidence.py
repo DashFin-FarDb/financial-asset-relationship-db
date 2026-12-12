@@ -1,5 +1,6 @@
 """Provisional R1 cases for Article 26 notice and retention evidence."""
 
+import json
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
@@ -13,6 +14,7 @@ from src.regulatory_audit.r1_evidence import (
     assess_deployer_retention,
     assess_worker_notice,
 )
+from src.regulatory_audit.r1_extraction import extract_applicant_notice
 
 pytestmark = pytest.mark.unit
 
@@ -64,6 +66,27 @@ def notice(recipient, timestamp=BEFORE_USE, *, missed=False, scope=SCOPE, ref=No
 )
 def test_applicant_notice(applies, cohort, records, expected):
     """Check the settled cohort without imposing the worker notice cutoff."""
+    params = {
+        "rule_version": "r1-notice-v1",
+        "assessed_at": AS_OF,
+        "scope_ref": SCOPE,
+        "applies": applies,
+        "applicability_ref": "applicability-review" if applies is not None else None,
+        "recipients": cohort,
+    }
+    exported = extract_applicant_notice(**params, observations=records)
+    assert exported == extract_applicant_notice(**params, observations=records[::-1])
+    assert json.loads(json.dumps(exported)) == {
+        "schema_version": 1,
+        "obligation_id": "R1-APPLICANT-NOTICE",
+        "rule_version": "r1-notice-v1",
+        "assessed_at": AS_OF.isoformat(),
+        "scope_ref": SCOPE,
+        "applicability_ref": params["applicability_ref"],
+        "outcome": expected.state.value,
+        "reason": expected.reason,
+        "evidence_refs": list(expected.evidence_refs),
+    }
     assert assess_applicant_notice(applies, SCOPE, cohort, records, AS_OF) == expected
     assert assess_applicant_notice(applies, SCOPE, cohort, records[::-1], AS_OF) == expected
 
