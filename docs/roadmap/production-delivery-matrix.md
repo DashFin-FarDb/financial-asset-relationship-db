@@ -1,7 +1,9 @@
 # Delivery baseline for #2095
 
 B01 records the 12 December 2026 observation. Resolve paths against the revision in their row.
-Implemented means present in source. Observed means a provider or reviewer reported the result.
+Every capability row covers repository evidence only. Deployment is unverified for every row.
+Under the [claims policy](../strategy/claims-and-truth-policy.md), Implemented means CURRENT
+at the cited source revision. Observed means a provider or reviewer reported the result.
 Neither status qualifies a release. Recheck heads and protections before integration.
 
 ## Revision index
@@ -11,6 +13,7 @@ Neither status qualifies a release. Recheck heads and protections before integra
 | main  | `1d94e7ef80f2ea889318da0ff71fb1a7f3c6b45d` | Implemented. #2099 landed the workspace and demonstration after #2100 at `f6b96d59177397d05b8328c0d420340e657616ae`. Use the merged workspace for follow-up. |
 | #2096 | `104d643bc5d68f984f34f4ccea28dbd7c4ebfd2f` | Open, three behind and four ahead of main. Verify graph unavailability and timeout before relying on readiness labels.                                       |
 | #2097 | `4e49029fe08e761c5c3f26e88f7bf0efc3942d4d` | Draft, three behind and 45 ahead. Includes evaluation, extraction and optional replay. Keep proposed outcomes separate from blind expectations.              |
+| #2098 | Review issue                               | Open at observation. Independent assessment of #2097 is pending. Keep the draft and fixtures unfrozen.                                                       |
 | #2094 | `d6e025128fdb75cc758885350f8723bfce24c24c` | Open dependency update. Keep separate from product work.                                                                                                     |
 
 At main, [ADRs 0001–0016](../adr/) cover production and hosting (0001–0006), database
