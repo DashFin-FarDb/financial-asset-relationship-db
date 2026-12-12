@@ -202,6 +202,8 @@ def test_build_rebuild_graph_uses_real_data_when_enabled(
     cancel = threading.Event()
     checkpoint = {"position": 3}
     callback = MagicMock()
+    assets = {"bond": object()}
+    events = [object()]
     persisted: list[object] = []
 
     class MockFetcher:
@@ -214,7 +216,7 @@ def test_build_rebuild_graph_uses_real_data_when_enabled(
         def fetch_raw_data_with_source(self, cancel_event: object = None) -> tuple[dict, list, str]:
             """Return mock raw data."""
             assert cancel_event is cancel
-            return ({}, [], "real_data")
+            return (assets, events, "real_data")
 
         def _persist_cache(self, graph: object) -> None:
             """Record cache writes without disk access."""
@@ -225,6 +227,8 @@ def test_build_rebuild_graph_uses_real_data_when_enabled(
 
         def run_rebuild(self, **kwargs: object) -> AssetRelationshipGraph:
             """Return the test graph from the mocked executor."""
+            assert kwargs["assets"] is assets
+            assert kwargs["regulatory_events"] is events
             assert kwargs["cancel_event"] is cancel
             assert kwargs["on_checkpoint"] is callback
             assert kwargs["initial_checkpoint"] is checkpoint
