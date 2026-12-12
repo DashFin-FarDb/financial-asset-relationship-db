@@ -1,0 +1,25 @@
+src/regulatory_audit/r1_artifact.py
+  s_18b7ac00e135de::t_3d743eda973357 5,7,14-15,18-22
+tests/unit/test_r1_agc_artifact.py
+  s_18b7ac00e135de::t_e93a865ad6d121 57,78-79,83
+tests/unit/test_r1_artifact.py
+  s_18b7ac00e135de::t_4e4d7ee2c4a5a9 1-70
+tests/unit/test_r1_routing.py
+  s_18b7ac00e135de::t_c28ccbc5a84196 95-96,109-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5b1f1f3d79e778fec56c132309eff3ff4b2d06b3",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
