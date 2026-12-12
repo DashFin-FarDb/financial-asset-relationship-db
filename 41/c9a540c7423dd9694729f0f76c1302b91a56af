@@ -1,0 +1,19 @@
+tests/unit/ingestion/test_airlock_staging_outbox.py
+  s_42e976c687583f::t_bb5b9bfe55ba7c 7,10,518-572
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "41c9a540c7423dd9694729f0f76c1302b91a56af",
+  "prompts": {},
+  "sessions": {
+    "s_42e976c687583f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26a36-42c3-76e2-a495-7a3e2418279a",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
