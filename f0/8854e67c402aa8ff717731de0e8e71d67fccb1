@@ -1,0 +1,19 @@
+docs/roadmap/production-delivery-matrix.md
+  s_a327abbc5ecc04::t_3b1c1e82cfd1fa 1-53
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f08854e67c402aa8ff717731de0e8e71d67fccb1",
+  "prompts": {},
+  "sessions": {
+    "s_a327abbc5ecc04": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a269e9-5f76-73b0-be1d-6b627de20cef",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
