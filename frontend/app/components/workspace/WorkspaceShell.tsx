@@ -200,6 +200,8 @@ function WorkspaceNavigationLink({
   const [itemPath, itemHash] = item.href.split("#");
   const isCurrent =
     pathname === itemPath && (itemHash ? hash === `#${itemHash}` : !hash);
+  const currentType = itemHash ? "location" : "page";
+  const ariaCurrent = isCurrent ? currentType : undefined;
 
   function handleNavigate() {
     if (pathname === itemPath) {
@@ -216,7 +218,7 @@ function WorkspaceNavigationLink({
           ? "workspace-nav__item workspace-nav__item--active"
           : "workspace-nav__item"
       }
-      aria-current={isCurrent ? (itemHash ? "location" : "page") : undefined}
+      aria-current={ariaCurrent}
     >
       <span>{item.label}</span>
       <small>{item.description}</small>

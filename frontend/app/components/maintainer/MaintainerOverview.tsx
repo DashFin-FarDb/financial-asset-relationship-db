@@ -4,7 +4,7 @@ import MetricsDashboard from "../MetricsDashboard";
 import NetworkVisualization from "../NetworkVisualization";
 import OnboardingHub from "../OnboardingHub";
 import InstitutionalSLAPanel from "../InstitutionalSLAPanel";
-import ResourceStatus from "../workspace/ResourceStatus";
+import WorkspaceSection from "../workspace/WorkspaceSection";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import type { Metrics, VisualizationData } from "../../types/api";
 
@@ -114,31 +114,22 @@ function DiagnosticsPanel({
   onRetry,
 }: Readonly<{ metrics: ResourceView<Metrics>; onRetry: () => void }>) {
   return (
-    <section
+    <WorkspaceSection
       id="diagnostics"
-      className="workspace-section"
-      aria-labelledby="diagnostics-title"
+      headingId="diagnostics-title"
+      eyebrow="Graph diagnostics"
+      title="Inspect graph structure and resource health"
+      aside={<span className="workspace-badge workspace-badge--teal">Read model</span>}
+      resource={{
+        label: "graph metrics",
+        loading: metrics.loading,
+        error: metrics.error,
+        hasData: Boolean(metrics.data),
+        onRetry,
+      }}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Graph diagnostics</span>
-          <h2 id="diagnostics-title">
-            Inspect graph structure and resource health
-          </h2>
-        </div>
-        <span className="workspace-badge workspace-badge--teal">
-          Read model
-        </span>
-      </div>
-      <ResourceStatus
-        label="graph metrics"
-        loading={metrics.loading}
-        error={metrics.error}
-        hasData={Boolean(metrics.data)}
-        onRetry={onRetry}
-      />
       {metrics.data && <MetricsDashboard metrics={metrics.data} />}
-    </section>
+    </WorkspaceSection>
   );
 }
 
@@ -152,37 +143,33 @@ function PublicationGraphPanel({
   const revision = visualization.data?.publication?.revision_id;
 
   return (
-    <section
+    <WorkspaceSection
       className="workspace-section workspace-section--graph"
-      aria-labelledby="ops-graph-title"
+      headingId="ops-graph-title"
+      eyebrow="Network surface"
+      title="Publication-shaped graph view"
+      aside={revision && (
+        <span
+          className="workspace-badge workspace-badge--neutral workspace-badge--revision"
+          title={`Revision ${revision}`}
+        >
+          Revision {revision}
+        </span>
+      )}
+      resource={{
+        label: "relationship graph",
+        loading: visualization.loading,
+        error: visualization.error,
+        hasData: Boolean(visualization.data),
+        onRetry,
+      }}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Network surface</span>
-          <h2 id="ops-graph-title">Publication-shaped graph view</h2>
-        </div>
-        {revision && (
-          <span
-            className="workspace-badge workspace-badge--neutral workspace-badge--revision"
-            title={`Revision ${revision}`}
-          >
-            Revision {revision}
-          </span>
-        )}
-      </div>
-      <ResourceStatus
-        label="relationship graph"
-        loading={visualization.loading}
-        error={visualization.error}
-        hasData={Boolean(visualization.data)}
-        onRetry={onRetry}
-      />
       {visualization.data && (
         <div className="workspace-graph-frame">
           <NetworkVisualization data={visualization.data} />
         </div>
       )}
-    </section>
+    </WorkspaceSection>
   );
 }
 
@@ -224,42 +211,29 @@ function GovernancePanel() {
 
 function ServicePanel() {
   return (
-    <section
+    <WorkspaceSection
       id="service"
-      className="workspace-section"
-      aria-labelledby="ops-service-title"
+      headingId="ops-service-title"
+      eyebrow="Service reporting"
+      title="Coverage is not availability"
+      aside={<span className="workspace-badge workspace-badge--amber">Tenant-scoped</span>}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Service reporting</span>
-          <h2 id="ops-service-title">Coverage is not availability</h2>
-        </div>
-        <span className="workspace-badge workspace-badge--amber">
-          Tenant-scoped
-        </span>
-      </div>
       <InstitutionalSLAPanel />
-    </section>
+    </WorkspaceSection>
   );
 }
 
 function ReadinessPanel() {
   return (
-    <section id="agc" className="workspace-section" aria-labelledby="agc-title">
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">AGC and ingestion readiness</span>
-          <h2 id="agc-title">
-            Certification boundary and airlock are inspectable through
-            onboarding
-          </h2>
-        </div>
-        <span className="workspace-badge workspace-badge--neutral">
-          Authenticated workflow
-        </span>
-      </div>
+    <WorkspaceSection
+      id="agc"
+      headingId="agc-title"
+      eyebrow="AGC and ingestion readiness"
+      title="Certification boundary and airlock are inspectable through onboarding"
+      aside={<span className="workspace-badge workspace-badge--neutral">Authenticated workflow</span>}
+    >
       <OnboardingHub />
-    </section>
+    </WorkspaceSection>
   );
 }
 

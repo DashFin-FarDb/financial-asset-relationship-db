@@ -5,7 +5,7 @@ import InstitutionalSLAPanel from "../InstitutionalSLAPanel";
 import NetworkVisualization from "../NetworkVisualization";
 import OnboardingHub from "../OnboardingHub";
 import MetricsDashboard from "../MetricsDashboard";
-import ResourceStatus from "../workspace/ResourceStatus";
+import WorkspaceSection from "../workspace/WorkspaceSection";
 import { useWorkspaceData } from "../../hooks/useWorkspaceData";
 import type { Metrics, VisualizationData } from "../../types/api";
 
@@ -99,54 +99,41 @@ function RelationshipPanel({
   onRetry: () => void;
 }>) {
   return (
-    <section
+    <WorkspaceSection
       id="relationships"
       className="workspace-section workspace-section--graph"
-      aria-labelledby="relationship-title"
+      headingId="relationship-title"
+      eyebrow="Relationship explorer"
+      title="Inspect the network in context"
+      aside={<span className="workspace-badge workspace-badge--neutral">Interactive graph</span>}
+      resource={{
+        label: "relationship graph",
+        loading: resource.loading,
+        error: resource.error,
+        hasData: Boolean(resource.data),
+        onRetry,
+      }}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Relationship explorer</span>
-          <h2 id="relationship-title">Inspect the network in context</h2>
-        </div>
-        <span className="workspace-badge workspace-badge--neutral">
-          Interactive graph
-        </span>
-      </div>
-      <ResourceStatus
-        label="relationship graph"
-        loading={resource.loading}
-        error={resource.error}
-        hasData={Boolean(resource.data)}
-        onRetry={onRetry}
-      />
       {resource.data && (
         <div className="workspace-graph-frame">
           <NetworkVisualization data={resource.data} />
         </div>
       )}
-    </section>
+    </WorkspaceSection>
   );
 }
 
 function AssetPanel() {
   return (
-    <section
+    <WorkspaceSection
       id="assets"
-      className="workspace-section"
-      aria-labelledby="asset-title"
+      headingId="asset-title"
+      eyebrow="Asset explorer"
+      title="Find the instrument behind the relationship"
+      aside={<span className="workspace-badge workspace-badge--teal">API-backed</span>}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Asset explorer</span>
-          <h2 id="asset-title">Find the instrument behind the relationship</h2>
-        </div>
-        <span className="workspace-badge workspace-badge--teal">
-          API-backed
-        </span>
-      </div>
       <AssetList />
-    </section>
+    </WorkspaceSection>
   );
 }
 
@@ -186,45 +173,29 @@ function EvidencePanel() {
 
 function ServicePanel() {
   return (
-    <section
+    <WorkspaceSection
       id="service"
-      className="workspace-section"
-      aria-labelledby="service-title"
+      headingId="service-title"
+      eyebrow="Institutional service"
+      title="Review the tenant service report"
+      aside={<span className="workspace-badge workspace-badge--amber">Sign-in required</span>}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Institutional service</span>
-          <h2 id="service-title">Review the tenant service report</h2>
-        </div>
-        <span className="workspace-badge workspace-badge--amber">
-          Sign-in required
-        </span>
-      </div>
       <InstitutionalSLAPanel />
-    </section>
+    </WorkspaceSection>
   );
 }
 
 function OnboardingPanel() {
   return (
-    <section
+    <WorkspaceSection
       id="onboarding"
-      className="workspace-section"
-      aria-labelledby="onboarding-title"
+      headingId="onboarding-title"
+      eyebrow="Institutional onboarding"
+      title="Establish readiness without mutating the graph"
+      aside={<span className="workspace-badge workspace-badge--neutral">Guided workflow</span>}
     >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Institutional onboarding</span>
-          <h2 id="onboarding-title">
-            Establish readiness without mutating the graph
-          </h2>
-        </div>
-        <span className="workspace-badge workspace-badge--neutral">
-          Guided workflow
-        </span>
-      </div>
       <OnboardingHub />
-    </section>
+    </WorkspaceSection>
   );
 }
 
@@ -233,15 +204,12 @@ function DetailedMetricsPanel({
   onRetry,
 }: Readonly<{ resource: ResourceView<Metrics>; onRetry: () => void }>) {
   return (
-    <section
+    <WorkspaceSection
       className="workspace-section workspace-section--secondary"
-      aria-label="Available graph metrics"
-    >
-      <div className="workspace-section__heading">
-        <div>
-          <span className="workspace-kicker">Analytical detail</span>
-          <h2>Graph profile</h2>
-        </div>
+      headingId="graph-profile-title"
+      eyebrow="Analytical detail"
+      title="Graph profile"
+      aside={
         <button
           type="button"
           className="workspace-text-button"
@@ -249,16 +217,17 @@ function DetailedMetricsPanel({
         >
           Refresh metrics
         </button>
-      </div>
-      <ResourceStatus
-        label="graph metrics"
-        loading={resource.loading}
-        error={resource.error}
-        hasData={Boolean(resource.data)}
-        onRetry={onRetry}
-      />
+      }
+      resource={{
+        label: "graph metrics",
+        loading: resource.loading,
+        error: resource.error,
+        hasData: Boolean(resource.data),
+        onRetry,
+      }}
+    >
       {resource.data && <MetricsDashboard metrics={resource.data} />}
-    </section>
+    </WorkspaceSection>
   );
 }
 
