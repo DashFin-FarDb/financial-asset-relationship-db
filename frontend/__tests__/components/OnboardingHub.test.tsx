@@ -232,7 +232,9 @@ describe("OnboardingHub", () => {
       );
 
       expect(await screen.findByText(label)).toBeInTheDocument();
-      expect(screen.queryByText("Provenance envelope verified")).not.toBeInTheDocument();
+      expect(
+        screen.queryByText("Provenance envelope verified"),
+      ).not.toBeInTheDocument();
       expect(screen.queryByText("Verified (v2)")).not.toBeInTheDocument();
     },
   );
