@@ -1,0 +1,31 @@
+frontend/app/components/client/ClientOverview.tsx
+  s_18b7ac00e135de::t_3438ef60849fa2 48,52,54-55,57-58,60-61
+frontend/app/components/maintainer/MaintainerOverview.tsx
+  s_18b7ac00e135de::t_548faa74112bd2 10-14,74,80
+frontend/app/components/workspace/ResourceStatus.tsx
+  s_18b7ac00e135de::t_d3b3f0374bdd06 20,23,29-30,33
+frontend/app/components/workspace/WorkspaceShell.tsx
+  s_18b7ac00e135de::t_69de62da90458e 97,112,147,173,188,225-227
+frontend/app/globals.css
+  s_18b7ac00e135de::t_3e461ca4cdf6b6 322-324,398
+frontend/app/regulatory-audit/page.tsx
+  s_18b7ac00e135de::t_ccd8f2c2049381 241,243
+frontend/app/workspace/page.tsx
+  s_18b7ac00e135de::t_202e0ed4773ca5 15,17
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "08683d5072cb00624eb3bb89a79ac40f7abc235b",
+  "prompts": {},
+  "sessions": {
+    "s_18b7ac00e135de": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26564-74ef-7d82-980b-0cc02a7b7def",
+        "model": "unknown"
+      },
+      "human_author": "mmo80 <33737944+mohavro@users.noreply.github.com>"
+    }
+  }
+}
