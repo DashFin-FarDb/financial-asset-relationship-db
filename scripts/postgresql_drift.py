@@ -1107,14 +1107,8 @@ def _public_scope(
     return application_count, provider_count, legacy_count, helper_count, tuple(unknown)
 
 
-def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object]:
-    """Read and normalize the complete managed portable catalog subset."""
-    tables = expected_managed_tables(profile)
-    parameters = (list(tables),)
-    document: dict[str, object] = {
-        "normalization_profile": CATALOG_NORMALIZATION_VERSION,
-        "managed_scope_version": MANAGED_SCOPE_VERSION,
-        "profile": profile,
+def _catalog_relations(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "schemas": _rows(
             cursor,
             """
@@ -1159,6 +1153,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_constraints_and_indexes(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "constraints": _rows(
             cursor,
             """
@@ -1186,6 +1185,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_policies_and_triggers(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "policies": _rows(
             cursor,
             """
@@ -1216,6 +1220,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_sequences_and_types(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "sequences": _rows(
             cursor,
             """
@@ -1262,6 +1271,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_extensions_and_privileges(cursor: Cursor, profile: str) -> dict[str, object]:
+    return {
         "extensions": _rows(
             cursor,
             """
@@ -1295,6 +1309,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             ORDER BY 1, 2, 3
             """,
         ),
+    }
+
+
+def _catalog_functions(cursor: Cursor, profile: str) -> dict[str, object]:
+    return {
         "functions": _rows(
             cursor,
             """
@@ -1312,13 +1331,19 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             ([name for name, _arguments in _PUBLIC_FUNCTIONS.get(profile, ())],),
         ),
     }
-    table_rows = document["tables"]
+
+
+def _managed_table_owner(table_rows: object) -> str | None:
     owner_roles = (
         {str(row["owner_role"]) for row in table_rows if isinstance(row, Mapping)}
         if isinstance(table_rows, list)
         else set()
     )
-    managed_owner = sorted(owner_roles)[0] if len(owner_roles) == 1 else None
+    return sorted(owner_roles)[0] if len(owner_roles) == 1 else None
+
+
+def _normalize_catalog_owners(document: dict[str, object]) -> None:
+    managed_owner = _managed_table_owner(document["tables"])
     for section in ("tables", "functions"):
         rows = document[section]
         if not isinstance(rows, list):
@@ -1326,6 +1351,24 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
         for row in rows:
             if isinstance(row, dict) and "owner_role" in row:
                 row["owner_role"] = "managed-owner" if row["owner_role"] == managed_owner else "unexpected-owner"
+
+
+def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object]:
+    """Read and normalize the complete managed portable catalog subset."""
+    tables = expected_managed_tables(profile)
+    parameters = (list(tables),)
+    document: dict[str, object] = {
+        "normalization_profile": CATALOG_NORMALIZATION_VERSION,
+        "managed_scope_version": MANAGED_SCOPE_VERSION,
+        "profile": profile,
+        **_catalog_relations(cursor, parameters),
+        **_catalog_constraints_and_indexes(cursor, parameters),
+        **_catalog_policies_and_triggers(cursor, parameters),
+        **_catalog_sequences_and_types(cursor, parameters),
+        **_catalog_extensions_and_privileges(cursor, profile),
+        **_catalog_functions(cursor, profile),
+    }
+    _normalize_catalog_owners(document)
     _normalize_provider_acls(document)
     return document
 
