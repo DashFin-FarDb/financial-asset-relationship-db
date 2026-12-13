@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -183,3 +185,26 @@ def test_missing_receipt_outcome_is_reported_as_missing() -> None:
     raw = _RECEIPT.replace(b'"outcome":"valid",', b"")
     with pytest.raises(ValueError, match="^Missing verification outcome$"):
         VerificationReceipt.from_bytes(raw, request=VerificationRequest.from_bytes(_REQUEST))
+
+
+def test_standalone_verification_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the independent build context in sync and exchange canonical bytes across the boundary."""
+    root = Path(__file__).resolve().parents[3]
+    package = root / "packages" / "fardb-grac-contract"
+    # The standalone project must build from its own directory without a sibling checkout.
+    source = root / "src" / "onboarding" / "verification_contract.py"
+    bundled = package / "fardb_grac_contract" / source.name
+    assert bundled.read_bytes() == source.read_bytes()
+    monkeypatch.syspath_prepend(str(package))
+    standalone = importlib.import_module("fardb_grac_contract")
+    assert standalone.__file__ is not None
+    assert Path(standalone.__file__).resolve().parent == bundled.parent
+    request = standalone.VerificationRequest.from_bytes(_REQUEST)
+    assert request.to_bytes() == _REQUEST
+    assert standalone.VerificationReceipt.from_bytes(_RECEIPT, request=request).to_bytes() == _RECEIPT
+    expected = VerificationRequest.from_bytes(_REQUEST)
+    for outcome in ("valid", "invalid", "unsupported", "error", "timeout"):
+        raw = standalone.VerificationReceipt(request=request, outcome=outcome).to_bytes()
+        assert VerificationReceipt.from_bytes(raw, request=expected).outcome == outcome
+    with pytest.raises(ValueError, match="does not match"):
+        standalone.VerificationReceipt.from_bytes(_RECEIPT, request=replace(request, subject_id="bond 1"))
