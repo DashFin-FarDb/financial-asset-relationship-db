@@ -901,11 +901,45 @@ def test_legacy_index_requires_matching_approved_definition_and_posture(monkeypa
         "is_ready": True,
     }
     assert _classify_legacy_object(item, {"news_articles"})
+    assert not _classify_legacy_object(item, set())
+    assert not _classify_legacy_object({**item, "owner_role": "anon"}, {"news_articles"})
+    assert not _classify_legacy_object({**item, "parent_table": "other"}, {"news_articles", "other"})
+    assert not _classify_legacy_object({**item, "is_primary": True}, {"news_articles"})
     assert not _classify_legacy_object({**item, "is_unique": False}, {"news_articles"})
     assert not _classify_legacy_object({**item, "index_definition": "CREATE INDEX changed"}, {"news_articles"})
     assert not _classify_legacy_object({**item, "nulls_not_distinct": True}, {"news_articles"})
     assert not _classify_legacy_object({**item, "is_valid": False}, {"news_articles"})
     assert not _classify_legacy_object({**item, "is_ready": False}, {"news_articles"})
+
+
+@pytest.mark.parametrize(
+    ("name", "unique", "primary", "accepted"),
+    [
+        ("idx_news_articles_url", True, False, False),
+        ("news_articles_pkey", True, True, True),
+        ("idx_news_articles_source", False, False, True),
+    ],
+)
+def test_legacy_index_without_reviewed_null_mode(monkeypatch, name, unique, primary, accepted) -> None:
+    """A unique secondary index requires explicit NULL semantics."""
+    from scripts.postgresql_drift import _classify_legacy_object
+
+    definition = f"CREATE INDEX {name} ON public.news_articles USING btree (url)"
+    digest = hashlib.sha256(_normalize_sql_text(definition).encode("utf-8")).hexdigest()
+    monkeypatch.setattr("scripts.postgresql_drift._LEGACY_INDEX_BASELINES", {name: (digest, None, True, True)})
+    item = {
+        "object_type": "relation",
+        "name": name,
+        "kind": "i",
+        "parent_table": "news_articles",
+        "owner_role": "postgres",
+        "is_unique": unique,
+        "is_primary": primary,
+        "index_definition": definition,
+        "is_valid": True,
+        "is_ready": True,
+    }
+    assert _classify_legacy_object(item, {"news_articles"}) is accepted
 
 
 def test_legacy_table_access_posture_fails_closed() -> None:
@@ -1004,6 +1038,12 @@ def test_restricted_helper_requires_ratified_definition_and_exact_posture(monkey
     monkeypatch.setattr("scripts.postgresql_drift._RESTRICTED_HELPER_DEFINITION_SHA256", definition_digest)
     monkeypatch.setattr("scripts.postgresql_drift._RESTRICTED_HELPER_PROCONFIG", ())
     assert _restricted_helper_posture(StubCursor([(columns, [valid])]))
+    assert not _restricted_helper_posture(StubCursor([(columns, [])]))
+    assert not _restricted_helper_posture(StubCursor([(columns, [valid, valid])]))
+    for field, value in (("owner_role", "other"), ("arguments", "integer"), ("acl_entries", []), ("proconfig", [1])):
+        changed = list(valid)
+        changed[columns.index(field)] = value
+        assert not _restricted_helper_posture(StubCursor([(columns, [tuple(changed)])])), field
     assert not _restricted_helper_posture(StubCursor([(columns, [(*valid[:3], True, *valid[4:])])]))
     assert not _restricted_helper_posture(StubCursor([(columns, [(*valid[:-1], ["anon"])])]))
     assert not _restricted_helper_posture(StubCursor([(columns, [(*valid[:6], False, *valid[7:])])]))
