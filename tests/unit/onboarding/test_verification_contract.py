@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -196,15 +197,24 @@ def test_standalone_verification_contract(monkeypatch: pytest.MonkeyPatch) -> No
     bundled = package / "fardb_grac_contract" / source.name
     assert bundled.read_bytes() == source.read_bytes()
     monkeypatch.syspath_prepend(str(package))
-    standalone = importlib.import_module("fardb_grac_contract")
-    assert standalone.__file__ is not None
-    assert Path(standalone.__file__).resolve().parent == bundled.parent
-    request = standalone.VerificationRequest.from_bytes(_REQUEST)
-    assert request.to_bytes() == _REQUEST
-    assert standalone.VerificationReceipt.from_bytes(_RECEIPT, request=request).to_bytes() == _RECEIPT
-    expected = VerificationRequest.from_bytes(_REQUEST)
-    for outcome in ("valid", "invalid", "unsupported", "error", "timeout"):
-        raw = standalone.VerificationReceipt(request=request, outcome=outcome).to_bytes()
-        assert VerificationReceipt.from_bytes(raw, request=expected).outcome == outcome
-    with pytest.raises(ValueError, match="does not match"):
-        standalone.VerificationReceipt.from_bytes(_RECEIPT, request=replace(request, subject_id="bond 1"))
+    prefix = "fardb_grac_contract"
+    for name in tuple(sys.modules):
+        if name == prefix or name.startswith(f"{prefix}."):
+            monkeypatch.delitem(sys.modules, name)
+    try:
+        standalone = importlib.import_module(prefix)
+        assert standalone.__file__ is not None
+        assert Path(standalone.__file__).resolve().parent == bundled.parent
+        request = standalone.VerificationRequest.from_bytes(_REQUEST)
+        assert request.to_bytes() == _REQUEST
+        assert standalone.VerificationReceipt.from_bytes(_RECEIPT, request=request).to_bytes() == _RECEIPT
+        expected = VerificationRequest.from_bytes(_REQUEST)
+        for outcome in ("valid", "invalid", "unsupported", "error", "timeout"):
+            raw = standalone.VerificationReceipt(request=request, outcome=outcome).to_bytes()
+            assert VerificationReceipt.from_bytes(raw, request=expected).outcome == outcome
+        with pytest.raises(ValueError, match="does not match"):
+            standalone.VerificationReceipt.from_bytes(_RECEIPT, request=replace(request, subject_id="bond 1"))
+    finally:
+        for name in tuple(sys.modules):
+            if name == prefix or name.startswith(f"{prefix}."):
+                del sys.modules[name]
