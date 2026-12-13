@@ -157,6 +157,76 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
         assert all(ledger.sha256_bytes(entry.path.read_bytes()) == entry.sha256 for entry in selected)
 
 
+@pytest.mark.parametrize(
+    ("migrations", "reason"),
+    [
+        ([], "component auth must declare migrations"),
+        ([{}], "component migration directory is invalid: auth"),
+    ],
+)
+def test_migration_directory_checked_between_declaration_and_entries(tmp_path: Path, migrations, reason: str) -> None:
+    """Reject empty declarations first, then symlinked directories before reading any entry."""
+    path = _copy_manifest(tmp_path)
+    directory = _migration_path(path, "auth").parent
+    external = tmp_path / "external"
+    directory.rename(external)
+    directory.symlink_to(external, target_is_directory=True)
+    document = _read_manifest(path)
+    document["components"]["auth"]["migrations"] = migrations
+    _write_manifest(path, document)
+
+    with pytest.raises(ledger.LedgerContractError) as failure:
+        ledger.load_and_validate_manifest(path)
+
+    assert str(failure.value) == reason
+
+
+def test_migration_digest_precedes_directory_inventory(tmp_path: Path) -> None:
+    """A damaged migration remains the first error even if the inventory is wrong."""
+    path = _copy_manifest(tmp_path)
+    migration = _migration_path(path, "auth")
+    migration.write_bytes(b"changed")
+    migration.with_name("extra.sql").touch()
+
+    with pytest.raises(ledger.LedgerContractError, match="component auth migration digest does not match"):
+        ledger.load_and_validate_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("fresh_changes", "hosted_changes", "reason"),
+    [
+        ({"receipts": [None]}, {"extra": True}, "lineages.hosted-legacy-v1 keys do not match the contract"),
+        ({"receipts": [None]}, {"adoption_state": "invalid"}, "fresh-v1 lineage is invalid"),
+        ({}, {"adoption_state": "invalid", "receipts": []}, "hosted-legacy-v1 must remain unadopted"),
+        ({}, {"receipts": []}, "hosted-legacy-v1 receipt count is invalid"),
+        ({}, {"receipts": None}, "hosted-legacy-v1 receipt count is invalid"),
+    ],
+)
+def test_lineage_error_precedence(tmp_path: Path, fresh_changes: dict, hosted_changes: dict, reason: str) -> None:
+    """Both key sets precede fresh semantics, hosted adoption and receipt validation."""
+    path = _copy_manifest(tmp_path)
+    document = _read_manifest(path)
+    document["lineages"]["fresh-v1"].update(fresh_changes)
+    document["lineages"]["hosted-legacy-v1"].update(hosted_changes)
+    _write_manifest(path, document)
+
+    with pytest.raises(ledger.LedgerContractError) as failure:
+        ledger.load_and_validate_manifest(path)
+
+    assert str(failure.value) == reason
+
+
+def test_hosted_receipt_order_is_protected(tmp_path: Path) -> None:
+    """Preserve receipt order even when the receipt count is unchanged."""
+    path = _copy_manifest(tmp_path)
+    document = _read_manifest(path)
+    document["lineages"]["hosted-legacy-v1"]["receipts"].reverse()
+    _write_manifest(path, document)
+
+    with pytest.raises(ledger.LedgerContractError, match="receipt metadata does not match protected evidence"):
+        ledger.load_and_validate_manifest(path)
+
+
 def test_profile_migration_identity_assertion_rejects_duplicates_and_wrong_order() -> None:
     """Exact profile identities reject repeated entries and reordered migrations."""
     selected = ledger.load_and_validate_manifest().migrations_for_profile("combined")
