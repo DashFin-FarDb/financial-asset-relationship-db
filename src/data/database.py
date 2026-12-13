@@ -289,25 +289,9 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     )
 
 
-def init_db(engine: Engine) -> None:
-    """
-    Create database tables for all ORM models declared on Base.metadata.
-
-    Creates any missing tables in the database referenced by the provided SQLAlchemy Engine.
-    Also applies any pending SQL migrations to ensure schema is up-to-date, then installs
-    GRAC v1 assertion immutability guards.
-
-    Parameters:
-        engine (Engine): SQLAlchemy Engine connected to the target database where tables will be created.
-    """
-    backend = make_url(engine.url).get_backend_name()
-    if backend == "postgresql":
-        raise SchemaCompatibilityError("PostgreSQL schema mutation is owned by the profile-scoped Supabase ledger")
-
-    # Register GRAC ORM tables on Base.metadata before SQLite create_all.
-    from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+def _initialize_sqlite_tables(engine: Engine) -> None:
+    """Configure SQLite connections, create tables, and migrate file databases."""
     from .migrations import apply_migrations
-    from .relationship_assertion_schema import ensure_relationship_assertion_schema
 
     # Apply SQL migrations (e.g., adding heartbeat columns to rebuild_jobs)
     # Extract database path from engine URL for SQLite databases
@@ -325,6 +309,28 @@ def init_db(engine: Engine) -> None:
 
     if backend == "sqlite" and url.database and not is_sqlite_memory:
         apply_migrations(url.database)
+
+
+def init_db(engine: Engine) -> None:
+    """
+    Create database tables for all ORM models declared on Base.metadata.
+
+    Creates any missing tables in the database referenced by the provided SQLAlchemy Engine.
+    Also applies any pending SQL migrations to ensure schema is up-to-date, then installs
+    GRAC v1 assertion immutability guards.
+
+    Parameters:
+        engine (Engine): SQLAlchemy Engine connected to the target database where tables will be created.
+    """
+    backend = make_url(engine.url).get_backend_name()
+    if backend == "postgresql":
+        raise SchemaCompatibilityError("PostgreSQL schema mutation is owned by the profile-scoped Supabase ledger")
+
+    # Register GRAC ORM tables on Base.metadata before SQLite create_all.
+    from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+    from .relationship_assertion_schema import ensure_relationship_assertion_schema
+
+    _initialize_sqlite_tables(engine)
     ensure_relationship_assertion_schema(engine)
 
 
