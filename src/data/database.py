@@ -1077,6 +1077,22 @@ class _ConnectionBoundEngine:
         return nullcontext(self._connection)
 
 
+def _schema_verification_profile(
+    engine: Engine, required_capabilities: tuple[str, ...] | set[str] | frozenset[str]
+) -> tuple[str, tuple[str, ...]]:
+    """Select backend and validate the explicit PostgreSQL capability profile."""
+    backend = make_url(engine.url).get_backend_name()
+    normalized_capabilities = _normalized_runtime_capabilities(required_capabilities)
+    if backend == "postgresql" and not normalized_capabilities:
+        raise SchemaCompatibilityError(
+            "PostgreSQL schema verification requires an explicit non-empty capability profile"
+        )
+    if backend == "sqlite":
+        # Connection-local UDF/pragma setup is not persistent schema mutation.
+        configure_sqlite_engine(engine)
+    return backend, normalized_capabilities
+
+
 def verify_database_schema(
     engine: Engine,
     *,
@@ -1103,15 +1119,7 @@ def verify_database_schema(
     # Register every ORM table on Base.metadata before selecting the profile scope.
     from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
 
-    backend = make_url(engine.url).get_backend_name()
-    normalized_capabilities = _normalized_runtime_capabilities(required_capabilities)
-    if backend == "postgresql" and not normalized_capabilities:
-        raise SchemaCompatibilityError(
-            "PostgreSQL schema verification requires an explicit non-empty capability profile"
-        )
-    if backend == "sqlite":
-        # Connection-local UDF/pragma setup is not persistent schema mutation.
-        configure_sqlite_engine(engine)
+    backend, normalized_capabilities = _schema_verification_profile(engine, required_capabilities)
 
     try:
         bound_engine = (
