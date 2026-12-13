@@ -1146,6 +1146,98 @@ def verify_database_schema(
         ) from None
 
 
+def _runtime_authority_restriction_query():
+    """Build the catalog query that rejects migration and cross-profile authority."""
+    return text(
+        "SELECT current_schema() IS NOT NULL AND NOT EXISTS ("
+        "SELECT 1 FROM pg_roles AS assumable "
+        "WHERE (assumable.oid = login.oid "
+        "OR CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
+        "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
+        "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
+        "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END) "
+        "AND (assumable.rolsuper OR assumable.rolcreaterole "
+        "OR assumable.rolcreatedb OR assumable.rolbypassrls OR assumable.rolreplication "
+        "OR has_database_privilege(assumable.oid, current_database(), 'CREATE') "
+        "OR EXISTS (SELECT 1 FROM pg_namespace AS namespace "
+        "WHERE has_schema_privilege(assumable.oid, namespace.oid, 'CREATE')) "
+        "OR EXISTS (SELECT 1 FROM pg_class AS auth_rel "
+        "JOIN pg_namespace AS auth_namespace ON auth_namespace.oid = auth_rel.relnamespace "
+        "WHERE auth_namespace.nspname = current_schema() "
+        "AND auth_rel.relkind IN ('r', 'p', 'v', 'm', 'f') "
+        "AND auth_rel.relname = :auth_table AND (auth_rel.relowner = assumable.oid "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'SELECT') "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'INSERT') "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'UPDATE') "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'DELETE') "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'TRUNCATE') "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'REFERENCES') "
+        "OR has_table_privilege(assumable.oid, auth_rel.oid, 'TRIGGER') "
+        "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'SELECT') "
+        "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'INSERT') "
+        "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'UPDATE') "
+        "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'REFERENCES'))) "
+        "OR EXISTS (SELECT 1 FROM pg_class AS auth_sequence "
+        "JOIN pg_namespace AS auth_sequence_namespace "
+        "ON auth_sequence_namespace.oid = auth_sequence.relnamespace "
+        "JOIN pg_depend AS auth_dependency ON auth_dependency.objid = auth_sequence.oid "
+        "AND auth_dependency.classid = 'pg_class'::regclass "
+        "AND auth_dependency.refclassid = 'pg_class'::regclass "
+        "AND auth_dependency.deptype IN ('a', 'i') "
+        "JOIN pg_class AS auth_table ON auth_table.oid = auth_dependency.refobjid "
+        "JOIN pg_namespace AS auth_table_namespace "
+        "ON auth_table_namespace.oid = auth_table.relnamespace "
+        "WHERE auth_sequence.relkind = 'S' "
+        "AND auth_sequence_namespace.nspname = current_schema() "
+        "AND auth_table_namespace.nspname = current_schema() "
+        "AND auth_table.relname = :auth_table "
+        "AND (auth_sequence.relowner = assumable.oid "
+        "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'USAGE') "
+        "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'SELECT') "
+        "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'UPDATE'))) "
+        "OR EXISTS (SELECT 1 FROM pg_namespace AS namespace "
+        "WHERE namespace.nspname = current_schema() "
+        "AND namespace.nspowner = assumable.oid) "
+        "OR EXISTS (SELECT 1 FROM pg_database AS database "
+        "WHERE database.datname = current_database() "
+        "AND database.datdba = assumable.oid) "
+        "OR EXISTS (SELECT 1 FROM pg_class AS rel "
+        "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
+        "WHERE namespace.nspname = current_schema() "
+        "AND rel.relowner = assumable.oid "
+        "AND (rel.relname IN :tables OR (rel.relkind = 'S' "
+        "AND EXISTS (SELECT 1 FROM pg_depend AS dependency "
+        "JOIN pg_class AS owning_table ON owning_table.oid = dependency.refobjid "
+        "JOIN pg_namespace AS owning_namespace ON owning_namespace.oid = owning_table.relnamespace "
+        "WHERE dependency.classid = 'pg_class'::regclass "
+        "AND dependency.refclassid = 'pg_class'::regclass "
+        "AND dependency.objid = rel.oid "
+        "AND dependency.deptype IN ('a', 'i') "
+        "AND owning_namespace.nspname = current_schema() "
+        "AND owning_table.relname IN :sequence_tables)))) "
+        "OR EXISTS (SELECT 1 FROM pg_proc AS proc "
+        "JOIN pg_namespace AS namespace ON namespace.oid = proc.pronamespace "
+        "WHERE namespace.nspname = current_schema() "
+        "AND proc.proname = 'grac_v1_reject_mutation' "
+        "AND proc.pronargs = 0 AND (proc.proowner = assumable.oid "
+        "OR has_function_privilege(assumable.oid, proc.oid, 'EXECUTE'))))) "
+        "FROM pg_roles AS login WHERE login.rolname = session_user"
+    ).bindparams(bindparam("tables", expanding=True), bindparam("sequence_tables", expanding=True))
+
+
+def _runtime_capability_membership_query():
+    """Build the query that returns roles assumable by the runtime login."""
+    return text(
+        "SELECT assumable.rolname FROM pg_roles AS login "
+        "JOIN pg_roles AS assumable ON assumable.oid <> login.oid "
+        "AND CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
+        "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
+        "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
+        "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END "
+        "WHERE login.rolname = session_user"
+    )
+
+
 def verify_runtime_database_authority(  # skipcq: PY-R1000
     engine: Engine,
     *,
@@ -1170,84 +1262,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
         )
         with bound_engine.connect() as connection:
             restricted = connection.execute(
-                text(
-                    "SELECT current_schema() IS NOT NULL AND NOT EXISTS ("
-                    "SELECT 1 FROM pg_roles AS assumable "
-                    "WHERE (assumable.oid = login.oid "
-                    "OR CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
-                    "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
-                    "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
-                    "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END) "
-                    "AND (assumable.rolsuper OR assumable.rolcreaterole "
-                    "OR assumable.rolcreatedb OR assumable.rolbypassrls OR assumable.rolreplication "
-                    "OR has_database_privilege(assumable.oid, current_database(), 'CREATE') "
-                    "OR EXISTS (SELECT 1 FROM pg_namespace AS namespace "
-                    "WHERE has_schema_privilege(assumable.oid, namespace.oid, 'CREATE')) "
-                    "OR EXISTS (SELECT 1 FROM pg_class AS auth_rel "
-                    "JOIN pg_namespace AS auth_namespace ON auth_namespace.oid = auth_rel.relnamespace "
-                    "WHERE auth_namespace.nspname = current_schema() "
-                    "AND auth_rel.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                    "AND auth_rel.relname = :auth_table AND (auth_rel.relowner = assumable.oid "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'SELECT') "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'INSERT') "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'UPDATE') "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'DELETE') "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'TRUNCATE') "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'REFERENCES') "
-                    "OR has_table_privilege(assumable.oid, auth_rel.oid, 'TRIGGER') "
-                    "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'SELECT') "
-                    "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'INSERT') "
-                    "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'UPDATE') "
-                    "OR has_any_column_privilege(assumable.oid, auth_rel.oid, 'REFERENCES'))) "
-                    "OR EXISTS (SELECT 1 FROM pg_class AS auth_sequence "
-                    "JOIN pg_namespace AS auth_sequence_namespace "
-                    "ON auth_sequence_namespace.oid = auth_sequence.relnamespace "
-                    "JOIN pg_depend AS auth_dependency ON auth_dependency.objid = auth_sequence.oid "
-                    "AND auth_dependency.classid = 'pg_class'::regclass "
-                    "AND auth_dependency.refclassid = 'pg_class'::regclass "
-                    "AND auth_dependency.deptype IN ('a', 'i') "
-                    "JOIN pg_class AS auth_table ON auth_table.oid = auth_dependency.refobjid "
-                    "JOIN pg_namespace AS auth_table_namespace "
-                    "ON auth_table_namespace.oid = auth_table.relnamespace "
-                    "WHERE auth_sequence.relkind = 'S' "
-                    "AND auth_sequence_namespace.nspname = current_schema() "
-                    "AND auth_table_namespace.nspname = current_schema() "
-                    "AND auth_table.relname = :auth_table "
-                    "AND (auth_sequence.relowner = assumable.oid "
-                    "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'USAGE') "
-                    "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'SELECT') "
-                    "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'UPDATE'))) "
-                    "OR EXISTS (SELECT 1 FROM pg_namespace AS namespace "
-                    "WHERE namespace.nspname = current_schema() "
-                    "AND namespace.nspowner = assumable.oid) "
-                    "OR EXISTS (SELECT 1 FROM pg_database AS database "
-                    "WHERE database.datname = current_database() "
-                    "AND database.datdba = assumable.oid) "
-                    "OR EXISTS (SELECT 1 FROM pg_class AS rel "
-                    "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
-                    "WHERE namespace.nspname = current_schema() "
-                    "AND rel.relowner = assumable.oid "
-                    "AND (rel.relname IN :tables OR (rel.relkind = 'S' "
-                    "AND EXISTS (SELECT 1 FROM pg_depend AS dependency "
-                    "JOIN pg_class AS owning_table ON owning_table.oid = dependency.refobjid "
-                    "JOIN pg_namespace AS owning_namespace ON owning_namespace.oid = owning_table.relnamespace "
-                    "WHERE dependency.classid = 'pg_class'::regclass "
-                    "AND dependency.refclassid = 'pg_class'::regclass "
-                    "AND dependency.objid = rel.oid "
-                    "AND dependency.deptype IN ('a', 'i') "
-                    "AND owning_namespace.nspname = current_schema() "
-                    "AND owning_table.relname IN :sequence_tables)))) "
-                    "OR EXISTS (SELECT 1 FROM pg_proc AS proc "
-                    "JOIN pg_namespace AS namespace ON namespace.oid = proc.pronamespace "
-                    "WHERE namespace.nspname = current_schema() "
-                    "AND proc.proname = 'grac_v1_reject_mutation' "
-                    "AND proc.pronargs = 0 AND (proc.proowner = assumable.oid "
-                    "OR has_function_privilege(assumable.oid, proc.oid, 'EXECUTE'))))) "
-                    "FROM pg_roles AS login WHERE login.rolname = session_user"
-                ).bindparams(
-                    bindparam("tables", expanding=True),
-                    bindparam("sequence_tables", expanding=True),
-                ),
+                _runtime_authority_restriction_query(),
                 {
                     "auth_table": AUTH_RUNTIME_TABLE,
                     "tables": managed_tables,
@@ -1259,21 +1274,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "runtime database role retains schema-migration authority or cross-profile authority"
                 )
             expected_roles = {RUNTIME_CAPABILITY_ROLES[name] for name in normalized_capabilities}
-            actual_roles = set(
-                connection.execute(
-                    text(
-                        "SELECT assumable.rolname FROM pg_roles AS login "
-                        "JOIN pg_roles AS assumable ON assumable.oid <> login.oid "
-                        "AND CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
-                        "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
-                        "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
-                        "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END "
-                        "WHERE login.rolname = session_user"
-                    )
-                )
-                .scalars()
-                .all()
-            )
+            actual_roles = set(connection.execute(_runtime_capability_membership_query()).scalars().all())
             if actual_roles != expected_roles:
                 raise SchemaCompatibilityError("runtime login capability memberships are incompatible")
             if normalized_capabilities:
