@@ -28,6 +28,7 @@ import pytest
 from sqlalchemy import select, update
 
 from api.graph_lifecycle_providers import (
+    SnapshotProvenanceClassification,
     _load_persisted_graph_from_configured_store,
     load_persisted_graph_if_available,
     stage_graph_snapshot,
@@ -47,6 +48,7 @@ from src.logic.asset_graph import AssetRelationshipGraph
 from src.logic.relationship_projection import ProjectionRevision
 from src.logic.snapshot_attestation import (
     ATTESTATION_VERSION_V2,
+    CanonicalizationValidationError,
     compute_graph_snapshot_hash,
     compute_repository_snapshot_hash,
 )
@@ -195,6 +197,26 @@ def test_clean_installation_classification(tmp_path: Path) -> None:
     loaded = _load_persisted_graph_from_configured_store(db_url)
     assert loaded is None
     assert load_persisted_graph_if_available(db_url) is None
+
+
+def test_invalid_canonical_data_rejects_snapshot_without_retry(tmp_path: Path) -> None:
+    """Invalid persisted entities must fail closed and retain the contamination classification."""
+    db_url, session_factory = _setup_disposable_db(tmp_path)
+    _publish_sample_graph(session_factory, _create_sample_test_graph())
+
+    with (
+        patch.object(
+            AssetGraphRepository,
+            "load_graph_with_attestation_hash",
+            side_effect=CanonicalizationValidationError("invalid entity"),
+        ) as load,
+        patch("api.graph_lifecycle_providers.log_event") as log,
+    ):
+        assert _load_persisted_graph_from_configured_store(db_url) is None
+
+    load.assert_called_once()
+    event = log.call_args.args[2]
+    assert event.metadata["classification"] == SnapshotProvenanceClassification.CONTAMINATION.value
 
 
 def test_v2_valuation_attestation_survives_startup_validation(tmp_path: Path) -> None:
