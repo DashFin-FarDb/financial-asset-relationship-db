@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fardb-grac-contract"
 version = "1.0.0"
-description = "Lightweight, zero-dependency public integration contract for FarDb GRAC v1 and disclosure-safe AGC plugins"
+description = "Lightweight, zero-dependency public integration contract for FarDb GRAC v1, disclosure-safe AGC plugins and unsigned verification receipts"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = []
