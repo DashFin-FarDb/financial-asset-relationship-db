@@ -109,10 +109,16 @@ function useWorkspaceHash(active: Workspace) {
 
     // A direct link can arrive before Suspense renders the client sections.
     const observer = new MutationObserver(() => {
-      if (focusWorkspaceSection(hash)) observer.disconnect();
+      if (focusWorkspaceSection(hash)) stopWatching();
     });
     observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    // A failed boundary may never mount the target. Avoid stealing focus later.
+    const timeout = window.setTimeout(stopWatching, 10_000);
+    function stopWatching() {
+      window.clearTimeout(timeout);
+      observer.disconnect();
+    }
+    return stopWatching;
   }, [active, hash]);
 
   return [hash, setHash] as const;
@@ -220,15 +226,14 @@ function WorkspaceNavigationLink({
   setHash: (value: string) => void;
 }>) {
   const [itemPath, itemHash] = item.href.split("#");
-  const isCurrent =
-    pathname === itemPath && (itemHash ? hash === `#${itemHash}` : !hash);
+  const nextHash = itemHash ? `#${itemHash}` : "";
+  const isCurrent = pathname === itemPath && hash === nextHash;
   const currentType = itemHash ? "location" : "page";
   const ariaCurrent = isCurrent ? currentType : undefined;
 
   function handleNavigate() {
     if (pathname === itemPath) {
-      const nextHash = itemHash ? `#${itemHash}` : "";
-      if (nextHash && hash === nextHash) focusWorkspaceSection(hash);
+      if (isCurrent && hash) focusWorkspaceSection(hash);
       setHash(nextHash);
     }
   }
