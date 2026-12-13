@@ -31,6 +31,15 @@ def _validate_record(record: object) -> None:
         raise ValueError("Assertion artifact has invalid field values")
 
 
+def _sync_parent(path: Path) -> None:
+    """Confirm the directory entry is durable where the platform permits it."""
+    parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+
 def write_assertion_artifact(record: AssertionRecord, path: Path) -> str:
     """Write deterministic UTF-8 JSON and return its AGC evidence content digest."""
     _validate_record(record)
@@ -39,6 +48,7 @@ def write_assertion_artifact(record: AssertionRecord, path: Path) -> str:
     digest = hashlib.sha256(content).hexdigest()
     if path.exists():
         if path.read_bytes() == content:
+            _sync_parent(path)
             return digest
         raise FileExistsError(path)
     with TemporaryDirectory(dir=path.parent) as directory:
@@ -48,9 +58,5 @@ def write_assertion_artifact(record: AssertionRecord, path: Path) -> str:
             stream.flush()
             os.fsync(stream.fileno())
         os.link(staged, path)
-    parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(parent_fd)
-    finally:
-        os.close(parent_fd)
+    _sync_parent(path)
     return digest
