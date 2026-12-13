@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from src.governance.relationship_assertion import ENTITY_ID_LEN
 from src.onboarding.verification_contract import VerificationOutcome, VerificationReceipt, VerificationRequest
 
 pytestmark = pytest.mark.unit
@@ -26,10 +27,12 @@ _RECEIPT = (
 
 
 def _change(raw: bytes, **fields: Any) -> bytes:
+    """Replace fields while keeping the fixture encoding canonical."""
     return json.dumps({**json.loads(raw), **fields}, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def test_golden_request_and_receipt() -> None:
+    """Pin the request bytes, digest and matching receipt."""
     request = VerificationRequest.from_bytes(_REQUEST)
     assert request.to_bytes() == _REQUEST
     assert request.digest == "1557f1686f69e75148604a3e5b3cc5ccc44d6c7cd6786f85a675c966f90d5655"
@@ -38,8 +41,39 @@ def test_golden_request_and_receipt() -> None:
     assert receipt.to_bytes() == _RECEIPT
 
 
+@pytest.mark.parametrize("field", ["subject_id", "subject_revision"])
+def test_opaque_grac_identity_preserves_spelling_and_scope(field: str) -> None:
+    """Keep distinct Unicode and whitespace spellings bound to distinct requests."""
+    identities = ("bond 1", " bond 1 ", "café", "cafe\u0301", "債" * ENTITY_ID_LEN, "🚀" * ENTITY_ID_LEN)
+    requests = [VerificationRequest.from_bytes(_change(_REQUEST, **{field: value})) for value in identities]
+    for value, request in zip(identities, requests, strict=True):
+        assert getattr(request, field) == value
+        assert request.to_bytes() == _change(_REQUEST, **{field: value})
+    assert len({request.digest for request in requests}) == len(identities)
+    receipt = VerificationReceipt(request=requests[0], outcome="valid")
+    with pytest.raises(ValueError, match="does not match"):
+        VerificationReceipt.from_bytes(receipt.to_bytes(), request=requests[1])
+
+
+@pytest.mark.parametrize("field", ["subject_id", "subject_revision"])
+@pytest.mark.parametrize("value", ["", " \t ", "a" * (ENTITY_ID_LEN + 1), "\ud800", "\udfff"])
+def test_reject_invalid_grac_identity(field: str, value: str) -> None:
+    """Reject blanks, oversized strings and non-scalar values."""
+    with pytest.raises(ValueError):
+        VerificationRequest.from_bytes(_change(_REQUEST, **{field: value}))
+
+
+def test_reject_surrogate_pair_alias_before_encoding() -> None:
+    """Prevent two Python strings from producing the same digest."""
+    request = VerificationRequest.from_bytes(_REQUEST)
+    # Python's ASCII JSON encoder emits the same bytes for a surrogate pair and the scalar it represents.
+    with pytest.raises(ValueError):
+        replace(request, subject_id="\ud83d\ude80")
+
+
 @pytest.mark.parametrize("outcome", ["valid", "invalid", "unsupported", "error", "timeout"])
 def test_distinct_technical_outcomes(outcome: VerificationOutcome) -> None:
+    """Round-trip every supported result independently."""
     request = VerificationRequest.from_bytes(_REQUEST)
     raw = _change(_RECEIPT, outcome=outcome)
     receipt = VerificationReceipt.from_bytes(raw, request=request)
@@ -63,6 +97,7 @@ def test_distinct_technical_outcomes(outcome: VerificationOutcome) -> None:
     ],
 )
 def test_receipt_cannot_be_reused_across_scopes(change: dict[str, str]) -> None:
+    """Require each request field to affect receipt verification."""
     request = VerificationRequest.from_bytes(_REQUEST)
     other = replace(request, **change)
     assert other.digest != request.digest
@@ -77,8 +112,6 @@ def test_receipt_cannot_be_reused_across_scopes(change: dict[str, str]) -> None:
         {"tenant_id": "Tenant-A"},
         {"tenant_id": "a" * 65},
         {"tenant_id": ""},
-        {"subject_id": " subject"},
-        {"subject_id": "café"},
         {"subject_revision": 1},
         {"verifier_id": None},
         {"verifier_version": ""},
@@ -93,6 +126,7 @@ def test_receipt_cannot_be_reused_across_scopes(change: dict[str, str]) -> None:
     ],
 )
 def test_reject_invalid_request(change: dict[str, Any]) -> None:
+    """Reject invalid scope fields even in correctly encoded JSON."""
     with pytest.raises(ValueError):
         VerificationRequest.from_bytes(_change(_REQUEST, **change))
 
@@ -111,6 +145,7 @@ def test_reject_invalid_request(change: dict[str, Any]) -> None:
     ],
 )
 def test_reject_malformed_or_noncanonical_request(raw: bytes) -> None:
+    """Reject invalid syntax, duplicate fields and unexpected wire forms."""
     with pytest.raises(ValueError):
         VerificationRequest.from_bytes(raw)
 
@@ -131,17 +166,20 @@ def test_reject_malformed_or_noncanonical_request(raw: bytes) -> None:
     ],
 )
 def test_reject_unbound_or_invalid_receipt(raw: bytes) -> None:
+    """Reject altered commitments, unknown outcomes and extra fields."""
     with pytest.raises(ValueError):
         VerificationReceipt.from_bytes(raw, request=VerificationRequest.from_bytes(_REQUEST))
 
 
 @pytest.mark.parametrize("value", ["2026-02-30T00:00:00Z", "2026-01-02T25:00:00Z"])
 def test_invalid_utc_time_does_not_echo_input(value: str) -> None:
+    """Keep rejected calendar values out of exception messages."""
     with pytest.raises(ValueError, match="^Invalid UTC observation time$"):
         VerificationRequest.from_bytes(_change(_REQUEST, observation_end=value))
 
 
 def test_missing_receipt_outcome_is_reported_as_missing() -> None:
+    """Distinguish a missing outcome from an unknown one."""
     raw = _RECEIPT.replace(b'"outcome":"valid",', b"")
     with pytest.raises(ValueError, match="^Missing verification outcome$"):
         VerificationReceipt.from_bytes(raw, request=VerificationRequest.from_bytes(_REQUEST))

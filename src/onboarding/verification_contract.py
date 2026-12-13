@@ -19,17 +19,21 @@ RECEIPT_VERSION = "fardb.verification.receipt.v1"
 VerificationOutcome = Literal["valid", "invalid", "unsupported", "error", "timeout"]
 
 _TENANT = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+# GRAC v1 assertion and event IDs are bounded by ENTITY_ID_LEN. Surrogates alias scalar JSON escapes.
+_GRAC_ID = re.compile(r"[^\ud800-\udfff]{1,36}")
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:_/@+-]{0,255}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _UTC_SECOND = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 def _require(value: str, pattern: re.Pattern[str], name: str) -> None:
+    """Require an exact string matching the entire field grammar."""
     if type(value) is not str or not pattern.fullmatch(value):
         raise ValueError(f"Invalid {name}")
 
 
 def _instant(value: str) -> datetime:
+    """Parse a canonical UTC second without exposing rejected input."""
     _require(value, _UTC_SECOND, "UTC observation time")
     try:
         return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
@@ -38,11 +42,13 @@ def _instant(value: str) -> datetime:
 
 
 def _encode(message: dict[str, str]) -> bytes:
-    # The v1 grammar permits only flat ASCII string fields.
-    return json.dumps(message, sort_keys=True, separators=(",", ":")).encode("ascii")
+    """Encode a flat object as deterministic ASCII JSON."""
+    # Preserve opaque identity spelling while keeping the wire representation ASCII.
+    return json.dumps(message, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
 def _parse_bounded_json(raw: bytes) -> object:
+    """Bound wire size and classify syntax and recursion failures."""
     if type(raw) is not bytes or len(raw) > 4096:
         raise ValueError("Expected bounded verification bytes")
     try:
@@ -52,6 +58,7 @@ def _parse_bounded_json(raw: bytes) -> object:
 
 
 def _decode(raw: bytes, version: str) -> dict[str, str]:
+    """Check version and canonical encoding before constructing a message."""
     message = _parse_bounded_json(raw)
     if not isinstance(message, dict) or message.get("version") != version:
         raise ValueError("Unexpected verification message version")
@@ -66,7 +73,9 @@ def _decode(raw: bytes, version: str) -> dict[str, str]:
 class VerificationRequest:
     """Bind one assertion and revision to a nonempty half-open UTC window.
 
-    Subject identifiers are opaque. Both digests are lowercase SHA-256 hex.
+    subject_id identifies a GRAC assertion and subject_revision identifies its event.
+    Both preserve up to 36 Unicode scalars without trimming or normalization.
+    Both digests are lowercase SHA-256 hex.
     The verifier identity and version specify the requested implementation.
     """
 
@@ -84,7 +93,12 @@ class VerificationRequest:
     def __post_init__(self) -> None:
         """Reject ambiguous scopes before computing the binding."""
         _require(self.tenant_id, _TENANT, "tenant_id")
-        for name in ("subject_id", "subject_revision", "purpose", "verifier_id", "verifier_version"):
+        for name in ("subject_id", "subject_revision"):
+            value = getattr(self, name)
+            _require(value, _GRAC_ID, name)
+            if not value.strip():
+                raise ValueError(f"Invalid {name}")
+        for name in ("purpose", "verifier_id", "verifier_version"):
             _require(getattr(self, name), _IDENTIFIER, name)
         _require(self.snapshot_digest, _DIGEST, "snapshot_digest")
         _require(self.evidence_digest, _DIGEST, "evidence_digest")
