@@ -816,6 +816,23 @@ def test_permit_descriptor_closes_when_handle_creation_fails(tmp_path: Path, mon
     assert len(closed) == 1
 
 
+def test_permit_descriptor_closes_when_file_is_not_regular(tmp_path: Path, monkeypatch) -> None:
+    """A rejected directory descriptor is closed before the contract error escapes."""
+    closed: list[int] = []
+    real_close = preflight.os.close
+
+    def close(fd: int) -> None:
+        """Record and close the descriptor opened by the production helper."""
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(preflight.os, "close", close)
+    with pytest.raises(preflight.PreflightContractError, match=preflight.PERMIT_INVALID):
+        preflight._open_permit_handle(tmp_path)
+
+    assert len(closed) == 1
+
+
 @pytest.mark.parametrize("case", ["mode", "symlink", "symlink-loop", "expired", "ddl", "evidence", "marker"])
 def test_permit_fails_closed_on_ambiguous_or_excess_authority(tmp_path: Path, case: str) -> None:
     """Permissions, validity, authority, evidence, and marker ambiguity all use one code."""
