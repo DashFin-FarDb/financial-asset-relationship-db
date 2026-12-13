@@ -293,6 +293,7 @@ def _open_permit_handle(path: Path) -> BinaryIO:
     descriptor = -1
 
     def close_descriptor() -> None:
+        """Close the descriptor if ownership has not passed to the file handle."""
         if descriptor >= 0:
             with suppress(OSError):
                 os.close(descriptor)

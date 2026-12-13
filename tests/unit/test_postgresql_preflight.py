@@ -818,6 +818,8 @@ def test_permit_descriptor_closes_when_handle_creation_fails(tmp_path: Path, mon
 
 def test_permit_descriptor_closes_when_file_is_not_regular(tmp_path: Path, monkeypatch) -> None:
     """A rejected directory descriptor is closed before the contract error escapes."""
+    if os.name == "nt":
+        pytest.skip("Windows rejects directory opens before returning a descriptor")
     closed: list[int] = []
     real_close = preflight.os.close
 
