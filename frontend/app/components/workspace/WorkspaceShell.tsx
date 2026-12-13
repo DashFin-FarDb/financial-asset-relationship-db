@@ -78,7 +78,16 @@ const MAINTAINER_NAV: readonly NavItem[] = [
   },
 ];
 
-function useWorkspaceHash() {
+function focusWorkspaceSection(hash: string) {
+  const section = document.getElementById(hash.slice(1));
+  if (!section) return false;
+  section.tabIndex = -1;
+  section.focus({ preventScroll: true });
+  section.scrollIntoView();
+  return true;
+}
+
+function useWorkspaceHash(active: Workspace) {
   const [hash, setHash] = useState("");
 
   useEffect(function subscribeToHashChange() {
@@ -92,6 +101,19 @@ function useWorkspaceHash() {
       window.removeEventListener("hashchange", syncHash);
     };
   }, []);
+
+  useEffect(() => {
+    const items = active === "client" ? CLIENT_NAV : MAINTAINER_NAV;
+    if (!hash || !items.some((item) => item.href.endsWith(hash))) return;
+    if (focusWorkspaceSection(hash)) return;
+
+    // A direct link can arrive before Suspense renders the client sections.
+    const observer = new MutationObserver(() => {
+      if (focusWorkspaceSection(hash)) observer.disconnect();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [active, hash]);
 
   return [hash, setHash] as const;
 }
@@ -205,7 +227,9 @@ function WorkspaceNavigationLink({
 
   function handleNavigate() {
     if (pathname === itemPath) {
-      setHash(itemHash ? `#${itemHash}` : "");
+      const nextHash = itemHash ? `#${itemHash}` : "";
+      if (nextHash && hash === nextHash) focusWorkspaceSection(hash);
+      setHash(nextHash);
     }
   }
 
@@ -345,7 +369,7 @@ export default function WorkspaceShell({
   children: ReactNode;
 }>) {
   const pathname = usePathname();
-  const [hash, setHash] = useWorkspaceHash();
+  const [hash, setHash] = useWorkspaceHash(active);
 
   function resetHash() {
     setHash("");

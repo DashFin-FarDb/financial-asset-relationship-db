@@ -278,6 +278,7 @@ select:focus-visible {
   line-height: 1.4;
 }
 .workspace-stack {
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 18px;
 }
