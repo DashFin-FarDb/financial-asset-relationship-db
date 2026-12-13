@@ -1459,6 +1459,57 @@ def run_preflight(permit_path: Path | str) -> PreflightReport:
     )
 
 
+def _assemble_collection_report(
+    manifest: LedgerManifest,
+    authorization: CollectionAuthorization,
+    target: PlannedTarget,
+    drift: DriftReport,
+    authority: str,
+) -> CollectionReport:
+    """Classify collected evidence and assemble the bounded public report."""
+    collection_reasons: tuple[str, ...]
+    if drift.status != PASS:
+        status, collection_reasons = drift.status, ()
+    elif authority == NOT_EVALUATED:
+        status, collection_reasons = EVALUATION_INCOMPLETE, (REQUIRED_CHECK_NOT_EVALUATED,)
+    elif authority == CHECK_DRIFT:
+        status, collection_reasons = DRIFT_DETECTED, (RUNTIME_AUTHORITY_MISMATCH,)
+    else:
+        status, collection_reasons = PASS, ()
+    reasons = tuple(sorted(set(drift.reason_codes + collection_reasons)))
+    expected_history = expected_adoption_history(
+        manifest, target.profile, target.lineage, authorization.migration_timestamp
+    )
+    history_timestamp_count = len(expected_history) if drift.history == CHECK_PASSED and expected_history else None
+    evaluated = 1 + drift.evaluated_check_count + int(authority != NOT_EVALUATED)
+    return CollectionReport(
+        status=status,
+        reason_codes=reasons,
+        repository_sha=authorization.repository_sha,
+        manifest_sha256=manifest.sha256,
+        profile=target.profile,
+        lineage=target.lineage,
+        target_fingerprint_algorithm=TARGET_FINGERPRINT_ALGORITHM,
+        target_fingerprint=target.fingerprint,
+        migration_timestamp=authorization.migration_timestamp,
+        identity=CHECK_PASSED,
+        history=drift.history,
+        catalog=drift.catalog,
+        runtime_compatibility=drift.runtime_compatibility,
+        runtime_authority=authority,
+        required_check_count=drift.required_check_count + 2,
+        evaluated_check_count=evaluated,
+        history_timestamp_count=history_timestamp_count,
+        application_owned_count=drift.application_owned_count,
+        provider_owned_count=drift.provider_owned_count,
+        protected_legacy_count=drift.protected_legacy_count,
+        restricted_helper_count=drift.restricted_helper_count,
+        unknown_count=drift.unknown_count,
+        expected_catalog_digest=drift.expected_catalog_digest,
+        actual_catalog_digest=drift.actual_catalog_digest,
+    )
+
+
 def run_collection(authorization_path: Path | str) -> CollectionReport:
     """Collect bounded CQ-03D evidence after atomically consuming its separate authorization."""
     manifest = load_and_validate_manifest()
@@ -1508,47 +1559,7 @@ def run_collection(authorization_path: Path | str) -> CollectionReport:
     if _repository_sha() != authorization.repository_sha:
         raise PreflightContractError(REPOSITORY_HEAD_MISMATCH)
 
-    collection_reasons: tuple[str, ...]
-    if drift.status != PASS:
-        status, collection_reasons = drift.status, ()
-    elif authority == NOT_EVALUATED:
-        status, collection_reasons = EVALUATION_INCOMPLETE, (REQUIRED_CHECK_NOT_EVALUATED,)
-    elif authority == CHECK_DRIFT:
-        status, collection_reasons = DRIFT_DETECTED, (RUNTIME_AUTHORITY_MISMATCH,)
-    else:
-        status, collection_reasons = PASS, ()
-    reasons = tuple(sorted(set(drift.reason_codes + collection_reasons)))
-    expected_history = expected_adoption_history(
-        manifest, target.profile, target.lineage, authorization.migration_timestamp
-    )
-    history_timestamp_count = len(expected_history) if drift.history == CHECK_PASSED and expected_history else None
-    evaluated = 1 + drift.evaluated_check_count + int(authority != NOT_EVALUATED)
-    return CollectionReport(
-        status=status,
-        reason_codes=reasons,
-        repository_sha=repository_sha,
-        manifest_sha256=manifest.sha256,
-        profile=target.profile,
-        lineage=target.lineage,
-        target_fingerprint_algorithm=TARGET_FINGERPRINT_ALGORITHM,
-        target_fingerprint=target.fingerprint,
-        migration_timestamp=authorization.migration_timestamp,
-        identity=CHECK_PASSED,
-        history=drift.history,
-        catalog=drift.catalog,
-        runtime_compatibility=drift.runtime_compatibility,
-        runtime_authority=authority,
-        required_check_count=drift.required_check_count + 2,
-        evaluated_check_count=evaluated,
-        history_timestamp_count=history_timestamp_count,
-        application_owned_count=drift.application_owned_count,
-        provider_owned_count=drift.provider_owned_count,
-        protected_legacy_count=drift.protected_legacy_count,
-        restricted_helper_count=drift.restricted_helper_count,
-        unknown_count=drift.unknown_count,
-        expected_catalog_digest=drift.expected_catalog_digest,
-        actual_catalog_digest=drift.actual_catalog_digest,
-    )
+    return _assemble_collection_report(manifest, authorization, target, drift, authority)
 
 
 def _diagnostic_output_path(path: Path) -> Path:
