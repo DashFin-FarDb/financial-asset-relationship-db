@@ -7,10 +7,13 @@ import os
 import shutil
 import subprocess  # nosec B404 - test double types for an allowlisted shell-free command
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
+from scripts import migrate_database
 from scripts import postgresql_ledger as ledger
+from src.config.settings import Settings
 from src.data.database import POSTGRESQL_MANAGED_TABLES
 
 pytestmark = pytest.mark.unit
@@ -315,6 +318,66 @@ def test_manifest_rejects_noncanonical_control_input(tmp_path: Path, mutation: s
         ledger.load_and_validate_manifest(manifest_path)
 
 
+@pytest.mark.parametrize("case", ["stale-digest", "wrong-target"])
+def test_binding_mismatch_stops_before_database_or_cli_access(tmp_path: Path, monkeypatch, case: str) -> None:
+    """A stale manifest or absent required binding must stop migration before any access."""
+    manifest = ledger.load_and_validate_manifest()
+    targets = [_binding_target(name) for name in ledger.LOGICAL_TARGET_ORDER]
+    if case == "wrong-target":
+        targets = [target for target in targets if target["logical_target"] != "graph"]
+    path = _write_bindings(tmp_path / "bindings.json", manifest, targets)
+    if case == "stale-digest":
+        document = _read_manifest(path)
+        document["manifest_sha256"] = "0" * 64
+        _write_manifest(path, document)
+    monkeypatch.setenv(ledger.TARGET_BINDINGS_ENV, str(path))
+    settings = Settings(
+        secret_key="s" * 32,
+        database_url="postgresql://operator@localhost/auth",
+        asset_graph_database_url="postgresql://operator@localhost/graph",
+        coordination_database_url="postgresql://operator@localhost/coordination",
+    )
+    engine_factory = MagicMock()
+    apply_profile = MagicMock()
+    bind_auth = MagicMock()
+    monkeypatch.setattr(migrate_database, "apply_profile_to_database", apply_profile)
+    monkeypatch.setattr(migrate_database, "bind_database_url", bind_auth)
+
+    with pytest.raises(ledger.TargetIdentityError, match=ledger.TARGET_IDENTITY_INDETERMINATE):
+        migrate_database.migrate_configured_databases(settings, engine_factory=engine_factory)
+
+    apply_profile.assert_not_called()
+    engine_factory.assert_not_called()
+    bind_auth.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("logical_target", "unknown"),
+        ("profile", "unknown"),
+        ("lineage", "unknown"),
+        ("execution_class", "unknown"),
+        ("identity_assurance", "unknown"),
+        ("profile", None),
+    ],
+)
+def test_invalid_binding_fields_stop_before_fingerprinting(tmp_path: Path, monkeypatch, field: str, invalid) -> None:
+    """Reject unsupported binding fields before computing identity."""
+    manifest = ledger.load_and_validate_manifest()
+    target = _binding_target("auth")
+    target[field] = invalid
+    path = _write_bindings(tmp_path / "bindings.json", manifest, [target])
+    fingerprint = MagicMock()
+    monkeypatch.setattr(ledger, "target_fingerprint", fingerprint)
+
+    with pytest.raises(ledger.TargetIdentityError) as failure:
+        ledger.load_target_bindings(path, manifest)
+
+    assert str(failure.value) == ledger.TARGET_IDENTITY_INDETERMINATE
+    fingerprint.assert_not_called()
+
+
 def test_separate_target_bindings_resolve_in_stable_order(tmp_path: Path) -> None:
     """Distinct protected identities select only their component profiles."""
     manifest = ledger.load_and_validate_manifest()
@@ -333,6 +396,7 @@ def test_separate_target_bindings_resolve_in_stable_order(tmp_path: Path) -> Non
         ("postgresql-test-adapter-v1", "namespace-coordination", "database-coordination"),
     }
     assert len({item.fingerprint for item in plan}) == 3
+    assert plan[0].fingerprint == "046fa032205c51b66df780042880f44a619e8cfe1421b36e18444fd496b0bfeb"
 
 
 def test_target_binding_document_may_cover_more_targets_than_the_current_run(tmp_path: Path) -> None:

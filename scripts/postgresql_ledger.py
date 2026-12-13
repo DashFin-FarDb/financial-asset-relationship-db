@@ -786,6 +786,25 @@ def _binding_document_targets(document: Mapping[str, Any], manifest: LedgerManif
     return targets
 
 
+def _validated_binding_fields(value: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Check target selection and assurance before deriving the physical identity."""
+    logical_target = value["logical_target"]
+    profile = value["profile"]
+    lineage = value["lineage"]
+    execution_class = value["execution_class"]
+    if not all(isinstance(item, str) for item in (logical_target, profile, lineage, execution_class)):
+        raise TargetIdentityError()
+    if not _SAFE_LOGICAL_TARGET.fullmatch(logical_target) or logical_target not in LOGICAL_TARGET_ORDER:
+        raise TargetIdentityError()
+    if profile not in EXPECTED_PROFILES or lineage not in ("fresh-v1", "hosted-legacy-v1"):
+        raise TargetIdentityError()
+    if execution_class not in ("disposable", "loopback", "hosted"):
+        raise TargetIdentityError()
+    if value["identity_assurance"] != "operator-attested-immutable-v1":
+        raise TargetIdentityError()
+    return logical_target, profile, lineage, execution_class
+
+
 def _parse_target_binding(value: object) -> TargetBinding:
     """Validate one protected binding and compute its opaque fingerprint."""
     if not isinstance(value, dict):
@@ -804,20 +823,7 @@ def _parse_target_binding(value: object) -> TargetBinding:
         },
         "target binding",
     )
-    logical_target = value["logical_target"]
-    profile = value["profile"]
-    lineage = value["lineage"]
-    execution_class = value["execution_class"]
-    if not all(isinstance(item, str) for item in (logical_target, profile, lineage, execution_class)):
-        raise TargetIdentityError()
-    if not _SAFE_LOGICAL_TARGET.fullmatch(logical_target) or logical_target not in LOGICAL_TARGET_ORDER:
-        raise TargetIdentityError()
-    if profile not in EXPECTED_PROFILES or lineage not in ("fresh-v1", "hosted-legacy-v1"):
-        raise TargetIdentityError()
-    if execution_class not in ("disposable", "loopback", "hosted"):
-        raise TargetIdentityError()
-    if value["identity_assurance"] != "operator-attested-immutable-v1":
-        raise TargetIdentityError()
+    logical_target, profile, lineage, execution_class = _validated_binding_fields(value)
     canonical_identity = canonical_target_identity(
         value["adapter_id"],
         value["authority_namespace_id"],
