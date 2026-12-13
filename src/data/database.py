@@ -190,6 +190,16 @@ def _read_pool_int(env_var: str, default: int, *, minimum: int = 1) -> int:
     return max(minimum, parsed)
 
 
+def _selected_engine_url(url: str | None) -> tuple[str, bool]:
+    """Select the configured or explicit URL and whether parse errors must propagate."""
+    if url is None:
+        settings = get_settings()
+        return settings.asset_graph_database_url or DEFAULT_DATABASE_URL, False
+    if url == "":
+        return DEFAULT_DATABASE_URL, False
+    return url, True
+
+
 def create_engine_from_url(url: str | None = None) -> Engine:
     """
     Resolve a database URL and create a SQLAlchemy Engine for the asset store.
@@ -213,15 +223,7 @@ def create_engine_from_url(url: str | None = None) -> Engine:
     Raises:
         ArgumentError: If an explicit ``url`` cannot be parsed as a SQLAlchemy URL.
     """
-    is_explicit_url = url is not None and url != ""
-    if url is None:
-        settings = get_settings()
-        resolved_url = settings.asset_graph_database_url or DEFAULT_DATABASE_URL
-    elif url == "":
-        resolved_url = DEFAULT_DATABASE_URL
-    else:
-        resolved_url = url
-
+    resolved_url, is_explicit_url = _selected_engine_url(url)
     try:
         parsed_url = make_url(resolved_url)
     except ArgumentError:

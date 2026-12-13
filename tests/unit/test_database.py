@@ -571,6 +571,18 @@ class TestEngineCreation:
             env_engine = create_engine_from_url()
             assert "env_test.db" in str(env_engine.url)
 
+    def test_blank_explicit_url_uses_default(self) -> None:
+        """An empty explicit URL selects the default file database."""
+        engine = create_engine_from_url("")
+        assert str(engine.url) == DEFAULT_DATABASE_URL
+
+    def test_invalid_explicit_url_raises(self) -> None:
+        """An invalid explicit URL must reach the caller unchanged."""
+        from sqlalchemy.exc import ArgumentError
+
+        with pytest.raises(ArgumentError):
+            create_engine_from_url("invalid-url")
+
     def test_create_engine_with_postgres_url(self) -> None:
         """PostgreSQL URLs should be accepted."""
         postgres_url = "postgresql://user:pass@localhost/testdb"
