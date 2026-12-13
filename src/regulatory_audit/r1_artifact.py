@@ -14,7 +14,11 @@ def _validate_record(record: object) -> None:
     """Reject malformed wire fields before publishing bytes."""
     if not isinstance(record, dict) or record.keys() != AssertionRecord.__required_keys__:
         raise ValueError("Assertion artifact requires exactly the assertion record fields")
-    if record["schema_version"] != 1 or type(record["applies"]) not in (bool, type(None)):
+    if (
+        type(record["schema_version"]) is not int
+        or record["schema_version"] != 1
+        or type(record["applies"]) not in (bool, type(None))
+    ):
         raise ValueError("Assertion artifact has invalid field values")
     if record["outcome"] not in set(State) or not all(
         isinstance(record[key], str) and record[key].strip()

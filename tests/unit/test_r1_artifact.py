@@ -92,7 +92,7 @@ def test_artifact_parent_sync_failure_is_retryable(tmp_path: Path, monkeypatch: 
 
 @pytest.mark.parametrize(
     "field,value",
-    [("schema_version", 2), ("evidence_refs", "notice"), ("scope_ref", ""), ("applies", 1)],
+    [("schema_version", 2), ("schema_version", True), ("evidence_refs", "notice"), ("scope_ref", ""), ("applies", 1)],
 )
 def test_artifact_rejects_invalid_values(tmp_path: Path, field: str, value: object) -> None:
     """TypedDict field declarations are checked before publication."""

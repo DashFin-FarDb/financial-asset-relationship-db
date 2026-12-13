@@ -80,3 +80,12 @@ def test_blank_scope_is_rejected() -> None:
             recipients=("applicant",),
             observations=(NOTIFIED,),
         )
+
+
+def test_pending_observation_keeps_support_unsettled() -> None:
+    """Pending evidence in the assessed scope prevents a supported conclusion."""
+    from src.regulatory_audit.r1_evidence import assess_applicant_notice
+
+    pending = NoticeObservation("applicant", SCOPE, "pending", None)
+    result = assess_applicant_notice(True, SCOPE, ("applicant",), (NOTIFIED, pending), AS_OF)
+    assert result.state == State.UNDETERMINED
