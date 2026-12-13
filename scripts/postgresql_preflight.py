@@ -291,6 +291,13 @@ def _resolved_permit_path(path: Path) -> Path:
 def _open_permit_handle(path: Path) -> BinaryIO:
     """Open and attest one owner-only regular permit without following links."""
     descriptor = -1
+
+    def close_descriptor() -> None:
+        """Close the descriptor if ownership has not passed to the file handle."""
+        if descriptor >= 0:
+            with suppress(OSError):
+                os.close(descriptor)
+
     try:
         flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
         descriptor = os.open(path, flags)  # NOSONAR - normalized owner-only control file, never exposed
@@ -304,14 +311,10 @@ def _open_permit_handle(path: Path) -> BinaryIO:
         handle = os.fdopen(descriptor, "rb")
         return handle
     except PreflightContractError:
-        if descriptor >= 0:
-            with suppress(OSError):
-                os.close(descriptor)
+        close_descriptor()
         raise
     except OSError as exc:
-        if descriptor >= 0:
-            with suppress(OSError):
-                os.close(descriptor)
+        close_descriptor()
         raise PreflightContractError(PERMIT_INVALID) from exc
 
 
