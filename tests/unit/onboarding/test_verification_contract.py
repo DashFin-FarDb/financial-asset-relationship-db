@@ -10,6 +10,8 @@ import pytest
 
 from src.onboarding.verification_contract import VerificationOutcome, VerificationReceipt, VerificationRequest
 
+pytestmark = pytest.mark.unit
+
 _REQUEST = (
     b'{"evidence_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",'
     b'"observation_end":"2026-02-01T00:00:00Z","observation_start":"2026-01-01T00:00:00Z",'
@@ -76,6 +78,7 @@ def test_receipt_cannot_be_reused_across_scopes(change: dict[str, str]) -> None:
         {"tenant_id": "a" * 65},
         {"tenant_id": ""},
         {"subject_id": " subject"},
+        {"subject_id": "café"},
         {"subject_revision": 1},
         {"verifier_id": None},
         {"verifier_version": ""},
@@ -84,7 +87,6 @@ def test_receipt_cannot_be_reused_across_scopes(change: dict[str, str]) -> None:
         {"evidence_digest": "a" * 63},
         {"observation_start": "2026-01-01T00:00:00"},
         {"observation_start": "2026-01-01T00:00:00+00:00"},
-        {"observation_end": "2026-02-30T00:00:00Z"},
         {"observation_end": "2026-01-01T00:00:00Z"},
         {"observation_end": "2025-01-01T00:00:00Z"},
         {"extra": "unbound"},
@@ -125,10 +127,21 @@ def test_reject_malformed_or_noncanonical_request(raw: bytes) -> None:
         _change(_RECEIPT, outcome="envelope_verified"),
         _change(_RECEIPT, outcome=True),
         _change(_RECEIPT, diagnostics="undisclosed"),
-        _RECEIPT.replace(b'"outcome":"valid",', b""),
         _RECEIPT.replace(b"{", b'{"outcome":"invalid",'),
     ],
 )
 def test_reject_unbound_or_invalid_receipt(raw: bytes) -> None:
     with pytest.raises(ValueError):
+        VerificationReceipt.from_bytes(raw, request=VerificationRequest.from_bytes(_REQUEST))
+
+
+@pytest.mark.parametrize("value", ["2026-02-30T00:00:00Z", "2026-01-02T25:00:00Z"])
+def test_invalid_utc_time_does_not_echo_input(value: str) -> None:
+    with pytest.raises(ValueError, match="^Invalid UTC observation time$"):
+        VerificationRequest.from_bytes(_change(_REQUEST, observation_end=value))
+
+
+def test_missing_receipt_outcome_is_reported_as_missing() -> None:
+    raw = _RECEIPT.replace(b'"outcome":"valid",', b"")
+    with pytest.raises(ValueError, match="^Missing verification outcome$"):
         VerificationReceipt.from_bytes(raw, request=VerificationRequest.from_bytes(_REQUEST))

@@ -31,7 +31,10 @@ def _require(value: str, pattern: re.Pattern[str], name: str) -> None:
 
 def _instant(value: str) -> datetime:
     _require(value, _UTC_SECOND, "UTC observation time")
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        raise ValueError("Invalid UTC observation time") from None
 
 
 def _encode(message: dict[str, str]) -> bytes:
@@ -39,13 +42,17 @@ def _encode(message: dict[str, str]) -> bytes:
     return json.dumps(message, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
-def _decode(raw: bytes, version: str) -> dict[str, str]:
+def _parse_bounded_json(raw: bytes) -> object:
     if type(raw) is not bytes or len(raw) > 4096:
         raise ValueError("Expected bounded verification bytes")
     try:
-        message = json.loads(raw.decode("ascii"))
+        return json.loads(raw.decode("ascii"))
     except (ValueError, RecursionError):
         raise ValueError("Invalid verification JSON") from None
+
+
+def _decode(raw: bytes, version: str) -> dict[str, str]:
+    message = _parse_bounded_json(raw)
     if not isinstance(message, dict) or message.get("version") != version:
         raise ValueError("Unexpected verification message version")
     if any(type(value) is not str for value in message.values()) or _encode(message) != raw:
@@ -133,7 +140,9 @@ class VerificationReceipt:
     def from_bytes(cls, raw: bytes, *, request: VerificationRequest) -> VerificationReceipt:
         """Reject any discrepancy against the caller's independently supplied request."""
         fields = _decode(raw, RECEIPT_VERSION)
-        receipt = cls(request=request, outcome=cast(VerificationOutcome, fields.get("outcome", "")))
+        if "outcome" not in fields:
+            raise ValueError("Missing verification outcome")
+        receipt = cls(request=request, outcome=cast(VerificationOutcome, fields["outcome"]))
         if receipt.to_bytes() != raw:
             raise ValueError("Receipt does not match expected request")
         return receipt
