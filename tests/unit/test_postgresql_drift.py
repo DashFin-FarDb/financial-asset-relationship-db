@@ -168,6 +168,23 @@ def test_catalog_queries_bind_function_owner_without_binding_default_acl_owner()
     assert "owner.rolname AS owner_role" in table_queries[0]
 
 
+@pytest.mark.parametrize("second_owner", ["alice", "bob"])
+def test_catalog_requires_one_table_owner_for_portable_ownership(second_owner: str) -> None:
+    """Mixed table ownership also disqualifies functions belonging to either owner."""
+    cursor = StubCursor(
+        [
+            ((), ()),
+            (("owner_role",), (("alice",), (second_owner,))),
+            *[((), ())] * 9,
+            (("owner_role",), (("alice",), ("bob",))),
+        ]
+    )
+    document = normalized_managed_catalog(cursor, "graph")
+    expected = "managed-owner" if second_owner == "alice" else "unexpected-owner"
+    assert document["tables"] == [{"owner_role": expected}, {"owner_role": expected}]
+    assert document["functions"] == [{"owner_role": expected}, {"owner_role": "unexpected-owner"}]
+
+
 def test_expected_managed_tables_are_profile_scoped() -> None:
     """A component target must not silently inherit another component's tables."""
     assert expected_managed_tables("auth") == ("user_credentials",)
