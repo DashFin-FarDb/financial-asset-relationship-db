@@ -11,6 +11,8 @@ from src.regulatory_audit.r1_artifact import write_assertion_artifact
 from src.regulatory_audit.r1_evidence import NoticeObservation
 from src.regulatory_audit.r1_extraction import extract_applicant_notice
 
+pytestmark = pytest.mark.unit
+
 SCOPE = "synthetic-deployment"
 RECEIVED = datetime(2040, 1, 14, tzinfo=timezone.utc)
 AS_OF = datetime(2040, 1, 15, tzinfo=timezone.utc)
@@ -55,3 +57,26 @@ def test_synthetic_notice_replay(
     assert wire["reason"] == reason
     assert wire["schema_version"] == 1
     assert wire["rule_version"] == "synthetic-v1"
+
+
+def test_malformed_support_does_not_count_as_confirmed_delivery() -> None:
+    """A valid delivery with a malformed observation leaves support unsettled."""
+    from src.regulatory_audit.r1_evidence import assess_applicant_notice
+
+    malformed = NoticeObservation("applicant", SCOPE, "malformed", datetime(2040, 1, 14))
+    result = assess_applicant_notice(True, SCOPE, ("applicant",), (NOTIFIED, malformed), AS_OF)
+    assert result.state == State.UNDETERMINED
+
+
+def test_blank_scope_is_rejected() -> None:
+    """A blank scope cannot identify an assessment."""
+    with pytest.raises(ValueError, match="Scope reference"):
+        extract_applicant_notice(
+            rule_version="synthetic-v1",
+            assessed_at=AS_OF,
+            scope_ref=" ",
+            applies=True,
+            applicability_ref="synthetic-review",
+            recipients=("applicant",),
+            observations=(NOTIFIED,),
+        )

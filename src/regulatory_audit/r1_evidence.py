@@ -51,7 +51,7 @@ def _summarize(findings: Mapping[str, set[_Outcome]], refs: set[str], reason: st
     incomplete = {None, _EvidenceIssue.MALFORMED}
     if any(outcomes - incomplete == {False} for outcomes in findings.values()):
         return Result(State.FALSE, f"{reason}_failed", evidence_refs)
-    if findings and all(outcomes - {None} == {True} for outcomes in findings.values()):
+    if findings and all(outcomes == {True} for outcomes in findings.values()):
         return Result(State.TRUE, f"{reason}_supported", evidence_refs)
     return Result(State.UNDETERMINED, f"{reason}_evidence_unsettled", evidence_refs)
 

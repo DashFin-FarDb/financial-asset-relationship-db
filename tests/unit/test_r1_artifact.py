@@ -67,3 +67,34 @@ def test_assertion_artifact_failed_write_can_retry(tmp_path: Path, monkeypatch: 
     assert not list(tmp_path.iterdir())
     assert write_assertion_artifact(RECORD, path) == hashlib.sha256(CONTENTS).hexdigest()
     assert path.read_bytes() == CONTENTS
+
+
+def test_artifact_parent_sync_failure_is_retryable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A published artifact remains confirmable after a transient directory sync failure."""
+    path = tmp_path / "notice.json"
+    original = os.fsync
+    calls = 0
+
+    def fail_parent_once(descriptor: int) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("directory sync failed")
+        original(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_parent_once)
+        with pytest.raises(OSError, match="directory sync failed"):
+            write_assertion_artifact(RECORD, path)
+    assert path.read_bytes() == CONTENTS
+    assert write_assertion_artifact(RECORD, path) == hashlib.sha256(CONTENTS).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("schema_version", 2), ("evidence_refs", "notice"), ("scope_ref", ""), ("applies", 1)],
+)
+def test_artifact_rejects_invalid_values(tmp_path: Path, field: str, value: object) -> None:
+    """TypedDict field declarations are checked before publication."""
+    with pytest.raises(ValueError, match="invalid field values"):
+        write_assertion_artifact(cast(AssertionRecord, {**dict(RECORD), field: value}), tmp_path / "notice.json")

@@ -37,8 +37,8 @@ def extract_applicant_notice(
         raise ValueError("Assessment time must include a timezone")
     if not isinstance(rule_version, str) or not rule_version.strip():
         raise ValueError("Rule version is required")
-    if not isinstance(scope_ref, str):
-        raise ValueError("Scope reference must be a string")
+    if not isinstance(scope_ref, str) or not scope_ref.strip():
+        raise ValueError("Scope reference must be a nonblank string")
     if applies is not None and not isinstance(applies, bool):
         raise ValueError("Applicability must be a Boolean or None")
     if applicability_ref is not None and (not isinstance(applicability_ref, str) or not applicability_ref.strip()):
