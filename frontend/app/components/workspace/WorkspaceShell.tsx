@@ -78,7 +78,16 @@ const MAINTAINER_NAV: readonly NavItem[] = [
   },
 ];
 
-function useWorkspaceHash() {
+function focusWorkspaceSection(hash: string) {
+  const section = document.getElementById(hash.slice(1));
+  if (!section) return false;
+  section.tabIndex = -1;
+  section.focus({ preventScroll: true });
+  section.scrollIntoView();
+  return true;
+}
+
+function useWorkspaceHash(active: Workspace) {
   const [hash, setHash] = useState("");
 
   useEffect(function subscribeToHashChange() {
@@ -92,6 +101,25 @@ function useWorkspaceHash() {
       window.removeEventListener("hashchange", syncHash);
     };
   }, []);
+
+  useEffect(() => {
+    const items = active === "client" ? CLIENT_NAV : MAINTAINER_NAV;
+    if (!hash || !items.some((item) => item.href.endsWith(hash))) return;
+    if (focusWorkspaceSection(hash)) return;
+
+    // A direct link can arrive before Suspense renders the client sections.
+    const observer = new MutationObserver(() => {
+      if (focusWorkspaceSection(hash)) stopWatching();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    // A failed boundary may never mount the target. Avoid stealing focus later.
+    const timeout = window.setTimeout(stopWatching, 10_000);
+    function stopWatching() {
+      window.clearTimeout(timeout);
+      observer.disconnect();
+    }
+    return stopWatching;
+  }, [active, hash]);
 
   return [hash, setHash] as const;
 }
@@ -198,14 +226,15 @@ function WorkspaceNavigationLink({
   setHash: (value: string) => void;
 }>) {
   const [itemPath, itemHash] = item.href.split("#");
-  const isCurrent =
-    pathname === itemPath && (itemHash ? hash === `#${itemHash}` : !hash);
+  const nextHash = itemHash ? `#${itemHash}` : "";
+  const isCurrent = pathname === itemPath && hash === nextHash;
   const currentType = itemHash ? "location" : "page";
   const ariaCurrent = isCurrent ? currentType : undefined;
 
   function handleNavigate() {
     if (pathname === itemPath) {
-      setHash(itemHash ? `#${itemHash}` : "");
+      if (isCurrent && hash) focusWorkspaceSection(hash);
+      setHash(nextHash);
     }
   }
 
@@ -345,7 +374,7 @@ export default function WorkspaceShell({
   children: ReactNode;
 }>) {
   const pathname = usePathname();
-  const [hash, setHash] = useWorkspaceHash();
+  const [hash, setHash] = useWorkspaceHash(active);
 
   function resetHash() {
     setHash("");

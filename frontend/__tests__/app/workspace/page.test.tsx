@@ -48,6 +48,26 @@ describe("/workspace route", () => {
     );
   });
 
+  it("leaves focus alone when a missing section appears after the hydration window", async () => {
+    jest.useFakeTimers();
+    try {
+      window.history.replaceState({}, "", "/workspace#assets");
+      const { container } = render(<ClientWorkspacePage />);
+      const link = screen.getByRole("link", { name: /Asset Explorer/ });
+      link.focus();
+      jest.advanceTimersByTime(10_000);
+      const section = document.createElement("section");
+      section.id = "assets";
+      section.scrollIntoView = jest.fn();
+      container.append(section);
+      await Promise.resolve();
+      expect(link).toHaveFocus();
+      expect(section.scrollIntoView).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it("activates a client section link when its hash is selected", async () => {
     render(<ClientWorkspacePage />);
 

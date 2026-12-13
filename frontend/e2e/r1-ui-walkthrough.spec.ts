@@ -143,3 +143,27 @@ test("workspace navigation clears its hash and revision badges fit on mobile", a
     page.getByRole("link", { name: /Asset Explorer/ }),
   ).not.toHaveAttribute("aria-current");
 });
+
+for (const [route, initial, next] of [
+  ["workspace", "onboarding", "assets"],
+  ["maintainer", "ingestion", "diagnostics"],
+]) {
+  test(`${route} fragments move focus and fit narrow screens`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 720 });
+    await page.goto(`/${route}#${initial}`);
+    await expect(page.locator(`#${initial}`)).toBeFocused();
+    await expect(page.locator(`#${initial}`)).toBeInViewport();
+    await expect(
+      page.evaluate(() => document.documentElement.scrollWidth > innerWidth),
+    ).resolves.toBe(false);
+
+    const link = page.locator(`nav a[href="/${route}#${next}"]`);
+    await link.press("Enter");
+    await expect(page.locator(`#${next}`)).toBeFocused();
+    await expect(page.locator(`#${next}`)).toBeInViewport();
+    await link.press("Enter");
+    await expect(page.locator(`#${next}`)).toBeFocused();
+  });
+}
