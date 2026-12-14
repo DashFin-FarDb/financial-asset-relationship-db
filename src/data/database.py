@@ -20,6 +20,7 @@ from sqlalchemy.engine import URL, Connection, Engine, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.sql.elements import TextClause
 
 from src.config.settings import get_settings
 
@@ -1146,16 +1147,23 @@ def verify_database_schema(
         ) from None
 
 
-def _runtime_authority_restriction_query():
+def _runtime_role_assumption_sql() -> str:
+    """Return the PostgreSQL-version-aware role membership predicate."""
+    return (
+        "(assumable.oid = login.oid "
+        "OR CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
+        "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
+        "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
+        "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END)"
+    )
+
+
+def _runtime_authority_restriction_query() -> TextClause:
     """Build the catalog query that rejects migration and cross-profile authority."""
     return text(
         "SELECT current_schema() IS NOT NULL AND NOT EXISTS ("
         "SELECT 1 FROM pg_roles AS assumable "
-        "WHERE (assumable.oid = login.oid "
-        "OR CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
-        "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
-        "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
-        "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END) "
+        "WHERE " + _runtime_role_assumption_sql() + " "
         "AND (assumable.rolsuper OR assumable.rolcreaterole "
         "OR assumable.rolcreatedb OR assumable.rolbypassrls OR assumable.rolreplication "
         "OR has_database_privilege(assumable.oid, current_database(), 'CREATE') "
@@ -1225,15 +1233,12 @@ def _runtime_authority_restriction_query():
     ).bindparams(bindparam("tables", expanding=True), bindparam("sequence_tables", expanding=True))
 
 
-def _runtime_capability_membership_query():
+def _runtime_capability_membership_query() -> TextClause:
     """Build the query that returns roles assumable by the runtime login."""
     return text(
         "SELECT assumable.rolname FROM pg_roles AS login "
         "JOIN pg_roles AS assumable ON assumable.oid <> login.oid "
-        "AND CASE WHEN current_setting('server_version_num')::integer >= 160000 THEN "
-        "(pg_has_role(login.oid, assumable.oid, 'USAGE') "
-        "OR pg_has_role(login.oid, assumable.oid, 'SET')) "
-        "ELSE pg_has_role(login.oid, assumable.oid, 'MEMBER') END "
+        "AND " + _runtime_role_assumption_sql() + " "
         "WHERE login.rolname = session_user"
     )
 
