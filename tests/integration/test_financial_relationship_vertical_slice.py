@@ -536,7 +536,8 @@ def _run_and_verify_publication(
         ).scalar_one()
         persisted = AssetGraphRepository(session).load_graph()
         job = session.get(RebuildJobORM, job_id)
-        assert job is not None and job.status == RebuildJobStatus.SUCCEEDED
+        assert job is not None
+        assert job.status == RebuildJobStatus.SUCCEEDED
         assert publication.execution_id == job.execution_id
         assert publication.snapshot_attestation_version == ATTESTATION_VERSION_V2
         assert job.snapshot_sha256 == publication.snapshot_sha256
