@@ -399,9 +399,7 @@ class TestAssertionCommandTenantIsolation:
 
 
 @pytest.fixture
-def resource_authority_tokens(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[dict[str, str]]:
+def resource_authority_tokens(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
     """Issue real login tokens for distinct, explicitly bound tenant principals."""
     beta_reviewer = f"beta-reviewer-{uuid4().hex}"
     users = {
@@ -450,16 +448,13 @@ def _durable_authority_snapshot() -> dict[str, list[tuple[object, ...]]]:
     with _assertion_repository_session() as session:
         return {
             name: [
-                tuple(row)
-                for row in session.execute(select(metadata.tables[name]).order_by(metadata.tables[name].c.id))
+                tuple(row) for row in session.execute(select(metadata.tables[name]).order_by(metadata.tables[name].c.id))
             ]
             for name in (*GRAC_TABLE_NAMES, "asset_relationships")
         }
 
 
-def _create_alpha_assertion(
-    client: TestClient, tokens: dict[str, str], *, accepted: bool = False
-) -> str:
+def _create_alpha_assertion(client: TestClient, tokens: dict[str, str], *, accepted: bool = False) -> str:
     """Create a tenant-originated assertion and optionally accept it in its own tenant."""
     assertion_id = str(uuid4())
     created = client.post(
