@@ -103,7 +103,7 @@ classification-role separation requires a separately reviewed decision, not ad h
 
 | Resource / principal | Direct assertion and history GET | Published edge explanation GET |
 | --- | --- | --- |
-| Shared, authorized platform principal | 200 if present and within requested bounds | 200 for approved shared publication |
+| Shared, authorized platform principal | 200 if present at requested bounds | 200 for approved shared publication |
 | Shared, anonymous or ordinary tenant principal | 404 | 200 for approved shared publication |
 | Private, authorized owning tenant | 200 if present and within requested bounds | 404 |
 | Private, foreign or anonymous | 404 | 404 |
