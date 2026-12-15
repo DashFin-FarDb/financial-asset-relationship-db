@@ -8,12 +8,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+import api.main as api_main
 import api.routers.graph_admin as graph_admin
+from api import graph_lifecycle
+from api.graph_lifecycle_providers import GraphLifecycleSettings
 from api.main import reset_graph
 from src.data.database import create_engine_from_url, create_session_factory, init_db
 from src.data.db_models import RebuildJobORM, RebuildJobStatus
@@ -29,6 +33,7 @@ from src.data.repository import AssetGraphRepository, CoordinationLockRepository
 from src.data.sample_data import create_sample_database
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext, ValidationError
 from src.logic.reconciliation_engine import RebuildCancelledError
+from src.logic.snapshot_attestation import ATTESTATION_VERSION_V2, compute_graph_snapshot_hash
 
 UTC = timezone.utc
 PURPOSE = "financial_graph_current_view"
@@ -499,16 +504,70 @@ def _verify_first_publication_and_retract(publication_session_factory: sessionma
         )
 
 
+def _run_and_verify_publication(
+    factory: sessionmaker,
+    job_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a real rebuild publishes the attested governed graph exactly once."""
+    raw_graph = create_sample_database()
+    raw_digest = compute_graph_snapshot_hash(raw_graph, attestation_version=ATTESTATION_VERSION_V2)
+    with monkeypatch.context() as patch:
+        patch.setattr(graph_admin, "build_rebuild_graph", lambda *_args, **_kwargs: (raw_graph, "real_data"))
+        sync = MagicMock(wraps=graph_admin.synchronize_runtime_graph)
+        patch.setattr(graph_admin, "synchronize_runtime_graph", sync)
+        response = graph_admin._run_rebuild_pipeline(  # pylint: disable=protected-access
+            factory,
+            GraphLifecycleSettings(),
+            "sqlite:///unused",
+            job_id,
+            "exec-publication",
+            perf_counter(),
+            threading.Event(),
+            threading.Event(),
+        )
+
+    runtime = graph_lifecycle.get_graph()
+    with session_scope(factory) as session:
+        publication = session.execute(
+            select(RelationshipProjectionPublicationORM).where(
+                RelationshipProjectionPublicationORM.rebuild_job_id == job_id
+            )
+        ).scalar_one()
+        persisted = AssetGraphRepository(session).load_graph()
+        job = session.get(RebuildJobORM, job_id)
+        assert job is not None and job.status == RebuildJobStatus.SUCCEEDED
+        assert publication.execution_id == job.execution_id
+        assert publication.snapshot_attestation_version == ATTESTATION_VERSION_V2
+        assert job.snapshot_sha256 == publication.snapshot_sha256
+        assert compute_graph_snapshot_hash(persisted, attestation_version=ATTESTATION_VERSION_V2) == (
+            publication.snapshot_sha256
+        )
+        assert raw_digest != publication.snapshot_sha256
+        assert compute_graph_snapshot_hash(runtime, attestation_version=ATTESTATION_VERSION_V2) == (
+            publication.snapshot_sha256
+        )
+        assert _canonical_relationships(runtime.relationships) == _canonical_relationships(persisted.relationships)
+        assert response.asset_count == len(persisted.assets)
+        assert response.relationship_count == sum(len(items) for items in persisted.relationships.values())
+
+    assert api_main.graph is runtime
+    assert graph_lifecycle.graph_state.last_synced_job_id == job_id
+    assert compute_graph_snapshot_hash(raw_graph, attestation_version=ATTESTATION_VERSION_V2) == raw_digest
+    sync.assert_called_once_with(runtime, job_id=job_id)
+
+
 def test_governed_issuer_slice_survives_restart_and_empty_successor(
     publication_session_factory: sessionmaker,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Publish, reload, then retain governed scope after the edge is retracted."""
+    """Run the full pipeline, reload, then retain governed scope after retraction."""
     _accept_issuer_assertion(publication_session_factory)
     first_job_id = _create_running_job(publication_session_factory)
-    _finalize(publication_session_factory, first_job_id)
+    _run_and_verify_publication(publication_session_factory, first_job_id, monkeypatch)
     _verify_first_publication_and_retract(publication_session_factory)
     second_job_id = _create_running_job(publication_session_factory, persist_graph=False)
-    _finalize(publication_session_factory, second_job_id)
+    _run_and_verify_publication(publication_session_factory, second_job_id, monkeypatch)
 
     with session_scope(publication_session_factory) as session:
         repo = RelationshipAssertionRepository(session)
