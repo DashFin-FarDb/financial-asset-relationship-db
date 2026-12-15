@@ -29,18 +29,18 @@ not evidence of remediation.
 
 ## 2. Fixed decisions
 
-| ID | Decision |
-| --- | --- |
-| C1-D01 | Add a FarDb-owned assertion resource authority registry in the graph ledger. |
-| C1-D02 | Absence of a registry row represents unresolved ownership, never shared or default tenant. |
-| C1-D03 | Direct reads and approved published explanations obey distinct disclosure policies. |
-| C1-D04 | Add a separate immutable evidence resource authority registry. |
-| C1-D05 | Couple resource binding to creation in one graph transaction; preserve frozen GRAC tables. |
-| C1-D06 | Supersession inherits the predecessor's exact ownership and class. |
-| C1-D07 | Production integration uses an authority-enforced FarDb adapter. |
-| C1-D08 | New registry permissions are limited to necessary SELECT and INSERT. |
+| ID     | Decision                                                                                     |
+| ------ | -------------------------------------------------------------------------------------------- |
+| C1-D01 | Add a FarDb-owned assertion resource authority registry in the graph ledger.                 |
+| C1-D02 | Absence of a registry row represents unresolved ownership, never shared or default tenant.   |
+| C1-D03 | Direct reads and approved published explanations obey distinct disclosure policies.          |
+| C1-D04 | Add a separate immutable evidence resource authority registry.                               |
+| C1-D05 | Couple resource binding to creation in one graph transaction; preserve frozen GRAC tables.   |
+| C1-D06 | Supersession inherits the predecessor's exact ownership and class.                           |
+| C1-D07 | Production integration uses an authority-enforced FarDb adapter.                             |
+| C1-D08 | New registry permissions are limited to necessary SELECT and INSERT.                         |
 | C1-D09 | Qualify existing publications before continued shared serving; preserve attestation history. |
-| C1-D10 | Scope new ingestion identities and verify resource authority on replay. |
+| C1-D10 | Scope new ingestion identities and verify resource authority on replay.                      |
 
 ## 3. Resource classification and principal authority
 
@@ -69,14 +69,14 @@ classification route or normal runtime helper for historical classification is a
 
 Introduce two FarDb-owned tables in the same graph database as the GRAC resources:
 
-| Column | Assertion registry | Evidence registry |
-| --- | --- | --- |
-| Resource ID | assertion_id, PK/FK to relationship_assertions(id) | evidence_id, PK/FK to relationship_evidence(id) |
-| resource_class | shared or tenant_private | shared or tenant_private |
-| owner_tenant_id | NULL iff shared; canonical nonempty tenant iff private | Same |
-| created_at | Server-recorded immutable timestamp | Same |
-| classified_by | Authorized principal | Same |
-| classification_source | Bounded auditable evidence reference | Same |
+| Column                | Assertion registry                                     | Evidence registry                               |
+| --------------------- | ------------------------------------------------------ | ----------------------------------------------- |
+| Resource ID           | assertion_id, PK/FK to relationship_assertions(id)     | evidence_id, PK/FK to relationship_evidence(id) |
+| resource_class        | shared or tenant_private                               | shared or tenant_private                        |
+| owner_tenant_id       | NULL iff shared; canonical nonempty tenant iff private | Same                                            |
+| created_at            | Server-recorded immutable timestamp                    | Same                                            |
+| classified_by         | Authorized principal                                   | Same                                            |
+| classification_source | Bounded auditable evidence reference                   | Same                                            |
 
 Both foreign keys MUST restrict deletion. Both registries MUST enforce class/owner consistency,
 immutability, and denial of update/delete at persistence boundaries. New resource, registry row, initial
@@ -101,13 +101,13 @@ classification-role separation requires a separately reviewed decision, not ad h
 
 ## 5. Read and mutation disclosure
 
-| Resource / principal | Direct assertion and history GET | Published edge explanation GET |
-| --- | --- | --- |
-| Shared, authorized platform principal | 200 if present at requested bounds | 200 for approved shared publication |
-| Shared, anonymous or ordinary tenant principal | 404 | 200 for approved shared publication |
-| Private, authorized owning tenant | 200 if present and within requested bounds | 404 |
-| Private, foreign or anonymous | 404 | 404 |
-| Unresolved or nonexistent | 404 | 404 |
+| Resource / principal                           | Direct assertion and history GET           | Published edge explanation GET      |
+| ---------------------------------------------- | ------------------------------------------ | ----------------------------------- |
+| Shared, authorized platform principal          | 200 if present at requested bounds         | 200 for approved shared publication |
+| Shared, anonymous or ordinary tenant principal | 404                                        | 200 for approved shared publication |
+| Private, authorized owning tenant              | 200 if present and within requested bounds | 404                                 |
+| Private, foreign or anonymous                  | 404                                        | 404                                 |
+| Unresolved or nonexistent                      | 404                                        | 404                                 |
 
 The direct endpoints are GET /api/assertions/{assertion_id} and its /history variant.
 The published endpoint is GET /api/publications/{publication_id}/edges/{projection_edge_id}/explanation.
@@ -194,15 +194,15 @@ protocol signatures without reviewed compatibility evidence. Write-capable harne
 
 ## 10. Bounded implementation sequence and release gate
 
-| Stage | Required output |
-| --- | --- |
-| C1 | Ratified specification, reviewed and merged before C2 implementation. |
-| C2 | Additive registries, migration/capability contracts, SQLite and PostgreSQL parity. |
-| C3 | Scoped repository and command enforcement; Stage B cases green unchanged. |
-| C4 | Direct/history/evidence disclosure and cache isolation. |
-| C5 | Ingestion ownership, collision and replay/acknowledgment safety. |
-| C6 | Shared projection isolation and qualified historical serving. |
-| C7 | Exact-head end-to-end, PostgreSQL and cross-repository qualification. |
+| Stage | Required output                                                                    |
+| ----- | ---------------------------------------------------------------------------------- |
+| C1    | Ratified specification, reviewed and merged before C2 implementation.              |
+| C2    | Additive registries, migration/capability contracts, SQLite and PostgreSQL parity. |
+| C3    | Scoped repository and command enforcement; Stage B cases green unchanged.          |
+| C4    | Direct/history/evidence disclosure and cache isolation.                            |
+| C5    | Ingestion ownership, collision and replay/acknowledgment safety.                   |
+| C6    | Shared projection isolation and qualified historical serving.                      |
+| C7    | Exact-head end-to-end, PostgreSQL and cross-repository qualification.              |
 
 Before each implementation stage, fix exact allowed/forbidden files, symbols, decisions, tests, commands
 and stop conditions under the [high-risk guardrails](../HIGH_RISK_CHANGE_GUARDRAILS.md).
