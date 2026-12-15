@@ -84,8 +84,8 @@ event or evidence link MUST commit in the same graph transaction/savepoint as ap
 Preserve all seven GRAC tables, existing triggers, domain objects, lifecycle matrix and semantic contracts.
 Do not add a deferred trigger to a frozen table without an explicit reviewed amendment.
 
-PostgreSQL registry runtime privileges MUST be SELECT and INSERT only, with forced RLS and no
-untrusted provider access, usable UPDATE (including column grants), DELETE or TRUNCATE.
+PostgreSQL registry runtime privileges MUST be SELECT and INSERT only, with forced RLS.
+Runtime privileges MUST NOT include untrusted provider access, UPDATE (including column grants), DELETE or TRUNCATE.
 Keep existing GRAC grants and lock policies unchanged. Extend the exact runtime capability verifier
 for the new tables without adding them to GRAC_TABLE_NAMES. Hosted startup remains verify-only.
 SQLite must enforce corresponding local persistence invariants. Migration must be forward-only through
@@ -213,7 +213,9 @@ is implied by ratification.
 
 Mandatory qualification includes:
 
-- All six Stage B controls/negative cases pass; denial leaves all durable rows unchanged.
+- All six Stage B cases in `tests/unit/api/test_tenant_isolation_ingestion_assertions.py`
+  (`TestAssertionResourceAuthority`: same- and foreign-tenant acceptance, retraction and supersession) pass;
+  denial leaves all durable rows unchanged.
 - Classification, private and shared authority, unresolved and missing resources, direct and indirect disclosure.
 - PostgreSQL concurrent insertion, evidence and assertion collision/reuse, ownership inheritance, role denial
   and append-only invariants; SQLite compatibility; fresh and upgraded ledger/catalog verification.
