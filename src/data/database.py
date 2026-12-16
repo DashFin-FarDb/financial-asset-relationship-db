@@ -54,6 +54,8 @@ GRAPH_RUNTIME_TABLES = (
     "relationship_projection_revisions",
     "relationship_projection_edges",
     "relationship_projection_publications",
+    "assertion_resource_authority",
+    "evidence_resource_authority",
 )
 COORDINATION_RUNTIME_TABLES = ("distributed_locks",)
 POSTGRESQL_MANAGED_TABLES = (
@@ -326,12 +328,15 @@ def init_db(engine: Engine) -> None:
     if backend == "postgresql":
         raise SchemaCompatibilityError("PostgreSQL schema mutation is owned by the profile-scoped Supabase ledger")
 
-    # Register GRAC ORM tables on Base.metadata before SQLite create_all.
+    # Register GRAC and resource authority ORM tables on Base.metadata before SQLite create_all.
     from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
     from .relationship_assertion_schema import ensure_relationship_assertion_schema
+    from .resource_authority_schema import ensure_resource_authority_schema
 
     _initialize_sqlite_tables(engine)
     ensure_relationship_assertion_schema(engine)
+    ensure_resource_authority_schema(engine)
 
 
 def _verify_table_constraints(inspector, table_name: str, expected_table) -> None:
@@ -471,6 +476,7 @@ def _managed_table_names(capabilities: tuple[str, ...]) -> list[str]:
 def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, str], frozenset[str]]:
     """Return exact table privileges keyed by capability and table."""
     from .relationship_assertion_db_models import GRAC_TABLE_NAMES
+    from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
     privileges: dict[tuple[str, str], frozenset[str]] = {}
     if GRAPH_RUNTIME_CAPABILITY in capabilities:
@@ -478,6 +484,8 @@ def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, 
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset(_RLS_COMMANDS)
         privileges[(GRAPH_RUNTIME_CAPABILITY, _GRAPH_JOB_TABLE)] = frozenset({"SELECT", "INSERT", "UPDATE"})
         for table_name in GRAC_TABLE_NAMES:
+            privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
+        for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
     if COORDINATION_RUNTIME_CAPABILITY in capabilities:
         privileges[(COORDINATION_RUNTIME_CAPABILITY, _COORDINATION_TABLE)] = frozenset(_RLS_COMMANDS)
@@ -646,16 +654,34 @@ def _verify_runtime_capability_roles(
 
 
 def _verify_runtime_rls_catalog(connection, managed_tables: list[str], policy_specs: dict) -> None:
-    """Verify RLS enablement and the exact policy catalog."""
-    rls_table_count = connection.execute(
-        text(
-            "SELECT COUNT(*) FROM pg_class AS rel "
-            "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
-            "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
-            "AND rel.relrowsecurity"
-        ).bindparams(bindparam("tables", expanding=True)),
-        {"tables": managed_tables},
-    ).scalar_one()
+    """Verify RLS enablement, registry FORCE RLS, and the exact policy catalog."""
+    from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
+
+    forced_rls_tables = [table for table in managed_tables if table in RESOURCE_AUTHORITY_TABLE_NAMES]
+    if forced_rls_tables:
+        rls_table_count = connection.execute(
+            text(
+                "SELECT COUNT(*) FROM pg_class AS rel "
+                "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
+                "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
+                "AND rel.relrowsecurity "
+                "AND (rel.relname NOT IN :forced_rls_tables OR rel.relforcerowsecurity)"
+            ).bindparams(
+                bindparam("tables", expanding=True),
+                bindparam("forced_rls_tables", expanding=True),
+            ),
+            {"tables": managed_tables, "forced_rls_tables": forced_rls_tables},
+        ).scalar_one()
+    else:
+        rls_table_count = connection.execute(
+            text(
+                "SELECT COUNT(*) FROM pg_class AS rel "
+                "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
+                "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
+                "AND rel.relrowsecurity"
+            ).bindparams(bindparam("tables", expanding=True)),
+            {"tables": managed_tables},
+        ).scalar_one()
     if rls_table_count != len(managed_tables):
         raise SchemaCompatibilityError("managed tables do not all have row-level security enabled")
 
@@ -878,6 +904,7 @@ def _verify_runtime_capability_catalog(
     require_login_principals: bool = True,
 ) -> None:
     """Verify exact role attributes, table grants, and named RLS policies."""
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
     from .relationship_assertion_db_models import GRAC_TABLE_NAMES
 
     managed_tables = _managed_table_names(capabilities)
@@ -945,6 +972,7 @@ def _runtime_login_relation_expectations(
     capabilities: tuple[str, ...],
 ) -> tuple[list[str], dict[tuple, bool], dict[tuple, bool]]:
     """Build the expected effective login table and column privilege matrices."""
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
     from .relationship_assertion_db_models import GRAC_TABLE_NAMES
 
     effective_privileges = _runtime_table_privileges(capabilities)
@@ -1042,6 +1070,7 @@ def _verify_profile_specific_schema(
     """Verify graph-only invariants and the PostgreSQL authority catalog."""
     from .migrations import postgresql_heartbeat_schema_gaps
     from .relationship_assertion_schema import verify_relationship_assertion_schema
+    from .resource_authority_schema import verify_resource_authority_schema
 
     graph_selected = GRAPH_RUNTIME_CAPABILITY in capabilities
     if backend == "postgresql" and graph_selected:
@@ -1052,6 +1081,7 @@ def _verify_profile_specific_schema(
             )
     if graph_selected or (backend == "sqlite" and not capabilities):
         verify_relationship_assertion_schema(engine)
+        verify_resource_authority_schema(engine)
     if backend == "postgresql":
         with engine.connect() as connection:
             _verify_runtime_capability_catalog(
@@ -1118,6 +1148,7 @@ def verify_database_schema(
     """
     # Register every ORM table on Base.metadata before selecting the profile scope.
     from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
 
     backend, normalized_capabilities = _schema_verification_profile(engine, required_capabilities)
 

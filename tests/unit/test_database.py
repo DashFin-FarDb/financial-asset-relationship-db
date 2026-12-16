@@ -107,13 +107,43 @@ def test_capability_bootstrap_rejects_create_on_any_database_schema() -> None:
 def test_graph_capability_preserves_grac_immutability_and_locking() -> None:
     """GRAC grants allow inserts and row locks without a usable update path."""
     from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES
+    from src.data.resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
     capabilities = (GRAPH_RUNTIME_CAPABILITY,)
     privileges = _runtime_table_privileges(capabilities)
     policies = _runtime_policy_specs(capabilities)
+    assert len(GRAC_TABLE_NAMES) == 7
+    assert set(RESOURCE_AUTHORITY_TABLE_NAMES).isdisjoint(GRAC_TABLE_NAMES)
     for table_name in GRAC_TABLE_NAMES:
         assert privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] == {"SELECT", "INSERT"}
         assert policies[(table_name, "fardb_graph_lock_v1")] == ("w", "true", "false")
+    for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
+        assert table_name in POSTGRESQL_MANAGED_TABLES
+        assert privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] == {"SELECT", "INSERT"}
+        assert policies[(table_name, "fardb_graph_select_v1")] == ("r", "true", None)
+        assert policies[(table_name, "fardb_graph_insert_v1")] == ("a", None, "true")
+        assert (table_name, "fardb_graph_lock_v1") not in policies
+        assert (table_name, "fardb_graph_update_v1") not in policies
+        assert (table_name, "fardb_graph_delete_v1") not in policies
+
+
+def test_resource_authority_registries_have_no_column_update_exception() -> None:
+    """Registry tables never inherit the GRAC UPDATE(id) column-level lock exception."""
+    from src.data.database import _runtime_login_relation_expectations
+    from src.data.resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
+
+    managed_tables, expected_tables, expected_columns = _runtime_login_relation_expectations(
+        (GRAPH_RUNTIME_CAPABILITY,)
+    )
+    for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
+        assert table_name in managed_tables
+        assert expected_tables[(None, table_name, "SELECT")] is True
+        assert expected_tables[(None, table_name, "INSERT")] is True
+        for denied in ("UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"):
+            assert expected_tables[(None, table_name, denied)] is False
+        for (_role, col_table, _col_name, privilege), allowed in expected_columns.items():
+            if col_table == table_name:
+                assert allowed is (privilege in {"SELECT", "INSERT"})
 
 
 def test_no_capability_login_checks_every_present_managed_relation() -> None:
@@ -190,6 +220,11 @@ def test_runtime_capability_catalog_accepts_exact_graph_contract() -> None:  # n
             assert "has_schema_privilege(:role_name, namespace.oid, 'CREATE')" in sql
             return _CatalogResult(scalar=True)
         if "SELECT COUNT(*) FROM pg_class" in sql:
+            assert "rel.relforcerowsecurity" in sql
+            assert set(parameters["forced_rls_tables"]) == {
+                "assertion_resource_authority",
+                "evidence_resource_authority",
+            }
             return _CatalogResult(scalar=len(managed_tables))
         if "FROM pg_policy AS policy" in sql:
             return _CatalogResult(rows=policy_rows)
