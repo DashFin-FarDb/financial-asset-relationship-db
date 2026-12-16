@@ -140,7 +140,7 @@ def _container_fixture():
         "State": {"Running": True, "StartedAt": "start", "Pid": 123},
         "Config": {
             "Image": "postgres:16",
-            "Env": ["POSTGRES_USER=test", "POSTGRES_DB=test_db", "PGDATA=/data"],
+            "Env": ["POSTGRES_USER=postgres", "POSTGRES_DB=test_db", "PGDATA=/data"],
             "Volumes": {"/data": {}},
         },
         "HostConfig": {"Binds": None, "Mounts": None, "RestartPolicy": {"Name": "no"}},
@@ -156,12 +156,14 @@ def _container_fixture():
     }
 
 
-@pytest.mark.parametrize("change", ["image", "bind", "named", "public", "restart", "multiple"])
+@pytest.mark.parametrize("change", ["image", "user", "bind", "named", "public", "restart", "multiple"])
 def test_container_identity_rejects_ambiguous_or_persistent_setup(change) -> None:
-    """Container-local CLI is unavailable for the wrong image, mounts or lifecycle."""
+    """Container-local CLI is unavailable for the wrong image, owner, mounts or lifecycle."""
     container = _container_fixture()
     if change == "image":
         container["Config"]["Image"] = "postgres:18"
+    if change == "user":
+        container["Config"]["Env"] = ["POSTGRES_USER=test", "POSTGRES_DB=test_db", "PGDATA=/data"]
     if change == "bind":
         container["HostConfig"]["Binds"] = ["existing:/data"]
     if change == "named":
@@ -182,7 +184,7 @@ def test_cli_record_required_before_any_docker_mutation(monkeypatch) -> None:
     docker = Mock()
     monkeypatch.setattr(guard, "_docker_command", docker)
     with pytest.raises(guard.DisposableTargetError, match="ownership record"):
-        guard.ContainerCliRunner("postgresql://test:test@127.0.0.1:55000/test_db?sslmode=disable")
+        guard.ContainerCliRunner("postgresql://postgres:test@127.0.0.1:55000/test_db?sslmode=disable")
     docker.assert_not_called()
 
 
@@ -190,15 +192,18 @@ def test_cli_binding_uses_container_local_port_not_the_host_port(monkeypatch) ->
     """The fixed namespace URL preserves only the explicitly selected database."""
     monkeypatch.setenv(guard.ENABLE_ENVIRONMENTS[0], "1")
     record = {"port": 55000}
-    url = "postgresql://test:test@127.0.0.1:55000/fardb_authority_test?sslmode=disable"
+    url = "postgresql://postgres:test@127.0.0.1:55000/fardb_authority_test?sslmode=disable"
     assert (
         guard._internal_cli_url(url, record)
-        == "postgresql://test:test@127.0.0.1:5432/fardb_authority_test?sslmode=disable"
+        == "postgresql://postgres:test@127.0.0.1:5432/fardb_authority_test?sslmode=disable"
     )
     for suffix in ("&dbname=other", "&hostaddr=127.0.0.2", "&port=5432", "&service=other"):
         overridden_url = url + suffix
         with pytest.raises(guard.DisposableTargetError):
             guard._internal_cli_url(overridden_url, record)
+    wrong_user_url = url.replace("postgres:test@", "test:test@")
+    with pytest.raises(guard.DisposableTargetError):
+        guard._internal_cli_url(wrong_user_url, record)
     wrong_port_url = url.replace(":55000/", ":55001/")
     with pytest.raises(guard.DisposableTargetError):
         guard._internal_cli_url(wrong_port_url, record)
@@ -209,7 +214,7 @@ def test_runner_rejects_container_restart_before_cli(monkeypatch) -> None:
     container = _container_fixture()
     runner = object.__new__(guard.ContainerCliRunner)
     runner.cli = "docker"
-    runner.database_url = "postgresql://test:test@127.0.0.1:55000/test_db?sslmode=disable"
+    runner.database_url = "postgresql://postgres:test@127.0.0.1:55000/test_db?sslmode=disable"
     runner.record = {**guard._container_identity(container, 16), "docker_cli": "docker"}
     container["State"]["StartedAt"] = "restarted"
     monkeypatch.setattr(guard, "_docker_cli", lambda: "docker")
@@ -270,7 +275,7 @@ def test_cli_record_mismatch_rejects_before_docker_use(change, tmp_path, monkeyp
     docker = Mock()
     monkeypatch.setattr(guard, "_docker_command", docker)
     with pytest.raises(guard.DisposableTargetError):
-        guard.ContainerCliRunner("postgresql://test:test@127.0.0.1:55000/test_db?sslmode=disable")
+        guard.ContainerCliRunner("postgresql://postgres:test@127.0.0.1:55000/test_db?sslmode=disable")
     docker.assert_not_called()
 
 
@@ -1115,7 +1120,7 @@ def test_host_connection_rejects_fabricated_or_stale_container_before_connect(de
         "docker_cli": "docker",
         "system_identifier": "123456789",
     }
-    url = "postgresql://test:test@127.0.0.1:55000/test_db?sslmode=disable"
+    url = "postgresql://postgres:test@127.0.0.1:55000/test_db?sslmode=disable"
     if defect == "label":
         container["Config"]["Labels"] = {}
     elif defect == "restart":
@@ -1146,7 +1151,7 @@ def test_host_connection_rejects_fabricated_or_stale_container_before_connect(de
     connect.assert_not_called()
 
 
-@pytest.mark.parametrize("credentials", ["test:test", "runtime:runtime-password"])
+@pytest.mark.parametrize("credentials", ["postgres:test", "runtime:runtime-password"])
 def test_owned_host_connection_attests_same_mutation_session(credentials, monkeypatch) -> None:
     """Live container checks precede opening and attesting the returned mutation session."""
     monkeypatch.setenv(guard.ENABLE_ENVIRONMENTS[0], "1")
