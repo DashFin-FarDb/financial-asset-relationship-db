@@ -315,7 +315,7 @@ def test_multi_role_drop_rejected_without_changing_preexisting_second_role() -> 
             )
             cursor.execute("SELECT oid FROM pg_roles WHERE rolname = %s", (sentinel,))
             oid = int(cursor.fetchone()[0])
-            cursor.execute(sql.SQL("GRANT {} TO test WITH ADMIN OPTION").format(sql.Identifier(sentinel)))
+            cursor.execute(sql.SQL("GRANT {} TO CURRENT_USER WITH ADMIN OPTION").format(sql.Identifier(sentinel)))
         before = _role_and_membership_snapshot(connection, oid)
         with connection.cursor(cursor_factory=OwnedRoleCursor) as guarded:
             statement = sql.SQL("DROP ROLE IF EXISTS {}, {}").format(sql.Identifier(absent), sql.Identifier(sentinel))
