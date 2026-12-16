@@ -610,7 +610,7 @@ def _validate_container_process(container, major, host, env, mounts) -> None:
         and not host.get("Binds")
         and not host.get("Mounts")
         and host["RestartPolicy"]["Name"] == "no"
-        and env.get("POSTGRES_USER") == "test"
+        and env.get("POSTGRES_USER") == "postgres"
         and env.get("POSTGRES_DB") == "test_db"
         and len(mounts) == 1
     )
@@ -686,9 +686,11 @@ def _internal_cli_url(database_url: str, record: dict) -> str:
     _validate_owned_host_endpoint(database_url, record)
     parsed = urlsplit(database_url)
     query = parse_qs(parsed.query, keep_blank_values=True)
-    if parsed.username != "test" or parsed.password != "test" or query.get("sslmode") != ["disable"]:
+    if parsed.username != "postgres" or parsed.password != "test" or query.get("sslmode") != ["disable"]:
         raise DisposableTargetError("CLI target does not match the harness-owned published endpoint")
-    return urlunsplit(("postgresql", "test:test@127.0.0.1:5432", parsed.path, urlencode({"sslmode": "disable"}), ""))
+    return urlunsplit(
+        ("postgresql", "postgres:test@127.0.0.1:5432", parsed.path, urlencode({"sslmode": "disable"}), "")
+    )
 
 
 def _validate_harness_container(record: dict, database_url: str) -> None:
@@ -1135,7 +1137,7 @@ def _create_harness_container(cli: str, major: int, invocation: str) -> str:
                 "--label",
                 "fardb.test.invocation=" + invocation,
                 "-e",
-                "POSTGRES_USER=test",
+                "POSTGRES_USER=postgres",
                 "-e",
                 "POSTGRES_PASSWORD=test",
                 "-e",
@@ -1171,7 +1173,7 @@ def _wait_for_owned_postgres(cli: str, container_id: str) -> None:
     deadline = time.monotonic() + 45
     while True:
         try:
-            _docker_command([cli, "exec", container_id, "pg_isready", "-U", "test", "-d", "test_db"])
+            _docker_command([cli, "exec", container_id, "pg_isready", "-U", "postgres", "-d", "test_db"])
             break
         except DisposableTargetError:
             if time.monotonic() > deadline:
@@ -1212,7 +1214,7 @@ def _run_locked_container_harness(cli: str, major: int, pytest_args: list[str]) 
         record_path = evidence / "ownership.json"
         record_path.write_text(json.dumps(record, indent=2))
         record_path.chmod(0o600)
-        target = f"postgresql://test:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
+        target = f"postgresql://postgres:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
         os.environ.update(
             {
                 ENABLE_ENVIRONMENTS[0]: "1",
@@ -1275,7 +1277,7 @@ def _main() -> int:
     path = Path(options.record)
     path.write_text(json.dumps(record))
     path.chmod(0o600)
-    target = f"postgresql://test:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
+    target = f"postgresql://postgres:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
     os.environ.update(
         {
             ENABLE_ENVIRONMENTS[0]: "1",
