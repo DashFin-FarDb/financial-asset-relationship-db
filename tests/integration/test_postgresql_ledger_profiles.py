@@ -1001,14 +1001,14 @@ def test_collection_only_runner_rejects_disposable_owner_on_hosted_scope(tmp_pat
                 _drop_runtime_login(base_url, runtime_login)
 
 
-def _verify_resource_authority_runtime_and_immutability(
-    runtime_engine: sqlalchemy.Engine,
-    target_url: str,
-    login_name: str,
-    password: str,
-) -> None:
-    """Exercise restricted runtime SELECT/INSERT, immutability, rollback, and concurrency on PG."""
-    # Seed parents and test valid shared/private bindings through the restricted runtime role.
+def _execute_runtime_tx(runtime_engine: sqlalchemy.Engine, stmt: str) -> None:
+    """Execute one SQL statement in a dedicated runtime transaction."""
+    with runtime_engine.begin() as conn:
+        conn.execute(sqlalchemy.text(stmt))
+
+
+def _verify_resource_authority_valid_inserts(runtime_engine: sqlalchemy.Engine) -> None:
+    """Seed parents and verify valid shared/private bindings through the restricted runtime role."""
     with runtime_engine.begin() as conn:
         conn.execute(
             sqlalchemy.text(
@@ -1046,7 +1046,9 @@ def _verify_resource_authority_runtime_and_immutability(
             ("ra-shared", "shared", None),
         ]
 
-    # Rollback of parent + binding leaves zero partial rows.
+
+def _verify_resource_authority_rollbacks(runtime_engine: sqlalchemy.Engine) -> None:
+    """Verify rolled-back assertion and evidence parent+binding transactions persist zero rows."""
     with runtime_engine.connect() as conn:
         tx = conn.begin()
         conn.execute(
@@ -1067,13 +1069,50 @@ def _verify_resource_authority_runtime_and_immutability(
         tx.rollback()
         assert (
             conn.execute(
+                sqlalchemy.text("SELECT COUNT(*) FROM relationship_assertions WHERE id = 'ra-rb'")
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            conn.execute(
                 sqlalchemy.text("SELECT COUNT(*) FROM assertion_resource_authority WHERE assertion_id = 'ra-rb'")
             ).scalar_one()
             == 0
         )
 
-    # Restricted runtime MUST be denied invalid CHECKs, missing FK, upsert, UPDATE, DELETE, TRUNCATE, and FOR UPDATE.
-    denied_runtime_sql = [
+    with runtime_engine.connect() as conn:
+        ev_tx = conn.begin()
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO relationship_evidence "
+                "(id, source_ref, content_sha256, media_type, visibility, custody_id, recorded_at) "
+                "VALUES ('ev-rb', 'rb', :digest, 'text/plain', 'internal', 'rb', now())"
+            ),
+            {"digest": "c" * 64},
+        )
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO evidence_resource_authority "
+                "(evidence_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES ('ev-rb', 'tenant_private', 'tenant-alpha', 'op', 'rb')"
+            )
+        )
+        ev_tx.rollback()
+        assert (
+            conn.execute(sqlalchemy.text("SELECT COUNT(*) FROM relationship_evidence WHERE id = 'ev-rb'")).scalar_one()
+            == 0
+        )
+        assert (
+            conn.execute(
+                sqlalchemy.text("SELECT COUNT(*) FROM evidence_resource_authority WHERE evidence_id = 'ev-rb'")
+            ).scalar_one()
+            == 0
+        )
+
+
+def _verify_resource_authority_denied_mutations(runtime_engine: sqlalchemy.Engine, target_url: str) -> None:
+    """Verify restricted runtime mutations, unauthorized GRANTs, and privileged owner mutations fail."""
+    denied_runtime_sql = (
         (
             "INSERT INTO assertion_resource_authority "
             "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
@@ -1095,13 +1134,11 @@ def _verify_resource_authority_runtime_and_immutability(
         "DELETE FROM assertion_resource_authority WHERE assertion_id = 'ra-priv'",
         "TRUNCATE TABLE assertion_resource_authority",
         "SELECT assertion_id FROM assertion_resource_authority WHERE assertion_id = 'ra-priv' FOR UPDATE",
-    ]
+    )
     for stmt in denied_runtime_sql:
         with pytest.raises(sqlalchemy.exc.DBAPIError):
-            with runtime_engine.begin() as conn:
-                conn.execute(sqlalchemy.text(stmt))
+            _execute_runtime_tx(runtime_engine, stmt)
 
-    # PostgreSQL treats unauthorized GRANT as a SQL-standard WARNING no-op; verify zero privilege escalation.
     with runtime_engine.begin() as conn:
         for table_name in ("assertion_resource_authority", "evidence_resource_authority"):
             conn.execute(sqlalchemy.text(f"GRANT SELECT ON TABLE public.{table_name} TO PUBLIC"))
@@ -1113,7 +1150,6 @@ def _verify_resource_authority_runtime_and_immutability(
                 is False
             )
 
-    # Privileged owner mutations MUST independently fail via fardb_imm_* triggers (not merely RLS/grants).
     for owner_stmt in (
         "UPDATE assertion_resource_authority SET owner_tenant_id = 'tenant-beta' WHERE assertion_id = 'ra-priv'",
         "DELETE FROM assertion_resource_authority WHERE assertion_id = 'ra-priv'",
@@ -1125,11 +1161,19 @@ def _verify_resource_authority_runtime_and_immutability(
         with pytest.raises(psycopg2.Error):
             _execute_operator_sql(target_url, owner_stmt)
 
-    # Two concurrent inserts to the same PK across separate sessions: exactly one commits, original row intact.
+
+def _verify_resource_authority_concurrent_insert(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    login_name: str,
+    password: str,
+) -> None:
+    """Verify two simultaneous inserts to the same PK commit exactly one binding."""
     runtime_url = _runtime_url(target_url, login_name, password)
     start_barrier = Barrier(2)
 
     def _race_insert(owner: str) -> str:
+        """Attempt one synchronized registry insert and return winner owner or 'conflict'."""
         conn = psycopg2.connect(runtime_url)
         try:
             with conn.cursor() as cur:
@@ -1163,48 +1207,199 @@ def _verify_resource_authority_runtime_and_immutability(
         assert bound_owner == winners[0]
 
 
+def _verify_resource_authority_runtime_and_immutability(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    login_name: str,
+    password: str,
+) -> None:
+    """Exercise restricted runtime SELECT/INSERT, immutability, rollback, and concurrency on PG."""
+    _verify_resource_authority_valid_inserts(runtime_engine)
+    _verify_resource_authority_rollbacks(runtime_engine)
+    _verify_resource_authority_denied_mutations(runtime_engine, target_url)
+    _verify_resource_authority_concurrent_insert(runtime_engine, target_url, login_name, password)
+
+
+def _execute_operator_sequence(target_url: str, statements: tuple[str, ...]) -> None:
+    """Execute an ordered tuple of operator SQL statements."""
+    for statement in statements:
+        _execute_operator_sql(target_url, statement)
+
+
+def _verify_unrelated_column_acl_probe(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    capabilities: set[str],
+) -> None:
+    """Verify any unexpected column ACL (even for an unrelated role) fails closed."""
+    probe_role = f"fdbt_{invocation_id()}_colacl_{uuid4().hex[:8]}"
+    _execute_operator_sql(target_url, sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(probe_role)))
+    try:
+        _execute_operator_sql(
+            target_url,
+            sql.SQL("GRANT SELECT (assertion_id) ON TABLE public.assertion_resource_authority TO {}").format(
+                sql.Identifier(probe_role)
+            ),
+        )
+        with pytest.raises(SchemaCompatibilityError):
+            verify_database_schema(runtime_engine, required_capabilities=capabilities)
+    finally:
+        try:
+            _execute_operator_sql(
+                target_url,
+                sql.SQL("REVOKE ALL PRIVILEGES ON TABLE public.assertion_resource_authority FROM {}").format(
+                    sql.Identifier(probe_role)
+                ),
+            )
+        finally:
+            _execute_operator_sql(target_url, sql.SQL("DROP ROLE {}").format(sql.Identifier(probe_role)))
+
+
+_CANONICAL_ASSERT_U_TRIGGER = (
+    "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+    "BEFORE UPDATE ON public.assertion_resource_authority "
+    "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()"
+)
+_CANONICAL_EVID_U_TRIGGER = (
+    "CREATE TRIGGER fardb_imm_evidence_resource_authority_u "
+    "BEFORE UPDATE ON public.evidence_resource_authority "
+    "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()"
+)
+_CANONICAL_EVID_D_TRIGGER = (
+    "CREATE TRIGGER fardb_imm_evidence_resource_authority_d "
+    "BEFORE DELETE ON public.evidence_resource_authority "
+    "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()"
+)
+_RESOURCE_AUTHORITY_PG_NEGATIVE_PROBES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("ALTER TABLE public.assertion_resource_authority NO FORCE ROW LEVEL SECURITY",),
+        ("ALTER TABLE public.assertion_resource_authority FORCE ROW LEVEL SECURITY",),
+    ),
+    (
+        ("GRANT UPDATE ON TABLE public.assertion_resource_authority TO fardb_runtime_graph",),
+        ("REVOKE UPDATE ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",),
+    ),
+    (
+        ("GRANT UPDATE (assertion_id) ON TABLE public.assertion_resource_authority TO fardb_runtime_graph",),
+        ("REVOKE UPDATE (assertion_id) ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",),
+    ),
+    (
+        ("GRANT SELECT ON TABLE public.assertion_resource_authority TO fardb_runtime_graph WITH GRANT OPTION",),
+        ("REVOKE GRANT OPTION FOR SELECT ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",),
+    ),
+    (
+        ("ALTER TABLE public.assertion_resource_authority DISABLE TRIGGER fardb_imm_assertion_resource_authority_u",),
+        ("ALTER TABLE public.assertion_resource_authority ENABLE TRIGGER fardb_imm_assertion_resource_authority_u",),
+    ),
+    (
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+            "BEFORE UPDATE ON public.assertion_resource_authority "
+            "FOR EACH ROW WHEN (false) EXECUTE FUNCTION public.grac_v1_reject_mutation()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            _CANONICAL_ASSERT_U_TRIGGER,
+        ),
+    ),
+    (
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+            "BEFORE UPDATE OF classified_by ON public.assertion_resource_authority "
+            "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            _CANONICAL_ASSERT_U_TRIGGER,
+        ),
+    ),
+    (
+        (
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_d ON public.evidence_resource_authority",
+            "CREATE TRIGGER fardb_imm_evidence_resource_authority_d "
+            "BEFORE DELETE ON public.evidence_resource_authority "
+            "FOR EACH ROW WHEN (false) EXECUTE FUNCTION public.grac_v1_reject_mutation()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_d ON public.evidence_resource_authority",
+            _CANONICAL_EVID_D_TRIGGER,
+        ),
+    ),
+    (
+        (
+            "CREATE FUNCTION public.c2_probe_noop_trigger() RETURNS trigger "
+            "LANGUAGE plpgsql SET search_path TO pg_catalog AS 'BEGIN RETURN NEW; END;'",
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_u ON public.evidence_resource_authority",
+            "CREATE TRIGGER fardb_imm_evidence_resource_authority_u "
+            "BEFORE UPDATE ON public.evidence_resource_authority "
+            "FOR EACH ROW EXECUTE FUNCTION public.c2_probe_noop_trigger()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_u ON public.evidence_resource_authority",
+            _CANONICAL_EVID_U_TRIGGER,
+            "DROP FUNCTION public.c2_probe_noop_trigger()",
+        ),
+    ),
+    (
+        ("DROP POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority",),
+        (
+            "CREATE POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority "
+            "FOR INSERT TO fardb_runtime_graph WITH CHECK (true)",
+        ),
+    ),
+    (
+        ("ALTER TABLE public.assertion_resource_authority ALTER COLUMN resource_class SET DEFAULT 'shared'",),
+        ("ALTER TABLE public.assertion_resource_authority ALTER COLUMN resource_class DROP DEFAULT",),
+    ),
+    (
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "DROP CONSTRAINT fk_assertion_resource_authority_assertion_id",
+            "ALTER TABLE public.assertion_resource_authority "
+            "ADD CONSTRAINT fk_assertion_resource_authority_assertion_id "
+            "FOREIGN KEY (assertion_id) REFERENCES public.relationship_assertions (id) ON DELETE CASCADE",
+        ),
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "DROP CONSTRAINT fk_assertion_resource_authority_assertion_id",
+            "ALTER TABLE public.assertion_resource_authority "
+            "ADD CONSTRAINT fk_assertion_resource_authority_assertion_id "
+            "FOREIGN KEY (assertion_id) REFERENCES public.relationship_assertions (id) ON DELETE RESTRICT",
+        ),
+    ),
+    (
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "DROP CONSTRAINT ck_assertion_resource_authority_classified_by",
+            "ALTER TABLE public.assertion_resource_authority "
+            "ADD CONSTRAINT ck_assertion_resource_authority_classified_by "
+            "CHECK (length(classified_by) >= 1 AND length(classified_by) <= 128 "
+            "AND classified_by = ltrim(rtrim(classified_by))) NOT VALID",
+        ),
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "VALIDATE CONSTRAINT ck_assertion_resource_authority_classified_by",
+        ),
+    ),
+)
+
+
 def _verify_resource_authority_negative_probes(
     runtime_engine: sqlalchemy.Engine,
     target_url: str,
     capabilities: set[str],
 ) -> None:
-    """Verify FORCE RLS, grant, column-grant, grant-option, policy, and trigger drift fail closed."""
-    probes = [
-        (
-            "ALTER TABLE public.assertion_resource_authority NO FORCE ROW LEVEL SECURITY",
-            "ALTER TABLE public.assertion_resource_authority FORCE ROW LEVEL SECURITY",
-        ),
-        (
-            "GRANT UPDATE ON TABLE public.assertion_resource_authority TO fardb_runtime_graph",
-            "REVOKE UPDATE ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",
-        ),
-        (
-            "GRANT UPDATE (assertion_id) ON TABLE public.assertion_resource_authority TO fardb_runtime_graph",
-            "REVOKE UPDATE (assertion_id) ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",
-        ),
-        (
-            "GRANT SELECT ON TABLE public.assertion_resource_authority TO fardb_runtime_graph WITH GRANT OPTION",
-            "REVOKE GRANT OPTION FOR SELECT ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",
-        ),
-        (
-            "ALTER TABLE public.assertion_resource_authority DISABLE TRIGGER fardb_imm_assertion_resource_authority_u",
-            "ALTER TABLE public.assertion_resource_authority ENABLE TRIGGER fardb_imm_assertion_resource_authority_u",
-        ),
-        (
-            "DROP POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority",
-            (
-                "CREATE POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority "
-                "FOR INSERT TO fardb_runtime_graph WITH CHECK (true)"
-            ),
-        ),
-    ]
-    for break_sql, restore_sql in probes:
-        _execute_operator_sql(target_url, break_sql)
+    """Verify FORCE RLS, grants, column ACLs, policies, triggers, FK, CHECK, and defaults fail closed."""
+    for break_sqls, restore_sqls in _RESOURCE_AUTHORITY_PG_NEGATIVE_PROBES:
+        _execute_operator_sequence(target_url, break_sqls)
         try:
             with pytest.raises(SchemaCompatibilityError):
                 verify_database_schema(runtime_engine, required_capabilities=capabilities)
         finally:
-            _execute_operator_sql(target_url, restore_sql)
+            _execute_operator_sequence(target_url, restore_sqls)
+    _verify_unrelated_column_acl_probe(runtime_engine, target_url, capabilities)
     verify_database_schema(runtime_engine, required_capabilities=capabilities)
 
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import bindparam, inspect, text
 from sqlalchemy.engine import Connection, Engine, make_url
+from sqlalchemy.sql.elements import TextClause
 
 from src.data.check_constraint_normalization import normalize_check_definition
 from src.data.relationship_assertion_schema import SchemaCompatibilityError, SchemaVerificationTarget
@@ -31,12 +32,24 @@ _REGISTRY_TABLE_NAME_SET = frozenset(RESOURCE_AUTHORITY_TABLE_NAMES)
 _UNTRUSTED_DATABASE_ROLES_ENV = "FARDB_UNTRUSTED_DATABASE_ROLES"
 _DEFAULT_UNTRUSTED_DATABASE_ROLES = ("anon", "authenticated")
 _SAFE_ROLE_PATTERN = re.compile(r"^[a-z_][a-z0-9_]*$")
+_SQL_STRING_OR_CODE = re.compile(r"('(?:''|[^'])*'|[^']+)")
+_WHITESPACE_RUN = re.compile(r"\s+")
 _RUNTIME_CAPABILITY_ROLES = (
     "fardb_runtime_auth",
     "fardb_runtime_graph",
     "fardb_runtime_coordination",
 )
 _GRAPH_RUNTIME_ROLE = "fardb_runtime_graph"
+_CANONICAL_REJECTION_BODY = (
+    "BEGIN "
+    "RAISE EXCEPTION 'GRAC v1 immutability: % forbidden on %', TG_OP, TG_TABLE_NAME "
+    "USING ERRCODE = 'integrity_constraint_violation'; "
+    "END;"
+)
+_SQLITE_TIMESTAMP_TYPES = frozenset(("DATETIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"))
+_PG_CREATED_AT_DEFAULTS = frozenset(("CURRENT_TIMESTAMP", "NOW()"))
+_SQLITE_ALLOWED_FK_ON_UPDATE = frozenset(("NO ACTION", "RESTRICT"))
+_PG_ALLOWED_FK_ON_UPDATE = frozenset(("a", "r"))
 
 
 @dataclass(frozen=True)
@@ -49,6 +62,26 @@ class _RegistryTableSpec:
     fk_column: str
     index_name: str
     checks: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class _SqliteColumnInfo:
+    """Normalized PRAGMA table_info row for one SQLite column."""
+
+    declared_type: str
+    notnull: bool
+    default: str | None
+    pk: int
+
+
+@dataclass(frozen=True)
+class _PostgresColumnInfo:
+    """Normalized information_schema.columns row for one PostgreSQL column."""
+
+    is_nullable: bool
+    data_type: str
+    char_max_len: int | None
+    column_default: str | None
 
 
 _REGISTRY_SPECS: tuple[_RegistryTableSpec, ...] = (
@@ -86,6 +119,99 @@ _COMMON_COLUMN_SPECS: dict[str, tuple[bool, int | None]] = {
     "classification_source": (False, 512),
 }
 
+# Static SQLite PRAGMA and trigger DDL keyed strictly by the two allowlisted
+# registry table names. Avoids dynamic SQL interpolation entirely and serves as
+# the single canonical source shared between SQLite installation and verification.
+_SQLITE_TABLE_INFO_SQL: Mapping[str, TextClause] = {
+    "assertion_resource_authority": text("PRAGMA table_info(assertion_resource_authority)"),
+    "evidence_resource_authority": text("PRAGMA table_info(evidence_resource_authority)"),
+}
+
+_SQLITE_FK_LIST_SQL: Mapping[str, TextClause] = {
+    "assertion_resource_authority": text("PRAGMA foreign_key_list(assertion_resource_authority)"),
+    "evidence_resource_authority": text("PRAGMA foreign_key_list(evidence_resource_authority)"),
+}
+
+_SQLITE_DROP_TRIGGER_SQL: Mapping[str, tuple[TextClause, ...]] = {
+    "assertion_resource_authority": (
+        text("DROP TRIGGER IF EXISTS fardb_imm_assertion_resource_authority_u"),
+        text("DROP TRIGGER IF EXISTS fardb_imm_assertion_resource_authority_d"),
+        text("DROP TRIGGER IF EXISTS fardb_imm_assertion_resource_authority_i"),
+    ),
+    "evidence_resource_authority": (
+        text("DROP TRIGGER IF EXISTS fardb_imm_evidence_resource_authority_u"),
+        text("DROP TRIGGER IF EXISTS fardb_imm_evidence_resource_authority_d"),
+        text("DROP TRIGGER IF EXISTS fardb_imm_evidence_resource_authority_i"),
+    ),
+}
+
+_SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
+    (
+        "fardb_imm_assertion_resource_authority_u",
+        "assertion_resource_authority",
+    ): text(
+        "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+        "BEFORE UPDATE ON assertion_resource_authority "
+        "BEGIN "
+        "SELECT RAISE(ABORT, 'resource authority immutability: UPDATE forbidden on assertion_resource_authority'); "
+        "END"
+    ),
+    (
+        "fardb_imm_assertion_resource_authority_d",
+        "assertion_resource_authority",
+    ): text(
+        "CREATE TRIGGER fardb_imm_assertion_resource_authority_d "
+        "BEFORE DELETE ON assertion_resource_authority "
+        "BEGIN "
+        "SELECT RAISE(ABORT, 'resource authority immutability: DELETE forbidden on assertion_resource_authority'); "
+        "END"
+    ),
+    (
+        "fardb_imm_assertion_resource_authority_i",
+        "assertion_resource_authority",
+    ): text(
+        "CREATE TRIGGER fardb_imm_assertion_resource_authority_i "
+        "BEFORE INSERT ON assertion_resource_authority "
+        "WHEN EXISTS (SELECT 1 FROM assertion_resource_authority WHERE assertion_id = NEW.assertion_id) "
+        "BEGIN "
+        "SELECT RAISE(ABORT, "
+        "'resource authority immutability: duplicate insert forbidden on assertion_resource_authority'); "
+        "END"
+    ),
+    (
+        "fardb_imm_evidence_resource_authority_u",
+        "evidence_resource_authority",
+    ): text(
+        "CREATE TRIGGER fardb_imm_evidence_resource_authority_u "
+        "BEFORE UPDATE ON evidence_resource_authority "
+        "BEGIN "
+        "SELECT RAISE(ABORT, 'resource authority immutability: UPDATE forbidden on evidence_resource_authority'); "
+        "END"
+    ),
+    (
+        "fardb_imm_evidence_resource_authority_d",
+        "evidence_resource_authority",
+    ): text(
+        "CREATE TRIGGER fardb_imm_evidence_resource_authority_d "
+        "BEFORE DELETE ON evidence_resource_authority "
+        "BEGIN "
+        "SELECT RAISE(ABORT, 'resource authority immutability: DELETE forbidden on evidence_resource_authority'); "
+        "END"
+    ),
+    (
+        "fardb_imm_evidence_resource_authority_i",
+        "evidence_resource_authority",
+    ): text(
+        "CREATE TRIGGER fardb_imm_evidence_resource_authority_i "
+        "BEFORE INSERT ON evidence_resource_authority "
+        "WHEN EXISTS (SELECT 1 FROM evidence_resource_authority WHERE evidence_id = NEW.evidence_id) "
+        "BEGIN "
+        "SELECT RAISE(ABORT, "
+        "'resource authority immutability: duplicate insert forbidden on evidence_resource_authority'); "
+        "END"
+    ),
+}
+
 
 def list_resource_authority_trigger_names(table_name: str) -> tuple[str, str, str, str]:
     """Return stable UPDATE/DELETE/TRUNCATE/INSERT trigger names for one registry table."""
@@ -99,9 +225,30 @@ def list_resource_authority_trigger_names(table_name: str) -> tuple[str, str, st
 
 
 def _require_registry_table(table_name: str) -> None:
-    """Reject unknown table names before interpolating DDL identifiers."""
+    """Reject unknown table names before looking up allowlisted DDL."""
     if table_name not in _REGISTRY_TABLE_NAME_SET:
         raise ValueError(f"unknown resource authority table: {table_name}")
+
+
+def _normalize_sql_preserving_literals(sql_text: str) -> str:
+    """Collapse whitespace and uppercase SQL outside single-quoted string literals.
+
+    Preserves every clause, column list, WHEN predicate, identifier, and literal
+    so semantic trigger weakenings (WHEN 0, UPDATE OF col, EXISTS(...) AND 0)
+    cannot match canonical guard definitions.
+    """
+    parts: list[str] = []
+    for segment in _SQL_STRING_OR_CODE.findall(sql_text.strip()):
+        if segment.startswith("'"):
+            parts.append(segment)
+        else:
+            collapsed = _WHITESPACE_RUN.sub(" ", segment).upper()
+            collapsed = re.sub(r"\(\s+", "(", collapsed)
+            collapsed = re.sub(r"\s+\)", ")", collapsed)
+            collapsed = re.sub(r"\s+,", ",", collapsed)
+            collapsed = re.sub(r"\s+;", ";", collapsed)
+            parts.append(collapsed)
+    return "".join(parts).strip().rstrip(";").strip()
 
 
 def ensure_resource_authority_schema(engine: Engine) -> None:
@@ -143,13 +290,7 @@ def _verify_sqlite_resource_authority_schema(connection: Connection) -> None:
 def _verify_sqlite_table_structure(connection: Connection) -> None:
     """Verify SQLite registry columns, PK/FK RESTRICT, CHECKs, and indexes."""
     inspector = inspect(connection)
-    actual_tables = set(inspector.get_table_names())
-    missing_tables = sorted(_REGISTRY_TABLE_NAME_SET - actual_tables)
-    if missing_tables:
-        raise SchemaCompatibilityError(
-            "resource authority schema missing required tables: " + ", ".join(missing_tables)
-        )
-
+    _require_registry_tables_present(set(inspector.get_table_names()), prefix="resource authority schema")
     for spec in _REGISTRY_SPECS:
         _verify_sqlite_columns(connection, spec)
         _verify_sqlite_foreign_key_restrict(connection, spec)
@@ -157,49 +298,76 @@ def _verify_sqlite_table_structure(connection: Connection) -> None:
         _verify_index(inspector, spec)
 
 
-def _verify_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> None:
-    """Verify SQLite PK, column nullability, and server default for one registry."""
-    rows = connection.execute(text(f"PRAGMA table_info({spec.table_name})")).all()
-    columns_by_name = {
-        str(row[1]): {
-            "type": str(row[2] or "").upper(),
-            "notnull": bool(row[3]),
-            "default": row[4],
-            "pk": int(row[5]),
-        }
+def _require_registry_tables_present(actual_tables: set[str], *, prefix: str) -> None:
+    """Raise when either required resource authority registry table is absent."""
+    missing_tables = sorted(_REGISTRY_TABLE_NAME_SET - actual_tables)
+    if missing_tables:
+        raise SchemaCompatibilityError(f"{prefix} missing required tables: {', '.join(missing_tables)}")
+
+
+def _load_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> dict[str, _SqliteColumnInfo]:
+    """Load PRAGMA table_info metadata for one allowlisted SQLite registry table."""
+    rows = connection.execute(_SQLITE_TABLE_INFO_SQL[spec.table_name]).all()
+    return {
+        str(row[1]): _SqliteColumnInfo(
+            declared_type=_WHITESPACE_RUN.sub(" ", str(row[2] or "").strip()).upper(),
+            notnull=bool(row[3]),
+            default=None if row[4] is None else str(row[4]).strip(),
+            pk=int(row[5]),
+        )
         for row in rows
     }
+
+
+def _verify_sqlite_column(
+    table_name: str,
+    col_name: str,
+    expected_nullable: bool,
+    expected_len: int | None,
+    info: _SqliteColumnInfo,
+) -> None:
+    """Verify nullability, declared type/length, and exact default for one SQLite column."""
+    if not expected_nullable and not info.notnull:
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must be NOT NULL")
+    if expected_nullable and info.notnull:
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must be nullable")
+    if col_name == "created_at":
+        if info.declared_type not in _SQLITE_TIMESTAMP_TYPES:
+            raise SchemaCompatibilityError(f"resource authority table {table_name}.created_at has invalid type")
+        if (info.default or "").upper() != "CURRENT_TIMESTAMP":
+            raise SchemaCompatibilityError(f"resource authority table {table_name}.created_at missing server default")
+        return
+    expected_type = f"VARCHAR({expected_len})"
+    if info.declared_type.replace(" ", "") != expected_type:
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} type or length mismatch")
+    if info.default is not None:
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must not define a default")
+
+
+def _verify_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> None:
+    """Verify SQLite PK, declared column types/lengths, nullability, and exact defaults."""
+    columns_by_name = _load_sqlite_columns(connection, spec)
     expected_columns = {spec.pk_column: (False, 36), **_COMMON_COLUMN_SPECS}
     missing = sorted(set(expected_columns) - set(columns_by_name))
     if missing:
         raise SchemaCompatibilityError(
             f"resource authority table {spec.table_name} missing required columns: {', '.join(missing)}"
         )
-
-    pk_columns = tuple(name for name, info in columns_by_name.items() if info["pk"] > 0)
+    pk_columns = tuple(name for name, info in columns_by_name.items() if info.pk > 0)
     if pk_columns != (spec.pk_column,):
         raise SchemaCompatibilityError(f"resource authority table {spec.table_name} missing primary-key invariant")
-
-    for col_name, (nullable, _length) in expected_columns.items():
-        info = columns_by_name[col_name]
-        # SQLite primary-key columns may report notnull=1 when declared NOT NULL.
-        if not nullable and not info["notnull"]:
-            raise SchemaCompatibilityError(f"resource authority table {spec.table_name}.{col_name} must be NOT NULL")
-        if nullable and info["notnull"]:
-            raise SchemaCompatibilityError(f"resource authority table {spec.table_name}.{col_name} must be nullable")
-
-    created_default = str(columns_by_name["created_at"]["default"] or "").upper()
-    if "CURRENT_TIMESTAMP" not in created_default:
-        raise SchemaCompatibilityError(f"resource authority table {spec.table_name}.created_at missing server default")
+    for col_name, (nullable, length) in expected_columns.items():
+        _verify_sqlite_column(spec.table_name, col_name, nullable, length, columns_by_name[col_name])
 
 
 def _verify_sqlite_foreign_key_restrict(connection: Connection, spec: _RegistryTableSpec) -> None:
-    """Verify SQLite FK references the parent GRAC table with ON DELETE RESTRICT."""
-    rows = connection.execute(text(f"PRAGMA foreign_key_list({spec.table_name})")).all()
+    """Verify SQLite FK references the parent GRAC table with ON DELETE RESTRICT and safe ON UPDATE."""
+    rows = connection.execute(_SQLITE_FK_LIST_SQL[spec.table_name]).all()
     matched = any(
         str(row[2]) == spec.fk_table
         and str(row[3]) == spec.pk_column
         and str(row[4]) == spec.fk_column
+        and str(row[5] or "").upper() in _SQLITE_ALLOWED_FK_ON_UPDATE
         and str(row[6] or "").upper() == "RESTRICT"
         for row in rows
     )
@@ -241,120 +409,73 @@ def _verify_index(inspector, spec: _RegistryTableSpec) -> None:
         )
 
 
-def _expected_sqlite_trigger_bindings() -> frozenset[tuple[str, str, str]]:
-    """Return (trigger_name, table_name, event) pairs for SQLite registry guards."""
-    bindings: set[tuple[str, str, str]] = set()
-    for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
-        update_name, delete_name, _truncate_name, insert_name = list_resource_authority_trigger_names(table_name)
-        bindings.add((update_name, table_name, "UPDATE"))
-        bindings.add((delete_name, table_name, "DELETE"))
-        bindings.add((insert_name, table_name, "INSERT"))
-    return frozenset(bindings)
+def _expected_sqlite_trigger_sql() -> dict[tuple[str, str], str]:
+    """Return normalized canonical SQLite trigger definitions keyed by (name, table)."""
+    return {key: _normalize_sql_preserving_literals(str(stmt)) for key, stmt in _SQLITE_CANONICAL_TRIGGERS.items()}
 
 
 def _sqlite_guards_present(connection: Connection) -> bool:
-    """Return True when every registry table has UPDATE, DELETE, and duplicate-INSERT guards."""
-    expected = _expected_sqlite_trigger_bindings()
+    """Return True only when every SQLite registry guard matches its exact canonical DDL."""
+    expected = _expected_sqlite_trigger_sql()
     rows = connection.execute(
-        text("""
-            SELECT name, tbl_name, sql
-            FROM sqlite_master
-            WHERE type = 'trigger'
-                AND name IN :names
-                AND tbl_name IN :tables
-            """).bindparams(
+        text(
+            "SELECT name, tbl_name, sql FROM sqlite_master "
+            "WHERE type = 'trigger' AND name IN :names AND tbl_name IN :tables"
+        ).bindparams(
             bindparam("names", expanding=True),
             bindparam("tables", expanding=True),
         ),
         {
-            "names": [name for name, _table, _event in expected],
+            "names": [name for name, _table in expected],
             "tables": list(RESOURCE_AUTHORITY_TABLE_NAMES),
         },
     ).fetchall()
-
-    pk_by_table = {spec.table_name: spec.pk_column for spec in _REGISTRY_SPECS}
-    actual: set[tuple[str, str, str]] = set()
-    for name, tbl_name, sql_text in rows:
-        sql_upper = str(sql_text or "").upper()
-        if "RAISE(ABORT" not in sql_upper:
-            continue
-        if "BEFORE UPDATE" in sql_upper:
-            actual.add((str(name), str(tbl_name), "UPDATE"))
-        elif "BEFORE DELETE" in sql_upper:
-            actual.add((str(name), str(tbl_name), "DELETE"))
-        elif "BEFORE INSERT" in sql_upper:
-            pk_col = pk_by_table.get(str(tbl_name), "").upper()
-            if pk_col and "EXISTS" in sql_upper and f"NEW.{pk_col}" in sql_upper:
-                actual.add((str(name), str(tbl_name), "INSERT"))
-    return actual >= set(expected)
+    actual = {
+        (str(name), str(tbl_name)): _normalize_sql_preserving_literals(str(sql_text or ""))
+        for name, tbl_name, sql_text in rows
+    }
+    return all(actual.get(key) == canonical_sql for key, canonical_sql in expected.items())
 
 
 def _install_sqlite_immutability_guards(connection: Connection) -> None:
-    """Install SQLite BEFORE UPDATE, BEFORE DELETE, and duplicate-PK BEFORE INSERT guards."""
-    for spec in _REGISTRY_SPECS:
-        table_name = spec.table_name
-        pk_col = spec.pk_column
+    """Install canonical SQLite BEFORE UPDATE, BEFORE DELETE, and duplicate-PK BEFORE INSERT guards."""
+    for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
         _require_registry_table(table_name)
-        update_name, delete_name, _truncate_name, insert_name = list_resource_authority_trigger_names(table_name)
-        # nosemgrep: python.sqlalchemy.security.audit.avoid-sqlalchemy-text.avoid-sqlalchemy-text
-        connection.execute(text(f"DROP TRIGGER IF EXISTS {update_name}"))
-        connection.execute(text(f"DROP TRIGGER IF EXISTS {delete_name}"))
-        connection.execute(text(f"DROP TRIGGER IF EXISTS {insert_name}"))
-        connection.execute(text(f"""
-                CREATE TRIGGER {update_name}
-                BEFORE UPDATE ON {table_name}
-                BEGIN
-                    SELECT RAISE(ABORT, 'resource authority immutability: UPDATE forbidden on {table_name}');
-                END
-                """))
-        connection.execute(text(f"""
-                CREATE TRIGGER {delete_name}
-                BEFORE DELETE ON {table_name}
-                BEGIN
-                    SELECT RAISE(ABORT, 'resource authority immutability: DELETE forbidden on {table_name}');
-                END
-                """))
-        connection.execute(text(f"""
-                CREATE TRIGGER {insert_name}
-                BEFORE INSERT ON {table_name}
-                WHEN EXISTS (
-                    SELECT 1 FROM {table_name} WHERE {pk_col} = NEW.{pk_col}
-                )
-                BEGIN
-                    SELECT RAISE(ABORT, 'resource authority immutability: duplicate insert forbidden on {table_name}');
-                END
-                """))
+        for drop_stmt in _SQLITE_DROP_TRIGGER_SQL[table_name]:
+            connection.execute(drop_stmt)
+    for create_stmt in _SQLITE_CANONICAL_TRIGGERS.values():
+        connection.execute(create_stmt)
 
 
 def _verify_postgresql_resource_authority_schema(connection: Connection) -> None:
     """Verify PostgreSQL registry structure, FK RESTRICT, CHECKs, triggers, FORCE RLS, and grants."""
     inspector = inspect(connection)
-    actual_tables = set(inspector.get_table_names())
-    missing_tables = sorted(_REGISTRY_TABLE_NAME_SET - actual_tables)
-    if missing_tables:
-        raise SchemaCompatibilityError(
-            "PostgreSQL resource authority schema missing required tables: " + ", ".join(missing_tables)
-        )
-
+    _require_registry_tables_present(
+        set(inspector.get_table_names()),
+        prefix="PostgreSQL resource authority schema",
+    )
     for spec in _REGISTRY_SPECS:
         _verify_postgresql_columns(connection, spec)
         _verify_postgresql_primary_and_foreign_key(connection, spec)
         _verify_postgresql_checks(connection, spec)
         _verify_index(inspector, spec)
+    _verify_postgresql_security_posture(connection)
 
+
+def _verify_postgresql_security_posture(connection: Connection) -> None:
+    """Verify PostgreSQL immutability guards, FORCE RLS, and least-privilege grants."""
     if not _postgresql_guards_present(connection):
         raise SchemaCompatibilityError("PostgreSQL resource authority immutability guards are incomplete")
     if not _postgresql_forced_rls_present(connection):
         raise SchemaCompatibilityError("PostgreSQL resource authority tables do not have forced RLS enabled")
-    roles = _untrusted_database_roles()
-    if _postgresql_access_gaps(connection, roles):
+    if _postgresql_access_gaps(connection, _untrusted_database_roles()):
         raise SchemaCompatibilityError("PostgreSQL resource authority RLS/grant posture is incompatible")
     if _postgresql_grant_option_or_extra_privileges(connection):
         raise SchemaCompatibilityError("PostgreSQL resource authority runtime privileges exceed SELECT/INSERT")
 
 
-def _verify_postgresql_columns(connection: Connection, spec: _RegistryTableSpec) -> None:
-    """Verify PostgreSQL column types, max lengths, nullability, and created_at default."""
+def _load_postgresql_columns(connection: Connection, spec: _RegistryTableSpec) -> dict[str, _PostgresColumnInfo]:
+    """Load information_schema.columns metadata for one PostgreSQL registry table."""
     rows = connection.execute(
         text(
             "SELECT column_name, is_nullable, data_type, character_maximum_length, column_default "
@@ -363,47 +484,64 @@ def _verify_postgresql_columns(connection: Connection, spec: _RegistryTableSpec)
         ),
         {"table_name": spec.table_name},
     ).all()
-    actual = {
-        str(col_name): (
-            str(is_nullable).upper() == "YES",
-            str(data_type).lower(),
-            char_max_len,
-            column_default,
+    return {
+        str(col_name): _PostgresColumnInfo(
+            is_nullable=str(is_nullable).upper() == "YES",
+            data_type=str(data_type).lower(),
+            char_max_len=None if char_max_len is None else int(char_max_len),
+            column_default=None if column_default is None else str(column_default).strip(),
         )
         for col_name, is_nullable, data_type, char_max_len, column_default in rows
     }
+
+
+def _verify_postgresql_column(
+    table_name: str,
+    col_name: str,
+    expected_nullable: bool,
+    expected_len: int | None,
+    info: _PostgresColumnInfo,
+) -> None:
+    """Verify nullability, type, max length, and exact default for one PostgreSQL column."""
+    if info.is_nullable != expected_nullable:
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.{col_name} nullability mismatch"
+        )
+    if col_name == "created_at":
+        if info.data_type != "timestamp with time zone":
+            raise SchemaCompatibilityError(
+                f"PostgreSQL resource authority column {table_name}.created_at must be timestamptz"
+            )
+        if (info.column_default or "").upper() not in _PG_CREATED_AT_DEFAULTS:
+            raise SchemaCompatibilityError(
+                f"PostgreSQL resource authority column {table_name}.created_at missing server default"
+            )
+        return
+    if info.data_type != "character varying" or info.char_max_len != expected_len:
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.{col_name} type or length mismatch"
+        )
+    if info.column_default is not None:
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.{col_name} must not define a default"
+        )
+
+
+def _verify_postgresql_columns(connection: Connection, spec: _RegistryTableSpec) -> None:
+    """Verify PostgreSQL column types, max lengths, nullability, and exact defaults."""
+    actual = _load_postgresql_columns(connection, spec)
     expected_columns = {spec.pk_column: (False, 36), **_COMMON_COLUMN_SPECS}
     missing = sorted(set(expected_columns) - set(actual))
     if missing:
         raise SchemaCompatibilityError(
             f"PostgreSQL resource authority table {spec.table_name} missing columns: {', '.join(missing)}"
         )
-
     for col_name, (expected_nullable, expected_len) in expected_columns.items():
-        is_nullable, data_type, char_max_len, column_default = actual[col_name]
-        if is_nullable != expected_nullable:
-            raise SchemaCompatibilityError(
-                f"PostgreSQL resource authority column {spec.table_name}.{col_name} nullability mismatch"
-            )
-        if col_name == "created_at":
-            if data_type != "timestamp with time zone":
-                raise SchemaCompatibilityError(
-                    f"PostgreSQL resource authority column {spec.table_name}.created_at must be timestamptz"
-                )
-            default_upper = str(column_default or "").upper()
-            if "CURRENT_TIMESTAMP" not in default_upper and "NOW()" not in default_upper:
-                raise SchemaCompatibilityError(
-                    f"PostgreSQL resource authority column {spec.table_name}.created_at missing server default"
-                )
-        else:
-            if data_type != "character varying" or char_max_len != expected_len:
-                raise SchemaCompatibilityError(
-                    f"PostgreSQL resource authority column {spec.table_name}.{col_name} type or length mismatch"
-                )
+        _verify_postgresql_column(spec.table_name, col_name, expected_nullable, expected_len, actual[col_name])
 
 
 def _verify_postgresql_primary_and_foreign_key(connection: Connection, spec: _RegistryTableSpec) -> None:
-    """Verify PostgreSQL PK and ON DELETE RESTRICT FK via pg_constraint."""
+    """Verify PostgreSQL PK and validated ON DELETE RESTRICT / safe ON UPDATE FK."""
     pk_rows = (
         connection.execute(
             text(
@@ -428,7 +566,8 @@ def _verify_postgresql_primary_and_foreign_key(connection: Connection, spec: _Re
 
     fk_rows = connection.execute(
         text(
-            "SELECT ref_rel.relname, local_att.attname, ref_att.attname, con.confdeltype, con.convalidated "
+            "SELECT ref_rel.relname, local_att.attname, ref_att.attname, "
+            "con.confdeltype, con.confupdtype, con.convalidated "
             "FROM pg_constraint AS con "
             "JOIN pg_class AS rel ON rel.oid = con.conrelid "
             "JOIN pg_namespace AS ns ON ns.oid = rel.relnamespace "
@@ -447,8 +586,9 @@ def _verify_postgresql_primary_and_foreign_key(connection: Connection, spec: _Re
         and str(local_col) == spec.pk_column
         and str(ref_col) == spec.fk_column
         and str(confdeltype) == "r"
+        and str(confupdtype) in _PG_ALLOWED_FK_ON_UPDATE
         and bool(convalidated)
-        for ref_table, local_col, ref_col, confdeltype, convalidated in fk_rows
+        for ref_table, local_col, ref_col, confdeltype, confupdtype, convalidated in fk_rows
     )
     if not matched:
         raise SchemaCompatibilityError(
@@ -488,63 +628,75 @@ def _expected_postgresql_trigger_bindings() -> frozenset[tuple[str, str, str]]:
     bindings: set[tuple[str, str, str]] = set()
     for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
         update_name, delete_name, truncate_name, _insert_name = list_resource_authority_trigger_names(table_name)
-        bindings.add((update_name, table_name, "UPDATE"))
-        bindings.add((delete_name, table_name, "DELETE"))
-        bindings.add((truncate_name, table_name, "TRUNCATE"))
+        bindings.update(
+            (
+                (update_name, table_name, "UPDATE"),
+                (delete_name, table_name, "DELETE"),
+                (truncate_name, table_name, "TRUNCATE"),
+            )
+        )
     return frozenset(bindings)
 
 
-def _postgresql_guards_present(connection: Connection) -> bool:
-    """Return True when the immutability function and all registry trigger bindings are active."""
+def _postgresql_rejection_function_canonical(connection: Connection) -> bool:
+    """Return True only when public.grac_v1_reject_mutation matches its canonical rejection body."""
     row = connection.execute(
-        text("""
-            SELECT 1
-            FROM pg_proc AS p
-            JOIN pg_namespace AS n ON n.oid = p.pronamespace
-            WHERE p.proname = :name
-                AND p.pronargs = 0
-                AND n.nspname = pg_catalog.current_schema()
-                AND COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['search_path=pg_catalog']
-            """),
+        text(
+            "SELECT p.prosrc "
+            "FROM pg_proc AS p "
+            "JOIN pg_namespace AS n ON n.oid = p.pronamespace "
+            "JOIN pg_language AS l ON l.oid = p.prolang "
+            "WHERE p.proname = :name "
+            "AND p.pronargs = 0 "
+            "AND n.nspname = pg_catalog.current_schema() "
+            "AND l.lanname = 'plpgsql' "
+            "AND pg_catalog.format_type(p.prorettype, NULL) = 'trigger' "
+            "AND NOT p.prosecdef "
+            "AND COALESCE(p.proconfig, ARRAY[]::text[]) @> ARRAY['search_path=pg_catalog']"
+        ),
         {"name": _IMMUTABILITY_FUNCTION},
     ).first()
     if row is None:
         return False
+    return _normalize_sql_preserving_literals(str(row[0] or "")) == _normalize_sql_preserving_literals(
+        _CANONICAL_REJECTION_BODY
+    )
+
+
+def _postgresql_guards_present(connection: Connection) -> bool:
+    """Return True only when canonical rejection function and unconditional all-column triggers are active."""
+    if not _postgresql_rejection_function_canonical(connection):
+        return False
 
     expected = _expected_postgresql_trigger_bindings()
+    # Exact tgtype bitmasks: BEFORE (2) + ROW (1) + UPDATE (16) = 19,
+    # BEFORE (2) + ROW (1) + DELETE (8) = 11, BEFORE (2) + TRUNCATE (32) = 34.
+    # Require tgqual IS NULL (no WHEN clause) and cardinality(tgattr) = 0 (all columns).
     rows = connection.execute(
-        text("""
-            SELECT
-                t.tgname,
-                c.relname,
-                CASE
-                    WHEN (t.tgtype & 16) <> 0
-                        AND (t.tgtype & 2) <> 0
-                        AND (t.tgtype & 1) <> 0
-                    THEN 'UPDATE'
-                    WHEN (t.tgtype & 8) <> 0
-                        AND (t.tgtype & 2) <> 0
-                        AND (t.tgtype & 1) <> 0
-                    THEN 'DELETE'
-                    WHEN (t.tgtype & 32) <> 0
-                        AND (t.tgtype & 2) <> 0
-                        AND (t.tgtype & 1) = 0
-                    THEN 'TRUNCATE'
-                END AS event
-            FROM pg_trigger AS t
-            JOIN pg_class AS c ON c.oid = t.tgrelid
-            JOIN pg_namespace AS n ON n.oid = c.relnamespace
-            JOIN pg_proc AS p ON p.oid = t.tgfoid
-            JOIN pg_namespace AS fn_ns ON fn_ns.oid = p.pronamespace
-            WHERE t.tgname IN :names
-                AND n.nspname = pg_catalog.current_schema()
-                AND c.relname IN :tables
-                AND NOT t.tgisinternal
-                AND t.tgenabled IN ('O', 'A')
-                AND fn_ns.nspname = pg_catalog.current_schema()
-                AND p.proname = :fn
-                AND p.pronargs = 0
-            """).bindparams(
+        text(
+            "SELECT t.tgname, c.relname, "
+            "CASE (t.tgtype & 127) "
+            "WHEN 19 THEN 'UPDATE' "
+            "WHEN 11 THEN 'DELETE' "
+            "WHEN 34 THEN 'TRUNCATE' "
+            "END AS event "
+            "FROM pg_trigger AS t "
+            "JOIN pg_class AS c ON c.oid = t.tgrelid "
+            "JOIN pg_namespace AS n ON n.oid = c.relnamespace "
+            "JOIN pg_proc AS p ON p.oid = t.tgfoid "
+            "JOIN pg_namespace AS fn_ns ON fn_ns.oid = p.pronamespace "
+            "WHERE t.tgname IN :names "
+            "AND n.nspname = pg_catalog.current_schema() "
+            "AND c.relname IN :tables "
+            "AND NOT t.tgisinternal "
+            "AND t.tgenabled IN ('O', 'A') "
+            "AND t.tgqual IS NULL "
+            "AND cardinality(t.tgattr::int2[]) = 0 "
+            "AND t.tgnargs = 0 "
+            "AND fn_ns.nspname = pg_catalog.current_schema() "
+            "AND p.proname = :fn "
+            "AND p.pronargs = 0"
+        ).bindparams(
             bindparam("names", expanding=True),
             bindparam("tables", expanding=True),
         ),
@@ -609,8 +761,8 @@ def _postgresql_access_gaps(connection: Connection, roles: tuple[str, ...]) -> l
                 "OR has_table_privilege(rol.oid, c.oid, 'TRUNCATE') "
                 "OR has_table_privilege(rol.oid, c.oid, 'REFERENCES') "
                 "OR has_table_privilege(rol.oid, c.oid, 'TRIGGER') "
-                "OR (current_setting('server_version_num')::integer >= 170000 "
-                "AND has_table_privilege(rol.oid, c.oid, 'MAINTAIN')) "
+                "OR (CASE WHEN current_setting('server_version_num')::integer >= 170000 "
+                "THEN has_table_privilege(rol.oid, c.oid, 'MAINTAIN') ELSE FALSE END) "
                 "OR has_any_column_privilege(rol.oid, c.oid, 'SELECT') "
                 "OR has_any_column_privilege(rol.oid, c.oid, 'INSERT') "
                 "OR has_any_column_privilege(rol.oid, c.oid, 'UPDATE') "
@@ -627,7 +779,13 @@ def _postgresql_access_gaps(connection: Connection, roles: tuple[str, ...]) -> l
 
 
 def _postgresql_grant_option_or_extra_privileges(connection: Connection) -> bool:
-    """Return True if any runtime capability role holds grant option, column ACL, or excess privilege."""
+    """Return True if any runtime role holds excess privileges or any column ACL exists on a registry.
+
+    Column ACLs (pg_attribute.attacl) are rejected conservatively for ANY grantee
+    on resource authority registries because the ratified C2 privilege contract
+    forbids column-level grants (including GRAC UPDATE(id) lock exceptions) on
+    both registries entirely.
+    """
     return bool(
         connection.execute(
             text(
@@ -654,8 +812,8 @@ def _postgresql_grant_option_or_extra_privileges(connection: Connection) -> bool
                 "OR has_table_privilege(rol.oid, c.oid, 'TRUNCATE') "
                 "OR has_table_privilege(rol.oid, c.oid, 'REFERENCES') "
                 "OR has_table_privilege(rol.oid, c.oid, 'TRIGGER') "
-                "OR (current_setting('server_version_num')::integer >= 170000 "
-                "AND has_table_privilege(rol.oid, c.oid, 'MAINTAIN')) "
+                "OR (CASE WHEN current_setting('server_version_num')::integer >= 170000 "
+                "THEN has_table_privilege(rol.oid, c.oid, 'MAINTAIN') ELSE FALSE END) "
                 "OR has_any_column_privilege(rol.oid, c.oid, 'UPDATE') "
                 "OR has_any_column_privilege(rol.oid, c.oid, 'REFERENCES') "
                 "OR (rol.rolname <> :graph_role AND ("

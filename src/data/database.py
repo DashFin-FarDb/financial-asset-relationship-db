@@ -653,27 +653,29 @@ def _verify_runtime_capability_roles(
             raise SchemaCompatibilityError(f"runtime schema grants do not match {capability} capability")
 
 
-def _verify_runtime_rls_catalog(connection, managed_tables: list[str], policy_specs: dict) -> None:
-    """Verify RLS enablement, registry FORCE RLS, and the exact policy catalog."""
+def _count_rls_enabled_tables(connection, managed_tables: list[str]) -> int:
+    """Count managed tables satisfying ENABLE RLS (and FORCE RLS on authority registries)."""
     from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
     forced_rls_tables = [table for table in managed_tables if table in RESOURCE_AUTHORITY_TABLE_NAMES]
     if forced_rls_tables:
-        rls_table_count = connection.execute(
-            text(
-                "SELECT COUNT(*) FROM pg_class AS rel "
-                "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
-                "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
-                "AND rel.relrowsecurity "
-                "AND (rel.relname NOT IN :forced_rls_tables OR rel.relforcerowsecurity)"
-            ).bindparams(
-                bindparam("tables", expanding=True),
-                bindparam("forced_rls_tables", expanding=True),
-            ),
-            {"tables": managed_tables, "forced_rls_tables": forced_rls_tables},
-        ).scalar_one()
-    else:
-        rls_table_count = connection.execute(
+        return int(
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_class AS rel "
+                    "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
+                    "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
+                    "AND rel.relrowsecurity "
+                    "AND (rel.relname NOT IN :forced_rls_tables OR rel.relforcerowsecurity)"
+                ).bindparams(
+                    bindparam("tables", expanding=True),
+                    bindparam("forced_rls_tables", expanding=True),
+                ),
+                {"tables": managed_tables, "forced_rls_tables": forced_rls_tables},
+            ).scalar_one()
+        )
+    return int(
+        connection.execute(
             text(
                 "SELECT COUNT(*) FROM pg_class AS rel "
                 "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
@@ -682,7 +684,12 @@ def _verify_runtime_rls_catalog(connection, managed_tables: list[str], policy_sp
             ).bindparams(bindparam("tables", expanding=True)),
             {"tables": managed_tables},
         ).scalar_one()
-    if rls_table_count != len(managed_tables):
+    )
+
+
+def _verify_runtime_rls_catalog(connection, managed_tables: list[str], policy_specs: dict) -> None:
+    """Verify RLS enablement, registry FORCE RLS, and the exact policy catalog."""
+    if _count_rls_enabled_tables(connection, managed_tables) != len(managed_tables):
         raise SchemaCompatibilityError("managed tables do not all have row-level security enabled")
 
     rows = connection.execute(

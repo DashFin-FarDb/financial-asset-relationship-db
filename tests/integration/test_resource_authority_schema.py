@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +19,6 @@ from src.data.database import (
     init_db,
     verify_database_schema,
 )
-from src.data.db_models import Base
 from src.data.relationship_assertion_db_models import (
     GRAC_TABLE_NAMES,
     RelationshipAssertionORM,
@@ -39,6 +39,77 @@ pytestmark = pytest.mark.integration
 
 _NOW = datetime(2026, 12, 15, 23, 0, 0, tzinfo=timezone.utc)
 _SHA = "a" * 64
+
+
+@dataclass(frozen=True)
+class _RegistryTarget:
+    """Identifies one registry table, its PK column, and seeded parent ID."""
+
+    table_name: str
+    pk_col: str
+    parent_id: str
+
+
+@dataclass(frozen=True)
+class _BindingCase:
+    """Represents one candidate registry row payload."""
+
+    resource_class: str
+    owner_tenant_id: str | None
+    classified_by: str = "platform-operator"
+    classification_source: str = "ratification:C1-D01"
+
+
+_REGISTRY_TARGETS: tuple[_RegistryTarget, ...] = (
+    _RegistryTarget("assertion_resource_authority", "assertion_id", "assertion-1"),
+    _RegistryTarget("evidence_resource_authority", "evidence_id", "evidence-1"),
+)
+
+_VALID_BINDING_CASES: tuple[_BindingCase, ...] = (
+    _BindingCase("shared", None),
+    _BindingCase("tenant_private", "a"),
+    _BindingCase("tenant_private", "0-tenant_1"),
+    _BindingCase("tenant_private", "t" * 64),
+)
+
+_INVALID_BINDING_CASES: tuple[_BindingCase, ...] = (
+    _BindingCase("shared", "tenant-alpha", "operator", "src"),
+    _BindingCase("shared", "", "operator", "src"),
+    _BindingCase("tenant_private", None, "operator", "src"),
+    _BindingCase("tenant_private", "", "operator", "src"),
+    _BindingCase("tenant_private", "-tenant", "operator", "src"),
+    _BindingCase("tenant_private", "_tenant", "operator", "src"),
+    _BindingCase("tenant_private", "Tenant-Alpha", "operator", "src"),
+    _BindingCase("tenant_private", "tenant alpha", "operator", "src"),
+    _BindingCase("tenant_private", " tenant-alpha", "operator", "src"),
+    _BindingCase("tenant_private", "café", "operator", "src"),
+    _BindingCase("tenant_private", "a" * 65, "operator", "src"),
+    _BindingCase("public", None, "operator", "src"),
+    _BindingCase("unresolved", None, "operator", "src"),
+    _BindingCase("shared", None, "", "src"),
+    _BindingCase("shared", None, "   ", "src"),
+    _BindingCase("shared", None, " operator", "src"),
+    _BindingCase("shared", None, "operator ", "src"),
+    _BindingCase("shared", None, "x" * 129, "src"),
+    _BindingCase("shared", None, "operator", ""),
+    _BindingCase("shared", None, "operator", "   "),
+    _BindingCase("shared", None, "operator", " src"),
+    _BindingCase("shared", None, "operator", "src "),
+    _BindingCase("shared", None, "operator", "s" * 513),
+)
+
+
+def _sqlite_url(path: Path) -> str:
+    """Build a local file SQLite URL."""
+    return f"sqlite:///{path}"
+
+
+def _execute_tx(engine, sql_stmt: str, params: dict | None = None, *, recursive_triggers: str | None = None) -> None:
+    """Execute one SQL statement inside an isolated transaction."""
+    with engine.begin() as conn:
+        if recursive_triggers is not None:
+            conn.execute(text(f"PRAGMA recursive_triggers = {recursive_triggers}"))
+        conn.execute(text(sql_stmt), params or {})
 
 
 def _seed_parents(engine, *, assertion_id: str = "assertion-1", evidence_id: str = "evidence-1") -> None:
@@ -72,9 +143,36 @@ def _seed_parents(engine, *, assertion_id: str = "assertion-1", evidence_id: str
         session.commit()
 
 
-def _sqlite_url(path: Path) -> str:
-    """Build a local file SQLite URL."""
-    return f"sqlite:///{path}"
+def _create_custom_sqlite_registry_db(
+    db_path: Path,
+    *,
+    assertion_fk_clause: str = "REFERENCES relationship_assertions(id) ON DELETE RESTRICT",
+    resource_class_col: str = "resource_class VARCHAR(32) NOT NULL",
+    owner_col: str = "owner_tenant_id VARCHAR(64)",
+    created_at_col: str = "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
+) -> None:
+    """Create a minimal SQLite database with customizable assertion registry column/FK DDL."""
+    with sqlite3.connect(db_path) as raw_conn:
+        raw_conn.execute("CREATE TABLE relationship_assertions (id VARCHAR(36) PRIMARY KEY)")
+        raw_conn.execute("CREATE TABLE relationship_evidence (id VARCHAR(36) PRIMARY KEY)")
+        raw_conn.execute(
+            f"CREATE TABLE assertion_resource_authority ("
+            f"assertion_id VARCHAR(36) PRIMARY KEY NOT NULL {assertion_fk_clause}, "
+            f"{resource_class_col}, "
+            f"{owner_col}, "
+            f"{created_at_col}, "
+            f"classified_by VARCHAR(128) NOT NULL, "
+            f"classification_source VARCHAR(512) NOT NULL)"
+        )
+        raw_conn.execute(
+            "CREATE TABLE evidence_resource_authority ("
+            "evidence_id VARCHAR(36) PRIMARY KEY NOT NULL REFERENCES relationship_evidence(id) ON DELETE RESTRICT, "
+            "resource_class VARCHAR(32) NOT NULL, "
+            "owner_tenant_id VARCHAR(64), "
+            "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+            "classified_by VARCHAR(128) NOT NULL, "
+            "classification_source VARCHAR(512) NOT NULL)"
+        )
 
 
 def test_fresh_sqlite_init_and_query_only_restart_verification(tmp_path: Path) -> None:
@@ -93,7 +191,6 @@ def test_fresh_sqlite_init_and_query_only_restart_verification(tmp_path: Path) -
     finally:
         engine.dispose()
 
-    # Restart with PRAGMA query_only=ON to prove verification performs zero repairs or writes.
     restarted = create_engine_from_url(_sqlite_url(db_path))
     try:
         with restarted.connect() as conn:
@@ -115,7 +212,6 @@ def test_pre_c2_nonempty_sqlite_upgrade_preserves_legacy_data_without_backfill(t
     try:
         init_db(engine)
         _seed_parents(engine, assertion_id="legacy-assertion-1", evidence_id="legacy-evidence-1")
-        # Simulate pre-C2 file by dropping only the two new registry tables (and their triggers).
         with engine.begin() as conn:
             for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
                 conn.execute(text(f"DROP TABLE {table_name}"))
@@ -129,188 +225,109 @@ def test_pre_c2_nonempty_sqlite_upgrade_preserves_legacy_data_without_backfill(t
         init_db(upgraded)
         verify_database_schema(upgraded)
         with upgraded.connect() as conn:
-            assertion_count = conn.execute(text("SELECT COUNT(*) FROM relationship_assertions")).scalar_one()
-            evidence_count = conn.execute(text("SELECT COUNT(*) FROM relationship_evidence")).scalar_one()
-            assertion_auth_count = conn.execute(text("SELECT COUNT(*) FROM assertion_resource_authority")).scalar_one()
-            evidence_auth_count = conn.execute(text("SELECT COUNT(*) FROM evidence_resource_authority")).scalar_one()
-            assert assertion_count == 1
-            assert evidence_count == 1
-            # Existing legacy parents MUST remain unbound (row absence = unresolved).
-            assert assertion_auth_count == 0
-            assert evidence_auth_count == 0
+            assert conn.execute(text("SELECT COUNT(*) FROM relationship_assertions")).scalar_one() == 1
+            assert conn.execute(text("SELECT COUNT(*) FROM relationship_evidence")).scalar_one() == 1
+            assert conn.execute(text("SELECT COUNT(*) FROM assertion_resource_authority")).scalar_one() == 0
+            assert conn.execute(text("SELECT COUNT(*) FROM evidence_resource_authority")).scalar_one() == 0
     finally:
         upgraded.dispose()
 
 
-@pytest.mark.parametrize(
-    ("table_name", "pk_col", "parent_id"),
-    [
-        ("assertion_resource_authority", "assertion_id", "assertion-1"),
-        ("evidence_resource_authority", "evidence_id", "evidence-1"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("resource_class", "owner_tenant_id"),
-    [
-        ("shared", None),
-        ("tenant_private", "a"),
-        ("tenant_private", "0-tenant_1"),
-        ("tenant_private", "t" * 64),
-    ],
-)
+@pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
+@pytest.mark.parametrize("case", _VALID_BINDING_CASES, ids=lambda c: f"{c.resource_class}-{c.owner_tenant_id}")
 def test_valid_shared_and_private_bindings_commit_with_server_timestamp(
     tmp_path: Path,
-    table_name: str,
-    pk_col: str,
-    parent_id: str,
-    resource_class: str,
-    owner_tenant_id: str | None,
+    target: _RegistryTarget,
+    case: _BindingCase,
 ) -> None:
     """Valid shared and canonical tenant_private rows insert cleanly and receive server timestamps."""
     engine = create_engine_from_url(_sqlite_url(tmp_path / "valid.db"))
     try:
         init_db(engine)
         _seed_parents(engine)
-        with engine.begin() as conn:
-            conn.execute(
-                text(
-                    f"INSERT INTO {table_name} "
-                    f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
-                    "VALUES (:rid, :rclass, :owner, :actor, :source)"
-                ),
-                {
-                    "rid": parent_id,
-                    "rclass": resource_class,
-                    "owner": owner_tenant_id,
-                    "actor": "platform-operator",
-                    "source": "ratification:C1-D01",
-                },
-            )
+        _execute_tx(
+            engine,
+            f"INSERT INTO {target.table_name} "
+            f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES (:rid, :rclass, :owner, :actor, :source)",
+            {
+                "rid": target.parent_id,
+                "rclass": case.resource_class,
+                "owner": case.owner_tenant_id,
+                "actor": case.classified_by,
+                "source": case.classification_source,
+            },
+        )
+        with engine.connect() as conn:
             row = conn.execute(
                 text(
-                    f"SELECT {pk_col}, resource_class, owner_tenant_id, created_at, classified_by, "
-                    f"classification_source FROM {table_name} WHERE {pk_col} = :rid"
+                    f"SELECT {target.pk_col}, resource_class, owner_tenant_id, created_at, classified_by, "
+                    f"classification_source FROM {target.table_name} WHERE {target.pk_col} = :rid"
                 ),
-                {"rid": parent_id},
+                {"rid": target.parent_id},
             ).one()
-            assert row[0] == parent_id
-            assert row[1] == resource_class
-            assert row[2] == owner_tenant_id
+            assert row[0] == target.parent_id
+            assert row[1] == case.resource_class
+            assert row[2] == case.owner_tenant_id
             assert row[3] is not None
-            assert row[4] == "platform-operator"
-            assert row[5] == "ratification:C1-D01"
+            assert row[4] == case.classified_by
+            assert row[5] == case.classification_source
     finally:
         engine.dispose()
 
 
-@pytest.mark.parametrize(
-    ("table_name", "pk_col", "parent_id"),
-    [
-        ("assertion_resource_authority", "assertion_id", "assertion-1"),
-        ("evidence_resource_authority", "evidence_id", "evidence-1"),
-    ],
-)
-@pytest.mark.parametrize(
-    ("resource_class", "owner_tenant_id", "classified_by", "classification_source"),
-    [
-        ("shared", "tenant-alpha", "operator", "src"),
-        ("shared", "", "operator", "src"),
-        ("tenant_private", None, "operator", "src"),
-        ("tenant_private", "", "operator", "src"),
-        ("tenant_private", "-tenant", "operator", "src"),
-        ("tenant_private", "_tenant", "operator", "src"),
-        ("tenant_private", "Tenant-Alpha", "operator", "src"),
-        ("tenant_private", "tenant alpha", "operator", "src"),
-        ("tenant_private", " tenant-alpha", "operator", "src"),
-        ("tenant_private", "café", "operator", "src"),
-        ("tenant_private", "a" * 65, "operator", "src"),
-        ("public", None, "operator", "src"),
-        ("unresolved", None, "operator", "src"),
-        ("shared", None, "", "src"),
-        ("shared", None, "   ", "src"),
-        ("shared", None, " operator", "src"),
-        ("shared", None, "operator ", "src"),
-        ("shared", None, "x" * 129, "src"),
-        ("shared", None, "operator", ""),
-        ("shared", None, "operator", "   "),
-        ("shared", None, "operator", " src"),
-        ("shared", None, "operator", "src "),
-        ("shared", None, "operator", "s" * 513),
-    ],
-)
+@pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
+@pytest.mark.parametrize("case", _INVALID_BINDING_CASES)
 def test_invalid_registry_rows_rejected_by_check_constraints(
     tmp_path: Path,
-    table_name: str,
-    pk_col: str,
-    parent_id: str,
-    resource_class: str,
-    owner_tenant_id: str | None,
-    classified_by: str,
-    classification_source: str,
+    target: _RegistryTarget,
+    case: _BindingCase,
 ) -> None:
     """CHECK constraints reject invalid class/owner combinations, untrimmed metadata, and overlength strings."""
     engine = create_engine_from_url(_sqlite_url(tmp_path / "invalid.db"))
     try:
         init_db(engine)
         _seed_parents(engine)
+        insert_sql = (
+            f"INSERT INTO {target.table_name} "
+            f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES (:rid, :rclass, :owner, :actor, :source)"
+        )
+        params = {
+            "rid": target.parent_id,
+            "rclass": case.resource_class,
+            "owner": case.owner_tenant_id,
+            "actor": case.classified_by,
+            "source": case.classification_source,
+        }
         with pytest.raises(IntegrityError):
-            with engine.begin() as conn:
-                conn.execute(
-                    text(
-                        f"INSERT INTO {table_name} "
-                        f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
-                        "VALUES (:rid, :rclass, :owner, :actor, :source)"
-                    ),
-                    {
-                        "rid": parent_id,
-                        "rclass": resource_class,
-                        "owner": owner_tenant_id,
-                        "actor": classified_by,
-                        "source": classification_source,
-                    },
-                )
+            _execute_tx(engine, insert_sql, params)
     finally:
         engine.dispose()
 
 
-@pytest.mark.parametrize(
-    ("table_name", "pk_col"),
-    [
-        ("assertion_resource_authority", "assertion_id"),
-        ("evidence_resource_authority", "evidence_id"),
-    ],
-)
-def test_missing_parent_fk_rejected(tmp_path: Path, table_name: str, pk_col: str) -> None:
+@pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
+def test_missing_parent_fk_rejected(tmp_path: Path, target: _RegistryTarget) -> None:
     """Inserting a registry row for a nonexistent GRAC parent fails FK integrity."""
     engine = create_engine_from_url(_sqlite_url(tmp_path / "missing_fk.db"))
     try:
         init_db(engine)
+        insert_sql = (
+            f"INSERT INTO {target.table_name} "
+            f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES ('missing-id', 'shared', NULL, 'operator', 'src')"
+        )
         with pytest.raises(IntegrityError):
-            with engine.begin() as conn:
-                conn.execute(
-                    text(
-                        f"INSERT INTO {table_name} "
-                        f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
-                        "VALUES ('missing-id', 'shared', NULL, 'operator', 'src')"
-                    )
-                )
+            _execute_tx(engine, insert_sql)
     finally:
         engine.dispose()
 
 
-@pytest.mark.parametrize(
-    ("table_name", "pk_col", "parent_id"),
-    [
-        ("assertion_resource_authority", "assertion_id", "assertion-1"),
-        ("evidence_resource_authority", "evidence_id", "evidence-1"),
-    ],
-)
+@pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
 @pytest.mark.parametrize("recursive_triggers", ["OFF", "ON"])
 def test_sqlite_immutability_and_duplicate_insert_replace_guards(
     tmp_path: Path,
-    table_name: str,
-    pk_col: str,
-    parent_id: str,
+    target: _RegistryTarget,
     recursive_triggers: str,
 ) -> None:
     """UPDATE, DELETE, duplicate INSERT, REPLACE, INSERT OR REPLACE, and ON CONFLICT DO UPDATE are all denied."""
@@ -318,55 +335,51 @@ def test_sqlite_immutability_and_duplicate_insert_replace_guards(
     try:
         init_db(engine)
         _seed_parents(engine)
-        with engine.begin() as conn:
-            conn.execute(text(f"PRAGMA recursive_triggers = {recursive_triggers}"))
-            conn.execute(
-                text(
-                    f"INSERT INTO {table_name} "
-                    f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
-                    "VALUES (:rid, 'tenant_private', 'tenant-alpha', 'operator-a', 'origin-a')"
-                ),
-                {"rid": parent_id},
-            )
+        _execute_tx(
+            engine,
+            f"INSERT INTO {target.table_name} "
+            f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES (:rid, 'tenant_private', 'tenant-alpha', 'operator-a', 'origin-a')",
+            {"rid": target.parent_id},
+            recursive_triggers=recursive_triggers,
+        )
 
-        mutation_statements = [
-            f"UPDATE {table_name} SET owner_tenant_id = 'tenant-beta' WHERE {pk_col} = :rid",
-            f"DELETE FROM {table_name} WHERE {pk_col} = :rid",
+        mutation_statements = (
+            f"UPDATE {target.table_name} SET owner_tenant_id = 'tenant-beta' WHERE {target.pk_col} = :rid",
+            f"DELETE FROM {target.table_name} WHERE {target.pk_col} = :rid",
             (
-                f"INSERT INTO {table_name} "
-                f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                f"INSERT INTO {target.table_name} "
+                f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
                 "VALUES (:rid, 'shared', NULL, 'attacker', 'forged')"
             ),
             (
-                f"INSERT OR REPLACE INTO {table_name} "
-                f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                f"INSERT OR REPLACE INTO {target.table_name} "
+                f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
                 "VALUES (:rid, 'shared', NULL, 'attacker', 'forged')"
             ),
             (
-                f"REPLACE INTO {table_name} "
-                f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                f"REPLACE INTO {target.table_name} "
+                f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
                 "VALUES (:rid, 'shared', NULL, 'attacker', 'forged')"
             ),
             (
-                f"INSERT INTO {table_name} "
-                f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                f"INSERT INTO {target.table_name} "
+                f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
                 "VALUES (:rid, 'shared', NULL, 'attacker', 'forged') "
-                f"ON CONFLICT({pk_col}) DO UPDATE SET resource_class = 'shared', owner_tenant_id = NULL"
+                f"ON CONFLICT({target.pk_col}) DO UPDATE SET resource_class = 'shared', owner_tenant_id = NULL"
             ),
-        ]
+        )
         for stmt in mutation_statements:
             with pytest.raises((IntegrityError, OperationalError)):
-                with engine.begin() as conn:
-                    conn.execute(text(f"PRAGMA recursive_triggers = {recursive_triggers}"))
-                    conn.execute(text(stmt), {"rid": parent_id})
+                _execute_tx(engine, stmt, {"rid": target.parent_id}, recursive_triggers=recursive_triggers)
 
         with engine.connect() as conn:
             row = conn.execute(
                 text(
                     f"SELECT resource_class, owner_tenant_id, classified_by, classification_source "
-                    f"FROM {table_name} WHERE {pk_col} = :rid"
+                    f"FROM {target.table_name} WHERE {target.pk_col} = :rid"
                 ),
-                {"rid": parent_id},
+                {"rid": target.parent_id},
             ).one()
             assert row == ("tenant_private", "tenant-alpha", "operator-a", "origin-a")
     finally:
@@ -374,7 +387,7 @@ def test_sqlite_immutability_and_duplicate_insert_replace_guards(
 
 
 def test_parent_and_binding_rollback_leaves_no_partial_row(tmp_path: Path) -> None:
-    """Rolling back a transaction that creates parent + authority binding persists neither row."""
+    """Rolling back a parent + authority binding transaction persists neither row for assertions or evidence."""
     engine = create_engine_from_url(_sqlite_url(tmp_path / "rollback.db"))
     try:
         init_db(engine)
@@ -406,12 +419,36 @@ def test_parent_and_binding_rollback_leaves_no_partial_row(tmp_path: Path) -> No
             session.flush()
             session.rollback()
 
+        with session_factory() as session:
+            session.add(
+                RelationshipEvidenceORM(
+                    id="rollback-evidence",
+                    source_ref="https://example.invalid/rollback.pdf",
+                    content_sha256=_SHA,
+                    media_type="application/pdf",
+                    visibility="internal",
+                    custody_id="custody-rollback",
+                    recorded_at=_NOW,
+                )
+            )
+            session.flush()
+            session.add(
+                EvidenceResourceAuthorityORM(
+                    evidence_id="rollback-evidence",
+                    resource_class="tenant_private",
+                    owner_tenant_id="tenant-alpha",
+                    classified_by="operator",
+                    classification_source="rollback-test",
+                )
+            )
+            session.flush()
+            session.rollback()
+
         with engine.connect() as conn:
             assert conn.execute(text("SELECT COUNT(*) FROM relationship_assertions")).scalar_one() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM assertion_resource_authority")).scalar_one() == 0
-            assert (
-                Base.metadata.tables["evidence_resource_authority"].name == EvidenceResourceAuthorityORM.__tablename__
-            )
+            assert conn.execute(text("SELECT COUNT(*) FROM relationship_evidence")).scalar_one() == 0
+            assert conn.execute(text("SELECT COUNT(*) FROM evidence_resource_authority")).scalar_one() == 0
     finally:
         engine.dispose()
 
@@ -424,13 +461,11 @@ def test_missing_sqlite_guard_fails_closed_without_repair(tmp_path: Path, trigge
     try:
         init_db(engine)
         trigger_name = list_resource_authority_trigger_names("assertion_resource_authority")[trigger_index]
-        with engine.begin() as conn:
-            conn.execute(text(f"DROP TRIGGER {trigger_name}"))
+        _execute_tx(engine, f"DROP TRIGGER {trigger_name}")
 
         with pytest.raises(SchemaCompatibilityError, match="immutability guards are incomplete"):
             verify_database_schema(engine)
 
-        # Confirm read-only verification did not repair or recreate the dropped trigger.
         with engine.connect() as conn:
             remaining = conn.execute(
                 text("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name = :name"),
@@ -441,75 +476,148 @@ def test_missing_sqlite_guard_fails_closed_without_repair(tmp_path: Path, trigge
         engine.dispose()
 
 
-def test_misbound_insert_guard_fails_closed(tmp_path: Path) -> None:
-    """A weakened BEFORE INSERT trigger that omits the duplicate-PK check fails verification."""
-    db_path = tmp_path / "misbound_insert.db"
-    engine = create_engine_from_url(_sqlite_url(db_path))
+@pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
+@pytest.mark.parametrize(
+    ("trigger_index", "weakened_template"),
+    [
+        (
+            0,
+            "CREATE TRIGGER {name} BEFORE UPDATE ON {table} WHEN 0 " "BEGIN SELECT RAISE(ABORT, 'noop'); END",
+        ),
+        (
+            0,
+            "CREATE TRIGGER {name} BEFORE UPDATE OF classified_by ON {table} "
+            "BEGIN SELECT RAISE(ABORT, 'partial'); END",
+        ),
+        (
+            1,
+            "CREATE TRIGGER {name} BEFORE DELETE ON {table} WHEN 0 " "BEGIN SELECT RAISE(ABORT, 'noop'); END",
+        ),
+        (
+            3,
+            "CREATE TRIGGER {name} BEFORE INSERT ON {table} "
+            "WHEN EXISTS (SELECT 1 FROM {table} WHERE {pk} = NEW.{pk}) AND 0 "
+            "BEGIN SELECT RAISE(ABORT, 'noop'); END",
+        ),
+    ],
+    ids=["conditional-update", "column-limited-update", "conditional-delete", "neutralized-insert"],
+)
+def test_weakened_sqlite_guards_rejected_readonly_and_restored_by_init(
+    tmp_path: Path,
+    target: _RegistryTarget,
+    trigger_index: int,
+    weakened_template: str,
+) -> None:
+    """Read-only verification rejects weakened SQLite guards without repair; init restores canonical guards."""
+    engine = create_engine_from_url(_sqlite_url(tmp_path / "weakened.db"))
     try:
         init_db(engine)
-        insert_trigger = list_resource_authority_trigger_names("evidence_resource_authority")[3]
-        with engine.begin() as conn:
-            conn.execute(text(f"DROP TRIGGER {insert_trigger}"))
-            conn.execute(
-                text(
-                    f"CREATE TRIGGER {insert_trigger} BEFORE INSERT ON evidence_resource_authority "
-                    "WHEN 0 BEGIN SELECT RAISE(ABORT, 'noop'); END"
-                )
-            )
+        _seed_parents(engine)
+        trigger_name = list_resource_authority_trigger_names(target.table_name)[trigger_index]
+        weakened_sql = weakened_template.format(
+            name=trigger_name,
+            table=target.table_name,
+            pk=target.pk_col,
+        )
+        _execute_tx(engine, f"DROP TRIGGER {trigger_name}")
+        _execute_tx(engine, weakened_sql)
+
         with pytest.raises(SchemaCompatibilityError, match="immutability guards are incomplete"):
             verify_resource_authority_schema(engine)
+        with pytest.raises(SchemaCompatibilityError, match="immutability guards are incomplete"):
+            verify_database_schema(engine)
+
+        # Read-only verification MUST NOT silently repair the weakened trigger.
+        with engine.connect() as conn:
+            stored_sql = conn.execute(
+                text("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = :name"),
+                {"name": trigger_name},
+            ).scalar_one()
+            assert stored_sql == weakened_sql
+
+        # Authorized SQLite initialization restores canonical guards before writes.
+        ensure_resource_authority_schema(engine)
+        verify_resource_authority_schema(engine)
+        verify_database_schema(engine)
+
+        # Prove restored guards actually block UPDATE, DELETE, and INSERT OR REPLACE.
+        _execute_tx(
+            engine,
+            f"INSERT INTO {target.table_name} "
+            f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES (:rid, 'tenant_private', 'tenant-alpha', 'operator', 'src')",
+            {"rid": target.parent_id},
+        )
+        for blocked_sql in (
+            f"UPDATE {target.table_name} SET owner_tenant_id = 'tenant-beta' WHERE {target.pk_col} = :rid",
+            f"DELETE FROM {target.table_name} WHERE {target.pk_col} = :rid",
+            (
+                f"INSERT OR REPLACE INTO {target.table_name} "
+                f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES (:rid, 'shared', NULL, 'attacker', 'forged')"
+            ),
+        ):
+            with pytest.raises((IntegrityError, OperationalError)):
+                _execute_tx(engine, blocked_sql, {"rid": target.parent_id}, recursive_triggers="OFF")
     finally:
         engine.dispose()
 
 
 def test_missing_index_or_fk_restrict_fails_closed(tmp_path: Path) -> None:
-    """Missing index or FK without ON DELETE RESTRICT fails closed in read-only verification."""
-    db_path = tmp_path / "missing_index.db"
-    engine = create_engine_from_url(_sqlite_url(db_path))
+    """Missing index, ON DELETE CASCADE, or ON UPDATE CASCADE fails closed in read-only verification."""
+    engine = create_engine_from_url(_sqlite_url(tmp_path / "missing_index.db"))
     try:
         init_db(engine)
-        with engine.begin() as conn:
-            conn.execute(text("DROP INDEX ix_assertion_resource_authority_class_owner"))
+        _execute_tx(engine, "DROP INDEX ix_assertion_resource_authority_class_owner")
         with pytest.raises(SchemaCompatibilityError, match="ix_assertion_resource_authority_class_owner"):
             verify_resource_authority_schema(engine)
     finally:
         engine.dispose()
 
-    bad_fk_path = tmp_path / "bad_fk.db"
-    with sqlite3.connect(bad_fk_path) as raw_conn:
-        raw_conn.execute("""
-            CREATE TABLE relationship_assertions (
-                id VARCHAR(36) PRIMARY KEY
-            )
-            """)
-        raw_conn.execute("""
-            CREATE TABLE relationship_evidence (
-                id VARCHAR(36) PRIMARY KEY
-            )
-            """)
-        raw_conn.execute("""
-            CREATE TABLE assertion_resource_authority (
-                assertion_id VARCHAR(36) PRIMARY KEY NOT NULL REFERENCES relationship_assertions(id) ON DELETE CASCADE,
-                resource_class VARCHAR(32) NOT NULL,
-                owner_tenant_id VARCHAR(64),
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                classified_by VARCHAR(128) NOT NULL,
-                classification_source VARCHAR(512) NOT NULL
-            )
-            """)
-        raw_conn.execute("""
-            CREATE TABLE evidence_resource_authority (
-                evidence_id VARCHAR(36) PRIMARY KEY NOT NULL REFERENCES relationship_evidence(id) ON DELETE RESTRICT,
-                resource_class VARCHAR(32) NOT NULL,
-                owner_tenant_id VARCHAR(64),
-                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                classified_by VARCHAR(128) NOT NULL,
-                classification_source VARCHAR(512) NOT NULL
-            )
-            """)
-    bad_engine = configure_sqlite_engine(create_engine(_sqlite_url(bad_fk_path)))
+    for fk_clause in (
+        "REFERENCES relationship_assertions(id) ON DELETE CASCADE",
+        "REFERENCES relationship_assertions(id) ON DELETE RESTRICT ON UPDATE CASCADE",
+    ):
+        bad_fk_path = tmp_path / f"bad_fk_{abs(hash(fk_clause))}.db"
+        _create_custom_sqlite_registry_db(bad_fk_path, assertion_fk_clause=fk_clause)
+        bad_engine = configure_sqlite_engine(create_engine(_sqlite_url(bad_fk_path)))
+        try:
+            with pytest.raises(SchemaCompatibilityError, match="ON DELETE RESTRICT"):
+                verify_resource_authority_schema(bad_engine)
+        finally:
+            bad_engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_error"),
+    [
+        ({"owner_col": "owner_tenant_id VARCHAR(128)"}, "type or length mismatch"),
+        ({"owner_col": "owner_tenant_id TEXT"}, "type or length mismatch"),
+        ({"resource_class_col": "resource_class VARCHAR(32) NOT NULL DEFAULT 'shared'"}, "must not define a default"),
+        ({"owner_col": "owner_tenant_id VARCHAR(64) DEFAULT 'tenant-a'"}, "must not define a default"),
+        ({"created_at_col": "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"}, "invalid type"),
+        ({"created_at_col": "created_at DATETIME NOT NULL DEFAULT 'xCURRENT_TIMESTAMP'"}, "missing server default"),
+    ],
+    ids=[
+        "wrong-length",
+        "unbounded-text",
+        "resource-class-default",
+        "owner-default",
+        "created-at-type",
+        "created-at-substring-default",
+    ],
+)
+def test_sqlite_column_type_length_and_default_drift_fails_closed(
+    tmp_path: Path,
+    kwargs: dict[str, str],
+    expected_error: str,
+) -> None:
+    """SQLite verifier rejects declared type/length drift, unexpected defaults, and bogus created_at defaults."""
+    bad_path = tmp_path / "col_drift.db"
+    _create_custom_sqlite_registry_db(bad_path, **kwargs)
+    bad_engine = configure_sqlite_engine(create_engine(_sqlite_url(bad_path)))
     try:
-        with pytest.raises(SchemaCompatibilityError, match="ON DELETE RESTRICT"):
+        with pytest.raises(SchemaCompatibilityError, match=expected_error):
             verify_resource_authority_schema(bad_engine)
     finally:
         bad_engine.dispose()
