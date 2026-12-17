@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, text
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, declared_attr, mapped_column
 
 from src.data.db_models import Base
 
@@ -63,18 +63,41 @@ def _registry_table_args(table_name: str) -> tuple[CheckConstraint | Index, ...]
 
 
 class _ResourceAuthorityColumnsMixin:
-    """Common non-PK columns shared identically by assertion and evidence registries."""
+    """Common non-PK columns shared by assertion and evidence registries.
 
-    resource_class: Mapped[str] = mapped_column(String(32), nullable=False, sort_order=1)
-    owner_tenant_id: Mapped[str | None] = mapped_column(String(64), nullable=True, sort_order=2)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=text("CURRENT_TIMESTAMP"),
-        sort_order=3,
-    )
-    classified_by: Mapped[str] = mapped_column(String(128), nullable=False, sort_order=4)
-    classification_source: Mapped[str] = mapped_column(String(512), nullable=False, sort_order=5)
+    Uses ``declared_attr`` instead of ``mapped_column(sort_order=...)`` so each
+    concrete subclass's primary-key column remains first while preserving full
+    SQLAlchemy 2.0.0 compatibility.
+    """
+
+    @declared_attr
+    def resource_class(cls) -> Mapped[str]:
+        """Return the non-null resource_class column."""
+        return mapped_column(String(32), nullable=False)
+
+    @declared_attr
+    def owner_tenant_id(cls) -> Mapped[str | None]:
+        """Return the nullable owner_tenant_id column."""
+        return mapped_column(String(64), nullable=True)
+
+    @declared_attr
+    def created_at(cls) -> Mapped[datetime]:
+        """Return the timezone-aware created_at column with server timestamp default."""
+        return mapped_column(
+            DateTime(timezone=True),
+            nullable=False,
+            server_default=text("CURRENT_TIMESTAMP"),
+        )
+
+    @declared_attr
+    def classified_by(cls) -> Mapped[str]:
+        """Return the non-null classified_by column."""
+        return mapped_column(String(128), nullable=False)
+
+    @declared_attr
+    def classification_source(cls) -> Mapped[str]:
+        """Return the non-null classification_source column."""
+        return mapped_column(String(512), nullable=False)
 
 
 class AssertionResourceAuthorityORM(_ResourceAuthorityColumnsMixin, Base):
@@ -92,7 +115,6 @@ class AssertionResourceAuthorityORM(_ResourceAuthorityColumnsMixin, Base):
         ),
         primary_key=True,
         nullable=False,
-        sort_order=0,
     )
 
 
@@ -111,7 +133,6 @@ class EvidenceResourceAuthorityORM(_ResourceAuthorityColumnsMixin, Base):
         ),
         primary_key=True,
         nullable=False,
-        sort_order=0,
     )
 
 

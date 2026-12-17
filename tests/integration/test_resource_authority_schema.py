@@ -143,24 +143,28 @@ def _seed_parents(engine, *, assertion_id: str = "assertion-1", evidence_id: str
         session.commit()
 
 
-def _create_custom_sqlite_registry_db(
-    db_path: Path,
-    *,
-    assertion_fk_clause: str = "REFERENCES relationship_assertions(id) ON DELETE RESTRICT",
-    resource_class_col: str = "resource_class VARCHAR(32) NOT NULL",
-    owner_col: str = "owner_tenant_id VARCHAR(64)",
-    created_at_col: str = "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP",
-) -> None:
+@dataclass(frozen=True)
+class _CustomRegistryDDL:
+    """Customizable assertion-registry column and FK DDL for SQLite negative drift tests."""
+
+    assertion_fk_clause: str = "REFERENCES relationship_assertions(id) ON DELETE RESTRICT"
+    resource_class_col: str = "resource_class VARCHAR(32) NOT NULL"
+    owner_col: str = "owner_tenant_id VARCHAR(64)"
+    created_at_col: str = "created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP"
+
+
+def _create_custom_sqlite_registry_db(db_path: Path, ddl: _CustomRegistryDDL | None = None) -> None:
     """Create a minimal SQLite database with customizable assertion registry column/FK DDL."""
+    spec = ddl or _CustomRegistryDDL()
     with sqlite3.connect(db_path) as raw_conn:
         raw_conn.execute("CREATE TABLE relationship_assertions (id VARCHAR(36) PRIMARY KEY)")
         raw_conn.execute("CREATE TABLE relationship_evidence (id VARCHAR(36) PRIMARY KEY)")
         raw_conn.execute(
             f"CREATE TABLE assertion_resource_authority ("
-            f"assertion_id VARCHAR(36) PRIMARY KEY NOT NULL {assertion_fk_clause}, "
-            f"{resource_class_col}, "
-            f"{owner_col}, "
-            f"{created_at_col}, "
+            f"assertion_id VARCHAR(36) PRIMARY KEY NOT NULL {spec.assertion_fk_clause}, "
+            f"{spec.resource_class_col}, "
+            f"{spec.owner_col}, "
+            f"{spec.created_at_col}, "
             f"classified_by VARCHAR(128) NOT NULL, "
             f"classification_source VARCHAR(512) NOT NULL)"
         )
@@ -188,6 +192,22 @@ def test_fresh_sqlite_init_and_query_only_restart_verification(tmp_path: Path) -
             "assertion_resource_authority",
             "evidence_resource_authority",
         )
+        assert list(AssertionResourceAuthorityORM.__table__.columns.keys()) == [
+            "assertion_id",
+            "resource_class",
+            "owner_tenant_id",
+            "created_at",
+            "classified_by",
+            "classification_source",
+        ]
+        assert list(EvidenceResourceAuthorityORM.__table__.columns.keys()) == [
+            "evidence_id",
+            "resource_class",
+            "owner_tenant_id",
+            "created_at",
+            "classified_by",
+            "classification_source",
+        ]
     finally:
         engine.dispose()
 
@@ -579,7 +599,7 @@ def test_missing_index_or_fk_restrict_fails_closed(tmp_path: Path) -> None:
         "REFERENCES relationship_assertions(id) ON DELETE RESTRICT ON UPDATE CASCADE",
     ):
         bad_fk_path = tmp_path / f"bad_fk_{abs(hash(fk_clause))}.db"
-        _create_custom_sqlite_registry_db(bad_fk_path, assertion_fk_clause=fk_clause)
+        _create_custom_sqlite_registry_db(bad_fk_path, _CustomRegistryDDL(assertion_fk_clause=fk_clause))
         bad_engine = configure_sqlite_engine(create_engine(_sqlite_url(bad_fk_path)))
         try:
             with pytest.raises(SchemaCompatibilityError, match="ON DELETE RESTRICT"):
@@ -589,14 +609,26 @@ def test_missing_index_or_fk_restrict_fails_closed(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "expected_error"),
+    ("ddl", "expected_error"),
     [
-        ({"owner_col": "owner_tenant_id VARCHAR(128)"}, "type or length mismatch"),
-        ({"owner_col": "owner_tenant_id TEXT"}, "type or length mismatch"),
-        ({"resource_class_col": "resource_class VARCHAR(32) NOT NULL DEFAULT 'shared'"}, "must not define a default"),
-        ({"owner_col": "owner_tenant_id VARCHAR(64) DEFAULT 'tenant-a'"}, "must not define a default"),
-        ({"created_at_col": "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"}, "invalid type"),
-        ({"created_at_col": "created_at DATETIME NOT NULL DEFAULT 'xCURRENT_TIMESTAMP'"}, "missing server default"),
+        (_CustomRegistryDDL(owner_col="owner_tenant_id VARCHAR(128)"), "type or length mismatch"),
+        (_CustomRegistryDDL(owner_col="owner_tenant_id TEXT"), "type or length mismatch"),
+        (
+            _CustomRegistryDDL(resource_class_col="resource_class VARCHAR(32) NOT NULL DEFAULT 'shared'"),
+            "must not define a default",
+        ),
+        (
+            _CustomRegistryDDL(owner_col="owner_tenant_id VARCHAR(64) DEFAULT 'tenant-a'"),
+            "must not define a default",
+        ),
+        (
+            _CustomRegistryDDL(created_at_col="created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP"),
+            "invalid type",
+        ),
+        (
+            _CustomRegistryDDL(created_at_col="created_at DATETIME NOT NULL DEFAULT 'xCURRENT_TIMESTAMP'"),
+            "missing server default",
+        ),
     ],
     ids=[
         "wrong-length",
@@ -609,12 +641,12 @@ def test_missing_index_or_fk_restrict_fails_closed(tmp_path: Path) -> None:
 )
 def test_sqlite_column_type_length_and_default_drift_fails_closed(
     tmp_path: Path,
-    kwargs: dict[str, str],
+    ddl: _CustomRegistryDDL,
     expected_error: str,
 ) -> None:
     """SQLite verifier rejects declared type/length drift, unexpected defaults, and bogus created_at defaults."""
     bad_path = tmp_path / "col_drift.db"
-    _create_custom_sqlite_registry_db(bad_path, **kwargs)
+    _create_custom_sqlite_registry_db(bad_path, ddl)
     bad_engine = configure_sqlite_engine(create_engine(_sqlite_url(bad_path)))
     try:
         with pytest.raises(SchemaCompatibilityError, match=expected_error):

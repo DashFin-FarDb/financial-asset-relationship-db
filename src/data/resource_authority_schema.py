@@ -213,6 +213,9 @@ _SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
 }
 
 
+_SQLITE_TRIGGER_NAMES: tuple[str, ...] = tuple(name for name, _table in _SQLITE_CANONICAL_TRIGGERS)
+
+
 def list_resource_authority_trigger_names(table_name: str) -> tuple[str, str, str, str]:
     """Return stable UPDATE/DELETE/TRUNCATE/INSERT trigger names for one registry table."""
     _require_registry_table(table_name)
@@ -243,10 +246,7 @@ def _normalize_sql_preserving_literals(sql_text: str) -> str:
             parts.append(segment)
         else:
             collapsed = _WHITESPACE_RUN.sub(" ", segment).upper()
-            collapsed = re.sub(r"\(\s+", "(", collapsed)
-            collapsed = re.sub(r"\s+\)", ")", collapsed)
-            collapsed = re.sub(r"\s+,", ",", collapsed)
-            collapsed = re.sub(r"\s+;", ";", collapsed)
+            collapsed = collapsed.replace("( ", "(").replace(" )", ")").replace(" ,", ",").replace(" ;", ";")
             parts.append(collapsed)
     return "".join(parts).strip().rstrip(";").strip()
 
@@ -319,6 +319,40 @@ def _load_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> di
     }
 
 
+def _require_expected_columns(
+    actual_names: set[str],
+    expected_names: set[str],
+    *,
+    prefix: str,
+    table_name: str,
+) -> None:
+    """Raise when any expected column is missing from one registry table."""
+    missing = sorted(expected_names - actual_names)
+    if missing:
+        raise SchemaCompatibilityError(f"{prefix} table {table_name} missing columns: {', '.join(missing)}")
+
+
+def _verify_sqlite_created_at(table_name: str, info: _SqliteColumnInfo) -> None:
+    """Verify declared type and exact server default for SQLite created_at."""
+    if info.declared_type not in _SQLITE_TIMESTAMP_TYPES:
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.created_at has invalid type")
+    if (info.default or "").upper() != "CURRENT_TIMESTAMP":
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.created_at missing server default")
+
+
+def _verify_sqlite_varchar_column(
+    table_name: str,
+    col_name: str,
+    expected_len: int | None,
+    info: _SqliteColumnInfo,
+) -> None:
+    """Verify declared VARCHAR(N) type and absence of default for one SQLite column."""
+    if info.declared_type.replace(" ", "") != f"VARCHAR({expected_len})":
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} type or length mismatch")
+    if info.default is not None:
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must not define a default")
+
+
 def _verify_sqlite_column(
     table_name: str,
     col_name: str,
@@ -327,32 +361,25 @@ def _verify_sqlite_column(
     info: _SqliteColumnInfo,
 ) -> None:
     """Verify nullability, declared type/length, and exact default for one SQLite column."""
-    if not expected_nullable and not info.notnull:
-        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must be NOT NULL")
-    if expected_nullable and info.notnull:
-        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must be nullable")
+    if info.notnull == expected_nullable:
+        requirement = "nullable" if expected_nullable else "NOT NULL"
+        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must be {requirement}")
     if col_name == "created_at":
-        if info.declared_type not in _SQLITE_TIMESTAMP_TYPES:
-            raise SchemaCompatibilityError(f"resource authority table {table_name}.created_at has invalid type")
-        if (info.default or "").upper() != "CURRENT_TIMESTAMP":
-            raise SchemaCompatibilityError(f"resource authority table {table_name}.created_at missing server default")
-        return
-    expected_type = f"VARCHAR({expected_len})"
-    if info.declared_type.replace(" ", "") != expected_type:
-        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} type or length mismatch")
-    if info.default is not None:
-        raise SchemaCompatibilityError(f"resource authority table {table_name}.{col_name} must not define a default")
+        _verify_sqlite_created_at(table_name, info)
+    else:
+        _verify_sqlite_varchar_column(table_name, col_name, expected_len, info)
 
 
 def _verify_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> None:
     """Verify SQLite PK, declared column types/lengths, nullability, and exact defaults."""
     columns_by_name = _load_sqlite_columns(connection, spec)
     expected_columns = {spec.pk_column: (False, 36), **_COMMON_COLUMN_SPECS}
-    missing = sorted(set(expected_columns) - set(columns_by_name))
-    if missing:
-        raise SchemaCompatibilityError(
-            f"resource authority table {spec.table_name} missing required columns: {', '.join(missing)}"
-        )
+    _require_expected_columns(
+        set(columns_by_name),
+        set(expected_columns),
+        prefix="resource authority",
+        table_name=spec.table_name,
+    )
     pk_columns = tuple(name for name, info in columns_by_name.items() if info.pk > 0)
     if pk_columns != (spec.pk_column,):
         raise SchemaCompatibilityError(f"resource authority table {spec.table_name} missing primary-key invariant")
@@ -360,18 +387,17 @@ def _verify_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> 
         _verify_sqlite_column(spec.table_name, col_name, nullable, length, columns_by_name[col_name])
 
 
+def _sqlite_fk_row_matches(row, spec: _RegistryTableSpec) -> bool:
+    """Return True when one PRAGMA foreign_key_list row matches the ON DELETE RESTRICT contract."""
+    target_key = (str(row[2]), str(row[3]), str(row[4]), str(row[6] or "").upper())
+    expected_key = (spec.fk_table, spec.pk_column, spec.fk_column, "RESTRICT")
+    return target_key == expected_key and str(row[5] or "").upper() in _SQLITE_ALLOWED_FK_ON_UPDATE
+
+
 def _verify_sqlite_foreign_key_restrict(connection: Connection, spec: _RegistryTableSpec) -> None:
     """Verify SQLite FK references the parent GRAC table with ON DELETE RESTRICT and safe ON UPDATE."""
     rows = connection.execute(_SQLITE_FK_LIST_SQL[spec.table_name]).all()
-    matched = any(
-        str(row[2]) == spec.fk_table
-        and str(row[3]) == spec.pk_column
-        and str(row[4]) == spec.fk_column
-        and str(row[5] or "").upper() in _SQLITE_ALLOWED_FK_ON_UPDATE
-        and str(row[6] or "").upper() == "RESTRICT"
-        for row in rows
-    )
-    if not matched:
+    if not any(_sqlite_fk_row_matches(row, spec) for row in rows):
         raise SchemaCompatibilityError(
             f"resource authority table {spec.table_name} missing ON DELETE RESTRICT foreign key"
         )
@@ -426,7 +452,7 @@ def _sqlite_guards_present(connection: Connection) -> bool:
             bindparam("tables", expanding=True),
         ),
         {
-            "names": [name for name, _table in expected],
+            "names": list(_SQLITE_TRIGGER_NAMES),
             "tables": list(RESOURCE_AUTHORITY_TABLE_NAMES),
         },
     ).fetchall()
@@ -495,6 +521,35 @@ def _load_postgresql_columns(connection: Connection, spec: _RegistryTableSpec) -
     }
 
 
+def _verify_postgresql_created_at(table_name: str, info: _PostgresColumnInfo) -> None:
+    """Verify timestamptz type and exact server default for PostgreSQL created_at."""
+    if info.data_type != "timestamp with time zone":
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.created_at must be timestamptz"
+        )
+    if (info.column_default or "").upper() not in _PG_CREATED_AT_DEFAULTS:
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.created_at missing server default"
+        )
+
+
+def _verify_postgresql_varchar_column(
+    table_name: str,
+    col_name: str,
+    expected_len: int | None,
+    info: _PostgresColumnInfo,
+) -> None:
+    """Verify character varying(N) type and absence of default for one PostgreSQL column."""
+    if info.data_type != "character varying" or info.char_max_len != expected_len:
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.{col_name} type or length mismatch"
+        )
+    if info.column_default is not None:
+        raise SchemaCompatibilityError(
+            f"PostgreSQL resource authority column {table_name}.{col_name} must not define a default"
+        )
+
+
 def _verify_postgresql_column(
     table_name: str,
     col_name: str,
@@ -508,36 +563,31 @@ def _verify_postgresql_column(
             f"PostgreSQL resource authority column {table_name}.{col_name} nullability mismatch"
         )
     if col_name == "created_at":
-        if info.data_type != "timestamp with time zone":
-            raise SchemaCompatibilityError(
-                f"PostgreSQL resource authority column {table_name}.created_at must be timestamptz"
-            )
-        if (info.column_default or "").upper() not in _PG_CREATED_AT_DEFAULTS:
-            raise SchemaCompatibilityError(
-                f"PostgreSQL resource authority column {table_name}.created_at missing server default"
-            )
-        return
-    if info.data_type != "character varying" or info.char_max_len != expected_len:
-        raise SchemaCompatibilityError(
-            f"PostgreSQL resource authority column {table_name}.{col_name} type or length mismatch"
-        )
-    if info.column_default is not None:
-        raise SchemaCompatibilityError(
-            f"PostgreSQL resource authority column {table_name}.{col_name} must not define a default"
-        )
+        _verify_postgresql_created_at(table_name, info)
+    else:
+        _verify_postgresql_varchar_column(table_name, col_name, expected_len, info)
 
 
 def _verify_postgresql_columns(connection: Connection, spec: _RegistryTableSpec) -> None:
     """Verify PostgreSQL column types, max lengths, nullability, and exact defaults."""
     actual = _load_postgresql_columns(connection, spec)
     expected_columns = {spec.pk_column: (False, 36), **_COMMON_COLUMN_SPECS}
-    missing = sorted(set(expected_columns) - set(actual))
-    if missing:
-        raise SchemaCompatibilityError(
-            f"PostgreSQL resource authority table {spec.table_name} missing columns: {', '.join(missing)}"
-        )
+    _require_expected_columns(
+        set(actual),
+        set(expected_columns),
+        prefix="PostgreSQL resource authority",
+        table_name=spec.table_name,
+    )
     for col_name, (expected_nullable, expected_len) in expected_columns.items():
         _verify_postgresql_column(spec.table_name, col_name, expected_nullable, expected_len, actual[col_name])
+
+
+def _pg_fk_row_matches(row, spec: _RegistryTableSpec) -> bool:
+    """Return True when one pg_constraint FK row satisfies the validated ON DELETE RESTRICT contract."""
+    ref_table, local_col, ref_col, confdeltype, confupdtype, convalidated = row
+    target_key = (str(ref_table), str(local_col), str(ref_col), str(confdeltype))
+    expected_key = (spec.fk_table, spec.pk_column, spec.fk_column, "r")
+    return target_key == expected_key and str(confupdtype) in _PG_ALLOWED_FK_ON_UPDATE and bool(convalidated)
 
 
 def _verify_postgresql_primary_and_foreign_key(connection: Connection, spec: _RegistryTableSpec) -> None:
@@ -581,16 +631,7 @@ def _verify_postgresql_primary_and_foreign_key(connection: Connection, spec: _Re
         ),
         {"table_name": spec.table_name},
     ).all()
-    matched = any(
-        str(ref_table) == spec.fk_table
-        and str(local_col) == spec.pk_column
-        and str(ref_col) == spec.fk_column
-        and str(confdeltype) == "r"
-        and str(confupdtype) in _PG_ALLOWED_FK_ON_UPDATE
-        and bool(convalidated)
-        for ref_table, local_col, ref_col, confdeltype, confupdtype, convalidated in fk_rows
-    )
-    if not matched:
+    if not any(_pg_fk_row_matches(row, spec) for row in fk_rows):
         raise SchemaCompatibilityError(
             f"PostgreSQL resource authority table {spec.table_name} missing validated ON DELETE RESTRICT FK"
         )
