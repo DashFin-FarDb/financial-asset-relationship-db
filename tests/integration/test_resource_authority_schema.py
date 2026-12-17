@@ -98,6 +98,16 @@ _INVALID_BINDING_CASES: tuple[_BindingCase, ...] = (
     _BindingCase("shared", None, "operator", "s" * 513),
 )
 
+_NUL_BINDING_CASES: tuple[_BindingCase, ...] = (
+    _BindingCase("shared", None, "op\x00erator", "src"),
+    _BindingCase("shared", None, "a\x00" + "x" * 600, "src"),
+    _BindingCase("shared", None, "operator", "src\x00tail"),
+    _BindingCase("shared", None, "operator", "s\x00" + "y" * 600),
+    _BindingCase("tenant_private", "a\x00b", "operator", "src"),
+    _BindingCase("tenant_private", "a\x00!", "operator", "src"),
+    _BindingCase("tenant_private", "a\x00" + "z" * 100, "operator", "src"),
+)
+
 
 def _sqlite_url(path: Path) -> str:
     """Build a local file SQLite URL."""
@@ -225,6 +235,31 @@ def test_fresh_sqlite_init_and_query_only_restart_verification(tmp_path: Path) -
         restarted.dispose()
 
 
+def _snapshot_legacy_grac_rows(conn) -> tuple[list[tuple], list[tuple]]:
+    """Return complete legacy assertion and evidence rows ordered by id."""
+    assertions = [
+        tuple(row)
+        for row in conn.execute(
+            text(
+                "SELECT id, predicate_id, subject_id, object_id, method_id, proposition, "
+                "confidence_bp, confidence_type, confidence_method, confidence_status, "
+                "effective_from, effective_to, recorded_at "
+                "FROM relationship_assertions ORDER BY id"
+            )
+        ).all()
+    ]
+    evidence = [
+        tuple(row)
+        for row in conn.execute(
+            text(
+                "SELECT id, source_ref, content_sha256, media_type, visibility, custody_id, recorded_at "
+                "FROM relationship_evidence ORDER BY id"
+            )
+        ).all()
+    ]
+    return assertions, evidence
+
+
 def test_pre_c2_nonempty_sqlite_upgrade_preserves_legacy_data_without_backfill(tmp_path: Path) -> None:
     """Upgrading a nonempty pre-C2 SQLite file adds empty registries and never auto-classifies legacy rows."""
     db_path = tmp_path / "legacy_pre_c2.db"
@@ -235,6 +270,14 @@ def test_pre_c2_nonempty_sqlite_upgrade_preserves_legacy_data_without_backfill(t
         with engine.begin() as conn:
             for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
                 conn.execute(text(f"DROP TABLE {table_name}"))
+        with engine.connect() as conn:
+            assertions_before, evidence_before = _snapshot_legacy_grac_rows(conn)
+        assert len(assertions_before) == 1
+        assert assertions_before[0][0] == "legacy-assertion-1"
+        assert assertions_before[0][5] == "Bond issuer_id references AAPL"
+        assert len(evidence_before) == 1
+        assert evidence_before[0][0] == "legacy-evidence-1"
+        assert evidence_before[0][2] == _SHA
         with pytest.raises(SchemaCompatibilityError, match="missing required tables"):
             verify_database_schema(engine)
     finally:
@@ -245,8 +288,9 @@ def test_pre_c2_nonempty_sqlite_upgrade_preserves_legacy_data_without_backfill(t
         init_db(upgraded)
         verify_database_schema(upgraded)
         with upgraded.connect() as conn:
-            assert conn.execute(text("SELECT COUNT(*) FROM relationship_assertions")).scalar_one() == 1
-            assert conn.execute(text("SELECT COUNT(*) FROM relationship_evidence")).scalar_one() == 1
+            assertions_after, evidence_after = _snapshot_legacy_grac_rows(conn)
+            assert assertions_after == assertions_before
+            assert evidence_after == evidence_before
             assert conn.execute(text("SELECT COUNT(*) FROM assertion_resource_authority")).scalar_one() == 0
             assert conn.execute(text("SELECT COUNT(*) FROM evidence_resource_authority")).scalar_one() == 0
     finally:
@@ -322,6 +366,38 @@ def test_invalid_registry_rows_rejected_by_check_constraints(
         }
         with pytest.raises(IntegrityError):
             _execute_tx(engine, insert_sql, params)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
+@pytest.mark.parametrize("case", _NUL_BINDING_CASES)
+def test_sqlite_embedded_nul_bytes_rejected(
+    tmp_path: Path,
+    target: _RegistryTarget,
+    case: _BindingCase,
+) -> None:
+    """SQLite insert guards reject embedded NUL bytes that would otherwise truncate SQLite length()/GLOB."""
+    engine = create_engine_from_url(_sqlite_url(tmp_path / "nul_guard.db"))
+    try:
+        init_db(engine)
+        _seed_parents(engine)
+        insert_sql = (
+            f"INSERT INTO {target.table_name} "
+            f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES (:rid, :rclass, :owner, :actor, :source)"
+        )
+        params = {
+            "rid": target.parent_id,
+            "rclass": case.resource_class,
+            "owner": case.owner_tenant_id,
+            "actor": case.classified_by,
+            "source": case.classification_source,
+        }
+        with pytest.raises(IntegrityError, match="embedded NUL byte forbidden"):
+            _execute_tx(engine, insert_sql, params)
+        with engine.connect() as conn:
+            assert conn.execute(text(f"SELECT COUNT(*) FROM {target.table_name}")).scalar_one() == 0
     finally:
         engine.dispose()
 
@@ -519,8 +595,20 @@ def test_missing_sqlite_guard_fails_closed_without_repair(tmp_path: Path, trigge
             "WHEN EXISTS (SELECT 1 FROM {table} WHERE {pk} = NEW.{pk}) AND 0 "
             "BEGIN SELECT RAISE(ABORT, 'noop'); END",
         ),
+        (
+            3,
+            "CREATE TRIGGER {name} BEFORE INSERT ON {table} "
+            "WHEN EXISTS (SELECT 1 FROM {table} WHERE {pk} = NEW.{pk}) "
+            "BEGIN SELECT RAISE(ABORT, 'resource authority immutability: duplicate insert forbidden on {table}'); END",
+        ),
     ],
-    ids=["conditional-update", "column-limited-update", "conditional-delete", "neutralized-insert"],
+    ids=[
+        "conditional-update",
+        "column-limited-update",
+        "conditional-delete",
+        "neutralized-insert",
+        "nul-check-stripped-insert",
+    ],
 )
 def test_weakened_sqlite_guards_rejected_readonly_and_restored_by_init(
     tmp_path: Path,
@@ -579,6 +667,16 @@ def test_weakened_sqlite_guards_rejected_readonly_and_restored_by_init(
         ):
             with pytest.raises((IntegrityError, OperationalError)):
                 _execute_tx(engine, blocked_sql, {"rid": target.parent_id}, recursive_triggers="OFF")
+        _seed_parents(engine, assertion_id="nul-check-a", evidence_id="nul-check-e")
+        nul_parent_id = "nul-check-a" if target.table_name == "assertion_resource_authority" else "nul-check-e"
+        with pytest.raises(IntegrityError, match="embedded NUL byte forbidden"):
+            _execute_tx(
+                engine,
+                f"INSERT INTO {target.table_name} "
+                f"({target.pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES (:rid, 'shared', NULL, :actor, 'src')",
+                {"rid": nul_parent_id, "actor": "a\x00" + "x" * 600},
+            )
     finally:
         engine.dispose()
 

@@ -12,9 +12,11 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import bindparam, inspect, text
-from sqlalchemy.engine import Connection, Engine, make_url
+from sqlalchemy.engine import Connection, Engine, Row, make_url
+from sqlalchemy.engine.reflection import Inspector
 from sqlalchemy.sql.elements import TextClause
 
 from src.data.check_constraint_normalization import normalize_check_definition
@@ -172,10 +174,19 @@ _SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
     ): text(
         "CREATE TRIGGER fardb_imm_assertion_resource_authority_i "
         "BEFORE INSERT ON assertion_resource_authority "
-        "WHEN EXISTS (SELECT 1 FROM assertion_resource_authority WHERE assertion_id = NEW.assertion_id) "
         "BEGIN "
-        "SELECT RAISE(ABORT, "
-        "'resource authority immutability: duplicate insert forbidden on assertion_resource_authority'); "
+        "SELECT CASE "
+        "WHEN EXISTS (SELECT 1 FROM assertion_resource_authority WHERE assertion_id = NEW.assertion_id) "
+        "THEN RAISE(ABORT, "
+        "'resource authority immutability: duplicate insert forbidden on assertion_resource_authority') "
+        "END; "
+        "SELECT CASE "
+        "WHEN instr(CAST(NEW.classified_by AS BLOB), X'00') > 0 "
+        "OR instr(CAST(NEW.classification_source AS BLOB), X'00') > 0 "
+        "OR instr(CAST(coalesce(NEW.owner_tenant_id, '') AS BLOB), X'00') > 0 "
+        "THEN RAISE(ABORT, "
+        "'resource authority integrity: embedded NUL byte forbidden on assertion_resource_authority') "
+        "END; "
         "END"
     ),
     (
@@ -204,16 +215,32 @@ _SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
     ): text(
         "CREATE TRIGGER fardb_imm_evidence_resource_authority_i "
         "BEFORE INSERT ON evidence_resource_authority "
-        "WHEN EXISTS (SELECT 1 FROM evidence_resource_authority WHERE evidence_id = NEW.evidence_id) "
         "BEGIN "
-        "SELECT RAISE(ABORT, "
-        "'resource authority immutability: duplicate insert forbidden on evidence_resource_authority'); "
+        "SELECT CASE "
+        "WHEN EXISTS (SELECT 1 FROM evidence_resource_authority WHERE evidence_id = NEW.evidence_id) "
+        "THEN RAISE(ABORT, "
+        "'resource authority immutability: duplicate insert forbidden on evidence_resource_authority') "
+        "END; "
+        "SELECT CASE "
+        "WHEN instr(CAST(NEW.classified_by AS BLOB), X'00') > 0 "
+        "OR instr(CAST(NEW.classification_source AS BLOB), X'00') > 0 "
+        "OR instr(CAST(coalesce(NEW.owner_tenant_id, '') AS BLOB), X'00') > 0 "
+        "THEN RAISE(ABORT, "
+        "'resource authority integrity: embedded NUL byte forbidden on evidence_resource_authority') "
+        "END; "
         "END"
     ),
 }
 
 
-_SQLITE_TRIGGER_NAMES: tuple[str, ...] = tuple(name for name, _table in _SQLITE_CANONICAL_TRIGGERS)
+_SQLITE_TRIGGER_NAMES: tuple[str, ...] = (
+    "fardb_imm_assertion_resource_authority_u",
+    "fardb_imm_assertion_resource_authority_d",
+    "fardb_imm_assertion_resource_authority_i",
+    "fardb_imm_evidence_resource_authority_u",
+    "fardb_imm_evidence_resource_authority_d",
+    "fardb_imm_evidence_resource_authority_i",
+)
 
 
 def list_resource_authority_trigger_names(table_name: str) -> tuple[str, str, str, str]:
@@ -387,7 +414,7 @@ def _verify_sqlite_columns(connection: Connection, spec: _RegistryTableSpec) -> 
         _verify_sqlite_column(spec.table_name, col_name, nullable, length, columns_by_name[col_name])
 
 
-def _sqlite_fk_row_matches(row, spec: _RegistryTableSpec) -> bool:
+def _sqlite_fk_row_matches(row: Row[Any], spec: _RegistryTableSpec) -> bool:
     """Return True when one PRAGMA foreign_key_list row matches the ON DELETE RESTRICT contract."""
     target_key = (str(row[2]), str(row[3]), str(row[4]), str(row[6] or "").upper())
     expected_key = (spec.fk_table, spec.pk_column, spec.fk_column, "RESTRICT")
@@ -403,7 +430,7 @@ def _verify_sqlite_foreign_key_restrict(connection: Connection, spec: _RegistryT
         )
 
 
-def _verify_sqlite_checks(inspector, spec: _RegistryTableSpec) -> None:
+def _verify_sqlite_checks(inspector: Inspector, spec: _RegistryTableSpec) -> None:
     """Verify SQLite named CHECK definitions match the canonical predicates."""
     actual = {
         str(item["name"]): normalize_check_definition(item.get("sqltext"))
@@ -421,7 +448,7 @@ def _verify_sqlite_checks(inspector, spec: _RegistryTableSpec) -> None:
             )
 
 
-def _verify_index(inspector, spec: _RegistryTableSpec) -> None:
+def _verify_index(inspector: Inspector, spec: _RegistryTableSpec) -> None:
     """Verify the required (resource_class, owner_tenant_id) index."""
     actual = {
         str(index["name"]): (tuple(index.get("column_names") or ()), bool(index.get("unique")))
@@ -582,7 +609,7 @@ def _verify_postgresql_columns(connection: Connection, spec: _RegistryTableSpec)
         _verify_postgresql_column(spec.table_name, col_name, expected_nullable, expected_len, actual[col_name])
 
 
-def _pg_fk_row_matches(row, spec: _RegistryTableSpec) -> bool:
+def _pg_fk_row_matches(row: Row[Any], spec: _RegistryTableSpec) -> bool:
     """Return True when one pg_constraint FK row satisfies the validated ON DELETE RESTRICT contract."""
     ref_table, local_col, ref_col, confdeltype, confupdtype, convalidated = row
     target_key = (str(ref_table), str(local_col), str(ref_col), str(confdeltype))

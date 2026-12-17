@@ -653,7 +653,7 @@ def _verify_runtime_capability_roles(
             raise SchemaCompatibilityError(f"runtime schema grants do not match {capability} capability")
 
 
-def _count_rls_enabled_tables(connection, managed_tables: list[str]) -> int:
+def _count_rls_enabled_tables(connection: Connection, managed_tables: list[str]) -> int:
     """Count managed tables satisfying ENABLE RLS (and FORCE RLS on authority registries)."""
     from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
@@ -687,7 +687,7 @@ def _count_rls_enabled_tables(connection, managed_tables: list[str]) -> int:
     )
 
 
-def _verify_runtime_rls_catalog(connection, managed_tables: list[str], policy_specs: dict) -> None:
+def _verify_runtime_rls_catalog(connection: Connection, managed_tables: list[str], policy_specs: dict) -> None:
     """Verify RLS enablement, registry FORCE RLS, and the exact policy catalog."""
     if _count_rls_enabled_tables(connection, managed_tables) != len(managed_tables):
         raise SchemaCompatibilityError("managed tables do not all have row-level security enabled")
