@@ -343,16 +343,28 @@ class TestAssertionCommandTenantIsolation:
             headers=_headers(default_token),
         )
         assert unbound_resp.status_code == 403
+        assert unbound_resp.json()["detail"] == "Explicit current tenant binding required."
 
-        # Explicitly bound principal still fails closed with 403 when X-Tenant-ID mismatches server binding.
+        # Explicitly bound principal succeeds with matching X-Tenant-ID and fails closed with 403 on mismatch.
         monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha")
         bound_alpha_token = _tenant_token("proposer_a", "tenant-alpha")
+        matched_assertion_id = str(uuid4())
+        matched_resp = client.post(
+            "/api/assertions",
+            json=_proposal_payload(matched_assertion_id),
+            headers={**_headers(bound_alpha_token), "X-Tenant-ID": "tenant-alpha"},
+        )
+        assert matched_resp.status_code == 200
+        assert matched_resp.json()["assertion_id"] == matched_assertion_id
+
+        mismatched_assertion_id = str(uuid4())
         denied_resp = client.post(
             "/api/assertions",
-            json=_proposal_payload(str(uuid4())),
+            json=_proposal_payload(mismatched_assertion_id),
             headers={**_headers(bound_alpha_token), "X-Tenant-ID": "tenant-beta"},
         )
         assert denied_resp.status_code == 403
+        assert denied_resp.json()["detail"] == "Cross-tenant access denied."
         monkeypatch.delenv("TENANT_USER_BINDINGS", raising=False)
 
         # Ingestion routes also preserve default-tenant behavior (including idempotency replay) when disabled.

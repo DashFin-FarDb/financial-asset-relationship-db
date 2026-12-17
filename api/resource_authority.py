@@ -15,7 +15,8 @@ import re
 from dataclasses import dataclass
 from typing import Annotated
 
-from fastapi import Header, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import OAuth2PasswordBearer
 
 from src.config.settings import Settings
 from src.data.resource_authority import (
@@ -39,6 +40,8 @@ _BEARER_PATTERN = re.compile(r"Bearer (?P<token>\S+)", flags=re.IGNORECASE)
 _HEADER_TENANT_SYNTAX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", flags=re.ASCII)
 _PROPOSAL_AUTHORIZATION_HEADER = "X-Proposal-Authorization"
 _MAX_PRINCIPAL_LENGTH = 128
+# Declares primary OAuth2PasswordBearer in OpenAPI without preempting duplicate-header 400 or custom 401 checks.
+_PRIMARY_OAUTH2_SCHEME = OAuth2PasswordBearer(tokenUrl="token", auto_error=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,17 +174,17 @@ def _authenticate_command_bearer(request: Request, spec: _BearerAuthSpec) -> Aut
     )
 
 
-def get_primary_command_principal(request: Request) -> AuthenticatedCommandPrincipal:
+def get_primary_command_principal(
+    request: Request,
+    _oauth2_token: Annotated[str | None, Depends(_PRIMARY_OAUTH2_SCHEME)] = None,
+) -> AuthenticatedCommandPrincipal:
     """Authenticate the primary ``Authorization`` bearer principal for a governed assertion command."""
+    del _oauth2_token  # Declared for OpenAPI security; raw header list is verified once via Request.
     return _authenticate_command_bearer(request, _PRIMARY_BEARER_SPEC)
 
 
-def get_proposal_command_principal(
-    request: Request,
-    _proposal_authorization: Annotated[str | None, Header(alias=_PROPOSAL_AUTHORIZATION_HEADER)] = None,
-) -> AuthenticatedCommandPrincipal:
+def get_proposal_command_principal(request: Request) -> AuthenticatedCommandPrincipal:
     """Authenticate the secondary ``X-Proposal-Authorization`` bearer principal for supersession."""
-    del _proposal_authorization  # Declared for OpenAPI schema; raw header list is validated on Request.
     return _authenticate_command_bearer(request, _PROPOSAL_BEARER_SPEC)
 
 

@@ -508,7 +508,20 @@ def decide_assertion(
             _raise_domain_error(exc)
 
 
-@router.post("/api/assertions/{assertion_id}/supersessions")
+@router.post(
+    "/api/assertions/{assertion_id}/supersessions",
+    openapi_extra={
+        "parameters": [
+            {
+                "name": "X-Proposal-Authorization",
+                "in": "header",
+                "required": True,
+                "description": "Bearer JWT of the distinct proposing principal.",
+                "schema": {"type": "string"},
+            }
+        ]
+    },
+)
 def supersede_assertion(
     assertion_id: str,
     payload: AssertionSupersessionRequest,

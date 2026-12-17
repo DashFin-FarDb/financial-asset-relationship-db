@@ -31,6 +31,7 @@ from src.data.relationship_projection_persistence import (
 from src.data.resource_authority import (
     ResourceAccessDeniedError,
     ResourceAuthorityConflictError,
+    ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
 )
 from src.data.resource_authority_db_models import (
@@ -71,6 +72,7 @@ from src.governance.relationship_assertion_lifecycle import (
     resolve_state,
     validate_authority,
     validate_evidence_record,
+    validate_proposal,
 )
 from src.logic.reconciliation_engine import RebuildCancelledError
 from src.logic.relationship_projection import GovernedScope, ProjectionEdge
@@ -659,6 +661,9 @@ class RelationshipAssertionRepository:
                 if existing is None:  # pragma: no cover - defensive guard
                     raise ResourceAccessDeniedError("Resource access denied")
                 return self._existing_proposal(existing, proposal, ctx)
+            # Validate pure proposal input before reserving a SQLite write lock; authoritative
+            # timing floors remain strictly inside the enclosing transaction.
+            validate_proposal(proposal)
             self._ensure_sqlite_enclosing_transaction()
         else:
             existing = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
@@ -926,7 +931,8 @@ class RelationshipAssertionRepository:
             self._lock_assertions(request.predecessor_id, request.successor_proposal.assertion_id)
             pred_binding: AssertionResourceAuthorityORM | None = None
             if determination_authority is not None:
-                assert proposal_authority is not None
+                if proposal_authority is None:
+                    raise ResourceAuthorityIntegrityError("Supersession requires verified proposal authority")
                 pred_binding = self._require_assertion_authority(request.predecessor_id, determination_authority)
                 if not proposal_authority.matches_binding(pred_binding):
                     raise ResourceAccessDeniedError("Resource access denied")
@@ -1655,7 +1661,8 @@ class RelationshipAssertionRepository:
     ) -> EvidenceRecord:
         """Canonical evidence upsert (+ optional atomic authority binding and race-winner auth)."""
         if authority is not None:
-            assert assertion_binding is not None
+            if assertion_binding is None:
+                raise ResourceAuthorityIntegrityError("Evidence upsert requires verified assertion authority binding")
             if self._evidence_exists_id_only(evidence.evidence_id):
                 self._require_evidence_authority(evidence.evidence_id, authority, assertion_binding)
                 return self._validate_existing_evidence(

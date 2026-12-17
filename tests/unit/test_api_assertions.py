@@ -926,16 +926,22 @@ def test_command_rejects_duplicate_headers_revoked_tokens_and_disabled_users(
             user_profile={"is_disabled": False},
         )
 
-    # 4. Whitespace-padded stored username fails closed with bounded 403 (never HTTP 500).
-    padded_name = " padded_user "
+    # 4. Whitespace-padded stored username fails closed with bounded 403 (never HTTP 500) and is cleaned up.
+    from api.database import execute
+
+    padded_slug = f"padded_user_{uuid4().hex[:8]}"
+    padded_name = f" {padded_slug} "
     user_repo.create_or_update_user(
         username=padded_name,
         hashed_password=api_auth.get_password_hash("padded-pw"),
         user_profile={"is_disabled": False},
     )
-    monkeypatch.setenv("TENANT_USER_BINDINGS", "padded_user:tenant-test")
-    padded_tok = _token(padded_name)
-    assert client.post("/api/assertions", json=payload, headers=_headers(padded_tok)).status_code == 403
+    try:
+        monkeypatch.setenv("TENANT_USER_BINDINGS", f"{padded_slug}:tenant-test")
+        padded_tok = _token(padded_name)
+        assert client.post("/api/assertions", json=payload, headers=_headers(padded_tok)).status_code == 403
+    finally:
+        execute("DELETE FROM user_credentials WHERE username = ?", (padded_name,))
 
     # 5. Non-ASCII Kelvin-sign tenant claim or server binding rejected before casefolding.
     kelvin_tok = _token("proposer_a", tenant_id="\u212aey-tenant")
@@ -944,3 +950,44 @@ def test_command_rejects_duplicate_headers_revoked_tokens_and_disabled_users(
     valid_key_tok = _token("proposer_a", tenant_id="key-tenant")
     monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:\u212aey-tenant")
     assert client.post("/api/assertions", json=payload, headers=_headers(valid_key_tok)).status_code == 403
+
+
+@pytest.mark.unit
+def test_command_openapi_security_and_required_secondary_header_contract(client: TestClient) -> None:
+    """OpenAPI declares primary OAuth2 bearer on all commands and required X-Proposal-Authorization on supersession."""
+    schema = client.get("/openapi.json").json()
+    schemes = schema["components"]["securitySchemes"]
+    assert "OAuth2PasswordBearer" in schemes
+    assert schemes["OAuth2PasswordBearer"]["type"] == "oauth2"
+
+    for path in (
+        "/api/assertions",
+        "/api/assertions/{assertion_id}/decisions",
+        "/api/assertions/{assertion_id}/supersessions",
+    ):
+        post_op = schema["paths"][path]["post"]
+        assert post_op.get("security") == [{"OAuth2PasswordBearer": []}]
+
+    supersede_params = schema["paths"]["/api/assertions/{assertion_id}/supersessions"]["post"].get("parameters", [])
+    prop_headers = [
+        param
+        for param in supersede_params
+        if param.get("in") == "header" and param.get("name") == "X-Proposal-Authorization"
+    ]
+    assert len(prop_headers) == 1
+    assert prop_headers[0]["required"] is True
+
+    # Missing primary or secondary header still returns exact runtime 401 (never 422).
+    missing_primary = client.post("/api/assertions", json=_proposal_payload(str(uuid4())))
+    _assert_error_response(missing_primary, 401, "Not authenticated")
+    missing_secondary = client.post(
+        f"/api/assertions/{uuid4()}/supersessions",
+        json={
+            "expected_sequence": 1,
+            "rationale": "missing secondary",
+            "accept_rationale": "missing secondary",
+            "successor_proposal": _proposal_payload(str(uuid4())),
+        },
+        headers=_headers(_token("admin")),
+    )
+    _assert_error_response(missing_secondary, 401, "Could not validate proposal credentials")

@@ -42,6 +42,7 @@ from src.data.relationship_assertion_repository import (
 from src.data.resource_authority import (
     ResourceAccessDeniedError,
     ResourceAuthorityConflictError,
+    ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
     normalize_canonical_tenant_id,
 )
@@ -55,6 +56,7 @@ from src.governance.relationship_assertion import (
     AuthorityContext,
     ConcurrencyConflict,
     EvidenceRecord,
+    ValidationError,
 )
 
 pytestmark = pytest.mark.integration
@@ -510,6 +512,50 @@ class TestScopedRepositorySQLiteQualification:
             assert _ten_table_snapshot(session) == before_snap
 
     @staticmethod
+    def test_explicit_internal_integrity_guards_and_pre_lock_invalid_proposal_rejection(
+        sqlite_engine: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Internal authority guards fail closed without assert, and invalid proposals avoid BEGIN IMMEDIATE."""
+        sf = create_session_factory(sqlite_engine)
+        alpha_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
+        alpha_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
+        with sf() as session:
+            before_snap = _ten_table_snapshot(session)
+            raw = RelationshipAssertionRepository(session)
+
+            # 1. Explicit fail-closed internal checks survive python -O (not bare assert).
+            with pytest.raises(ResourceAuthorityIntegrityError, match="assertion authority binding"):
+                raw._upsert_evidence(  # noqa: SLF001
+                    _evidence(str(uuid4()), digest=_SHA_A),
+                    authority=alpha_prop,
+                    assertion_binding=None,
+                )
+            with pytest.raises(ResourceAccessDeniedError):
+                raw._execute_supersede_atomic(  # noqa: SLF001
+                    _supersede_request(
+                        str(uuid4()), str(uuid4()), proposer="alpha-proposer", reviewer="alpha-reviewer"
+                    ),
+                    determination_authority=alpha_rev,
+                    proposal_authority=None,
+                )
+
+            # 2. Invalid brand-new proposal fails canonical validation BEFORE SQLite BEGIN IMMEDIATE.
+            begin_calls: list[str] = []
+
+            def _record_begin(self: RelationshipAssertionRepository) -> None:
+                """Spy confirming invalid proposals do not reserve a SQLite write transaction."""
+                del self
+                begin_calls.append("begin")
+
+            monkeypatch.setattr(RelationshipAssertionRepository, "_ensure_sqlite_enclosing_transaction", _record_begin)
+            scoped = ScopedAssertionRepository(session, alpha_prop)
+            with pytest.raises(ValidationError):
+                scoped.propose(_proposal(str(uuid4()), proposition="   "), _ctx("alpha-proposer", "proposer"))
+            assert begin_calls == []
+            assert _ten_table_snapshot(session) == before_snap
+
+    @staticmethod
     def test_ordinary_collisions_authorize_before_equivalence_and_never_disclose_foreign_data(
         sqlite_engine: Engine,
     ) -> None:
@@ -808,14 +854,39 @@ def _pg_backend_pid(session: Session) -> int:
     return int(session.execute(text("SELECT pg_backend_pid()")).scalar_one())
 
 
+def _assert_pg_ten_table_delta(
+    before_snap: dict[str, list[tuple[object, ...]]],
+    after_snap: dict[str, list[tuple[object, ...]]],
+    expected_additions: dict[str, int],
+) -> dict[str, list[tuple[object, ...]]]:
+    """Assert zero row mutations/deletions and exact per-table new-row counts across all 10 durable tables."""
+    added_by_table: dict[str, list[tuple[object, ...]]] = {}
+    for table_name in _TEN_TABLES:
+        before_set = set(before_snap[table_name])
+        after_set = set(after_snap[table_name])
+        assert before_set <= after_set, f"{table_name}: existing committed rows were altered or removed"
+        added = sorted(after_set - before_set)
+        expected = expected_additions.get(table_name, 0)
+        assert len(added) == expected, f"{table_name}: expected +{expected} rows, observed +{len(added)}: {added!r}"
+        added_by_table[table_name] = added
+    return added_by_table
+
+
 def _run_pg_synchronized_race(
     pg: _PgClusterContext,
     *,
     label: str,
     holder_action: Callable[[Session], object],
     contender_action: Callable[[Session], object],
+    expected_error: type[Exception] | None = None,
+    sentinel_asset_id: str | None = None,
 ) -> tuple[object, object, Exception | None]:
-    """Run two real PostgreSQL connections, prove pg_blocking_pids Lock wait, commit holder, and return results."""
+    """Run two real PostgreSQL connections, prove pg_blocking_pids Lock wait, and commit contender sentinel on denial.
+
+    When ``expected_error`` is set, the contender catches ONLY that exact exception inside its
+    transaction, commits an unrelated sentinel AssetORM row (instead of rolling back), and leaves
+    any leaked partial mutation visible to the caller's 10-table verification.
+    """
     eng_a = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
     eng_b = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
     sf_a = create_session_factory(eng_a)
@@ -823,18 +894,39 @@ def _run_pg_synchronized_race(
 
     contender_ready = Event()
     state_lock = Lock()
-    worker_state: dict[str, object] = {"pid": None, "raw_conn": None, "result": None, "error": None}
+    worker_state: dict[str, object] = {
+        "pid": None,
+        "raw_conn": None,
+        "result": None,
+        "error": None,
+        "unexpected": None,
+    }
 
     def _contender() -> None:
-        """Execute contender operation on a second restricted PostgreSQL connection until lock release."""
+        """Execute contender on a second restricted PostgreSQL connection and commit sentinel on expected denial."""
         with sf_b() as session_b:
             try:
                 pid_b = _pg_backend_pid(session_b)
                 raw_conn_b = session_b.connection().connection.dbapi_connection
+                if sentinel_asset_id is not None:
+                    session_b.add(_make_outer_asset(sentinel_asset_id))
+                    session_b.flush()
                 with state_lock:
                     worker_state["pid"] = pid_b
                     worker_state["raw_conn"] = raw_conn_b
                 contender_ready.set()
+                if expected_error is not None:
+                    try:
+                        res = contender_action(session_b)
+                    except expected_error as exc:
+                        session_b.commit()
+                        with state_lock:
+                            worker_state["error"] = exc
+                        return
+                    session_b.commit()
+                    with state_lock:
+                        worker_state["result"] = res
+                    return
                 res = contender_action(session_b)
                 session_b.commit()
                 with state_lock:
@@ -842,7 +934,7 @@ def _run_pg_synchronized_race(
             except Exception as exc:  # noqa: BLE001
                 session_b.rollback()
                 with state_lock:
-                    worker_state["error"] = exc
+                    worker_state["unexpected"] = exc
                 contender_ready.set()
             finally:
                 with state_lock:
@@ -858,7 +950,7 @@ def _run_pg_synchronized_race(
             assert contender_ready.wait(timeout=10), f"{label}: contender did not reach ready barrier"
             with state_lock:
                 contender_pid = worker_state["pid"]
-                early_err = worker_state["error"]
+                early_err = worker_state["unexpected"]
             assert early_err is None, f"{label}: contender failed before lock wait: {early_err!r}"
             assert isinstance(contender_pid, int)
             assert _wait_for_lock_wait(
@@ -881,9 +973,14 @@ def _run_pg_synchronized_race(
         eng_b.dispose()
 
     with state_lock:
+        unexpected = worker_state["unexpected"]
         err = worker_state["error"]
         contender_result = worker_state["result"]
+    assert unexpected is None, f"{label}: unexpected contender exception: {unexpected!r}"
     assert err is None or isinstance(err, Exception)
+    if sentinel_asset_id is not None:
+        with pg.session_factory() as check_session:
+            assert check_session.get(AssetORM, sentinel_asset_id) is not None, f"{label}: sentinel not committed"
     return holder_result, contender_result, err
 
 
@@ -942,10 +1039,12 @@ def _verify_pg_blocked_holder_preflight(
 
 
 def _verify_pg_propose_races(pg: _PgClusterContext) -> tuple[str, str, str]:
-    """Prove foreign, same-scope (matching event_id), and unresolved-raw propose races on PostgreSQL."""
+    """Prove foreign, same-scope (matching event_id), and unresolved-raw propose races with committed sentinels."""
     race_foreign_id, race_same_id, race_unresolved_id = str(uuid4()), str(uuid4()), str(uuid4())
 
-    # 1. Foreign winner -> ResourceAuthorityConflictError.
+    # 1. Foreign winner -> ResourceAuthorityConflictError; contender commits sentinel with zero leaked rows.
+    with pg.session_factory() as s:
+        before_foreign = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="prop-foreign",
@@ -955,10 +1054,23 @@ def _verify_pg_propose_races(pg: _PgClusterContext) -> tuple[str, str, str]:
         contender_action=lambda s: ScopedAssertionRepository(
             s, _tenant_scope("tenant-beta", "beta-proposer", "pg-b")
         ).propose(_proposal(race_foreign_id, proposition="Beta Different"), _ctx("beta-proposer", "proposer")),
+        expected_error=ResourceAuthorityConflictError,
+        sentinel_asset_id="PG_SENT_PF",
     )
     assert isinstance(err, ResourceAuthorityConflictError)
+    assert "Alpha Winner" not in str(err) and "tenant-alpha" not in str(err)
+    with pg.session_factory() as s:
+        added = _assert_pg_ten_table_delta(
+            before_foreign,
+            _ten_table_snapshot(s),
+            {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
+        )
+        assert added["relationship_assertions"][0][0] == race_foreign_id
+        assert added["assertion_resource_authority"][0][:3] == (race_foreign_id, "tenant_private", "tenant-alpha")
 
     # 2. Same-scope winner -> idempotent reuse returning the EXACT committed winner event_id.
+    with pg.session_factory() as s:
+        before_same = _ten_table_snapshot(s)
     same_prop = _proposal(race_same_id, proposition="Same Scope Idempotent")
     holder_res, contender_res, err = _run_pg_synchronized_race(
         pg,
@@ -973,8 +1085,16 @@ def _verify_pg_propose_races(pg: _PgClusterContext) -> tuple[str, str, str]:
     assert err is None
     assert isinstance(holder_res, tuple) and isinstance(contender_res, tuple)
     assert contender_res[1].event_id == holder_res[1].event_id
+    with pg.session_factory() as s:
+        _assert_pg_ten_table_delta(
+            before_same,
+            _ten_table_snapshot(s),
+            {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
+        )
 
-    # 3. Unresolved raw winner (no authority row) -> ResourceAuthorityConflictError (never adopted!).
+    # 3. Unresolved raw winner (no authority row) -> ResourceAuthorityConflictError; contender commits sentinel cleanly.
+    with pg.session_factory() as s:
+        before_raw = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="prop-raw",
@@ -984,8 +1104,17 @@ def _verify_pg_propose_races(pg: _PgClusterContext) -> tuple[str, str, str]:
         contender_action=lambda s: ScopedAssertionRepository(
             s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-raw-contend")
         ).propose(_proposal(race_unresolved_id, proposition="Alpha Contend"), _ctx("alpha-proposer", "proposer")),
+        expected_error=ResourceAuthorityConflictError,
+        sentinel_asset_id="PG_SENT_PR",
     )
     assert isinstance(err, ResourceAuthorityConflictError)
+    assert "Raw Unresolved" not in str(err) and "legacy-actor" not in str(err)
+    with pg.session_factory() as s:
+        _assert_pg_ten_table_delta(
+            before_raw,
+            _ten_table_snapshot(s),
+            {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 0},
+        )
 
     return race_foreign_id, race_same_id, race_unresolved_id
 
@@ -998,10 +1127,12 @@ def _verify_pg_evidence_races(
     beta_id: str,
     unresolved_id: str,
 ) -> tuple[str, str, str]:
-    """Prove foreign, same-scope reuse, and unresolved-raw register_evidence races on PostgreSQL."""
+    """Prove foreign, same-scope reuse, and unresolved-raw register_evidence races with committed sentinels."""
     ev_foreign, ev_same, ev_unresolved = str(uuid4()), str(uuid4()), str(uuid4())
 
-    # 1. Foreign winner -> ResourceAuthorityConflictError.
+    # 1. Foreign winner -> ResourceAuthorityConflictError; contender commits sentinel with zero leaked rows/links.
+    with pg.session_factory() as s:
+        before_ev_foreign = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="ev-foreign",
@@ -1025,10 +1156,23 @@ def _verify_pg_evidence_races(
                 ctx=_ctx("beta-proposer", "proposer"),
             )
         ),
+        expected_error=ResourceAuthorityConflictError,
+        sentinel_asset_id="PG_SENT_EF",
     )
     assert isinstance(err, ResourceAuthorityConflictError)
+    assert "s3://alpha/orig.pdf" not in str(err) and "tenant-alpha" not in str(err)
+    with pg.session_factory() as s:
+        added = _assert_pg_ten_table_delta(
+            before_ev_foreign,
+            _ten_table_snapshot(s),
+            {"relationship_evidence": 1, "evidence_resource_authority": 1, "relationship_assertion_evidence": 1},
+        )
+        assert added["relationship_assertion_evidence"][0][1] == alpha_id_1
+        assert added["evidence_resource_authority"][0][:3] == (ev_foreign, "tenant_private", "tenant-alpha")
 
     # 2. Same-scope winner -> contender reuses committed winner evidence and links to alpha_id_2.
+    with pg.session_factory() as s:
+        before_ev_same = _ten_table_snapshot(s)
     same_ev = _evidence(ev_same, digest=_SHA_A, source_ref="s3://alpha/shared-ev.pdf")
     holder_ev, contender_ev, err = _run_pg_synchronized_race(
         pg,
@@ -1058,8 +1202,16 @@ def _verify_pg_evidence_races(
     assert isinstance(holder_ev, tuple) and isinstance(contender_ev, tuple)
     assert contender_ev[0].evidence_id == holder_ev[0].evidence_id == ev_same
     assert contender_ev[0].recorded_at == holder_ev[0].recorded_at
+    with pg.session_factory() as s:
+        _assert_pg_ten_table_delta(
+            before_ev_same,
+            _ten_table_snapshot(s),
+            {"relationship_evidence": 1, "evidence_resource_authority": 1, "relationship_assertion_evidence": 2},
+        )
 
-    # 3. Unresolved raw winner -> ResourceAuthorityConflictError.
+    # 3. Unresolved raw winner -> ResourceAuthorityConflictError; contender commits sentinel with zero binding/link.
+    with pg.session_factory() as s:
+        before_ev_raw = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="ev-raw",
@@ -1081,8 +1233,18 @@ def _verify_pg_evidence_races(
                 ctx=_ctx("alpha-proposer", "proposer"),
             )
         ),
+        expected_error=ResourceAuthorityConflictError,
+        sentinel_asset_id="PG_SENT_ER",
     )
     assert isinstance(err, ResourceAuthorityConflictError)
+    assert "s3://legacy/raw-ev.pdf" not in str(err) and "legacy-actor" not in str(err)
+    with pg.session_factory() as s:
+        added = _assert_pg_ten_table_delta(
+            before_ev_raw,
+            _ten_table_snapshot(s),
+            {"relationship_evidence": 1, "evidence_resource_authority": 0, "relationship_assertion_evidence": 1},
+        )
+        assert added["relationship_assertion_evidence"][0][1] == unresolved_id
 
     return ev_foreign, ev_same, ev_unresolved
 
@@ -1092,7 +1254,7 @@ def _verify_pg_concurrent_successor_races(
     *,
     alpha_accepted_id: str,
 ) -> tuple[str, str, str]:
-    """Prove genuine concurrent successor insertion races (reuse_existing=False) for foreign, raw, and same-scope."""
+    """Prove genuine concurrent successor insertion races (reuse_existing=False) with committed sentinels."""
     succ_foreign, succ_raw, succ_same = str(uuid4()), str(uuid4()), str(uuid4())
 
     def _alpha_supersede(session: Session, successor_id: str) -> object:
@@ -1102,7 +1264,20 @@ def _verify_pg_concurrent_successor_races(
             proposal_authority=_tenant_scope("tenant-alpha", "alpha-proposer"),
         )
 
-    # 1. Foreign concurrent successor insertion -> ResourceAuthorityConflictError.
+    def _assert_predecessor_stream_intact(session: Session) -> None:
+        """Assert the predecessor event stream remained strictly [(1, Proposed), (2, Accepted)]."""
+        rows = session.execute(
+            text(
+                "SELECT sequence, to_state FROM relationship_assertion_events "
+                "WHERE assertion_id = :aid ORDER BY sequence"
+            ),
+            {"aid": alpha_accepted_id},
+        ).all()
+        assert [(int(seq), str(state)) for seq, state in rows] == [(1, "Proposed"), (2, "Accepted")]
+
+    # 1. Foreign concurrent successor insertion -> ResourceAuthorityConflictError + sentinel committed.
+    with pg.session_factory() as s:
+        before_sf = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="succ-foreign",
@@ -1110,10 +1285,23 @@ def _verify_pg_concurrent_successor_races(
             s, _tenant_scope("tenant-beta", "beta-proposer", "pg-succ-beta")
         ).propose(_proposal(succ_foreign, proposition="Beta Concurrent Winner"), _ctx("beta-proposer", "proposer")),
         contender_action=lambda s: _alpha_supersede(s, succ_foreign),
+        expected_error=ResourceAuthorityConflictError,
+        sentinel_asset_id="PG_SENT_SF",
     )
     assert isinstance(err, ResourceAuthorityConflictError)
+    assert "Beta Concurrent Winner" not in str(err) and "tenant-beta" not in str(err)
+    with pg.session_factory() as s:
+        added = _assert_pg_ten_table_delta(
+            before_sf,
+            _ten_table_snapshot(s),
+            {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
+        )
+        assert added["assertion_resource_authority"][0][:3] == (succ_foreign, "tenant_private", "tenant-beta")
+        _assert_predecessor_stream_intact(s)
 
-    # 2. Unresolved raw concurrent successor insertion -> ResourceAuthorityConflictError.
+    # 2. Unresolved raw concurrent successor insertion -> ResourceAuthorityConflictError + sentinel committed.
+    with pg.session_factory() as s:
+        before_sr = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="succ-raw",
@@ -1121,10 +1309,22 @@ def _verify_pg_concurrent_successor_races(
             _proposal(succ_raw, proposition="Raw Concurrent Winner"), _ctx("legacy-actor", "proposer")
         ),
         contender_action=lambda s: _alpha_supersede(s, succ_raw),
+        expected_error=ResourceAuthorityConflictError,
+        sentinel_asset_id="PG_SENT_SR",
     )
     assert isinstance(err, ResourceAuthorityConflictError)
+    assert "Raw Concurrent Winner" not in str(err) and "legacy-actor" not in str(err)
+    with pg.session_factory() as s:
+        _assert_pg_ten_table_delta(
+            before_sr,
+            _ten_table_snapshot(s),
+            {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 0},
+        )
+        _assert_predecessor_stream_intact(s)
 
-    # 3. Same-scope concurrent successor insertion -> ConcurrencyConflict (reuse_existing=False!).
+    # 3. Same-scope concurrent successor insertion -> ConcurrencyConflict (reuse_existing=False) + sentinel committed.
+    with pg.session_factory() as s:
+        before_ss = _ten_table_snapshot(s)
     _, _, err = _run_pg_synchronized_race(
         pg,
         label="succ-same",
@@ -1132,17 +1332,18 @@ def _verify_pg_concurrent_successor_races(
             s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-succ-alpha")
         ).propose(_proposal(succ_same, proposition="Alpha Concurrent Winner"), _ctx("alpha-proposer", "proposer")),
         contender_action=lambda s: _alpha_supersede(s, succ_same),
+        expected_error=ConcurrencyConflict,
+        sentinel_asset_id="PG_SENT_SS",
     )
     assert isinstance(err, ConcurrencyConflict)
-
-    with pg.session_factory() as check_session:
-        # Predecessor must still be Accepted (never Superseded by any failed race!).
-        assert (
-            ScopedAssertionRepository(check_session, _tenant_scope("tenant-alpha", "alpha-reviewer")).current_state(
-                alpha_accepted_id
-            )
-            == "Accepted"
+    with pg.session_factory() as s:
+        added = _assert_pg_ten_table_delta(
+            before_ss,
+            _ten_table_snapshot(s),
+            {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
         )
+        assert added["assertion_resource_authority"][0][:3] == (succ_same, "tenant_private", "tenant-alpha")
+        _assert_predecessor_stream_intact(s)
 
     return succ_foreign, succ_raw, succ_same
 
@@ -1177,6 +1378,7 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
     db_created = False
     role_created = False
     runtime_engine = None
+    test_failed = False
     try:
         admin_conn = connect_owned_attested(base_url)
         admin_conn.autocommit = True
@@ -1329,25 +1531,55 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
             }
             ev_same_links = {row[1] for row in snap["relationship_assertion_evidence"] if row[2] == ev_same}
             assert ev_same_links == {race_foreign_id, race_same_id}
+    except Exception:
+        test_failed = True
+        raise
     finally:
+        cleanup_errors: list[str] = []
         if runtime_engine is not None:
             runtime_engine.dispose()
         if db_created or role_created:
-            drop_conn = connect_owned_attested(base_url)
-            drop_conn.autocommit = True
+            drop_conn = None
             try:
-                with drop_conn.cursor() as cur:
-                    if db_created:
-                        cur.execute(
-                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                            "WHERE datname = %s AND pid <> pg_backend_pid()",
-                            (db_name,),
-                        )
-                        cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
-                    if role_created and owned_role_oid(login_name) is not None:
-                        try:
-                            cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login_name)))
-                        except psycopg2.Error:
-                            pass
+                drop_conn = connect_owned_attested(base_url)
+                drop_conn.autocommit = True
+                if db_created:
+                    try:
+                        with drop_conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                "WHERE datname = %s AND pid <> pg_backend_pid()",
+                                (db_name,),
+                            )
+                            deadline = time.monotonic() + 5.0
+                            while time.monotonic() < deadline:
+                                cur.execute(
+                                    "SELECT count(*) FROM pg_stat_activity "
+                                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                                    (db_name,),
+                                )
+                                row = cur.fetchone()
+                                if row is not None and int(row[0]) == 0:
+                                    break
+                                time.sleep(0.05)
+                            else:
+                                cleanup_errors.append(
+                                    f"timed out waiting for backends on disposable database {db_name} to exit"
+                                )
+                            cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
+                    except psycopg2.Error as exc:
+                        cleanup_errors.append(f"failed dropping disposable database {db_name}: {exc}")
+                if role_created:
+                    try:
+                        if owned_role_oid(login_name) is not None:
+                            with drop_conn.cursor() as cur:
+                                cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login_name)))
+                    except (psycopg2.Error, RuntimeError) as exc:
+                        cleanup_errors.append(f"failed dropping owned runtime login {login_name}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                cleanup_errors.append(f"cleanup connection failed: {exc}")
             finally:
-                drop_conn.close()
+                if drop_conn is not None:
+                    drop_conn.close()
+        if cleanup_errors and not test_failed:
+            raise RuntimeError("PostgreSQL disposable cleanup failed: " + "; ".join(cleanup_errors))
