@@ -1,0 +1,306 @@
+"""Server-side command authentication and FarDb resource authority resolution (Stage C3).
+
+Reuses the existing ``api.auth`` JWT verification, revocation, and user lookup
+machinery without altering global auth defaults (PR 3 / PR 4 boundaries).
+Resolves explicit verified JWT claims against current server-controlled
+``TENANT_USER_BINDINGS`` and ``PLATFORM_GOVERNANCE_USERNAMES`` on every command,
+failing closed on missing, stale, duplicate, or reserved bindings even when
+``TENANT_ISOLATION_ENFORCED`` is disabled.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+
+from fastapi import HTTPException, Request, status
+
+from src.config.settings import Settings
+from src.data.resource_authority import (
+    RESERVED_TENANT_IDS,
+    ResourceAccessDeniedError,
+    ResourceAuthorityScope,
+    ResourceClass,
+    normalize_canonical_tenant_id,
+)
+
+from .auth import (
+    User,
+    _build_credentials_exception,
+    _build_expired_exception,
+    _decode_token_claims,
+    get_user,
+)
+from .metrics import record_auth_access_denied
+
+_BEARER_PATTERN = re.compile(r"Bearer (?P<token>\S+)", flags=re.IGNORECASE)
+_HEADER_TENANT_SYNTAX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", flags=re.ASCII)
+_PROPOSAL_AUTHORIZATION_HEADER = "X-Proposal-Authorization"
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedCommandPrincipal:
+    """Active user paired with explicitly verified JWT claims for one command."""
+
+    user: User
+    verified_tenant_claim: str | None
+    jti: str
+    exp: int | float
+
+
+def _extract_single_bearer_token(
+    request: Request,
+    *,
+    header_name: str,
+    missing_detail: str,
+) -> str:
+    """Extract one strict Bearer token and reject duplicate authorization headers."""
+    values = request.headers.getlist(header_name)
+    if len(values) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Multiple {header_name} headers are not allowed",
+        )
+    raw_header = values[0] if values else ""
+    match = _BEARER_PATTERN.fullmatch(raw_header)
+    if match is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=missing_detail,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return match.group("token")
+
+
+def _authenticate_command_bearer(
+    request: Request,
+    *,
+    header_name: str,
+    missing_detail: str,
+    invalid_user_detail: str,
+    disabled_status_code: int,
+    disabled_detail: str,
+) -> AuthenticatedCommandPrincipal:
+    """Verify one command JWT once via existing auth machinery and require active revocable claims."""
+    token = _extract_single_bearer_token(request, header_name=header_name, missing_detail=missing_detail)
+    credentials_exception = _build_credentials_exception()
+    expired_exception = _build_expired_exception()
+    username, token_payload = _decode_token_claims(
+        token=token,
+        credentials_exception=credentials_exception,
+        expired_exception=expired_exception,
+        request=request,
+    )
+
+    # Command credentials MUST carry explicit numeric expiry and usable revocation jti.
+    raw_exp = token_payload.get("exp")
+    raw_jti = token_payload.get("jti")
+    if (
+        not isinstance(raw_exp, (int, float))
+        or isinstance(raw_exp, bool)
+        or not isinstance(raw_jti, str)
+        or not raw_jti.strip()
+    ):
+        raise credentials_exception
+
+    user_in_db = get_user(username)
+    if user_in_db is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=invalid_user_detail,
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if user_in_db.disabled:
+        headers = {"WWW-Authenticate": "Bearer"} if disabled_status_code == status.HTTP_401_UNAUTHORIZED else None
+        raise HTTPException(
+            status_code=disabled_status_code,
+            detail=disabled_detail,
+            headers=headers,
+        )
+
+    raw_tenant = token_payload.get("tenant_id")
+    verified_tenant_claim: str | None = None
+    if raw_tenant is not None:
+        if not isinstance(raw_tenant, str) or not raw_tenant.strip() or "\x00" in raw_tenant:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=invalid_user_detail,
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        verified_tenant_claim = raw_tenant.strip().lower()
+
+    public_user = User.model_validate(user_in_db.model_dump(exclude={"hashed_password"}))
+    return AuthenticatedCommandPrincipal(
+        user=public_user,
+        verified_tenant_claim=verified_tenant_claim,
+        jti=raw_jti.strip(),
+        exp=raw_exp,
+    )
+
+
+def get_primary_command_principal(request: Request) -> AuthenticatedCommandPrincipal:
+    """Authenticate the primary ``Authorization`` bearer principal for a governed assertion command."""
+    return _authenticate_command_bearer(
+        request,
+        header_name="Authorization",
+        missing_detail="Not authenticated",
+        invalid_user_detail="Could not validate credentials",
+        disabled_status_code=status.HTTP_400_BAD_REQUEST,
+        disabled_detail="Inactive user",
+    )
+
+
+def get_proposal_command_principal(request: Request) -> AuthenticatedCommandPrincipal:
+    """Authenticate the secondary ``X-Proposal-Authorization`` bearer principal for supersession."""
+    return _authenticate_command_bearer(
+        request,
+        header_name=_PROPOSAL_AUTHORIZATION_HEADER,
+        missing_detail="Could not validate proposal credentials",
+        invalid_user_detail="Invalid proposal bearer token",
+        disabled_status_code=status.HTTP_401_UNAUTHORIZED,
+        disabled_detail="Invalid proposal bearer token",
+    )
+
+
+def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) -> str:
+    """Require an explicit verified tenant claim matching an exact singleton server binding."""
+    claim_tenant = principal.verified_tenant_claim
+    if claim_tenant is None:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit current tenant binding required.",
+        )
+    try:
+        canonical_claim = normalize_canonical_tenant_id(claim_tenant)
+    except ResourceAccessDeniedError as exc:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit current tenant binding required.",
+        ) from exc
+
+    raw_bindings = os.getenv("TENANT_USER_BINDINGS", "")
+    actor_name = principal.user.username.strip()
+    matches: list[str] = []
+    for entry in raw_bindings.split(","):
+        item = entry.strip()
+        if not item or ":" not in item:
+            continue
+        bound_user, bound_tenant = item.split(":", 1)
+        if bound_user.strip() == actor_name:
+            matches.append(bound_tenant.strip().lower())
+
+    if len(matches) != 1:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit current tenant binding required.",
+        )
+    try:
+        current_server_tenant = normalize_canonical_tenant_id(matches[0])
+    except ResourceAccessDeniedError as exc:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit current tenant binding required.",
+        ) from exc
+
+    if current_server_tenant != canonical_claim:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Stale or mismatched tenant binding.",
+        )
+    return current_server_tenant
+
+
+def _validate_tenant_header(
+    request: Request,
+    *,
+    expected_tenant: str | None,
+    forbid_header: bool,
+) -> None:
+    """Validate optional ``X-Tenant-ID`` header(s) for tenant-private or shared commands."""
+    headers = request.headers.getlist("x-tenant-id")
+    if len(headers) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Multiple X-Tenant-ID headers are not allowed",
+        )
+    if not headers:
+        return
+    if forbid_header:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-Tenant-ID header is not permitted for shared resource commands.",
+        )
+    raw_requested = headers[0]
+    if "\x00" in raw_requested:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid X-Tenant-ID header")
+    cleaned = raw_requested.strip().lower()
+    if not cleaned or not _HEADER_TENANT_SYNTAX.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters",
+        )
+    if cleaned in RESERVED_TENANT_IDS or cleaned != expected_tenant:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-tenant access denied.",
+        )
+
+
+def resolve_command_resource_authority(
+    *,
+    principal: AuthenticatedCommandPrincipal,
+    resource_class: ResourceClass,
+    operation: str,
+    command_id: str,
+    request: Request,
+    settings: Settings,
+    check_tenant_header: bool = True,
+) -> ResourceAuthorityScope:
+    """Resolve and mint a verified ``ResourceAuthorityScope`` for one governed assertion command.
+
+    Both ``tenant_private`` and ``shared`` commands require an active enrolled
+    identity with a valid current singleton ``TENANT_USER_BINDINGS`` match.
+    ``shared`` commands additionally require explicit ``resource_class="shared"``
+    intent, independent membership in ``PLATFORM_GOVERNANCE_USERNAMES``, and the
+    absence of ``X-Tenant-ID``.
+    """
+    current_tenant = _resolve_current_singleton_tenant(principal)
+    provenance = f"api:assertions:{operation}:{command_id}"
+
+    if resource_class == "shared":
+        if check_tenant_header:
+            _validate_tenant_header(request, expected_tenant=None, forbid_header=True)
+        if principal.user.username.strip() not in settings.platform_governance_usernames:
+            record_auth_access_denied("platform_governance")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Platform governance authority required for shared resources.",
+            )
+        return ResourceAuthorityScope.for_platform_shared(
+            principal_id=principal.user.username,
+            classification_source=provenance,
+        )
+
+    if check_tenant_header:
+        _validate_tenant_header(request, expected_tenant=current_tenant, forbid_header=False)
+    return ResourceAuthorityScope.for_tenant(
+        tenant_id=current_tenant,
+        principal_id=principal.user.username,
+        classification_source=provenance,
+    )
+
+
+__all__ = [
+    "AuthenticatedCommandPrincipal",
+    "get_primary_command_principal",
+    "get_proposal_command_principal",
+    "resolve_command_resource_authority",
+]

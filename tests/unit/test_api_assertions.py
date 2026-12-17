@@ -11,10 +11,15 @@ import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
-from api.auth import User
+from api.auth import User, create_access_token
 from api.main import app
 from api.routers import assertions as assertions_router
+from src.config.settings import get_settings
+from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES, RelationshipAssertionORM
 from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from src.data.resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES, AssertionResourceAuthorityORM
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
+from src.governance.relationship_assertion import AssertionProposal, AuthorityContext
 
 # Autouse fixtures are imported directly (rather than via `pytest_plugins`) so
 # their autouse behavior stays scoped to this module instead of leaking into
@@ -210,7 +215,7 @@ def test_unexpected_command_failure_is_sanitized(
         """Simulate an unexpected persistence failure containing private detail."""
         raise RuntimeError("private persistence detail")
 
-    monkeypatch.setattr(RelationshipAssertionRepository, "propose", fail_proposal)
+    monkeypatch.setattr(ScopedAssertionRepository, "propose", fail_proposal)
     response = client.post(
         "/api/assertions",
         json=_proposal_payload(str(uuid4())),
@@ -221,8 +226,8 @@ def test_unexpected_command_failure_is_sanitized(
 
 
 @pytest.mark.unit
-def test_unknown_decision_and_supersession_return_not_found(client: TestClient) -> None:
-    """Commands targeting an absent predecessor return the contracted 404."""
+def test_unknown_decision_and_supersession_return_uniform_forbidden(client: TestClient) -> None:
+    """Commands targeting an absent predecessor return uniform generic HTTP 403 (Decision C3-1)."""
     assertion_id = str(uuid4())
     reviewer_token = _token("admin")
     reviewer_headers = _headers(reviewer_token)
@@ -243,8 +248,8 @@ def test_unknown_decision_and_supersession_return_not_found(client: TestClient) 
         headers=_supersession_headers(reviewer_token, _token("proposer_b")),
     )
 
-    assert decision.status_code == 404
-    assert supersession.status_code == 404
+    _assert_error_response(decision, 403, "Access denied.")
+    _assert_error_response(supersession, 403, "Access denied.")
 
 
 @pytest.mark.unit
@@ -593,3 +598,328 @@ def test_get_published_edge_explanation_strict_zip_mismatch_returns_503(
     response = client.get("/api/publications/pub-test/edges/projection-edge-test/explanation")
     assert response.status_code == 503
     assert response.json()["detail"] == "Graph publication metadata is inconsistent"
+
+
+def _ten_table_api_snapshot() -> dict[str, list[tuple[object, ...]]]:
+    """Read complete rows across all 7 GRAC tables, asset_relationships, and both C2 registries."""
+    from sqlalchemy import select
+
+    metadata = RelationshipAssertionORM.metadata
+    tables = (*GRAC_TABLE_NAMES, "asset_relationships", *RESOURCE_AUTHORITY_TABLE_NAMES)
+    with assertions_router._assertion_repository_session() as session:
+        return {
+            name: [
+                tuple(row)
+                for row in session.execute(
+                    select(metadata.tables[name]).order_by(*metadata.tables[name].primary_key.columns)
+                ).all()
+            ]
+            for name in tables
+        }
+
+
+@pytest.mark.unit
+def test_unresolved_raw_assertion_fails_closed_with_uniform_403_and_unchanged_ten_tables(
+    client: TestClient,
+) -> None:
+    """An unbound legacy GRAC row (no registry binding) fails closed with generic 403 and zero state mutation."""
+    from datetime import datetime, timezone
+
+    unresolved_id = str(uuid4())
+    with assertions_router._assertion_repository_session() as session:
+        RelationshipAssertionRepository(session).propose(
+            AssertionProposal(
+                assertion_id=unresolved_id,
+                predicate_id="financial.bond.issuer_reference@1",
+                subject_id="AAPL_BOND_2030",
+                object_id="AAPL",
+                method_id="bond.issuer_id.resolution@1",
+                proposition="Unbound historical assertion",
+                effective_from=datetime.now(tz=timezone.utc),
+            ),
+            AuthorityContext(actor_id="legacy_actor", roles=frozenset({"proposer"}), policy_version="grac.v1"),
+        )
+        session.commit()
+
+    before = _ten_table_api_snapshot()
+    decide = client.post(
+        f"/api/assertions/{unresolved_id}/decisions",
+        json=_decision_payload("Accepted", 1, "Attempt mutate unbound"),
+        headers=_headers(_token("admin")),
+    )
+    supersede = client.post(
+        f"/api/assertions/{unresolved_id}/supersessions",
+        json={
+            "expected_sequence": 1,
+            "rationale": "Attempt supersede unbound",
+            "accept_rationale": "Attempt accept",
+            "successor_proposal": _proposal_payload(str(uuid4())),
+        },
+        headers=_supersession_headers(_token("admin"), _token("proposer_b")),
+    )
+    repropose = client.post(
+        "/api/assertions",
+        json=_proposal_payload(unresolved_id),
+        headers=_headers(_token("proposer_a")),
+    )
+    after = _ten_table_api_snapshot()
+
+    _assert_error_response(decide, 403, "Access denied.")
+    _assert_error_response(supersede, 403, "Access denied.")
+    _assert_error_response(repropose, 403, "Access denied.")
+    assert after == before
+
+
+@pytest.mark.unit
+def test_command_binding_rejects_missing_stale_duplicate_reserved_and_incomplete_tokens(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Commands fail closed on missing/stale/duplicate/reserved bindings and non-expiring/jti-less tokens."""
+    import jwt
+
+    from api.auth import ALGORITHM, SECRET_KEY
+
+    payload = _proposal_payload(str(uuid4()))
+
+    # 1. Missing exp or jti claim rejected with 401.
+    no_exp = jwt.encode({"sub": "proposer_a", "tenant_id": "tenant-test", "jti": "j1"}, SECRET_KEY, algorithm=ALGORITHM)
+    no_jti = jwt.encode(
+        {"sub": "proposer_a", "tenant_id": "tenant-test", "exp": 4102444800},
+        SECRET_KEY,
+        algorithm=ALGORITHM,
+    )
+    assert client.post("/api/assertions", json=payload, headers=_headers(no_exp)).status_code == 401
+    assert client.post("/api/assertions", json=payload, headers=_headers(no_jti)).status_code == 401
+
+    # 2. Reserved literal "default" tenant fails closed with 403 even if placed in TENANT_USER_BINDINGS.
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:default")
+    default_tok = create_access_token({"sub": "proposer_a", "tenant_id": "default"})
+    assert client.post("/api/assertions", json=payload, headers=_headers(default_tok)).status_code == 403
+
+    # 3. Duplicate/ambiguous server bindings fail closed with 403.
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_a:tenant-beta")
+    alpha_tok = create_access_token({"sub": "proposer_a", "tenant_id": "tenant-alpha"})
+    assert client.post("/api/assertions", json=payload, headers=_headers(alpha_tok)).status_code == 403
+
+    # 4. Stale JWT claim mismatching current server binding fails closed with 403.
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-beta")
+    assert client.post("/api/assertions", json=payload, headers=_headers(alpha_tok)).status_code == 403
+
+
+@pytest.mark.unit
+def test_platform_shared_commands_and_dual_principal_supersession_across_tenants(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shared commands require PLATFORM_GOVERNANCE_USERNAMES + explicit intent + RBAC + no X-Tenant-ID."""
+    monkeypatch.setenv(
+        "TENANT_USER_BINDINGS",
+        "proposer_a:tenant-alpha,admin:tenant-beta,proposer_b:tenant-gamma",
+    )
+    monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin")
+    monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a")
+    monkeypatch.setenv("STRICT_ASSERTION_PROPOSER_RBAC", "true")
+    monkeypatch.delenv("PLATFORM_GOVERNANCE_USERNAMES", raising=False)
+    get_settings.cache_clear()
+
+    proposer_a_tok = _token("proposer_a", tenant_id="tenant-alpha")
+    admin_tok = _token("admin", tenant_id="tenant-beta")
+    proposer_b_tok = _token("proposer_b", tenant_id="tenant-gamma")
+
+    pred_id = str(uuid4())
+    succ_id = str(uuid4())
+    shared_proposal = {**_proposal_payload(pred_id), "resource_class": "shared"}
+
+    # Without PLATFORM_GOVERNANCE_USERNAMES, even admin/analyst fails closed on shared intent.
+    assert client.post("/api/assertions", json=shared_proposal, headers=_headers(proposer_a_tok)).status_code == 403
+    assert client.post("/api/assertions", json=shared_proposal, headers=_headers(admin_tok)).status_code == 403
+
+    # Enable separate platform governance for proposer_a (tenant-alpha) and admin (tenant-beta).
+    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "proposer_a,admin")
+    get_settings.cache_clear()
+
+    # X-Tenant-ID header is forbidden on shared commands.
+    with_tenant_hdr = {**_headers(proposer_a_tok), "X-Tenant-ID": "tenant-alpha"}
+    assert client.post("/api/assertions", json=shared_proposal, headers=with_tenant_hdr).status_code == 403
+
+    # Valid shared proposal commits with ("shared", None) and per-command provenance UUID (ignoring client corr header).
+    created = client.post(
+        "/api/assertions",
+        json=shared_proposal,
+        headers={**_headers(proposer_a_tok), "X-Correlation-ID": "untrusted-client-header"},
+    )
+    assert created.status_code == 200
+    with assertions_router._assertion_repository_session() as session:
+        binding = session.get(AssertionResourceAuthorityORM, pred_id)
+        assert binding is not None
+        assert (binding.resource_class, binding.owner_tenant_id, binding.classified_by) == (
+            "shared",
+            None,
+            "proposer_a",
+        )
+        assert binding.classification_source.startswith("api:assertions:propose:")
+        assert "untrusted-client-header" not in binding.classification_source
+
+    # Shared acceptance by admin (enrolled in tenant-beta, also in PLATFORM_GOVERNANCE_USERNAMES).
+    accepted = client.post(
+        f"/api/assertions/{pred_id}/decisions",
+        json={**_decision_payload("Accepted", 1, "Platform accept"), "resource_class": "shared"},
+        headers=_headers(admin_tok),
+    )
+    assert accepted.status_code == 200
+
+    # Nested successor_proposal.resource_class is explicitly forbidden (422).
+    nested_class_payload = {
+        "expected_sequence": 2,
+        "rationale": "Nested class rejected",
+        "accept_rationale": "Accept",
+        "resource_class": "shared",
+        "successor_proposal": {**_proposal_payload(succ_id), "resource_class": "tenant_private"},
+    }
+    assert (
+        client.post(
+            f"/api/assertions/{pred_id}/supersessions",
+            json=nested_class_payload,
+            headers=_supersession_headers(admin_tok, proposer_a_tok),
+        ).status_code
+        == 422
+    )
+
+    # Secondary proposer RBAC enforced: proposer_b lacks analyst role under STRICT_ASSERTION_PROPOSER_RBAC=true.
+    valid_shared_supersede = {
+        "expected_sequence": 2,
+        "rationale": "Platform supersede",
+        "accept_rationale": "Platform accept successor",
+        "resource_class": "shared",
+        "successor_proposal": _proposal_payload(succ_id),
+    }
+    assert (
+        client.post(
+            f"/api/assertions/{pred_id}/supersessions",
+            json=valid_shared_supersede,
+            headers=_supersession_headers(admin_tok, proposer_b_tok),
+        ).status_code
+        == 403
+    )
+
+    # Dual-principal shared supersession succeeds across unrelated tenant enrollments (alpha + beta) and inherits shared!
+    superseded = client.post(
+        f"/api/assertions/{pred_id}/supersessions",
+        json=valid_shared_supersede,
+        headers=_supersession_headers(admin_tok, proposer_a_tok),
+    )
+    assert superseded.status_code == 200
+    assert superseded.json()["state"] == "Superseded"
+    with assertions_router._assertion_repository_session() as session:
+        succ_binding = session.get(AssertionResourceAuthorityORM, succ_id)
+        assert succ_binding is not None
+        assert (succ_binding.resource_class, succ_binding.owner_tenant_id, succ_binding.classified_by) == (
+            "shared",
+            None,
+            "proposer_a",
+        )
+        assert succ_binding.classification_source.startswith("api:assertions:supersede:")
+    get_settings.cache_clear()
+
+
+@pytest.mark.unit
+def test_command_rejects_duplicate_headers_revoked_tokens_and_disabled_users(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Duplicate auth/tenant headers (400), revoked tokens (401), and disabled users fail closed."""
+    from datetime import datetime, timezone
+
+    import jwt
+
+    from api import auth as api_auth
+
+    proposer_tok = _token("proposer_a")
+    admin_tok = _token("admin")
+    payload = _proposal_payload(str(uuid4()))
+
+    # 1. Duplicate Authorization, X-Tenant-ID, and X-Proposal-Authorization headers -> 400.
+    dup_auth = client.post(
+        "/api/assertions",
+        json=payload,
+        headers=[("Authorization", f"Bearer {proposer_tok}"), ("Authorization", f"Bearer {proposer_tok}")],
+    )
+    assert dup_auth.status_code == 400
+
+    dup_tenant = client.post(
+        "/api/assertions",
+        json=payload,
+        headers=[
+            ("Authorization", f"Bearer {proposer_tok}"),
+            ("X-Tenant-ID", "tenant-test"),
+            ("X-Tenant-ID", "tenant-test"),
+        ],
+    )
+    assert dup_tenant.status_code == 400
+
+    dup_prop = client.post(
+        f"/api/assertions/{uuid4()}/supersessions",
+        json={
+            "expected_sequence": 1,
+            "rationale": "dup header",
+            "accept_rationale": "dup header",
+            "successor_proposal": _proposal_payload(str(uuid4())),
+        },
+        headers=[
+            ("Authorization", f"Bearer {admin_tok}"),
+            ("X-Proposal-Authorization", f"Bearer {proposer_tok}"),
+            ("X-Proposal-Authorization", f"Bearer {proposer_tok}"),
+        ],
+    )
+    assert dup_prop.status_code == 400
+
+    # 2. Revoked token rejected with 401 on both primary and secondary command credentials.
+    revoked_tok = _token("proposer_a")
+    claims = jwt.decode(revoked_tok, api_auth.SECRET_KEY, algorithms=[api_auth.ALGORITHM])
+    api_auth.revoke_token(claims["jti"], expires_at=datetime.fromtimestamp(claims["exp"], tz=timezone.utc))
+    assert client.post("/api/assertions", json=payload, headers=_headers(revoked_tok)).status_code == 401
+    assert (
+        client.post(
+            f"/api/assertions/{uuid4()}/supersessions",
+            json={
+                "expected_sequence": 1,
+                "rationale": "revoked secondary",
+                "accept_rationale": "revoked secondary",
+                "successor_proposal": _proposal_payload(str(uuid4())),
+            },
+            headers=_supersession_headers(admin_tok, revoked_tok),
+        ).status_code
+        == 401
+    )
+
+    # 3. Disabled user fails closed on both primary (400) and secondary (401) credentials.
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-test,admin:tenant-test,proposer_b:tenant-test")
+    disabled_tok = _token("proposer_b")
+    user_repo = api_auth.UserRepository()
+    user_repo.create_or_update_user(
+        username="proposer_b",
+        hashed_password=api_auth.get_password_hash("proposer_b-pw"),
+        user_profile={"is_disabled": True},
+    )
+    try:
+        assert client.post("/api/assertions", json=payload, headers=_headers(disabled_tok)).status_code == 400
+        assert (
+            client.post(
+                f"/api/assertions/{uuid4()}/supersessions",
+                json={
+                    "expected_sequence": 1,
+                    "rationale": "disabled secondary",
+                    "accept_rationale": "disabled secondary",
+                    "successor_proposal": _proposal_payload(str(uuid4())),
+                },
+                headers=_supersession_headers(admin_tok, disabled_tok),
+            ).status_code
+            == 401
+        )
+    finally:
+        user_repo.create_or_update_user(
+            username="proposer_b",
+            hashed_password=api_auth.get_password_hash("proposer_b-pw"),
+            user_profile={"is_disabled": False},
+        )

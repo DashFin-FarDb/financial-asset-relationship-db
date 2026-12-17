@@ -16,9 +16,12 @@ from api.auth import UserRepository, create_access_token, get_password_hash
 from api.main import app
 from api.routers import assertions as assertions_router
 from api.services import relationship_index as relationship_index_service
+from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, init_db
 
 UTC = timezone.utc
+TEST_TENANT_ID = "tenant-test"
+TEST_TENANT_BINDINGS = f"admin:{TEST_TENANT_ID},proposer_a:{TEST_TENANT_ID},proposer_b:{TEST_TENANT_ID}"
 
 
 class _AssertionStoreState:
@@ -35,9 +38,9 @@ def _iso_now() -> str:
     return datetime.now(tz=UTC).isoformat()
 
 
-def _token(username: str) -> str:
-    """Create a bearer token for a seeded test principal."""
-    return create_access_token({"sub": username})
+def _token(username: str, *, tenant_id: str = TEST_TENANT_ID) -> str:
+    """Create a bearer token for a seeded test principal with an explicit tenant binding."""
+    return create_access_token({"sub": username, "tenant_id": tenant_id})
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -126,6 +129,8 @@ def configure_graph_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
         vercel_env=None,
     )
 
+    monkeypatch.setenv("TENANT_USER_BINDINGS", TEST_TENANT_BINDINGS)
+    get_settings.cache_clear()
     monkeypatch.setattr(
         assertions_router,
         "get_graph_lifecycle_settings",

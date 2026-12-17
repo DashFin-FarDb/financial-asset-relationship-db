@@ -245,8 +245,15 @@ class TestAssertionCommandTenantIsolation:
     """Verify TenantContext enforcement on authenticated GRAC assertion command routes."""
 
     @staticmethod
-    def test_create_decide_and_supersede_enforce_tenant_boundaries(client) -> None:
+    def test_create_decide_and_supersede_enforce_tenant_boundaries(
+        client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """All three authenticated assertion command routes fail closed with 403 on cross-tenant requests."""
+        monkeypatch.setenv(
+            "TENANT_USER_BINDINGS",
+            "proposer_a:tenant-alpha,admin:tenant-alpha,proposer_b:tenant-beta",
+        )
         proposer_alpha = _tenant_token("proposer_a", "tenant-alpha")
         proposer_beta = _tenant_token("proposer_b", "tenant-beta")
         reviewer_alpha = _tenant_token("admin", "tenant-alpha")
@@ -319,8 +326,9 @@ class TestAssertionCommandTenantIsolation:
         client,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """When TENANT_ISOLATION_ENFORCED=false, omitted X-Tenant-ID works while mismatched X-Tenant-ID still 403s."""
+        """When TENANT_ISOLATION_ENFORCED=false, unbound assertion commands fail closed (403) while ingestion stays C5."""
         monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "false")
+        monkeypatch.delenv("TENANT_USER_BINDINGS", raising=False)
         get_settings.cache_clear()
         assert get_settings().tenant_isolation_enforced is False
 
@@ -328,12 +336,13 @@ class TestAssertionCommandTenantIsolation:
         admin_default_token = create_access_token({"sub": "admin"})
         assertion_id = str(uuid4())
 
-        ok_resp = client.post(
+        # Per C3-2 / fardb-resource-authority-v1.md §3, missing/default principal authority fails closed even when flag=false.
+        unbound_resp = client.post(
             "/api/assertions",
             json=_proposal_payload(assertion_id),
             headers=_headers(default_token),
         )
-        assert ok_resp.status_code == 200
+        assert unbound_resp.status_code == 403
 
         denied_resp = client.post(
             "/api/assertions",

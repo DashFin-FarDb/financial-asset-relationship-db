@@ -155,6 +155,7 @@ class Settings(BaseModel):
     # Multi-tenant isolation configuration
     tenant_isolation_enforced: bool = Field(default=False)
     default_tenant_id: str = Field(default="default")
+    platform_governance_usernames_raw: str = Field(default="")
 
     # Optional shared institutional admission; public/IP defaults remain separate.
     tenant_quota_enabled: bool = False
@@ -340,6 +341,13 @@ class Settings(BaseModel):
         return _parse_csv_env(self.allowed_origins_raw) if self.allowed_origins_raw else []
 
     @property
+    def platform_governance_usernames(self) -> frozenset[str]:
+        """Return usernames explicitly authorized for shared platform-governance commands."""
+        if not self.platform_governance_usernames_raw:
+            return frozenset()
+        return frozenset(_parse_csv_env(self.platform_governance_usernames_raw))
+
+    @property
     def grac_ingestion_allowed_outbound_hosts(self) -> frozenset[str]:
         """Return lowercase allowlisted outbound hostnames for API/MCP pull connectors."""
         if not self.grac_ingestion_allowed_outbound_hosts_raw:
@@ -463,6 +471,7 @@ def load_settings() -> Settings:
         admin_disabled=_parse_bool_env(os.getenv("ADMIN_DISABLED")),
         tenant_isolation_enforced=_parse_bool_env(os.getenv("TENANT_ISOLATION_ENFORCED")),
         default_tenant_id=(os.getenv("DEFAULT_TENANT_ID") or "default").strip().lower() or "default",
+        platform_governance_usernames_raw=os.getenv("PLATFORM_GOVERNANCE_USERNAMES", ""),
         graph_cache_path=os.getenv("GRAPH_CACHE_PATH"),
         real_data_cache_path=os.getenv("REAL_DATA_CACHE_PATH"),
         use_real_data_fetcher=_parse_bool_env(os.getenv("USE_REAL_DATA_FETCHER")),
