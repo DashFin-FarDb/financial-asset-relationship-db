@@ -112,13 +112,13 @@ GRANT SELECT, INSERT ON TABLE
     TO fardb_runtime_graph;
 
 CREATE POLICY fardb_graph_select_v1 ON public.assertion_resource_authority
-    FOR SELECT TO fardb_runtime_graph USING (true);
+    FOR SELECT TO fardb_runtime_graph USING (TRUE);
 CREATE POLICY fardb_graph_insert_v1 ON public.assertion_resource_authority
-    FOR INSERT TO fardb_runtime_graph WITH CHECK (true);
+    FOR INSERT TO fardb_runtime_graph WITH CHECK (TRUE);
 
 CREATE POLICY fardb_graph_select_v1 ON public.evidence_resource_authority
-    FOR SELECT TO fardb_runtime_graph USING (true);
+    FOR SELECT TO fardb_runtime_graph USING (TRUE);
 CREATE POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority
-    FOR INSERT TO fardb_runtime_graph WITH CHECK (true);
+    FOR INSERT TO fardb_runtime_graph WITH CHECK (TRUE);
 
 COMMIT;
