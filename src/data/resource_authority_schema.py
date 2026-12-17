@@ -181,9 +181,9 @@ _SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
         "'resource authority immutability: duplicate insert forbidden on assertion_resource_authority') "
         "END; "
         "SELECT CASE "
-        "WHEN instr(CAST(NEW.classified_by AS BLOB), X'00') > 0 "
-        "OR instr(CAST(NEW.classification_source AS BLOB), X'00') > 0 "
-        "OR instr(CAST(coalesce(NEW.owner_tenant_id, '') AS BLOB), X'00') > 0 "
+        "WHEN instr(NEW.classified_by, char(0)) > 0 "
+        "OR instr(NEW.classification_source, char(0)) > 0 "
+        "OR instr(coalesce(NEW.owner_tenant_id, ''), char(0)) > 0 "
         "THEN RAISE(ABORT, "
         "'resource authority integrity: embedded NUL byte forbidden on assertion_resource_authority') "
         "END; "
@@ -222,9 +222,9 @@ _SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
         "'resource authority immutability: duplicate insert forbidden on evidence_resource_authority') "
         "END; "
         "SELECT CASE "
-        "WHEN instr(CAST(NEW.classified_by AS BLOB), X'00') > 0 "
-        "OR instr(CAST(NEW.classification_source AS BLOB), X'00') > 0 "
-        "OR instr(CAST(coalesce(NEW.owner_tenant_id, '') AS BLOB), X'00') > 0 "
+        "WHEN instr(NEW.classified_by, char(0)) > 0 "
+        "OR instr(NEW.classification_source, char(0)) > 0 "
+        "OR instr(coalesce(NEW.owner_tenant_id, ''), char(0)) > 0 "
         "THEN RAISE(ABORT, "
         "'resource authority integrity: embedded NUL byte forbidden on evidence_resource_authority') "
         "END; "
@@ -233,14 +233,7 @@ _SQLITE_CANONICAL_TRIGGERS: Mapping[tuple[str, str], TextClause] = {
 }
 
 
-_SQLITE_TRIGGER_NAMES: tuple[str, ...] = (
-    "fardb_imm_assertion_resource_authority_u",
-    "fardb_imm_assertion_resource_authority_d",
-    "fardb_imm_assertion_resource_authority_i",
-    "fardb_imm_evidence_resource_authority_u",
-    "fardb_imm_evidence_resource_authority_d",
-    "fardb_imm_evidence_resource_authority_i",
-)
+_SQLITE_TRIGGER_NAMES: tuple[str, ...] = tuple(key[0] for key in _SQLITE_CANONICAL_TRIGGERS)
 
 
 def list_resource_authority_trigger_names(table_name: str) -> tuple[str, str, str, str]:

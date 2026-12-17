@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from src.data.database import (
@@ -235,7 +236,7 @@ def test_fresh_sqlite_init_and_query_only_restart_verification(tmp_path: Path) -
         restarted.dispose()
 
 
-def _snapshot_legacy_grac_rows(conn) -> tuple[list[tuple], list[tuple]]:
+def _snapshot_legacy_grac_rows(conn: Connection) -> tuple[list[tuple], list[tuple]]:
     """Return complete legacy assertion and evidence rows ordered by id."""
     assertions = [
         tuple(row)
@@ -400,6 +401,135 @@ def test_sqlite_embedded_nul_bytes_rejected(
             assert conn.execute(text(f"SELECT COUNT(*) FROM {target.table_name}")).scalar_one() == 0
     finally:
         engine.dispose()
+
+
+def _initialize_encoded_sqlite_file(db_path: Path, encoding: str) -> None:
+    """Persist the requested SQLite database encoding on disk before schema initialization."""
+    with sqlite3.connect(db_path) as raw_conn:
+        raw_conn.execute(f"PRAGMA encoding = '{encoding}'")
+        raw_conn.execute("CREATE TABLE _encoding_seed (id INTEGER)")
+        raw_conn.execute("DROP TABLE _encoding_seed")
+
+
+@pytest.mark.parametrize("encoding", ["UTF-8", "UTF-16le", "UTF-16be"])
+def test_sqlite_encodings_utf8_utf16le_utf16be_qualification(tmp_path: Path, encoding: str) -> None:
+    """Qualify UTF-8, UTF-16LE, and UTF-16BE files for valid Unicode, NULL owner, NUL rejection, REPLACE, and restart."""
+    db_path = tmp_path / f"encoded_{encoding.lower().replace('-', '_')}.db"
+    _initialize_encoded_sqlite_file(db_path, encoding)
+
+    engine = create_engine_from_url(_sqlite_url(db_path))
+    try:
+        init_db(engine)
+        verify_database_schema(engine)
+        verify_resource_authority_schema(engine)
+        with engine.connect() as conn:
+            assert conn.execute(text("PRAGMA encoding")).scalar_one() == encoding
+
+        _seed_parents(engine, assertion_id="enc-shared-a", evidence_id="enc-shared-e")
+        _seed_parents(engine, assertion_id="enc-unicode-a", evidence_id="enc-unicode-e")
+        _seed_parents(engine, assertion_id="enc-nul-a", evidence_id="enc-nul-e")
+
+        target_ids = (
+            ("assertion_resource_authority", "assertion_id", "enc-shared-a", "enc-unicode-a", "enc-nul-a"),
+            ("evidence_resource_authority", "evidence_id", "enc-shared-e", "enc-unicode-e", "enc-nul-e"),
+        )
+        for table_name, pk_col, shared_id, unicode_id, nul_id in target_ids:
+            insert_sql = (
+                f"INSERT INTO {table_name} "
+                f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES (:rid, :rclass, :owner, :actor, :source)"
+            )
+            # Valid shared NULL-owner ASCII row (would falsely fail under raw-byte X'00' checks on UTF-16).
+            _execute_tx(
+                engine,
+                insert_sql,
+                {
+                    "rid": shared_id,
+                    "rclass": "shared",
+                    "owner": None,
+                    "actor": "platform-operator",
+                    "source": "ratification:C1-D01",
+                },
+            )
+            # Valid tenant-private row with multibyte Unicode provenance.
+            _execute_tx(
+                engine,
+                insert_sql,
+                {
+                    "rid": unicode_id,
+                    "rclass": "tenant_private",
+                    "owner": "tenant-alpha",
+                    "actor": "opérator-日本語",
+                    "source": "ratification:émoji-🔐-Δ",
+                },
+            )
+            # Reject embedded NULs across classified_by, classification_source, and owner_tenant_id.
+            for nul_params in (
+                {
+                    "rid": nul_id,
+                    "rclass": "shared",
+                    "owner": None,
+                    "actor": "a\x00" + "x" * 600,
+                    "source": "src",
+                },
+                {
+                    "rid": nul_id,
+                    "rclass": "shared",
+                    "owner": None,
+                    "actor": "operator",
+                    "source": "s\x00" + "y" * 600,
+                },
+                {
+                    "rid": nul_id,
+                    "rclass": "tenant_private",
+                    "owner": "a\x00!",
+                    "actor": "operator",
+                    "source": "src",
+                },
+            ):
+                with pytest.raises(IntegrityError, match="embedded NUL byte forbidden"):
+                    _execute_tx(engine, insert_sql, nul_params)
+
+            # Reject duplicate INSERT / INSERT OR REPLACE / REPLACE under both recursive_triggers modes.
+            for recursive_mode in ("OFF", "ON"):
+                for dup_prefix in ("INSERT INTO", "INSERT OR REPLACE INTO", "REPLACE INTO"):
+                    dup_sql = (
+                        f"{dup_prefix} {table_name} "
+                        f"({pk_col}, resource_class, owner_tenant_id, classified_by, classification_source) "
+                        "VALUES (:rid, 'shared', NULL, 'attacker', 'forged')"
+                    )
+                    with pytest.raises((IntegrityError, OperationalError)):
+                        _execute_tx(engine, dup_sql, {"rid": unicode_id}, recursive_triggers=recursive_mode)
+    finally:
+        engine.dispose()
+
+    # Restart verification on a fresh read-only engine confirms encoding, guards, and persisted rows survive restart.
+    restarted = create_engine_from_url(_sqlite_url(db_path))
+    try:
+        with restarted.connect() as conn:
+            assert conn.execute(text("PRAGMA encoding")).scalar_one() == encoding
+            conn.execute(text("PRAGMA query_only = ON"))
+            verify_database_schema(restarted, verification_connection=conn)
+            verify_resource_authority_schema(restarted)
+            for table_name, pk_col, shared_id, unicode_id in (
+                ("assertion_resource_authority", "assertion_id", "enc-shared-a", "enc-unicode-a"),
+                ("evidence_resource_authority", "evidence_id", "enc-shared-e", "enc-unicode-e"),
+            ):
+                rows = [
+                    tuple(row)
+                    for row in conn.execute(
+                        text(
+                            f"SELECT {pk_col}, resource_class, owner_tenant_id, classified_by, classification_source "
+                            f"FROM {table_name} ORDER BY {pk_col}"
+                        )
+                    ).all()
+                ]
+                assert rows == [
+                    (shared_id, "shared", None, "platform-operator", "ratification:C1-D01"),
+                    (unicode_id, "tenant_private", "tenant-alpha", "opérator-日本語", "ratification:émoji-🔐-Δ"),
+                ]
+    finally:
+        restarted.dispose()
 
 
 @pytest.mark.parametrize("target", _REGISTRY_TARGETS, ids=lambda t: t.table_name)
