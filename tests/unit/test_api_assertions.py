@@ -786,7 +786,9 @@ def test_platform_shared_commands_and_dual_principal_supersession_across_tenants
         == 422
     )
 
-    # Secondary proposer RBAC enforced: proposer_b lacks analyst role under STRICT_ASSERTION_PROPOSER_RBAC=true.
+    # Secondary proposer RBAC enforced independently: grant proposer_b platform governance so only proposer RBAC denies.
+    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "proposer_a,admin,proposer_b")
+    get_settings.cache_clear()
     valid_shared_supersede = {
         "expected_sequence": 2,
         "rationale": "Platform supersede",
@@ -923,3 +925,22 @@ def test_command_rejects_duplicate_headers_revoked_tokens_and_disabled_users(
             hashed_password=api_auth.get_password_hash("proposer_b-pw"),
             user_profile={"is_disabled": False},
         )
+
+    # 4. Whitespace-padded stored username fails closed with bounded 403 (never HTTP 500).
+    padded_name = " padded_user "
+    user_repo.create_or_update_user(
+        username=padded_name,
+        hashed_password=api_auth.get_password_hash("padded-pw"),
+        user_profile={"is_disabled": False},
+    )
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "padded_user:tenant-test")
+    padded_tok = _token(padded_name)
+    assert client.post("/api/assertions", json=payload, headers=_headers(padded_tok)).status_code == 403
+
+    # 5. Non-ASCII Kelvin-sign tenant claim or server binding rejected before casefolding.
+    kelvin_tok = _token("proposer_a", tenant_id="\u212aey-tenant")
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:key-tenant")
+    assert client.post("/api/assertions", json=payload, headers=_headers(kelvin_tok)).status_code == 401
+    valid_key_tok = _token("proposer_a", tenant_id="key-tenant")
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:\u212aey-tenant")
+    assert client.post("/api/assertions", json=payload, headers=_headers(valid_key_tok)).status_code == 403

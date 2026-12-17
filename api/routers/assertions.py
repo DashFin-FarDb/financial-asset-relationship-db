@@ -16,7 +16,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.config.settings import get_settings
+from src.config.settings import Settings, get_settings
 from src.data.database import create_engine_from_url, create_session_factory
 from src.data.relationship_assertion_db_models import RelationshipEvidenceORM
 from src.data.relationship_assertion_repository import (
@@ -29,6 +29,7 @@ from src.data.resource_authority import (
     ResourceAccessDeniedError,
     ResourceAuthorityConflictError,
     ResourceAuthorityIntegrityError,
+    ResourceAuthorityScope,
 )
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import (
@@ -56,6 +57,7 @@ from ..assertion_models import (
     AssertionProposalRequest,
     AssertionPublicEventResponse,
     AssertionReadResponse,
+    AssertionSuccessorProposalRequest,
     AssertionSupersessionRequest,
     PublishedAssertionBundleResponse,
     PublishedEdgeExplanationResponse,
@@ -77,6 +79,7 @@ from ..graph_lifecycle_providers import (
 from ..metrics import record_auth_access_denied
 from ..resource_authority import (
     AuthenticatedCommandPrincipal,
+    CommandAuthorityRequest,
     get_primary_command_principal,
     get_proposal_command_principal,
     resolve_command_resource_authority,
@@ -353,25 +356,11 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(_UTC)
 
 
-@router.post("/api/assertions")
-def create_assertion(
-    payload: AssertionProposalRequest,
-    request: Request,
-    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
-) -> AssertionCommandResponse:
-    """Create an assertion proposal + authority binding or reuse the same proposer's prior proposal."""
-    settings = get_settings()
-    enforce_assertion_proposer_rbac(principal.user, settings, request=request)
-    proposed_event_id = str(uuid4())
-    authority_scope = resolve_command_resource_authority(
-        principal=principal,
-        resource_class=payload.resource_class,
-        operation="propose",
-        command_id=proposed_event_id,
-        request=request,
-        settings=settings,
-    )
-    proposal = AssertionProposal(
+def _build_assertion_proposal(
+    payload: AssertionProposalRequest | AssertionSuccessorProposalRequest,
+) -> AssertionProposal:
+    """Convert an API proposal payload into the canonical GRAC ``AssertionProposal``."""
+    return AssertionProposal(
         assertion_id=payload.assertion_id,
         predicate_id=payload.predicate_id,
         subject_id=payload.subject_id,
@@ -385,6 +374,70 @@ def create_assertion(
         effective_from=payload.effective_from,
         effective_to=payload.effective_to,
     )
+
+
+def _resolve_supersession_scopes(
+    payload: AssertionSupersessionRequest,
+    *,
+    determiner_principal: AuthenticatedCommandPrincipal,
+    proposer_principal: AuthenticatedCommandPrincipal,
+    request: Request,
+    settings: Settings,
+) -> tuple[ResourceAuthorityScope, ResourceAuthorityScope]:
+    """Resolve and cross-check dual-principal authority scopes for one supersession command."""
+    command_id = str(uuid4())
+    determination_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=determiner_principal,
+            resource_class=payload.resource_class,
+            operation="supersede",
+            command_id=command_id,
+            check_tenant_header=True,
+        ),
+        request=request,
+        settings=settings,
+    )
+    proposal_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=proposer_principal,
+            resource_class=payload.resource_class,
+            operation="supersede",
+            command_id=command_id,
+            check_tenant_header=False,
+        ),
+        request=request,
+        settings=settings,
+    )
+    if not determination_scope.same_resource_boundary(proposal_scope):
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-tenant access denied.",
+        )
+    return determination_scope, proposal_scope
+
+
+@router.post("/api/assertions")
+def create_assertion(
+    payload: AssertionProposalRequest,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
+) -> AssertionCommandResponse:
+    """Create an assertion proposal + authority binding or reuse the same proposer's prior proposal."""
+    settings = get_settings()
+    enforce_assertion_proposer_rbac(principal.user, settings, request=request)
+    proposed_event_id = str(uuid4())
+    authority_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=principal,
+            resource_class=payload.resource_class,
+            operation="propose",
+            command_id=proposed_event_id,
+        ),
+        request=request,
+        settings=settings,
+    )
+    proposal = _build_assertion_proposal(payload)
     ctx = _authority_context(principal.user.username, "proposer", request)
     with _assertion_repository_session() as session:
         repo = ScopedAssertionRepository(session, authority_scope)
@@ -426,10 +479,12 @@ def decide_assertion(
         ctx = _authority_context(reviewer.username, role_by_state[payload.to_state], request)
 
     authority_scope = resolve_command_resource_authority(
-        principal=principal,
-        resource_class=payload.resource_class,
-        operation="decide",
-        command_id=str(uuid4()),
+        CommandAuthorityRequest(
+            principal=principal,
+            resource_class=payload.resource_class,
+            operation="decide",
+            command_id=str(uuid4()),
+        ),
         request=request,
         settings=settings,
     )
@@ -469,50 +524,16 @@ def supersede_assertion(
         request=request,
     )
     enforce_assertion_proposer_rbac(proposer_principal.user, settings, request=request)
-
-    command_id = str(uuid4())
-    determination_scope = resolve_command_resource_authority(
-        principal=determiner_principal,
-        resource_class=payload.resource_class,
-        operation="supersede",
-        command_id=command_id,
+    determination_scope, proposal_scope = _resolve_supersession_scopes(
+        payload,
+        determiner_principal=determiner_principal,
+        proposer_principal=proposer_principal,
         request=request,
         settings=settings,
-        check_tenant_header=True,
-    )
-    proposal_scope = resolve_command_resource_authority(
-        principal=proposer_principal,
-        resource_class=payload.resource_class,
-        operation="supersede",
-        command_id=command_id,
-        request=request,
-        settings=settings,
-        check_tenant_header=False,
-    )
-    if not determination_scope.same_resource_boundary(proposal_scope):
-        record_auth_access_denied("tenant_boundary")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cross-tenant access denied.",
-        )
-
-    successor = AssertionProposal(
-        assertion_id=payload.successor_proposal.assertion_id,
-        predicate_id=payload.successor_proposal.predicate_id,
-        subject_id=payload.successor_proposal.subject_id,
-        object_id=payload.successor_proposal.object_id,
-        method_id=payload.successor_proposal.method_id,
-        proposition=payload.successor_proposal.proposition,
-        confidence_status=payload.successor_proposal.confidence_status,
-        confidence_bp=payload.successor_proposal.confidence_bp,
-        confidence_type=payload.successor_proposal.confidence_type,
-        confidence_method=payload.successor_proposal.confidence_method,
-        effective_from=payload.successor_proposal.effective_from,
-        effective_to=payload.successor_proposal.effective_to,
     )
     command = SupersedeAtomicRequest(
         predecessor_id=assertion_id,
-        successor_proposal=successor,
+        successor_proposal=_build_assertion_proposal(payload.successor_proposal),
         proposal_ctx=_authority_context(proposer_principal.user.username, "proposer", request),
         determination_ctx=_authority_context(reviewer.username, "acceptor", request),
         expected_sequence=payload.expected_sequence,

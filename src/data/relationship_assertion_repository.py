@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import NoReturn, cast
@@ -414,6 +415,22 @@ def _event_orm(event: AssertionEvent) -> RelationshipAssertionEventORM:
     )
 
 
+def _evidence_orm(evidence: EvidenceRecord) -> RelationshipEvidenceORM:
+    return RelationshipEvidenceORM(
+        id=evidence.evidence_id,
+        source_ref=evidence.source_ref,
+        content_sha256=evidence.content_sha256,
+        media_type=evidence.media_type,
+        observed_at=evidence.observed_at,
+        issued_at=evidence.issued_at,
+        visibility=evidence.visibility,
+        licensing=evidence.licensing,
+        reuse_policy=evidence.reuse_policy,
+        custody_id=evidence.custody_id,
+        recorded_at=evidence.recorded_at,
+    )
+
+
 def _plan_repository_transition(
     request: RepositoryTransitionRequest,
     current: LifecycleState,
@@ -474,7 +491,7 @@ class RelationshipAssertionRepository:
             return
         raw_conn = getattr(connection.connection, "dbapi_connection", None)
         if raw_conn is not None and not getattr(raw_conn, "in_transaction", True):
-            connection.exec_driver_sql("BEGIN")
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
 
     def _assertion_exists_id_only(self, assertion_id: str) -> bool:
         """Check assertion presence by primary key only without loading parent payload columns."""
@@ -620,14 +637,44 @@ class RelationshipAssertionRepository:
         event_id: str | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
         """Create an assertion + Proposed event, or return the existing identical proposal."""
+        return self._execute_propose(proposal, ctx, event_id=event_id, authority=None)
+
+    def _execute_propose(
+        self,
+        proposal: AssertionProposal,
+        ctx: AuthorityContext,
+        *,
+        event_id: str | None = None,
+        authority: ResourceAuthorityScope | None = None,
+    ) -> tuple[Assertion, AssertionEvent]:
+        """Canonical proposal lifecycle primitive shared by trusted raw and scoped entrypoints."""
+        if authority is not None:
+            authority.require_principal(ctx.actor_id)
         validate_authority(ctx, "proposer")
-        existing = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
-        if existing is not None:
-            return self._existing_proposal(existing, proposal, ctx)
+
+        if authority is not None:
+            if self._assertion_exists_id_only(proposal.assertion_id):
+                self._require_assertion_authority(proposal.assertion_id, authority, conflict=True)
+                existing = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
+                if existing is None:  # pragma: no cover - defensive guard
+                    raise ResourceAccessDeniedError("Resource access denied")
+                return self._existing_proposal(existing, proposal, ctx)
+            self._ensure_sqlite_enclosing_transaction()
+        else:
+            existing = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
+            if existing is not None:
+                return self._existing_proposal(existing, proposal, ctx)
 
         stamp = self._next_assertion_time(proposal.assertion_id)
         assertion, event = plan_propose(proposal, ctx, recorded_at=stamp, event_id=event_id)
-        return self._insert_new_proposal(assertion, event, proposal, ctx)
+        return self._insert_new_proposal(
+            assertion,
+            event,
+            proposal,
+            ctx,
+            reuse_existing=True,
+            authority=authority,
+        )
 
     def _propose_new(
         self,
@@ -635,8 +682,12 @@ class RelationshipAssertionRepository:
         ctx: AuthorityContext,
         *,
         after: datetime,
+        authority: ResourceAuthorityScope | None = None,
+        inherited_binding: AssertionResourceAuthorityORM | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
         """Insert a new proposal without adopting an idempotent race winner."""
+        if authority is not None:
+            authority.require_principal(ctx.actor_id)
         validate_authority(ctx, "proposer")
         stamp = self._next_assertion_time(proposal.assertion_id, after=after)
         assertion, event = plan_propose(proposal, ctx, recorded_at=stamp)
@@ -646,6 +697,8 @@ class RelationshipAssertionRepository:
             proposal,
             ctx,
             reuse_existing=False,
+            authority=authority,
+            inherited_binding=inherited_binding,
         )
 
     def _append_event(
@@ -683,9 +736,26 @@ class RelationshipAssertionRepository:
 
     def transition(self, request: RepositoryTransitionRequest) -> AssertionEvent:
         """Plan and append a matrix transition under the concurrency guard."""
+        return self._execute_transition(request, authority=None)
+
+    def _execute_transition(
+        self,
+        request: RepositoryTransitionRequest,
+        *,
+        authority: ResourceAuthorityScope | None = None,
+    ) -> AssertionEvent:
+        """Canonical transition primitive with registry-only preflight before parent row locking."""
+        if authority is not None:
+            authority.require_principal(request.ctx.actor_id)
         if request.to_state == "Superseded":
             raise IllegalTransition("Superseded is available only through supersede_atomic")
+        if authority is not None:
+            # Cheap immutable-registry preflight prevents absent/unresolved/foreign targets from locking rows.
+            self._require_assertion_authority(request.assertion_id, authority)
+            self._ensure_sqlite_enclosing_transaction()
         self._lock_assertions(request.assertion_id)
+        if authority is not None:
+            self._require_assertion_authority(request.assertion_id, authority)
         current, proposer_actor_id, _tail = self._stream_summary(request.assertion_id)
         stamp = self._next_assertion_time(request.assertion_id)
         event = _plan_repository_transition(
@@ -699,16 +769,41 @@ class RelationshipAssertionRepository:
 
     def register_evidence(self, request: RegisterEvidenceRequest) -> tuple[EvidenceRecord, EvidenceLink]:
         """Register immutable evidence (digest-validated) and an append-only polarity link."""
-        self._lock_assertions(request.assertion_id)
-        stamp = self._next_assertion_time(request.assertion_id)
-        normalized = validate_evidence_record(_with_recorded_at(request.evidence, stamp))
-        link = self._plan_evidence_link(request, normalized, stamp)
-        stored_evidence = self._upsert_evidence(normalized)
-        existing = self._find_evidence_link(request.assertion_id, normalized.evidence_id)
-        if existing is not None:
-            return self._reuse_evidence_link(existing, request.polarity)
-        self._insert_evidence_link(link)
-        return stored_evidence, link
+        return self._execute_register_evidence(request, authority=None)
+
+    def _execute_register_evidence(
+        self,
+        request: RegisterEvidenceRequest,
+        *,
+        authority: ResourceAuthorityScope | None = None,
+    ) -> tuple[EvidenceRecord, EvidenceLink]:
+        """Canonical evidence registration primitive with pre-lock authority preflight."""
+        if authority is not None:
+            authority.require_principal(request.ctx.actor_id)
+            preflight_assertion = self._require_assertion_authority(request.assertion_id, authority)
+            if self._evidence_exists_id_only(request.evidence.evidence_id):
+                self._require_evidence_authority(request.evidence.evidence_id, authority, preflight_assertion)
+            self._ensure_sqlite_enclosing_transaction()
+
+        command_ctx = self._session.begin_nested() if authority is not None else nullcontext()
+        with command_ctx:
+            self._lock_assertions(request.assertion_id)
+            assertion_binding = (
+                self._require_assertion_authority(request.assertion_id, authority) if authority is not None else None
+            )
+            stamp = self._next_assertion_time(request.assertion_id)
+            normalized = validate_evidence_record(_with_recorded_at(request.evidence, stamp))
+            link = self._plan_evidence_link(request, normalized, stamp)
+            stored_evidence = self._upsert_evidence(
+                normalized,
+                authority=authority,
+                assertion_binding=assertion_binding,
+            )
+            existing = self._find_evidence_link(request.assertion_id, normalized.evidence_id)
+            if existing is not None:
+                return self._reuse_evidence_link(existing, request.polarity)
+            self._insert_evidence_link(link)
+            return stored_evidence, link
 
     def _plan_evidence_link(
         self,
@@ -781,16 +876,58 @@ class RelationshipAssertionRepository:
         request: SupersedeAtomicRequest,
     ) -> tuple[Assertion, AssertionEvent, AssertionEvent, AssertionEvent]:
         """Atomically accept a successor and supersede the predecessor."""
+        return self._execute_supersede_atomic(request)
+
+    def _preflight_supersede_authority(
+        self,
+        request: SupersedeAtomicRequest,
+        determination_authority: ResourceAuthorityScope,
+        proposal_authority: ResourceAuthorityScope,
+    ) -> None:
+        """Verify dual-principal scope and immutable registry ownership BEFORE acquiring graph locks."""
+        determination_authority.require_principal(request.determination_ctx.actor_id)
+        proposal_authority.require_principal(request.proposal_ctx.actor_id)
+        if not determination_authority.same_resource_boundary(proposal_authority):
+            raise ResourceAccessDeniedError("Resource access denied")
+        preflight_pred = self._require_assertion_authority(request.predecessor_id, determination_authority)
+        if not proposal_authority.matches_binding(preflight_pred):
+            raise ResourceAccessDeniedError("Resource access denied")
+        successor_id = request.successor_proposal.assertion_id
+        if successor_id != request.predecessor_id and self._assertion_exists_id_only(successor_id):
+            self._require_assertion_authority(successor_id, proposal_authority, conflict=True)
+
+    def _execute_supersede_atomic(
+        self,
+        request: SupersedeAtomicRequest,
+        *,
+        determination_authority: ResourceAuthorityScope | None = None,
+        proposal_authority: ResourceAuthorityScope | None = None,
+    ) -> tuple[Assertion, AssertionEvent, AssertionEvent, AssertionEvent]:
+        """Canonical atomic supersession primitive with registry preflight before whole-graph locking."""
+        if determination_authority is not None:
+            if proposal_authority is None:
+                raise ResourceAccessDeniedError("Resource access denied")
+            self._preflight_supersede_authority(request, determination_authority, proposal_authority)
+            self._ensure_sqlite_enclosing_transaction()
+
         # Savepoint so a late failure releases graph locks without losing unrelated outer work.
         with self._session.begin_nested():
             self._lock_supersession_graph()
             self._lock_assertions(request.predecessor_id, request.successor_proposal.assertion_id)
+            pred_binding: AssertionResourceAuthorityORM | None = None
+            if determination_authority is not None:
+                assert proposal_authority is not None
+                pred_binding = self._require_assertion_authority(request.predecessor_id, determination_authority)
+                if not proposal_authority.matches_binding(pred_binding):
+                    raise ResourceAccessDeniedError("Resource access denied")
             pred_state, pred_proposer_actor_id, pred_tail = self._stream_summary(request.predecessor_id)
-            self._validate_supersede_preconditions(request, pred_state)
+            self._validate_supersede_preconditions(request, pred_state, authority=proposal_authority)
             successor, propose_event = self._propose_new(
                 request.successor_proposal,
                 request.proposal_ctx,
                 after=pred_tail,
+                authority=proposal_authority,
+                inherited_binding=pred_binding,
             )
             accept_timing = TransitionTiming(
                 1,
@@ -1233,95 +1370,24 @@ class RelationshipAssertionRepository:
         *,
         event_id: str | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
-        """Atomically create an assertion + Proposed event + registry binding, or reuse same-scope proposal."""
-        authority.require_principal(ctx.actor_id)
-        validate_authority(ctx, "proposer")
-        if self._assertion_exists_id_only(proposal.assertion_id):
-            self._require_assertion_authority(proposal.assertion_id, authority, conflict=True)
-            existing = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
-            if existing is None:  # pragma: no cover - defensive guard
-                raise ResourceAccessDeniedError("Resource access denied")
-            return self._existing_proposal(existing, proposal, ctx)
-
-        self._ensure_sqlite_enclosing_transaction()
-        stamp = self._next_assertion_time(proposal.assertion_id)
-        assertion, event = plan_propose(proposal, ctx, recorded_at=stamp, event_id=event_id)
-        return self._insert_new_proposal_with_authority(
-            assertion,
-            event,
-            proposal,
-            ctx,
-            authority,
-            reuse_existing=True,
-        )
-
-    def _propose_new_with_authority(
-        self,
-        proposal: AssertionProposal,
-        ctx: AuthorityContext,
-        authority: ResourceAuthorityScope,
-        *,
-        after: datetime,
-        inherited_binding: AssertionResourceAuthorityORM,
-    ) -> tuple[Assertion, AssertionEvent]:
-        """Insert a successor proposal with inherited ownership without reusing an existing row."""
-        authority.require_principal(ctx.actor_id)
-        validate_authority(ctx, "proposer")
-        stamp = self._next_assertion_time(proposal.assertion_id, after=after)
-        assertion, event = plan_propose(proposal, ctx, recorded_at=stamp)
-        return self._insert_new_proposal_with_authority(
-            assertion,
-            event,
-            proposal,
-            ctx,
-            authority,
-            reuse_existing=False,
-            inherited_binding=inherited_binding,
-        )
+        """Scoped entrypoint delegating to canonical ``_execute_propose``."""
+        return self._execute_propose(proposal, ctx, event_id=event_id, authority=authority)
 
     def _transition_with_authority(
         self,
         request: RepositoryTransitionRequest,
         authority: ResourceAuthorityScope,
     ) -> AssertionEvent:
-        """Authorize target assertion under parent row lock before state inspection and transition."""
-        authority.require_principal(request.ctx.actor_id)
-        if request.to_state == "Superseded":
-            raise IllegalTransition("Superseded is available only through supersede_atomic")
-        self._ensure_sqlite_enclosing_transaction()
-        self._lock_assertions(request.assertion_id)
-        self._require_assertion_authority(request.assertion_id, authority)
-        current, proposer_actor_id, _tail = self._stream_summary(request.assertion_id)
-        stamp = self._next_assertion_time(request.assertion_id)
-        event = _plan_repository_transition(
-            request,
-            current,
-            stamp,
-            proposer_actor_id,
-            self._successor_chain_lookup,
-        )
-        return self._append_event(request.assertion_id, event, expected_sequence=request.expected_sequence)
+        """Scoped entrypoint delegating to canonical ``_execute_transition``."""
+        return self._execute_transition(request, authority=authority)
 
     def _register_evidence_with_authority(
         self,
         request: RegisterEvidenceRequest,
         authority: ResourceAuthorityScope,
     ) -> tuple[EvidenceRecord, EvidenceLink]:
-        """Atomically register evidence + authority binding + link inside one outer savepoint."""
-        authority.require_principal(request.ctx.actor_id)
-        self._ensure_sqlite_enclosing_transaction()
-        with self._session.begin_nested():
-            self._lock_assertions(request.assertion_id)
-            assertion_binding = self._require_assertion_authority(request.assertion_id, authority)
-            stamp = self._next_assertion_time(request.assertion_id)
-            normalized = validate_evidence_record(_with_recorded_at(request.evidence, stamp))
-            link = self._plan_evidence_link(request, normalized, stamp)
-            stored_evidence = self._upsert_evidence_with_authority(normalized, authority, assertion_binding)
-            existing = self._find_evidence_link(request.assertion_id, normalized.evidence_id)
-            if existing is not None:
-                return self._reuse_evidence_link(existing, request.polarity)
-            self._insert_evidence_link(link)
-            return stored_evidence, link
+        """Scoped entrypoint delegating to canonical ``_execute_register_evidence``."""
+        return self._execute_register_evidence(request, authority=authority)
 
     def _supersede_atomic_with_authority(
         self,
@@ -1330,61 +1396,12 @@ class RelationshipAssertionRepository:
         determination_authority: ResourceAuthorityScope,
         proposal_authority: ResourceAuthorityScope,
     ) -> tuple[Assertion, AssertionEvent, AssertionEvent, AssertionEvent]:
-        """Atomically authorize dual principals, inherit predecessor binding, and supersede."""
-        determination_authority.require_principal(request.determination_ctx.actor_id)
-        proposal_authority.require_principal(request.proposal_ctx.actor_id)
-        if not determination_authority.same_resource_boundary(proposal_authority):
-            raise ResourceAccessDeniedError("Resource access denied")
-        self._ensure_sqlite_enclosing_transaction()
-        with self._session.begin_nested():
-            self._lock_supersession_graph()
-            self._lock_assertions(request.predecessor_id, request.successor_proposal.assertion_id)
-            pred_binding = self._require_assertion_authority(request.predecessor_id, determination_authority)
-            if not proposal_authority.matches_binding(pred_binding):
-                raise ResourceAccessDeniedError("Resource access denied")
-            pred_state, pred_proposer_actor_id, pred_tail = self._stream_summary(request.predecessor_id)
-            self._validate_supersede_preconditions(request, pred_state, authority=determination_authority)
-            successor, propose_event = self._propose_new_with_authority(
-                request.successor_proposal,
-                request.proposal_ctx,
-                proposal_authority,
-                after=pred_tail,
-                inherited_binding=pred_binding,
-            )
-            accept_timing = TransitionTiming(
-                1,
-                request.accept_rationale,
-                self._next_assertion_time(successor.assertion_id),
-            )
-            accept_event = plan_accept(
-                successor.assertion_id,
-                "Proposed",
-                request.determination_ctx,
-                timing=accept_timing,
-                proposer_actor_id=request.proposal_ctx.actor_id,
-            )
-            self._append_event(successor.assertion_id, accept_event, expected_sequence=1)
-            supersede_stamp = self._next_assertion_time(
-                request.predecessor_id,
-                after=accept_event.recorded_at,
-            )
-            supersede_event = _plan_repository_transition(
-                RepositoryTransitionRequest(
-                    assertion_id=request.predecessor_id,
-                    to_state="Superseded",
-                    ctx=request.determination_ctx,
-                    expected_sequence=request.expected_sequence,
-                    rationale=request.rationale,
-                    successor_assertion_id=successor.assertion_id,
-                ),
-                pred_state,
-                supersede_stamp,
-                pred_proposer_actor_id,
-                self._successor_chain_lookup,
-            )
-            self._append_event(request.predecessor_id, supersede_event, expected_sequence=request.expected_sequence)
-            self._session.flush()
-        return successor, propose_event, accept_event, supersede_event
+        """Scoped entrypoint delegating to canonical ``_execute_supersede_atomic``."""
+        return self._execute_supersede_atomic(
+            request,
+            determination_authority=determination_authority,
+            proposal_authority=proposal_authority,
+        )
 
     def _current_state_with_authority(
         self,
@@ -1442,6 +1459,39 @@ class RelationshipAssertionRepository:
             raise error
         return domain, events[0]
 
+    def _handle_proposal_integrity_error(
+        self,
+        exc: IntegrityError,
+        proposal: AssertionProposal,
+        ctx: AuthorityContext,
+        *,
+        reuse_existing: bool,
+        authority: ResourceAuthorityScope | None,
+    ) -> tuple[Assertion, AssertionEvent]:
+        """Resolve proposal insert IntegrityError with race-winner authorization before inspection."""
+        if authority is not None:
+            if not self._assertion_exists_id_only(proposal.assertion_id):
+                raise ValidationError(
+                    f"assertion proposal violated persistence integrity constraints for {proposal.assertion_id}"
+                ) from exc
+            self._require_assertion_authority(proposal.assertion_id, authority, conflict=True)
+        if not reuse_existing:
+            raise ConcurrencyConflict(
+                f"concurrent successor proposal insert conflicted for {proposal.assertion_id}"
+            ) from exc
+        raced = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
+        if raced is None:
+            if authority is not None:
+                raise ResourceAuthorityConflictError("Resource access denied") from exc
+            raise ValidationError(f"propose failed for {proposal.assertion_id}: {exc}") from exc
+        return self._existing_proposal(
+            raced,
+            proposal,
+            ctx,
+            exc=exc,
+            missing_event_suffix=" after conflict",
+        )
+
     def _insert_new_proposal(
         self,
         assertion: Assertion,
@@ -1450,70 +1500,30 @@ class RelationshipAssertionRepository:
         ctx: AuthorityContext,
         *,
         reuse_existing: bool = True,
-    ) -> tuple[Assertion, AssertionEvent]:
-        try:
-            with self._session.begin_nested():
-                self._session.add(_assertion_orm(assertion))
-                self._session.flush()
-                self._insert_event_orm(event)
-                self._session.flush()
-        except IntegrityError as exc:
-            if not reuse_existing:
-                raise ConcurrencyConflict(
-                    f"concurrent successor proposal insert conflicted for {proposal.assertion_id}"
-                ) from exc
-            raced = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
-            if raced is None:
-                raise ValidationError(f"propose failed for {proposal.assertion_id}: {exc}") from exc
-            return self._existing_proposal(
-                raced,
-                proposal,
-                ctx,
-                exc=exc,
-                missing_event_suffix=" after conflict",
-            )
-        return assertion, event
-
-    def _insert_new_proposal_with_authority(
-        self,
-        assertion: Assertion,
-        event: AssertionEvent,
-        proposal: AssertionProposal,
-        ctx: AuthorityContext,
-        authority: ResourceAuthorityScope,
-        *,
-        reuse_existing: bool,
+        authority: ResourceAuthorityScope | None = None,
         inherited_binding: AssertionResourceAuthorityORM | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
-        """Atomically insert assertion + Proposed event + registry binding with race-winner authorization."""
+        """Canonical atomic assertion + Proposed event (+ optional authority binding) insert."""
         try:
             with self._session.begin_nested():
                 self._session.add(_assertion_orm(assertion))
                 self._session.flush()
                 self._insert_event_orm(event)
                 self._session.flush()
-                self._add_assertion_binding(assertion.assertion_id, authority, inherited_binding=inherited_binding)
-                self._session.flush()
+                if authority is not None:
+                    self._add_assertion_binding(
+                        assertion.assertion_id,
+                        authority,
+                        inherited_binding=inherited_binding,
+                    )
+                    self._session.flush()
         except IntegrityError as exc:
-            if not self._assertion_exists_id_only(proposal.assertion_id):
-                raise ValidationError(
-                    f"assertion proposal violated persistence integrity constraints for {proposal.assertion_id}"
-                ) from exc
-            # Authorize the race winner BEFORE inspecting payload or surfacing any conflict details.
-            self._require_assertion_authority(proposal.assertion_id, authority, conflict=True)
-            if not reuse_existing:
-                raise ConcurrencyConflict(
-                    f"concurrent successor proposal insert conflicted for {proposal.assertion_id}"
-                ) from exc
-            raced = self._session.get(RelationshipAssertionORM, proposal.assertion_id)
-            if raced is None:  # pragma: no cover - defensive guard
-                raise ResourceAuthorityConflictError("Resource access denied") from exc
-            return self._existing_proposal(
-                raced,
+            return self._handle_proposal_integrity_error(
+                exc,
                 proposal,
                 ctx,
-                exc=exc,
-                missing_event_suffix=" after conflict",
+                reuse_existing=reuse_existing,
+                authority=authority,
             )
         return assertion, event
 
@@ -1526,16 +1536,18 @@ class RelationshipAssertionRepository:
     ) -> None:
         _validate_supersede_state(request.predecessor_id, pred_state)
         _validate_supersede_ids(request)
+        successor_id = request.successor_proposal.assertion_id
+        successor_exists = self._assertion_exists_id_only(successor_id)
+        # Authorize any existing successor BEFORE scanning its lifecycle stream for cycles.
+        if successor_exists and authority is not None:
+            self._require_assertion_authority(successor_id, authority, conflict=True)
         assert_no_cycle(
             request.predecessor_id,
-            request.successor_proposal.assertion_id,
+            successor_id,
             self._successor_chain_lookup,
         )
         _validate_supersede_sequence(request, self._max_sequence(request.predecessor_id))
-        successor_id = request.successor_proposal.assertion_id
-        if self._assertion_exists_id_only(successor_id):
-            if authority is not None:
-                self._require_assertion_authority(successor_id, authority, conflict=True)
+        if successor_exists:
             raise ValidationError(f"successor assertion {successor_id} already exists")
 
     def _lock_assertions(self, *assertion_ids: str) -> None:
@@ -1597,83 +1609,65 @@ class RelationshipAssertionRepository:
     def _insert_event_orm(self, event: AssertionEvent) -> None:
         self._session.add(_event_orm(event))
 
-    def _upsert_evidence_with_authority(
+    def _validate_existing_evidence(
+        self,
+        row: RelationshipEvidenceORM | None,
+        evidence: EvidenceRecord,
+        *,
+        exc: IntegrityError | None = None,
+    ) -> EvidenceRecord:
+        if row is None:
+            error = ResourceAuthorityConflictError("Resource access denied")
+            if exc is not None:
+                raise error from exc
+            raise error
+        domain = _evidence_from_orm(row)
+        if _evidence_identity_tuple(domain) != _evidence_identity_tuple(evidence):
+            _raise_validation(
+                f"evidence {evidence.evidence_id} already exists with different metadata",
+                exc,
+            )
+        return domain
+
+    def _upsert_evidence(
         self,
         evidence: EvidenceRecord,
-        authority: ResourceAuthorityScope,
-        assertion_binding: AssertionResourceAuthorityORM,
+        *,
+        authority: ResourceAuthorityScope | None = None,
+        assertion_binding: AssertionResourceAuthorityORM | None = None,
     ) -> EvidenceRecord:
-        """Atomically insert evidence + registry binding, or reuse same-scope compatible evidence."""
-        if self._evidence_exists_id_only(evidence.evidence_id):
-            self._require_evidence_authority(evidence.evidence_id, authority, assertion_binding)
-            existing = self._session.get(RelationshipEvidenceORM, evidence.evidence_id)
-            if existing is None:  # pragma: no cover - defensive guard
-                raise ResourceAuthorityConflictError("Resource access denied")
-            domain = _evidence_from_orm(existing)
-            if _evidence_identity_tuple(domain) != _evidence_identity_tuple(evidence):
-                raise ValidationError(f"evidence {evidence.evidence_id} already exists with different metadata")
-            return domain
-
-        try:
-            with self._session.begin_nested():
-                self._session.add(
-                    RelationshipEvidenceORM(
-                        id=evidence.evidence_id,
-                        source_ref=evidence.source_ref,
-                        content_sha256=evidence.content_sha256,
-                        media_type=evidence.media_type,
-                        observed_at=evidence.observed_at,
-                        issued_at=evidence.issued_at,
-                        visibility=evidence.visibility,
-                        licensing=evidence.licensing,
-                        reuse_policy=evidence.reuse_policy,
-                        custody_id=evidence.custody_id,
-                        recorded_at=evidence.recorded_at,
-                    )
+        """Canonical evidence upsert (+ optional atomic authority binding and race-winner auth)."""
+        if authority is not None:
+            assert assertion_binding is not None
+            if self._evidence_exists_id_only(evidence.evidence_id):
+                self._require_evidence_authority(evidence.evidence_id, authority, assertion_binding)
+                return self._validate_existing_evidence(
+                    self._session.get(RelationshipEvidenceORM, evidence.evidence_id),
+                    evidence,
                 )
-                self._session.flush()
-                self._add_evidence_binding(evidence.evidence_id, authority)
-                self._session.flush()
-        except IntegrityError as exc:
-            if not self._evidence_exists_id_only(evidence.evidence_id):
-                raise ValidationError(
-                    f"evidence registration violated persistence integrity constraints for {evidence.evidence_id}"
-                ) from exc
-            # Authorize concurrent race winner BEFORE loading or comparing evidence metadata.
-            self._require_evidence_authority(evidence.evidence_id, authority, assertion_binding)
-            raced = self._session.get(RelationshipEvidenceORM, evidence.evidence_id)
-            if raced is None:  # pragma: no cover - defensive guard
-                raise ResourceAuthorityConflictError("Resource access denied") from exc
-            domain = _evidence_from_orm(raced)
-            if _evidence_identity_tuple(domain) != _evidence_identity_tuple(evidence):
-                raise ValidationError(
-                    f"evidence {evidence.evidence_id} already exists with different metadata"
-                ) from exc
-            return domain
-        return evidence
+            try:
+                with self._session.begin_nested():
+                    self._session.add(_evidence_orm(evidence))
+                    self._session.flush()
+                    self._add_evidence_binding(evidence.evidence_id, authority)
+                    self._session.flush()
+            except IntegrityError as exc:
+                if not self._evidence_exists_id_only(evidence.evidence_id):
+                    raise ValidationError(
+                        f"evidence registration violated persistence integrity constraints for {evidence.evidence_id}"
+                    ) from exc
+                self._require_evidence_authority(evidence.evidence_id, authority, assertion_binding)
+                return self._validate_existing_evidence(
+                    self._session.get(RelationshipEvidenceORM, evidence.evidence_id),
+                    evidence,
+                    exc=exc,
+                )
+            return evidence
 
-    def _upsert_evidence(self, evidence: EvidenceRecord) -> EvidenceRecord:
         existing = self._session.get(RelationshipEvidenceORM, evidence.evidence_id)
         if existing is not None:
-            domain = _evidence_from_orm(existing)
-            if _evidence_identity_tuple(domain) != _evidence_identity_tuple(evidence):
-                raise ValidationError(f"evidence {evidence.evidence_id} already exists with different metadata")
-            return domain
-        self._session.add(
-            RelationshipEvidenceORM(
-                id=evidence.evidence_id,
-                source_ref=evidence.source_ref,
-                content_sha256=evidence.content_sha256,
-                media_type=evidence.media_type,
-                observed_at=evidence.observed_at,
-                issued_at=evidence.issued_at,
-                visibility=evidence.visibility,
-                licensing=evidence.licensing,
-                reuse_policy=evidence.reuse_policy,
-                custody_id=evidence.custody_id,
-                recorded_at=evidence.recorded_at,
-            )
-        )
+            return self._validate_existing_evidence(existing, evidence)
+        self._session.add(_evidence_orm(evidence))
         self._session.flush()
         return evidence
 

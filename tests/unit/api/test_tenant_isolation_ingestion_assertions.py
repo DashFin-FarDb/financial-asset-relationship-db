@@ -344,12 +344,16 @@ class TestAssertionCommandTenantIsolation:
         )
         assert unbound_resp.status_code == 403
 
+        # Explicitly bound principal still fails closed with 403 when X-Tenant-ID mismatches server binding.
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha")
+        bound_alpha_token = _tenant_token("proposer_a", "tenant-alpha")
         denied_resp = client.post(
             "/api/assertions",
             json=_proposal_payload(str(uuid4())),
-            headers={**_headers(default_token), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(bound_alpha_token), "X-Tenant-ID": "tenant-beta"},
         )
         assert denied_resp.status_code == 403
+        monkeypatch.delenv("TENANT_USER_BINDINGS", raising=False)
 
         # Ingestion routes also preserve default-tenant behavior (including idempotency replay) when disabled.
         batch_payload = [

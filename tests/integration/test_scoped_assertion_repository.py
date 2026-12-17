@@ -1,14 +1,13 @@
 """Stage C3 qualification tests for ScopedAssertionRepository (SQLite + PostgreSQL 15/16).
 
 Verifies:
-- ResourceAuthorityScope validation and absence of get_as_of() before Stage C4.
-- SQLite enclosing outer transaction semantics before first savepoint and outer-work retention.
+- ResourceAuthorityScope validation (including ASCII-before-casefolding) and absence of get_as_of() before C4.
+- SQLite enclosing outer transaction semantics and outer-work retention across late failures.
 - 10-table durable state snapshots (7 GRAC + asset_relationships + 2 C2 authority registries).
-- Ordinary and concurrent race-winner authorization (propose, register_evidence, supersede_atomic).
-- Pre-state-inspection authorization, sanitized integrity errors, and supersession ownership inheritance.
-- Strengthened AST architecture guard preventing raw repository or direct ORM writes in command handlers.
-- Attested disposable PostgreSQL 15/16 contention, race-winner rechecks, rollbacks, and 10-table readback
-  using actual restricted runtime logins (fardb_login_graph) over ledger-built databases.
+- Pre-lock registry preflight preventing absent/unresolved/foreign targets from taking graph or row locks.
+- Ordinary and genuinely contended PostgreSQL 15/16 races (propose, register_evidence, supersede_atomic)
+  across same-scope, foreign, and unresolved raw winners using restricted runtime login (fardb_login_graph).
+- Strengthened AST architecture guard preventing raw repository, _raw escape, or direct ORM writes in handlers.
 """
 
 from __future__ import annotations
@@ -16,22 +15,25 @@ from __future__ import annotations
 import ast
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, select, text
+from sqlalchemy import create_engine, func, select, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from src.data.database import create_engine_from_url, create_session_factory, init_db
 from src.data.db_models import AssetORM
 from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES, RelationshipAssertionORM
 from src.data.relationship_assertion_repository import (
+    _SUPERSESSION_LOCK_NAMESPACE,
+    _SUPERSESSION_LOCK_RESOURCE,
     RegisterEvidenceRequest,
     RelationshipAssertionRepository,
     RepositoryTransitionRequest,
@@ -46,7 +48,6 @@ from src.data.resource_authority import (
 from src.data.resource_authority_db_models import (
     RESOURCE_AUTHORITY_TABLE_NAMES,
     AssertionResourceAuthorityORM,
-    EvidenceResourceAuthorityORM,
 )
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import (
@@ -54,7 +55,6 @@ from src.governance.relationship_assertion import (
     AuthorityContext,
     ConcurrencyConflict,
     EvidenceRecord,
-    ValidationError,
 )
 
 pytestmark = pytest.mark.integration
@@ -63,8 +63,31 @@ _UTC = timezone.utc
 _NOW = datetime(2026, 12, 17, 10, 0, 0, tzinfo=_UTC)
 _SHA_A = "a" * 64
 _SHA_B = "b" * 64
+_SHA_C = "c" * 64
 _TEN_TABLES: tuple[str, ...] = (*GRAC_TABLE_NAMES, "asset_relationships", *RESOURCE_AUTHORITY_TABLE_NAMES)
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+_PG_CONNECT_ARGS = {"connect_timeout": 5, "options": "-c statement_timeout=15000 -c lock_timeout=10000"}
+_FORBIDDEN_RAW_SYMBOLS = frozenset(
+    {
+        "RelationshipAssertionRepository",
+        "RelationshipAssertionORM",
+        "RelationshipAssertionEventORM",
+        "RelationshipEvidenceORM",
+        "RelationshipAssertionEvidenceORM",
+        "AssertionResourceAuthorityORM",
+        "EvidenceResourceAuthorityORM",
+    }
+)
+_FORBIDDEN_SESSION_METHODS = frozenset({"add", "add_all", "execute", "merge", "delete", "flush", "commit"})
+
+
+@dataclass(frozen=True, slots=True)
+class _PgClusterContext:
+    """Target URLs and session factory for one disposable PostgreSQL qualification database."""
+
+    target_url: str
+    runtime_url: str
+    session_factory: sessionmaker[Session]
 
 
 def _ten_table_snapshot(session: Session) -> dict[str, list[tuple[object, ...]]]:
@@ -76,6 +99,19 @@ def _ten_table_snapshot(session: Session) -> dict[str, list[tuple[object, ...]]]
         pk_cols = list(table.primary_key.columns)
         snapshot[table_name] = [tuple(row) for row in session.execute(select(table).order_by(*pk_cols)).all()]
     return snapshot
+
+
+def _make_outer_asset(asset_id: str) -> AssetORM:
+    """Build an unrelated AssetORM row used to prove outer-transaction work survives caught savepoint rollbacks."""
+    return AssetORM(
+        id=asset_id,
+        symbol=asset_id[:10],
+        name=f"Outer {asset_id}",
+        asset_class="equity",
+        sector="Tech",
+        price=10.0,
+        currency="USD",
+    )
 
 
 def _proposal(
@@ -142,6 +178,37 @@ def _shared_scope(principal_id: str, tag: str = "shared") -> ResourceAuthoritySc
     )
 
 
+def _accept_request(assertion_id: str, actor_id: str, rationale: str = "accept") -> RepositoryTransitionRequest:
+    """Build a standard sequence-1 acceptance transition request."""
+    return RepositoryTransitionRequest(
+        assertion_id=assertion_id,
+        to_state="Accepted",
+        ctx=_ctx(actor_id, "acceptor"),
+        expected_sequence=1,
+        rationale=rationale,
+    )
+
+
+def _supersede_request(
+    predecessor_id: str,
+    successor_id: str,
+    *,
+    proposer: str,
+    reviewer: str,
+    proposition: str = "Superseding Proposition",
+    rationale: str = "supersede",
+) -> SupersedeAtomicRequest:
+    """Build a standard sequence-2 atomic supersession request."""
+    return SupersedeAtomicRequest(
+        predecessor_id=predecessor_id,
+        successor_proposal=_proposal(successor_id, proposition=proposition),
+        proposal_ctx=_ctx(proposer, "proposer"),
+        determination_ctx=_ctx(reviewer, "acceptor"),
+        expected_sequence=2,
+        rationale=rationale,
+    )
+
+
 @pytest.fixture
 def sqlite_engine(tmp_path: Path) -> Iterator[Engine]:
     """Create a fresh initialized SQLite store per test."""
@@ -159,8 +226,20 @@ class TestResourceAuthorityScopeContract:
 
     @staticmethod
     def test_scope_validation_and_reserved_default_rejection() -> None:
-        """Reserved default, malformed tenants, NULs, and invalid class/owner pairings fail closed."""
-        for bad_tenant in ("default", "DEFAULT", "", "   ", "bad tenant", "a\x00b", "t" * 65, "١tenant", "-abc"):
+        """Reserved default, non-ASCII casefold aliases, malformed tenants, and NULs fail closed."""
+        bad_tenants = (
+            "default",
+            "DEFAULT",
+            "",
+            "   ",
+            "bad tenant",
+            "a\x00b",
+            "t" * 65,
+            "١tenant",
+            "-abc",
+            "\u212aey-tenant",
+        )
+        for bad_tenant in bad_tenants:
             with pytest.raises(ResourceAccessDeniedError):
                 normalize_canonical_tenant_id(bad_tenant)
 
@@ -195,120 +274,254 @@ class TestResourceAuthorityScopeContract:
             assert not hasattr(repo, "get_as_of")
 
 
+def _run_late_failure_rollback_matrix(
+    sf: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    accepted_assertion_id: str,
+    prefix: str,
+) -> None:
+    """Prove late proposal, binding, evidence-link, and supersession rollbacks preserve outer AssetORM work."""
+    alpha_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
+    alpha_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
+    outer_assets = [f"{prefix}_PROP", f"{prefix}_BIND", f"{prefix}_EV", f"{prefix}_SUP"]
+
+    with sf() as before_session:
+        before_snap = _ten_table_snapshot(before_session)
+
+    # 1. Late proposal event failure (after parent row flushed).
+    with sf() as session:
+        session.add(_make_outer_asset(outer_assets[0]))
+        session.flush()
+        repo = ScopedAssertionRepository(session, alpha_prop)
+
+        def _fail_event_insert(_event: object) -> None:
+            """Simulate a late failure inserting the Proposed event."""
+            raise ConcurrencyConflict("simulated late proposal event failure")
+
+        monkeypatch.setattr(repo._raw, "_insert_event_orm", _fail_event_insert)  # noqa: SLF001
+        with pytest.raises(ConcurrencyConflict, match="simulated late proposal event failure"):
+            repo.propose(_proposal(str(uuid4())), _ctx("alpha-proposer", "proposer"))
+        session.commit()
+
+    # 2. Late proposal binding failure (after parent + event flushed).
+    with sf() as session:
+        session.add(_make_outer_asset(outer_assets[1]))
+        session.flush()
+        repo = ScopedAssertionRepository(session, alpha_prop)
+
+        def _fail_binding_insert(*_args: object, **_kwargs: object) -> None:
+            """Simulate a late failure staging the assertion authority binding."""
+            raise ConcurrencyConflict("simulated late binding failure")
+
+        monkeypatch.setattr(repo._raw, "_add_assertion_binding", _fail_binding_insert)  # noqa: SLF001
+        with pytest.raises(ConcurrencyConflict, match="simulated late binding failure"):
+            repo.propose(_proposal(str(uuid4())), _ctx("alpha-proposer", "proposer"))
+        session.commit()
+
+    # 3. Late evidence link failure (after brand-new evidence + binding flushed).
+    with sf() as session:
+        session.add(_make_outer_asset(outer_assets[2]))
+        session.flush()
+        repo = ScopedAssertionRepository(session, alpha_prop)
+
+        def _fail_link_insert(_link: object) -> None:
+            """Simulate a late failure inserting the evidence link."""
+            raise ConcurrencyConflict("simulated late link conflict")
+
+        monkeypatch.setattr(repo._raw, "_insert_evidence_link", _fail_link_insert)  # noqa: SLF001
+        with pytest.raises(ConcurrencyConflict, match="simulated late link conflict"):
+            repo.register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=accepted_assertion_id,
+                    evidence=_evidence(str(uuid4()), digest=_SHA_B),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+        session.commit()
+
+    # 4. Late supersession final-event failure (3rd event: after successor parent, binding, Proposed & Accepted).
+    with sf() as session:
+        session.add(_make_outer_asset(outer_assets[3]))
+        session.flush()
+        repo = ScopedAssertionRepository(session, alpha_rev)
+        original_insert_event = repo._raw._insert_event_orm  # noqa: SLF001
+        calls = {"count": 0}
+
+        def _fail_third_event(event: object) -> None:
+            """Fail on the 3rd event (predecessor Superseded) after successor creation & acceptance succeeded."""
+            calls["count"] += 1
+            if calls["count"] == 3:
+                raise ConcurrencyConflict("simulated late supersession final-event failure")
+            original_insert_event(event)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(repo._raw, "_insert_event_orm", _fail_third_event)  # noqa: SLF001
+        with pytest.raises(ConcurrencyConflict, match="simulated late supersession final-event failure"):
+            repo.supersede_atomic(
+                _supersede_request(
+                    accepted_assertion_id,
+                    str(uuid4()),
+                    proposer="alpha-proposer",
+                    reviewer="alpha-reviewer",
+                ),
+                proposal_authority=alpha_prop,
+            )
+        assert calls["count"] == 3
+        session.commit()
+
+    with sf() as verify_session:
+        for asset_id in outer_assets:
+            assert verify_session.get(AssetORM, asset_id) is not None
+        assert _ten_table_snapshot(verify_session) == before_snap
+
+
 class TestScopedRepositorySQLiteQualification:
-    """Qualify SQLite outer-tx rollback, savepoint retention, collisions, evidence, and supersession."""
+    """Qualify SQLite outer rollback, late-failure atomicity, preflight lock avoidance, collisions, and supersession."""
 
     @staticmethod
     def test_sqlite_fresh_session_outer_rollback_leaves_zero_rows(sqlite_engine: Engine) -> None:
-        """Successful scoped propose on a fresh session (after SELECT, no prior DML) rolls back cleanly."""
+        """Successful scoped propose on a fresh session (after SELECT, no prior DML) rolls back all 10 tables."""
         session_factory = create_session_factory(sqlite_engine)
+        with session_factory() as init_session:
+            before_snap = _ten_table_snapshot(init_session)
+
         assertion_id = str(uuid4())
         with session_factory() as session:
-            # Execute a read first so SQLite legacy transaction control has NOT issued BEGIN yet.
             assert session.execute(text("SELECT 1")).scalar_one() == 1
             repo = ScopedAssertionRepository(session, _tenant_scope("tenant-alpha", "alpha-proposer"))
             repo.propose(_proposal(assertion_id), _ctx("alpha-proposer", "proposer"))
             session.rollback()
 
         with session_factory() as verify_session:
-            snap = _ten_table_snapshot(verify_session)
-            assert snap["relationship_assertions"] == []
-            assert snap["relationship_assertion_events"] == []
-            assert snap["assertion_resource_authority"] == []
+            assert _ten_table_snapshot(verify_session) == before_snap
 
     @staticmethod
-    def test_late_evidence_link_failure_rolls_back_evidence_and_binding_retaining_outer_work(
+    def test_late_failure_rollbacks_preserve_outer_work_across_proposal_evidence_and_supersession(
         sqlite_engine: Engine,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A late evidence link conflict rolls back newly inserted evidence + binding while preserving outer DML."""
-        session_factory = create_session_factory(sqlite_engine)
-        assertion_id = str(uuid4())
-        ev_id_existing = str(uuid4())
-        ev_id_late_fail = str(uuid4())
-        alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer")
-
-        with session_factory() as setup_session:
-            repo = ScopedAssertionRepository(setup_session, alpha_scope)
-            repo.propose(_proposal(assertion_id), _ctx("alpha-proposer", "proposer"))
-            repo.register_evidence(
-                RegisterEvidenceRequest(
-                    assertion_id=assertion_id,
-                    evidence=_evidence(ev_id_existing, digest=_SHA_A),
-                    polarity="supporting",
-                    ctx=_ctx("alpha-proposer", "proposer"),
-                )
+        """Late proposal, binding, evidence-link, and supersession failures leave 10 tables clean and retain outer DML."""
+        sf = create_session_factory(sqlite_engine)
+        accepted_id = str(uuid4())
+        with sf() as setup_session:
+            ScopedAssertionRepository(setup_session, _tenant_scope("tenant-alpha", "alpha-proposer")).propose(
+                _proposal(accepted_id), _ctx("alpha-proposer", "proposer")
+            )
+            ScopedAssertionRepository(setup_session, _tenant_scope("tenant-alpha", "alpha-reviewer")).transition(
+                _accept_request(accepted_id, "alpha-reviewer")
             )
             setup_session.commit()
 
-        with session_factory() as session:
-            before_snap = _ten_table_snapshot(session)
-            # Unrelated outer work that MUST survive a caught scoped command failure.
-            session.add(
-                AssetORM(
-                    id="OUTER_RETAINED",
-                    symbol="OUT",
-                    name="Outer Asset",
-                    asset_class="equity",
-                    sector="Tech",
-                    price=10.0,
-                    currency="USD",
-                )
+        _run_late_failure_rollback_matrix(sf, monkeypatch, accepted_assertion_id=accepted_id, prefix="SQLITE_OUT")
+
+    @staticmethod
+    def test_preflight_denials_never_acquire_locks_or_scan_foreign_successor_lineage(
+        sqlite_engine: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Absent, unresolved, and foreign targets fail closed before graph/row locking or successor cycle scans."""
+        sf = create_session_factory(sqlite_engine)
+        alpha_id = str(uuid4())
+        beta_id = str(uuid4())
+        unresolved_id = str(uuid4())
+
+        with sf() as setup_session:
+            a_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
+            a_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
+            ScopedAssertionRepository(setup_session, a_prop).propose(
+                _proposal(alpha_id), _ctx("alpha-proposer", "proposer")
             )
-            session.flush()
+            ScopedAssertionRepository(setup_session, a_rev).transition(_accept_request(alpha_id, "alpha-reviewer"))
+            ScopedAssertionRepository(setup_session, _tenant_scope("tenant-beta", "beta-proposer")).propose(
+                _proposal(beta_id), _ctx("beta-proposer", "proposer")
+            )
+            RelationshipAssertionRepository(setup_session).propose(
+                _proposal(unresolved_id), _ctx("legacy-actor", "proposer")
+            )
+            setup_session.commit()
 
-            repo = ScopedAssertionRepository(session, alpha_scope)
-            # Force a late failure AFTER evidence + binding insert: link polarity conflict on existing evidence
-            # and FK/constraint failure on a brand-new evidence link via monkeypatched link insert failure.
-            with pytest.raises(ValidationError, match="different polarity"):
-                repo.register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=assertion_id,
-                        evidence=_evidence(ev_id_existing, digest=_SHA_A),
-                        polarity="opposing",
-                        ctx=_ctx("alpha-proposer", "proposer"),
+        with sf() as session:
+            before_snap = _ten_table_snapshot(session)
+            lock_calls: list[str] = []
+            cycle_calls: list[str] = []
+
+            def _record_graph_lock(self: RelationshipAssertionRepository) -> None:
+                """Spy detecting unexpected whole-graph supersession lock acquisition."""
+                del self
+                lock_calls.append("graph")
+
+            def _record_row_lock(self: RelationshipAssertionRepository, *ids: str) -> None:
+                """Spy detecting unexpected parent row lock acquisition."""
+                del self
+                lock_calls.append(f"rows:{','.join(ids)}")
+
+            def _record_cycle_lookup(self: RelationshipAssertionRepository, target_id: str) -> list[str]:
+                """Spy detecting unexpected successor lineage lookup."""
+                del self
+                cycle_calls.append(target_id)
+                return []
+
+            monkeypatch.setattr(RelationshipAssertionRepository, "_lock_supersession_graph", _record_graph_lock)
+            monkeypatch.setattr(RelationshipAssertionRepository, "_lock_assertions", _record_row_lock)
+            monkeypatch.setattr(RelationshipAssertionRepository, "_successor_chain_lookup", _record_cycle_lookup)
+
+            beta_rev = ScopedAssertionRepository(session, _tenant_scope("tenant-beta", "beta-reviewer"))
+            beta_prop = _tenant_scope("tenant-beta", "beta-proposer")
+            for denied_target in (alpha_id, unresolved_id, str(uuid4())):
+                with pytest.raises(ResourceAccessDeniedError):
+                    beta_rev.supersede_atomic(
+                        _supersede_request(
+                            denied_target, str(uuid4()), proposer="beta-proposer", reviewer="beta-reviewer"
+                        ),
+                        proposal_authority=beta_prop,
                     )
+                with pytest.raises(ResourceAccessDeniedError):
+                    beta_rev.transition(_accept_request(denied_target, "beta-reviewer"))
+                with pytest.raises(ResourceAccessDeniedError):
+                    ScopedAssertionRepository(session, beta_prop).register_evidence(
+                        RegisterEvidenceRequest(
+                            assertion_id=denied_target,
+                            evidence=_evidence(str(uuid4()), digest=_SHA_B),
+                            polarity="supporting",
+                            ctx=_ctx("beta-proposer", "proposer"),
+                        )
+                    )
+
+            # Foreign existing successor fails closed BEFORE whole-graph locking AND BEFORE cycle scan.
+            alpha_rev = ScopedAssertionRepository(session, _tenant_scope("tenant-alpha", "alpha-reviewer"))
+            alpha_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
+            with pytest.raises(ResourceAuthorityConflictError):
+                alpha_rev.supersede_atomic(
+                    _supersede_request(alpha_id, beta_id, proposer="alpha-proposer", reviewer="alpha-reviewer"),
+                    proposal_authority=alpha_prop,
                 )
 
-            # Now prove a brand-new evidence row + binding rolls back when _insert_evidence_link fails late.
-            def _fail_link_insert(_link: object) -> None:
-                raise ConcurrencyConflict("simulated late link conflict")
-
-            monkeypatch.setattr(repo._raw, "_insert_evidence_link", _fail_link_insert)  # noqa: SLF001
-            with pytest.raises(ConcurrencyConflict, match="simulated late link conflict"):
-                repo.register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=assertion_id,
-                        evidence=_evidence(ev_id_late_fail, digest=_SHA_B),
-                        polarity="supporting",
-                        ctx=_ctx("alpha-proposer", "proposer"),
-                    )
+            # Even under lock (direct _validate_supersede_preconditions call), foreign successor fails BEFORE cycle scan.
+            with pytest.raises(ResourceAuthorityConflictError):
+                alpha_rev._raw._validate_supersede_preconditions(  # noqa: SLF001
+                    _supersede_request(alpha_id, beta_id, proposer="alpha-proposer", reviewer="alpha-reviewer"),
+                    "Accepted",
+                    authority=alpha_prop,
                 )
-            session.commit()
 
-        with session_factory() as verify_session:
-            assert verify_session.get(AssetORM, "OUTER_RETAINED") is not None
-            after_snap = _ten_table_snapshot(verify_session)
-            assert after_snap == before_snap
-            assert verify_session.get(EvidenceResourceAuthorityORM, ev_id_late_fail) is None
+            assert lock_calls == []
+            assert cycle_calls == []
+            assert _ten_table_snapshot(session) == before_snap
 
     @staticmethod
     def test_ordinary_collisions_authorize_before_equivalence_and_never_disclose_foreign_data(
         sqlite_engine: Engine,
     ) -> None:
-        """Foreign, cross-class, and unresolved collisions return ResourceAuthorityConflictError with 10 tables intact."""
-        session_factory = create_session_factory(sqlite_engine)
-        alpha_id = str(uuid4())
-        unresolved_id = str(uuid4())
-        alpha_ev_id = str(uuid4())
-        unresolved_ev_id = str(uuid4())
+        """Foreign, cross-class, and unresolved collisions fail closed with all 10 tables intact."""
+        sf = create_session_factory(sqlite_engine)
+        alpha_id, unresolved_id = str(uuid4()), str(uuid4())
+        alpha_ev_id, unresolved_ev_id = str(uuid4()), str(uuid4())
         beta_assertion_id = str(uuid4())
 
-        with session_factory() as setup_session:
+        with sf() as setup_session:
             alpha_repo = ScopedAssertionRepository(setup_session, _tenant_scope("tenant-alpha", "alpha-proposer"))
-            alpha_repo.propose(
-                _proposal(alpha_id, proposition="Secret Alpha Proposition"), _ctx("alpha-proposer", "proposer")
-            )
+            alpha_repo.propose(_proposal(alpha_id, proposition="Secret Alpha"), _ctx("alpha-proposer", "proposer"))
             alpha_repo.register_evidence(
                 RegisterEvidenceRequest(
                     assertion_id=alpha_id,
@@ -317,9 +530,9 @@ class TestScopedRepositorySQLiteQualification:
                     ctx=_ctx("alpha-proposer", "proposer"),
                 )
             )
-            beta_repo = ScopedAssertionRepository(setup_session, _tenant_scope("tenant-beta", "beta-proposer"))
-            beta_repo.propose(_proposal(beta_assertion_id, proposition="Beta Own"), _ctx("beta-proposer", "proposer"))
-            # Seed unresolved raw GRAC assertion + evidence (no C2 authority rows).
+            ScopedAssertionRepository(setup_session, _tenant_scope("tenant-beta", "beta-proposer")).propose(
+                _proposal(beta_assertion_id, proposition="Beta Own"), _ctx("beta-proposer", "proposer")
+            )
             raw_repo = RelationshipAssertionRepository(setup_session)
             raw_repo.propose(_proposal(unresolved_id, proposition="Legacy Unbound"), _ctx("legacy-actor", "proposer"))
             raw_repo.register_evidence(
@@ -332,24 +545,20 @@ class TestScopedRepositorySQLiteQualification:
             )
             setup_session.commit()
 
-        with session_factory() as session:
+        with sf() as session:
             before_snap = _ten_table_snapshot(session)
             beta_repo = ScopedAssertionRepository(session, _tenant_scope("tenant-beta", "beta-proposer"))
             shared_repo = ScopedAssertionRepository(session, _shared_scope("platform-op"))
+            beta_reviewer = ScopedAssertionRepository(session, _tenant_scope("tenant-beta", "beta-reviewer"))
 
-            # 1. Foreign and unresolved propose collisions (even with DIFFERENT proposition -> never ValidationError!).
             for target_id in (alpha_id, unresolved_id):
                 with pytest.raises(ResourceAuthorityConflictError, match="Resource access denied"):
-                    beta_repo.propose(
-                        _proposal(target_id, proposition="Different Probe"), _ctx("beta-proposer", "proposer")
-                    )
+                    beta_repo.propose(_proposal(target_id, proposition="Diff Probe"), _ctx("beta-proposer", "proposer"))
                 with pytest.raises(ResourceAuthorityConflictError, match="Resource access denied"):
                     shared_repo.propose(
                         _proposal(target_id, proposition="Shared Probe"), _ctx("platform-op", "proposer")
                     )
 
-            # 2. Foreign/unresolved/absent transition with stale sequence=999 -> ResourceAccessDeniedError BEFORE sequence check.
-            beta_reviewer = ScopedAssertionRepository(session, _tenant_scope("tenant-beta", "beta-reviewer"))
             for target_id in (alpha_id, unresolved_id, str(uuid4())):
                 with pytest.raises(ResourceAccessDeniedError, match="Resource access denied"):
                     beta_reviewer.transition(
@@ -361,121 +570,84 @@ class TestScopedRepositorySQLiteQualification:
                             rationale="Probe stale sequence",
                         )
                     )
+                with pytest.raises(ResourceAccessDeniedError):
+                    beta_repo.current_state(target_id)
+                with pytest.raises(ResourceAccessDeniedError):
+                    beta_repo.max_sequence(target_id)
 
-            # 3. Foreign and unresolved evidence reuse collisions (with DIFFERENT metadata -> never metadata error!).
             for foreign_ev_id in (alpha_ev_id, unresolved_ev_id):
                 with pytest.raises(ResourceAuthorityConflictError, match="Resource access denied"):
                     beta_repo.register_evidence(
                         RegisterEvidenceRequest(
                             assertion_id=beta_assertion_id,
-                            evidence=_evidence(foreign_ev_id, digest="c" * 64, source_ref="s3://probe/diff.pdf"),
+                            evidence=_evidence(foreign_ev_id, digest=_SHA_C, source_ref="s3://probe/diff.pdf"),
                             polarity="supporting",
                             ctx=_ctx("beta-proposer", "proposer"),
                         )
                     )
-
-            # 4. Scoped current_state / max_sequence fail closed on foreign/unresolved/absent.
-            for target_id in (alpha_id, unresolved_id, str(uuid4())):
-                with pytest.raises(ResourceAccessDeniedError):
-                    beta_repo.current_state(target_id)
-                with pytest.raises(ResourceAccessDeniedError):
-                    beta_repo.max_sequence(target_id)
 
             assert _ten_table_snapshot(session) == before_snap
 
     @staticmethod
     def test_supersession_inherits_ownership_and_guards_foreign_successor_collision(sqlite_engine: Engine) -> None:
         """Private & shared supersessions inherit predecessor binding; foreign successor collisions fail closed."""
-        session_factory = create_session_factory(sqlite_engine)
-        priv_pred = str(uuid4())
-        priv_succ = str(uuid4())
-        shared_pred = str(uuid4())
-        shared_succ = str(uuid4())
+        sf = create_session_factory(sqlite_engine)
+        priv_pred, priv_succ = str(uuid4()), str(uuid4())
+        shared_pred, shared_succ = str(uuid4()), str(uuid4())
         beta_existing = str(uuid4())
 
-        with session_factory() as session:
-            # Seed tenant-alpha accepted assertion, tenant-beta assertion, and shared accepted assertion.
-            a_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
-            a_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
-            ScopedAssertionRepository(session, a_prop).propose(_proposal(priv_pred), _ctx("alpha-proposer", "proposer"))
-            ScopedAssertionRepository(session, a_rev).transition(
-                RepositoryTransitionRequest(
-                    assertion_id=priv_pred,
-                    to_state="Accepted",
-                    ctx=_ctx("alpha-reviewer", "acceptor"),
-                    expected_sequence=1,
-                    rationale="accept",
-                )
+        with sf() as session:
+            ScopedAssertionRepository(session, _tenant_scope("tenant-alpha", "alpha-proposer")).propose(
+                _proposal(priv_pred), _ctx("alpha-proposer", "proposer")
+            )
+            ScopedAssertionRepository(session, _tenant_scope("tenant-alpha", "alpha-reviewer")).transition(
+                _accept_request(priv_pred, "alpha-reviewer")
             )
             ScopedAssertionRepository(session, _tenant_scope("tenant-beta", "beta-proposer")).propose(
                 _proposal(beta_existing), _ctx("beta-proposer", "proposer")
             )
-
-            p_prop = _shared_scope("platform-proposer")
-            p_rev = _shared_scope("platform-reviewer")
-            ScopedAssertionRepository(session, p_prop).propose(
+            ScopedAssertionRepository(session, _shared_scope("platform-proposer")).propose(
                 _proposal(shared_pred), _ctx("platform-proposer", "proposer")
             )
-            ScopedAssertionRepository(session, p_rev).transition(
-                RepositoryTransitionRequest(
-                    assertion_id=shared_pred,
-                    to_state="Accepted",
-                    ctx=_ctx("platform-reviewer", "acceptor"),
-                    expected_sequence=1,
-                    rationale="accept shared",
-                )
+            ScopedAssertionRepository(session, _shared_scope("platform-reviewer")).transition(
+                _accept_request(shared_pred, "platform-reviewer", rationale="accept shared")
             )
             session.commit()
 
-        with session_factory() as session:
+        with sf() as session:
             before_collision = _ten_table_snapshot(session)
             a_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
             a_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
-            # Foreign successor ID collision -> ResourceAuthorityConflictError (never "already exists"!).
             with pytest.raises(ResourceAuthorityConflictError, match="Resource access denied"):
                 ScopedAssertionRepository(session, a_rev).supersede_atomic(
-                    SupersedeAtomicRequest(
-                        predecessor_id=priv_pred,
-                        successor_proposal=_proposal(beta_existing),
-                        proposal_ctx=_ctx("alpha-proposer", "proposer"),
-                        determination_ctx=_ctx("alpha-reviewer", "acceptor"),
-                        expected_sequence=2,
-                        rationale="collide",
-                    ),
+                    _supersede_request(priv_pred, beta_existing, proposer="alpha-proposer", reviewer="alpha-reviewer"),
                     proposal_authority=a_prop,
                 )
             assert _ten_table_snapshot(session) == before_collision
 
-            # Private supersession inherits ("tenant_private", "tenant-alpha").
             ScopedAssertionRepository(session, a_rev).supersede_atomic(
-                SupersedeAtomicRequest(
-                    predecessor_id=priv_pred,
-                    successor_proposal=_proposal(priv_succ, proposition="Updated Alpha"),
-                    proposal_ctx=_ctx("alpha-proposer", "proposer"),
-                    determination_ctx=_ctx("alpha-reviewer", "acceptor"),
-                    expected_sequence=2,
-                    rationale="update private",
+                _supersede_request(
+                    priv_pred,
+                    priv_succ,
+                    proposer="alpha-proposer",
+                    reviewer="alpha-reviewer",
+                    proposition="Updated Alpha",
                 ),
                 proposal_authority=a_prop,
             )
-
-            # Shared supersession inherits ("shared", None) with two distinct platform principals.
-            p_prop = _shared_scope("platform-proposer")
-            p_rev = _shared_scope("platform-reviewer")
-            ScopedAssertionRepository(session, p_rev).supersede_atomic(
-                SupersedeAtomicRequest(
-                    predecessor_id=shared_pred,
-                    successor_proposal=_proposal(shared_succ, proposition="Updated Shared"),
-                    proposal_ctx=_ctx("platform-proposer", "proposer"),
-                    determination_ctx=_ctx("platform-reviewer", "acceptor"),
-                    expected_sequence=2,
-                    rationale="update shared",
+            ScopedAssertionRepository(session, _shared_scope("platform-reviewer")).supersede_atomic(
+                _supersede_request(
+                    shared_pred,
+                    shared_succ,
+                    proposer="platform-proposer",
+                    reviewer="platform-reviewer",
+                    proposition="Updated Shared",
                 ),
-                proposal_authority=p_prop,
+                proposal_authority=_shared_scope("platform-proposer"),
             )
             session.commit()
 
-        with session_factory() as verify_session:
+        with sf() as verify_session:
             priv_binding = verify_session.get(AssertionResourceAuthorityORM, priv_succ)
             assert priv_binding is not None
             assert (priv_binding.resource_class, priv_binding.owner_tenant_id, priv_binding.classified_by) == (
@@ -492,54 +664,77 @@ class TestScopedRepositorySQLiteQualification:
             )
 
 
+def _collect_aliased_forbidden(tree: ast.Module) -> set[str]:
+    """Collect forbidden raw repository/ORM identifiers including any import aliases."""
+    aliased = set(_FORBIDDEN_RAW_SYMBOLS)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in _FORBIDDEN_RAW_SYMBOLS:
+                    aliased.add(alias.asname or alias.name)
+    return aliased
+
+
+def _assert_ast_node_free_of_raw_bypass(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    aliased_forbidden: set[str],
+) -> bool:
+    """Inspect one AST function body for raw repository, _raw escape, or direct session write calls."""
+    used_scoped = False
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Name) and sub.id in aliased_forbidden:
+            pytest.fail(f"{fn_node.name} must not reference raw symbol {sub.id}")
+        if isinstance(sub, ast.Attribute):
+            if sub.attr == "_raw" or sub.attr in _FORBIDDEN_RAW_SYMBOLS:
+                pytest.fail(f"{fn_node.name} must not access forbidden attribute .{sub.attr}")
+            if sub.attr in _FORBIDDEN_SESSION_METHODS:
+                pytest.fail(f"{fn_node.name} must not execute direct session.{sub.attr}()")
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "ScopedAssertionRepository":
+            used_scoped = True
+    return used_scoped
+
+
+def _called_local_helpers(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    local_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+) -> set[str]:
+    """Return names of module-local helper functions directly called by ``fn_node``."""
+    return {
+        sub.func.id
+        for sub in ast.walk(fn_node)
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in local_funcs
+    }
+
+
 class TestCommandRouterArchitectureGuard:
-    """Strengthened AST guard forbidding raw repository or direct ORM writes in assertion command routes."""
+    """Strengthened AST guard forbidding raw repository, _raw escape, or direct ORM writes in command routes."""
 
     @staticmethod
     def test_assertion_command_handlers_only_use_scoped_repository() -> None:
-        """Command handlers in api/routers/assertions.py cannot use raw repo, aliases, or direct ORM writes."""
+        """Command handlers and their called local helpers in assertions.py cannot bypass ScopedAssertionRepository."""
         router_path = _REPO_ROOT / "api" / "routers" / "assertions.py"
         tree = ast.parse(router_path.read_text(encoding="utf-8"))
-
-        # Track any aliased imports of RelationshipAssertionRepository or GRAC/authority ORM classes.
-        forbidden_raw_symbols = {
-            "RelationshipAssertionRepository",
-            "RelationshipAssertionORM",
-            "RelationshipAssertionEventORM",
-            "RelationshipEvidenceORM",
-            "RelationshipAssertionEvidenceORM",
-            "AssertionResourceAuthorityORM",
-            "EvidenceResourceAuthorityORM",
+        aliased_forbidden = _collect_aliased_forbidden(tree)
+        local_funcs = {
+            node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
-        aliased_forbidden: set[str] = set(forbidden_raw_symbols)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    if alias.name in forbidden_raw_symbols:
-                        aliased_forbidden.add(alias.asname or alias.name)
-
         command_handlers = {"create_assertion", "decide_assertion", "supersede_assertion"}
-        found_handlers: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in command_handlers:
-                found_handlers.add(node.name)
-                used_scoped = False
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Call):
-                        callee = sub.func
-                        if isinstance(callee, ast.Name):
-                            assert (
-                                callee.id not in aliased_forbidden
-                            ), f"Command handler {node.name} must not call {callee.id}"
-                            if callee.id == "ScopedAssertionRepository":
-                                used_scoped = True
-                        elif isinstance(callee, ast.Attribute) and callee.attr in {"add", "add_all", "execute"}:
-                            pytest.fail(f"Command handler {node.name} must not execute direct session.{callee.attr}()")
-                    elif isinstance(sub, ast.Name) and sub.id in aliased_forbidden:
-                        pytest.fail(f"Command handler {node.name} must not reference raw symbol {sub.id}")
-                assert used_scoped, f"Command handler {node.name} must construct ScopedAssertionRepository"
+        assert command_handlers <= set(local_funcs)
 
-        assert found_handlers == command_handlers
+        visited_helpers: set[str] = set()
+        for handler_name in sorted(command_handlers):
+            handler = local_funcs[handler_name]
+            used_scoped = _assert_ast_node_free_of_raw_bypass(handler, aliased_forbidden)
+            assert used_scoped, f"Command handler {handler_name} must construct ScopedAssertionRepository"
+            pending = list(_called_local_helpers(handler, local_funcs))
+            while pending:
+                helper_name = pending.pop()
+                if helper_name in visited_helpers:
+                    continue
+                visited_helpers.add(helper_name)
+                helper_node = local_funcs[helper_name]
+                _assert_ast_node_free_of_raw_bypass(helper_node, aliased_forbidden)
+                pending.extend(_called_local_helpers(helper_node, local_funcs))
 
 
 def _disposable_postgres_url() -> str | None:
@@ -549,9 +744,6 @@ def _disposable_postgres_url() -> str | None:
     val = (os.environ.get("FARDB_EPHEMERAL_POSTGRES_URL") or "").strip()
     if not val:
         pytest.fail("FARDB_EPHEMERAL_POSTGRES_URL is required when FARDB_EPHEMERAL_POSTGRES_LEDGER_TESTS=1")
-    from dataclasses import replace
-    from urllib.parse import parse_qsl, urlencode
-
     from scripts.postgresql_ledger import PlannedTarget, assert_profile_write_allowed
     from tests.integration.postgresql_disposable_cluster import attested_connection
 
@@ -616,21 +808,16 @@ def _pg_backend_pid(session: Session) -> int:
     return int(session.execute(text("SELECT pg_backend_pid()")).scalar_one())
 
 
-def _run_pg_contended_propose_race(
-    runtime_url: str,
-    target_url: str,
+def _run_pg_synchronized_race(
+    pg: _PgClusterContext,
     *,
-    assertion_id: str,
-    holder_scope: ResourceAuthorityScope,
-    holder_proposal: AssertionProposal,
-    contender_scope: ResourceAuthorityScope,
-    contender_proposal: AssertionProposal,
-    expect_conflict: bool,
-) -> None:
-    """Prove genuine PG lock contention on overlapping ScopedAssertionRepository.propose() calls."""
-    connect_args = {"connect_timeout": 5, "options": "-c statement_timeout=15000 -c lock_timeout=10000"}
-    eng_a = create_engine(runtime_url, future=True, connect_args=connect_args)
-    eng_b = create_engine(runtime_url, future=True, connect_args=connect_args)
+    label: str,
+    holder_action: Callable[[Session], object],
+    contender_action: Callable[[Session], object],
+) -> tuple[object, object, Exception | None]:
+    """Run two real PostgreSQL connections, prove pg_blocking_pids Lock wait, commit holder, and return results."""
+    eng_a = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
+    eng_b = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
     sf_a = create_session_factory(eng_a)
     sf_b = create_session_factory(eng_b)
 
@@ -639,6 +826,7 @@ def _run_pg_contended_propose_race(
     worker_state: dict[str, object] = {"pid": None, "raw_conn": None, "result": None, "error": None}
 
     def _contender() -> None:
+        """Execute contender operation on a second restricted PostgreSQL connection until lock release."""
         with sf_b() as session_b:
             try:
                 pid_b = _pg_backend_pid(session_b)
@@ -647,8 +835,7 @@ def _run_pg_contended_propose_race(
                     worker_state["pid"] = pid_b
                     worker_state["raw_conn"] = raw_conn_b
                 contender_ready.set()
-                repo_b = ScopedAssertionRepository(session_b, contender_scope)
-                res = repo_b.propose(contender_proposal, _ctx(contender_scope.principal_id, "proposer"))
+                res = contender_action(session_b)
                 session_b.commit()
                 with state_lock:
                     worker_state["result"] = res
@@ -661,28 +848,25 @@ def _run_pg_contended_propose_race(
                 with state_lock:
                     worker_state["raw_conn"] = None
 
-    worker = Thread(target=_contender, name=f"pg-race-{assertion_id[:8]}")
-    committed = False
+    worker = Thread(target=_contender, name=f"pg-race-{label}")
+    holder_result: object = None
     try:
         with sf_a() as session_a:
             holder_pid = _pg_backend_pid(session_a)
-            repo_a = ScopedAssertionRepository(session_a, holder_scope)
-            repo_a.propose(holder_proposal, _ctx(holder_scope.principal_id, "proposer"))
-            # Hold transaction A open (uncommitted) so worker B contends on the PK index lock!
+            holder_result = holder_action(session_a)
             worker.start()
-            assert contender_ready.wait(timeout=10)
+            assert contender_ready.wait(timeout=10), f"{label}: contender did not reach ready barrier"
             with state_lock:
                 contender_pid = worker_state["pid"]
                 early_err = worker_state["error"]
-            assert early_err is None, f"contender failed before insert: {early_err!r}"
+            assert early_err is None, f"{label}: contender failed before lock wait: {early_err!r}"
             assert isinstance(contender_pid, int)
             assert _wait_for_lock_wait(
-                target_url, holder_pid, contender_pid
-            ), "expected PostgreSQL PK lock contention between overlapping scoped proposals"
+                pg.target_url, holder_pid, contender_pid
+            ), f"{label}: expected genuine PostgreSQL Lock contention in pg_stat_activity"
             session_a.commit()
-            committed = True
             worker.join(timeout=15)
-            assert not worker.is_alive()
+            assert not worker.is_alive(), f"{label}: contender thread did not exit cleanly"
     finally:
         if worker.is_alive():
             with state_lock:
@@ -696,107 +880,271 @@ def _run_pg_contended_propose_race(
         eng_a.dispose()
         eng_b.dispose()
 
-    assert committed is True
     with state_lock:
         err = worker_state["error"]
-        res = worker_state["result"]
-    if expect_conflict:
-        assert isinstance(err, ResourceAuthorityConflictError), f"expected conflict, got err={err!r} res={res!r}"
-    else:
-        assert err is None, f"expected same-scope idempotent reuse, got {err!r}"
-        assert res is not None
+        contender_result = worker_state["result"]
+    assert err is None or isinstance(err, Exception)
+    return holder_result, contender_result, err
 
 
-def _run_pg_contended_evidence_race(
-    runtime_url: str,
-    target_url: str,
+def _verify_pg_blocked_holder_preflight(
+    pg: _PgClusterContext,
     *,
-    holder_assertion_id: str,
-    contender_assertion_id: str,
-    evidence_id: str,
-    holder_scope: ResourceAuthorityScope,
-    contender_scope: ResourceAuthorityScope,
+    alpha_id: str,
+    unresolved_id: str,
 ) -> None:
-    """Prove genuine PG lock contention on overlapping cross-tenant register_evidence() calls."""
-    connect_args = {"connect_timeout": 5, "options": "-c statement_timeout=15000 -c lock_timeout=10000"}
-    eng_a = create_engine(runtime_url, future=True, connect_args=connect_args)
-    eng_b = create_engine(runtime_url, future=True, connect_args=connect_args)
-    sf_a = create_session_factory(eng_a)
-    sf_b = create_session_factory(eng_b)
-
-    contender_ready = Event()
-    state_lock = Lock()
-    worker_state: dict[str, object] = {"pid": None, "raw_conn": None, "error": None}
-
-    def _contender() -> None:
-        with sf_b() as session_b:
-            try:
-                pid_b = _pg_backend_pid(session_b)
-                raw_conn_b = session_b.connection().connection.dbapi_connection
-                with state_lock:
-                    worker_state["pid"] = pid_b
-                    worker_state["raw_conn"] = raw_conn_b
-                contender_ready.set()
-                ScopedAssertionRepository(session_b, contender_scope).register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=contender_assertion_id,
-                        evidence=_evidence(evidence_id, digest=_SHA_B, source_ref="s3://beta/diff.pdf"),
-                        polarity="supporting",
-                        ctx=_ctx(contender_scope.principal_id, "proposer"),
-                    )
-                )
-                session_b.commit()
-            except Exception as exc:  # noqa: BLE001
-                session_b.rollback()
-                with state_lock:
-                    worker_state["error"] = exc
-                contender_ready.set()
-            finally:
-                with state_lock:
-                    worker_state["raw_conn"] = None
-
-    worker = Thread(target=_contender, name=f"pg-ev-race-{evidence_id[:8]}")
+    """Prove unauthorized targets fail immediately without waiting on active graph/row locks."""
+    eng_holder = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
+    eng_caller = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
+    sf_holder = create_session_factory(eng_holder)
+    sf_caller = create_session_factory(eng_caller)
     try:
-        with sf_a() as session_a:
-            holder_pid = _pg_backend_pid(session_a)
-            ScopedAssertionRepository(session_a, holder_scope).register_evidence(
-                RegisterEvidenceRequest(
-                    assertion_id=holder_assertion_id,
-                    evidence=_evidence(evidence_id, digest=_SHA_A, source_ref="s3://alpha/orig.pdf"),
-                    polarity="supporting",
-                    ctx=_ctx(holder_scope.principal_id, "proposer"),
-                )
-            )
-            worker.start()
-            assert contender_ready.wait(timeout=10)
-            with state_lock:
-                contender_pid = worker_state["pid"]
-                early_err = worker_state["error"]
-            assert early_err is None, f"evidence contender failed early: {early_err!r}"
-            assert isinstance(contender_pid, int)
-            assert _wait_for_lock_wait(
-                target_url, holder_pid, contender_pid
-            ), "expected PostgreSQL PK lock contention on overlapping evidence inserts"
-            session_a.commit()
-            worker.join(timeout=15)
-            assert not worker.is_alive()
-    finally:
-        if worker.is_alive():
-            with state_lock:
-                raw_b = worker_state["raw_conn"]
-            if raw_b is not None:
-                try:
-                    raw_b.cancel()  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001
-                    pass
-            worker.join(timeout=5)
-        eng_a.dispose()
-        eng_b.dispose()
+        with sf_holder() as holder_session:
+            # Hold BOTH the supersession advisory lock AND a FOR UPDATE row lock on tenant-alpha's assertion.
+            holder_session.execute(
+                select(func.pg_advisory_xact_lock(_SUPERSESSION_LOCK_NAMESPACE, _SUPERSESSION_LOCK_RESOURCE))
+            ).scalar_one()
+            holder_session.execute(
+                select(RelationshipAssertionORM.id).where(RelationshipAssertionORM.id == alpha_id).with_for_update()
+            ).scalar_one()
 
-    with state_lock:
-        assert isinstance(
-            worker_state["error"], ResourceAuthorityConflictError
-        ), f"expected ResourceAuthorityConflictError on foreign evidence race, got {worker_state['error']!r}"
+            with sf_caller() as caller_session:
+                before_snap = _ten_table_snapshot(caller_session)
+                beta_rev = ScopedAssertionRepository(caller_session, _tenant_scope("tenant-beta", "beta-reviewer"))
+                beta_prop = _tenant_scope("tenant-beta", "beta-proposer")
+                started = time.monotonic()
+                for target_id in (alpha_id, unresolved_id, str(uuid4())):
+                    with pytest.raises(ResourceAccessDeniedError):
+                        beta_rev.supersede_atomic(
+                            _supersede_request(
+                                target_id, str(uuid4()), proposer="beta-proposer", reviewer="beta-reviewer"
+                            ),
+                            proposal_authority=beta_prop,
+                        )
+                    with pytest.raises(ResourceAccessDeniedError):
+                        beta_rev.transition(_accept_request(target_id, "beta-reviewer"))
+                    with pytest.raises(ResourceAccessDeniedError):
+                        ScopedAssertionRepository(caller_session, beta_prop).register_evidence(
+                            RegisterEvidenceRequest(
+                                assertion_id=target_id,
+                                evidence=_evidence(str(uuid4()), digest=_SHA_C),
+                                polarity="supporting",
+                                ctx=_ctx("beta-proposer", "proposer"),
+                            )
+                        )
+                elapsed = time.monotonic() - started
+                assert elapsed < 2.0, f"denied requests waited on locks ({elapsed:.2f}s)"
+                assert _ten_table_snapshot(caller_session) == before_snap
+            holder_session.rollback()
+    finally:
+        eng_holder.dispose()
+        eng_caller.dispose()
+
+
+def _verify_pg_propose_races(pg: _PgClusterContext) -> tuple[str, str, str]:
+    """Prove foreign, same-scope (matching event_id), and unresolved-raw propose races on PostgreSQL."""
+    race_foreign_id, race_same_id, race_unresolved_id = str(uuid4()), str(uuid4()), str(uuid4())
+
+    # 1. Foreign winner -> ResourceAuthorityConflictError.
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="prop-foreign",
+        holder_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-a")
+        ).propose(_proposal(race_foreign_id, proposition="Alpha Winner"), _ctx("alpha-proposer", "proposer")),
+        contender_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-beta", "beta-proposer", "pg-b")
+        ).propose(_proposal(race_foreign_id, proposition="Beta Different"), _ctx("beta-proposer", "proposer")),
+    )
+    assert isinstance(err, ResourceAuthorityConflictError)
+
+    # 2. Same-scope winner -> idempotent reuse returning the EXACT committed winner event_id.
+    same_prop = _proposal(race_same_id, proposition="Same Scope Idempotent")
+    holder_res, contender_res, err = _run_pg_synchronized_race(
+        pg,
+        label="prop-same",
+        holder_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-same-1")
+        ).propose(same_prop, _ctx("alpha-proposer", "proposer")),
+        contender_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-same-2")
+        ).propose(same_prop, _ctx("alpha-proposer", "proposer")),
+    )
+    assert err is None
+    assert isinstance(holder_res, tuple) and isinstance(contender_res, tuple)
+    assert contender_res[1].event_id == holder_res[1].event_id
+
+    # 3. Unresolved raw winner (no authority row) -> ResourceAuthorityConflictError (never adopted!).
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="prop-raw",
+        holder_action=lambda s: RelationshipAssertionRepository(s).propose(
+            _proposal(race_unresolved_id, proposition="Raw Unresolved"), _ctx("legacy-actor", "proposer")
+        ),
+        contender_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-raw-contend")
+        ).propose(_proposal(race_unresolved_id, proposition="Alpha Contend"), _ctx("alpha-proposer", "proposer")),
+    )
+    assert isinstance(err, ResourceAuthorityConflictError)
+
+    return race_foreign_id, race_same_id, race_unresolved_id
+
+
+def _verify_pg_evidence_races(
+    pg: _PgClusterContext,
+    *,
+    alpha_id_1: str,
+    alpha_id_2: str,
+    beta_id: str,
+    unresolved_id: str,
+) -> tuple[str, str, str]:
+    """Prove foreign, same-scope reuse, and unresolved-raw register_evidence races on PostgreSQL."""
+    ev_foreign, ev_same, ev_unresolved = str(uuid4()), str(uuid4()), str(uuid4())
+
+    # 1. Foreign winner -> ResourceAuthorityConflictError.
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="ev-foreign",
+        holder_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-ev-a")
+        ).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=alpha_id_1,
+                evidence=_evidence(ev_foreign, digest=_SHA_A, source_ref="s3://alpha/orig.pdf"),
+                polarity="supporting",
+                ctx=_ctx("alpha-proposer", "proposer"),
+            )
+        ),
+        contender_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-beta", "beta-proposer", "pg-ev-b")
+        ).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=beta_id,
+                evidence=_evidence(ev_foreign, digest=_SHA_B, source_ref="s3://beta/diff.pdf"),
+                polarity="supporting",
+                ctx=_ctx("beta-proposer", "proposer"),
+            )
+        ),
+    )
+    assert isinstance(err, ResourceAuthorityConflictError)
+
+    # 2. Same-scope winner -> contender reuses committed winner evidence and links to alpha_id_2.
+    same_ev = _evidence(ev_same, digest=_SHA_A, source_ref="s3://alpha/shared-ev.pdf")
+    holder_ev, contender_ev, err = _run_pg_synchronized_race(
+        pg,
+        label="ev-same",
+        holder_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-ev-same-1")
+        ).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=alpha_id_1,
+                evidence=same_ev,
+                polarity="supporting",
+                ctx=_ctx("alpha-proposer", "proposer"),
+            )
+        ),
+        contender_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-ev-same-2")
+        ).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=alpha_id_2,
+                evidence=same_ev,
+                polarity="supporting",
+                ctx=_ctx("alpha-proposer", "proposer"),
+            )
+        ),
+    )
+    assert err is None
+    assert isinstance(holder_ev, tuple) and isinstance(contender_ev, tuple)
+    assert contender_ev[0].evidence_id == holder_ev[0].evidence_id == ev_same
+    assert contender_ev[0].recorded_at == holder_ev[0].recorded_at
+
+    # 3. Unresolved raw winner -> ResourceAuthorityConflictError.
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="ev-raw",
+        holder_action=lambda s: RelationshipAssertionRepository(s).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=unresolved_id,
+                evidence=_evidence(ev_unresolved, digest=_SHA_B, source_ref="s3://legacy/raw-ev.pdf"),
+                polarity="supporting",
+                ctx=_ctx("legacy-actor", "proposer"),
+            )
+        ),
+        contender_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-ev-raw-contend")
+        ).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=alpha_id_1,
+                evidence=_evidence(ev_unresolved, digest=_SHA_B, source_ref="s3://legacy/raw-ev.pdf"),
+                polarity="supporting",
+                ctx=_ctx("alpha-proposer", "proposer"),
+            )
+        ),
+    )
+    assert isinstance(err, ResourceAuthorityConflictError)
+
+    return ev_foreign, ev_same, ev_unresolved
+
+
+def _verify_pg_concurrent_successor_races(
+    pg: _PgClusterContext,
+    *,
+    alpha_accepted_id: str,
+) -> tuple[str, str, str]:
+    """Prove genuine concurrent successor insertion races (reuse_existing=False) for foreign, raw, and same-scope."""
+    succ_foreign, succ_raw, succ_same = str(uuid4()), str(uuid4()), str(uuid4())
+
+    def _alpha_supersede(session: Session, successor_id: str) -> object:
+        """Execute an authorized tenant-alpha supersession targeting ``successor_id``."""
+        return ScopedAssertionRepository(session, _tenant_scope("tenant-alpha", "alpha-reviewer")).supersede_atomic(
+            _supersede_request(alpha_accepted_id, successor_id, proposer="alpha-proposer", reviewer="alpha-reviewer"),
+            proposal_authority=_tenant_scope("tenant-alpha", "alpha-proposer"),
+        )
+
+    # 1. Foreign concurrent successor insertion -> ResourceAuthorityConflictError.
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="succ-foreign",
+        holder_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-beta", "beta-proposer", "pg-succ-beta")
+        ).propose(_proposal(succ_foreign, proposition="Beta Concurrent Winner"), _ctx("beta-proposer", "proposer")),
+        contender_action=lambda s: _alpha_supersede(s, succ_foreign),
+    )
+    assert isinstance(err, ResourceAuthorityConflictError)
+
+    # 2. Unresolved raw concurrent successor insertion -> ResourceAuthorityConflictError.
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="succ-raw",
+        holder_action=lambda s: RelationshipAssertionRepository(s).propose(
+            _proposal(succ_raw, proposition="Raw Concurrent Winner"), _ctx("legacy-actor", "proposer")
+        ),
+        contender_action=lambda s: _alpha_supersede(s, succ_raw),
+    )
+    assert isinstance(err, ResourceAuthorityConflictError)
+
+    # 3. Same-scope concurrent successor insertion -> ConcurrencyConflict (reuse_existing=False!).
+    _, _, err = _run_pg_synchronized_race(
+        pg,
+        label="succ-same",
+        holder_action=lambda s: ScopedAssertionRepository(
+            s, _tenant_scope("tenant-alpha", "alpha-proposer", "pg-succ-alpha")
+        ).propose(_proposal(succ_same, proposition="Alpha Concurrent Winner"), _ctx("alpha-proposer", "proposer")),
+        contender_action=lambda s: _alpha_supersede(s, succ_same),
+    )
+    assert isinstance(err, ConcurrencyConflict)
+
+    with pg.session_factory() as check_session:
+        # Predecessor must still be Accepted (never Superseded by any failed race!).
+        assert (
+            ScopedAssertionRepository(check_session, _tenant_scope("tenant-alpha", "alpha-reviewer")).current_state(
+                alpha_accepted_id
+            )
+            == "Accepted"
+        )
+
+    return succ_foreign, succ_raw, succ_same
 
 
 def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -809,11 +1157,7 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
     import psycopg2
     from psycopg2 import sql
 
-    from scripts.postgresql_ledger import (
-        PlannedTarget,
-        apply_profile_to_database,
-        load_and_validate_manifest,
-    )
+    from scripts.postgresql_ledger import PlannedTarget, apply_profile_to_database, load_and_validate_manifest
     from src.data.database import RUNTIME_CAPABILITY_ROLES, verify_database_schema, verify_runtime_database_authority
     from tests.integration.postgresql_disposable_cluster import (
         ContainerCliRunner,
@@ -830,43 +1174,46 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
     target_url = _replace_db_name(base_url, db_name)
     runtime_url = _runtime_login_url(target_url, login_name, password)
 
-    # Bootstrap capability roles and create fresh disposable database.
-    admin_conn = connect_owned_attested(base_url)
-    admin_conn.autocommit = True
-    try:
-        with admin_conn.cursor() as cur:
-            cur.execute(
-                "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
-                (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
-            )
-            preexisting_capabilities = {row[0] for row in cur.fetchall()}
-            execute_capability_bootstrap(cur)
-            cur.execute(
-                "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
-                (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
-            )
-            for (role_name,) in cur.fetchall():
-                if role_name not in preexisting_capabilities:
-                    record_created_role(admin_conn, role_name, canonical_test_role=True)
-            cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
-            cur.execute(
-                sql.SQL(
-                    "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD %s"
-                ).format(sql.Identifier(login_name)),
-                (password,),
-            )
-            record_created_role(admin_conn, login_name, canonical_test_role=True)
-            cur.execute(
-                sql.SQL("GRANT {} TO {}").format(
-                    sql.Identifier(RUNTIME_CAPABILITY_ROLES["graph"]),
-                    sql.Identifier(login_name),
-                )
-            )
-    finally:
-        admin_conn.close()
-
+    db_created = False
+    role_created = False
     runtime_engine = None
     try:
+        admin_conn = connect_owned_attested(base_url)
+        admin_conn.autocommit = True
+        try:
+            with admin_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
+                    (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
+                )
+                preexisting = {row[0] for row in cur.fetchall()}
+                execute_capability_bootstrap(cur)
+                cur.execute(
+                    "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
+                    (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
+                )
+                for (role_name,) in cur.fetchall():
+                    if role_name not in preexisting:
+                        record_created_role(admin_conn, role_name, canonical_test_role=True)
+                cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+                db_created = True
+                cur.execute(
+                    sql.SQL(
+                        "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD %s"
+                    ).format(sql.Identifier(login_name)),
+                    (password,),
+                )
+                role_created = True
+                record_created_role(admin_conn, login_name, canonical_test_role=True)
+                cur.execute(
+                    sql.SQL("GRANT {} TO {}").format(
+                        sql.Identifier(RUNTIME_CAPABILITY_ROLES["graph"]),
+                        sql.Identifier(login_name),
+                    )
+                )
+        finally:
+            admin_conn.close()
+
         target = PlannedTarget(
             logical_targets=("graph",),
             profile="graph",
@@ -878,225 +1225,129 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
         with ContainerCliRunner(target_url) as runner:
             apply_profile_to_database(target, manifest, runner=runner)
 
-        runtime_engine = create_engine(
-            runtime_url,
-            future=True,
-            connect_args={"connect_timeout": 5, "options": "-c statement_timeout=15000 -c lock_timeout=10000"},
-        )
+        runtime_engine = create_engine(runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
         verify_database_schema(runtime_engine, required_capabilities={"graph"})
         verify_runtime_database_authority(runtime_engine, required_capabilities={"graph"})
         sf = create_session_factory(runtime_engine)
+        pg = _PgClusterContext(target_url=target_url, runtime_url=runtime_url, session_factory=sf)
 
-        # 1. Genuine PG contention: foreign propose race fails closed with ResourceAuthorityConflictError.
-        race_foreign_id = str(uuid4())
-        _run_pg_contended_propose_race(
-            runtime_url,
-            target_url,
-            assertion_id=race_foreign_id,
-            holder_scope=_tenant_scope("tenant-alpha", "alpha-proposer", "pg-race-a"),
-            holder_proposal=_proposal(race_foreign_id, proposition="Alpha Winner"),
-            contender_scope=_tenant_scope("tenant-beta", "beta-proposer", "pg-race-b"),
-            contender_proposal=_proposal(race_foreign_id, proposition="Beta Different"),
-            expect_conflict=True,
-        )
-
-        # 2. Genuine PG contention: same-scope idempotent propose race succeeds cleanly.
-        race_same_id = str(uuid4())
-        same_prop = _proposal(race_same_id, proposition="Same Scope Idempotent")
-        _run_pg_contended_propose_race(
-            runtime_url,
-            target_url,
-            assertion_id=race_same_id,
-            holder_scope=_tenant_scope("tenant-alpha", "alpha-proposer", "pg-same-1"),
-            holder_proposal=same_prop,
-            contender_scope=_tenant_scope("tenant-alpha", "alpha-proposer", "pg-same-2"),
-            contender_proposal=same_prop,
-            expect_conflict=False,
-        )
-
-        # 3. Outer rollback on fresh session + late savepoint failure retaining outer work.
-        rb_id = str(uuid4())
+        # 1. Fresh-session outer rollback verified across ALL 10 tables.
+        with sf() as init_session:
+            empty_snap = _ten_table_snapshot(init_session)
         with sf() as s:
             assert s.execute(text("SELECT 1")).scalar_one() == 1
             ScopedAssertionRepository(s, _tenant_scope("tenant-alpha", "alpha-proposer")).propose(
-                _proposal(rb_id), _ctx("alpha-proposer", "proposer")
+                _proposal(str(uuid4())), _ctx("alpha-proposer", "proposer")
             )
             s.rollback()
+        with sf() as check_session:
+            assert _ten_table_snapshot(check_session) == empty_snap
+
+        # 2. Genuine PG propose races: foreign, same-scope (matching event_id), and unresolved raw.
+        race_foreign_id, race_same_id, race_unresolved_id = _verify_pg_propose_races(pg)
+
+        # Seed beta + shared accepted assertions and accept alpha assertion for downstream tests.
+        beta_id, shared_pred = str(uuid4()), str(uuid4())
         with sf() as s:
-            assert s.get(AssertionResourceAuthorityORM, rb_id) is None
-
-        # 4. Evidence registration + foreign evidence collision + private & shared supersession inheritance.
-        ev_alpha = str(uuid4())
-        beta_id = str(uuid4())
-        alpha_succ = str(uuid4())
-        shared_pred = str(uuid4())
-        shared_succ = str(uuid4())
-
-        with sf() as s:
-            a_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
-            a_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
-            b_prop = _tenant_scope("tenant-beta", "beta-proposer")
-            p_prop = _shared_scope("platform-proposer")
-            p_rev = _shared_scope("platform-reviewer")
-
-            ScopedAssertionRepository(s, a_prop).register_evidence(
-                RegisterEvidenceRequest(
-                    assertion_id=race_foreign_id,
-                    evidence=_evidence(ev_alpha, digest=_SHA_A),
-                    polarity="supporting",
-                    ctx=_ctx("alpha-proposer", "proposer"),
-                )
+            ScopedAssertionRepository(s, _tenant_scope("tenant-beta", "beta-proposer")).propose(
+                _proposal(beta_id), _ctx("beta-proposer", "proposer")
             )
-            ScopedAssertionRepository(s, b_prop).propose(_proposal(beta_id), _ctx("beta-proposer", "proposer"))
-            ScopedAssertionRepository(s, a_rev).transition(
-                RepositoryTransitionRequest(
-                    assertion_id=race_foreign_id,
-                    to_state="Accepted",
-                    ctx=_ctx("alpha-reviewer", "acceptor"),
-                    expected_sequence=1,
-                    rationale="accept alpha",
-                )
+            ScopedAssertionRepository(s, _tenant_scope("tenant-alpha", "alpha-reviewer")).transition(
+                _accept_request(race_foreign_id, "alpha-reviewer")
             )
-            ScopedAssertionRepository(s, p_prop).propose(_proposal(shared_pred), _ctx("platform-proposer", "proposer"))
-            ScopedAssertionRepository(s, p_rev).transition(
-                RepositoryTransitionRequest(
-                    assertion_id=shared_pred,
-                    to_state="Accepted",
-                    ctx=_ctx("platform-reviewer", "acceptor"),
-                    expected_sequence=1,
-                    rationale="accept shared",
-                )
+            ScopedAssertionRepository(s, _shared_scope("platform-proposer")).propose(
+                _proposal(shared_pred), _ctx("platform-proposer", "proposer")
+            )
+            ScopedAssertionRepository(s, _shared_scope("platform-reviewer")).transition(
+                _accept_request(shared_pred, "platform-reviewer", rationale="accept shared")
             )
             s.commit()
 
-        # Verify late failure inside register_evidence rolls back while outer AssetORM survives.
-        ev_late_fail = str(uuid4())
-        with sf() as s:
-            s.add(
-                AssetORM(
-                    id="PG_OUTER_OK",
-                    symbol="PGO",
-                    name="PG Outer",
-                    asset_class="equity",
-                    sector="Tech",
-                    price=1.0,
-                    currency="USD",
-                )
-            )
-            s.flush()
-            repo_b = ScopedAssertionRepository(s, _tenant_scope("tenant-beta", "beta-proposer"))
-            # Foreign evidence collision must fail closed BEFORE metadata comparison.
-            with pytest.raises(ResourceAuthorityConflictError):
-                repo_b.register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=beta_id,
-                        evidence=_evidence(ev_alpha, digest=_SHA_B, source_ref="s3://probe/diff"),
-                        polarity="supporting",
-                        ctx=_ctx("beta-proposer", "proposer"),
-                    )
-                )
+        # 3. Tessl availability proof: blocked holder does NOT delay denied requests.
+        _verify_pg_blocked_holder_preflight(pg, alpha_id=race_foreign_id, unresolved_id=race_unresolved_id)
 
-            # Simulate late link failure on brand-new evidence insert.
-            def _fail_pg_link(_link: object) -> None:
-                raise ConcurrencyConflict("pg late link conflict")
-
-            monkeypatch.setattr(repo_b._raw, "_insert_evidence_link", _fail_pg_link)  # noqa: SLF001
-            with pytest.raises(ConcurrencyConflict, match="pg late link conflict"):
-                repo_b.register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=beta_id,
-                        evidence=_evidence(ev_late_fail, digest=_SHA_B),
-                        polarity="supporting",
-                        ctx=_ctx("beta-proposer", "proposer"),
-                    )
-                )
-            s.commit()
-
-        # Genuine PG contention on overlapping cross-tenant register_evidence() calls.
-        ev_race_foreign = str(uuid4())
-        _run_pg_contended_evidence_race(
-            runtime_url,
-            target_url,
-            holder_assertion_id=race_same_id,
-            contender_assertion_id=beta_id,
-            evidence_id=ev_race_foreign,
-            holder_scope=_tenant_scope("tenant-alpha", "alpha-proposer", "pg-ev-a"),
-            contender_scope=_tenant_scope("tenant-beta", "beta-proposer", "pg-ev-b"),
+        # 4. Genuine PG register_evidence races: foreign, same-scope reuse, and unresolved raw.
+        ev_foreign, ev_same, _ev_unresolved = _verify_pg_evidence_races(
+            pg,
+            alpha_id_1=race_foreign_id,
+            alpha_id_2=race_same_id,
+            beta_id=beta_id,
+            unresolved_id=race_unresolved_id,
         )
 
-        # Supersede both private & shared assertions + test foreign successor collision on PG.
+        # 5. Late proposal, binding, evidence-link, and supersession failure rollbacks (complete 10-table checks).
+        _run_late_failure_rollback_matrix(sf, monkeypatch, accepted_assertion_id=race_foreign_id, prefix="PG_OUT")
+
+        # 6. Genuine PG concurrent successor insertion races (reuse_existing=False): foreign, raw, and same-scope.
+        succ_foreign, _succ_raw, succ_same = _verify_pg_concurrent_successor_races(
+            pg, alpha_accepted_id=race_foreign_id
+        )
+
+        # 7. Authorized private & shared supersessions inheriting predecessor ownership.
+        alpha_succ, shared_succ = str(uuid4()), str(uuid4())
         with sf() as s:
-            a_prop = _tenant_scope("tenant-alpha", "alpha-proposer")
-            a_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
-            with pytest.raises(ResourceAuthorityConflictError):
-                ScopedAssertionRepository(s, a_rev).supersede_atomic(
-                    SupersedeAtomicRequest(
-                        predecessor_id=race_foreign_id,
-                        successor_proposal=_proposal(beta_id),
-                        proposal_ctx=_ctx("alpha-proposer", "proposer"),
-                        determination_ctx=_ctx("alpha-reviewer", "acceptor"),
-                        expected_sequence=2,
-                        rationale="foreign succ collision",
-                    ),
-                    proposal_authority=a_prop,
-                )
-            ScopedAssertionRepository(s, a_rev).supersede_atomic(
-                SupersedeAtomicRequest(
-                    predecessor_id=race_foreign_id,
-                    successor_proposal=_proposal(alpha_succ, proposition="Alpha Successor"),
-                    proposal_ctx=_ctx("alpha-proposer", "proposer"),
-                    determination_ctx=_ctx("alpha-reviewer", "acceptor"),
-                    expected_sequence=2,
-                    rationale="alpha supersede",
+            ScopedAssertionRepository(s, _tenant_scope("tenant-alpha", "alpha-reviewer")).supersede_atomic(
+                _supersede_request(
+                    race_foreign_id,
+                    alpha_succ,
+                    proposer="alpha-proposer",
+                    reviewer="alpha-reviewer",
+                    proposition="Alpha Successor",
                 ),
-                proposal_authority=a_prop,
+                proposal_authority=_tenant_scope("tenant-alpha", "alpha-proposer"),
             )
             ScopedAssertionRepository(s, _shared_scope("platform-reviewer")).supersede_atomic(
-                SupersedeAtomicRequest(
-                    predecessor_id=shared_pred,
-                    successor_proposal=_proposal(shared_succ, proposition="Shared Successor"),
-                    proposal_ctx=_ctx("platform-proposer", "proposer"),
-                    determination_ctx=_ctx("platform-reviewer", "acceptor"),
-                    expected_sequence=2,
-                    rationale="shared supersede",
+                _supersede_request(
+                    shared_pred,
+                    shared_succ,
+                    proposer="platform-proposer",
+                    reviewer="platform-reviewer",
+                    proposition="Shared Successor",
                 ),
                 proposal_authority=_shared_scope("platform-proposer"),
             )
             s.commit()
 
-        # 5. Committed 10-table readback through restricted runtime role.
+        # 8. Final committed 10-table readback through restricted runtime role.
         with sf() as verify_session:
-            assert verify_session.get(AssetORM, "PG_OUTER_OK") is not None
-            assert verify_session.get(EvidenceResourceAuthorityORM, ev_late_fail) is None
             snap = _ten_table_snapshot(verify_session)
             assertion_bindings = {row[0]: (row[1], row[2]) for row in snap["assertion_resource_authority"]}
             assert assertion_bindings[race_foreign_id] == ("tenant_private", "tenant-alpha")
             assert assertion_bindings[race_same_id] == ("tenant_private", "tenant-alpha")
             assert assertion_bindings[beta_id] == ("tenant_private", "tenant-beta")
+            assert assertion_bindings[succ_foreign] == ("tenant_private", "tenant-beta")
+            assert assertion_bindings[succ_same] == ("tenant_private", "tenant-alpha")
             assert assertion_bindings[alpha_succ] == ("tenant_private", "tenant-alpha")
             assert assertion_bindings[shared_pred] == ("shared", None)
             assert assertion_bindings[shared_succ] == ("shared", None)
+            assert race_unresolved_id not in assertion_bindings
+
             evidence_bindings = {row[0]: (row[1], row[2]) for row in snap["evidence_resource_authority"]}
             assert evidence_bindings == {
-                ev_alpha: ("tenant_private", "tenant-alpha"),
-                ev_race_foreign: ("tenant_private", "tenant-alpha"),
+                ev_foreign: ("tenant_private", "tenant-alpha"),
+                ev_same: ("tenant_private", "tenant-alpha"),
             }
+            ev_same_links = {row[1] for row in snap["relationship_assertion_evidence"] if row[2] == ev_same}
+            assert ev_same_links == {race_foreign_id, race_same_id}
     finally:
         if runtime_engine is not None:
             runtime_engine.dispose()
-        drop_conn = connect_owned_attested(base_url)
-        drop_conn.autocommit = True
-        try:
-            with drop_conn.cursor() as cur:
-                cur.execute(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
-                    (db_name,),
-                )
-                cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
-                if owned_role_oid(login_name) is not None:
-                    try:
-                        cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login_name)))
-                    except psycopg2.Error:
-                        pass
-        finally:
-            drop_conn.close()
+        if db_created or role_created:
+            drop_conn = connect_owned_attested(base_url)
+            drop_conn.autocommit = True
+            try:
+                with drop_conn.cursor() as cur:
+                    if db_created:
+                        cur.execute(
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                            "WHERE datname = %s AND pid <> pg_backend_pid()",
+                            (db_name,),
+                        )
+                        cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
+                    if role_created and owned_role_oid(login_name) is not None:
+                        try:
+                            cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login_name)))
+                        except psycopg2.Error:
+                            pass
+            finally:
+                drop_conn.close()

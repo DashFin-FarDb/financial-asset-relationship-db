@@ -48,13 +48,13 @@ def normalize_canonical_tenant_id(raw: object) -> str:
     """Validate and return a canonical, non-reserved ASCII tenant identifier.
 
     Raises:
-        ResourceAccessDeniedError: If ``raw`` is missing, non-string, malformed,
-            contains embedded NULs, or matches a reserved sentinel tenant ID.
+        ResourceAccessDeniedError: If ``raw`` is missing, non-string, non-ASCII,
+            malformed, contains embedded NULs, or matches a reserved sentinel ID.
     """
-    if not isinstance(raw, str) or "\x00" in raw:
+    if not isinstance(raw, str) or not raw.isascii() or "\x00" in raw:
         raise ResourceAccessDeniedError("Invalid tenant authority binding")
     cleaned = raw.strip().lower()
-    if not cleaned or not _CANONICAL_TENANT_PATTERN.fullmatch(cleaned):
+    if not _CANONICAL_TENANT_PATTERN.fullmatch(cleaned):
         raise ResourceAccessDeniedError("Invalid tenant authority binding")
     if cleaned in RESERVED_TENANT_IDS:
         raise ResourceAccessDeniedError("Reserved tenant identifier is not permitted")
@@ -65,9 +65,21 @@ def _validate_bounded_text(value: object, *, field_name: str, max_length: int) -
     """Require a trimmed, non-empty, NUL-free string within the persisted registry length."""
     if not isinstance(value, str) or "\x00" in value:
         raise ValueError(f"{field_name} must be a NUL-free string")
-    if not value or value != value.strip() or len(value) > max_length:
+    if not value or value != value.strip():
+        raise ValueError(f"{field_name} must be 1-{max_length} trimmed characters")
+    if len(value) > max_length:
         raise ValueError(f"{field_name} must be 1-{max_length} trimmed characters")
     return value
+
+
+def _validate_tenant_owner(tenant_id: str | None) -> None:
+    """Validate canonical ASCII non-reserved tenant ownership for private scopes."""
+    if not isinstance(tenant_id, str) or not tenant_id.isascii() or tenant_id != tenant_id.strip():
+        raise ValueError("tenant_private resource authority scope requires canonical tenant_id")
+    if "\x00" in tenant_id or not _CANONICAL_TENANT_PATTERN.fullmatch(tenant_id):
+        raise ValueError("tenant_private resource authority scope requires canonical ASCII tenant_id")
+    if tenant_id in RESERVED_TENANT_IDS:
+        raise ValueError("reserved tenant_id is not permitted in resource authority scope")
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,12 +97,7 @@ class ResourceAuthorityScope:
             if self.tenant_id is not None:
                 raise ValueError("shared resource authority scope must not carry tenant_id")
         elif self.resource_class == RESOURCE_CLASS_TENANT_PRIVATE:
-            if not isinstance(self.tenant_id, str) or self.tenant_id != self.tenant_id.strip():
-                raise ValueError("tenant_private resource authority scope requires canonical tenant_id")
-            if "\x00" in self.tenant_id or not _CANONICAL_TENANT_PATTERN.fullmatch(self.tenant_id):
-                raise ValueError("tenant_private resource authority scope requires canonical ASCII tenant_id")
-            if self.tenant_id in RESERVED_TENANT_IDS:
-                raise ValueError("reserved tenant_id is not permitted in resource authority scope")
+            _validate_tenant_owner(self.tenant_id)
         else:
             raise ValueError(f"unsupported resource_class: {self.resource_class!r}")
 
