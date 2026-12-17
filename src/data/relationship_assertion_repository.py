@@ -682,10 +682,20 @@ class RelationshipAssertionRepository:
         ctx: AuthorityContext,
         *,
         after: datetime,
+    ) -> tuple[Assertion, AssertionEvent]:
+        """Insert a new proposal without adopting an idempotent race winner."""
+        return self._execute_propose_new(proposal, ctx, after=after, authority=None, inherited_binding=None)
+
+    def _execute_propose_new(
+        self,
+        proposal: AssertionProposal,
+        ctx: AuthorityContext,
+        *,
+        after: datetime,
         authority: ResourceAuthorityScope | None = None,
         inherited_binding: AssertionResourceAuthorityORM | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
-        """Insert a new proposal without adopting an idempotent race winner."""
+        """Canonical strict new-proposal insert shared by raw and scoped supersession."""
         if authority is not None:
             authority.require_principal(ctx.actor_id)
         validate_authority(ctx, "proposer")
@@ -922,13 +932,20 @@ class RelationshipAssertionRepository:
                     raise ResourceAccessDeniedError("Resource access denied")
             pred_state, pred_proposer_actor_id, pred_tail = self._stream_summary(request.predecessor_id)
             self._validate_supersede_preconditions(request, pred_state, authority=proposal_authority)
-            successor, propose_event = self._propose_new(
-                request.successor_proposal,
-                request.proposal_ctx,
-                after=pred_tail,
-                authority=proposal_authority,
-                inherited_binding=pred_binding,
-            )
+            if proposal_authority is None:
+                successor, propose_event = self._propose_new(
+                    request.successor_proposal,
+                    request.proposal_ctx,
+                    after=pred_tail,
+                )
+            else:
+                successor, propose_event = self._execute_propose_new(
+                    request.successor_proposal,
+                    request.proposal_ctx,
+                    after=pred_tail,
+                    authority=proposal_authority,
+                    inherited_binding=pred_binding,
+                )
             accept_timing = TransitionTiming(
                 1,
                 request.accept_rationale,
