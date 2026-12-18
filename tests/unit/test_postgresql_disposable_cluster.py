@@ -526,6 +526,275 @@ def test_cleanup_rejects_a_preexisting_container_without_docker_calls(monkeypatc
     docker.assert_not_called()
 
 
+def test_cleanup_rejects_changed_ownership_before_stop_or_rm(monkeypatch) -> None:
+    """A container whose invocation label does not match is rejected before any mutation."""
+    container_id, volume = "a" * 64, "b" * 64
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": "other-invocation"}
+    calls = []
+
+    def docker(command, **_kwargs):
+        """Record Docker commands and return the container in the initial listing."""
+        calls.append(command)
+        if command[1] == "ps":
+            return Mock(stdout=f"{container_id}\n".encode())
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+    with pytest.raises(guard.DisposableTargetError, match="ownership changed"):
+        guard._cleanup_local_container("docker", container_id, volume, "invocation", set(), set())
+    assert calls == [["docker", "ps", "-aq", "--no-trunc"]]
+
+
+def test_cleanup_teardown_race_accepts_owned_container_and_volume_after_verified_absence(monkeypatch, tmp_path) -> None:
+    """Docker --rm teardown races succeed only after bounded absence verification preserves unrelated resources."""
+    import time
+
+    container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
+    old_container, old_volume = "e" * 64, "f" * 64
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+
+    now = [0.0]
+
+    def fake_monotonic() -> float:
+        """Advance a deterministic monotonic clock without wall-clock sleeps."""
+        return now[0]
+
+    def fake_sleep(seconds: float) -> None:
+        """Record bounded wait progression on the deterministic clock."""
+        now[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    ps_calls = 0
+    volume_ls_calls = 0
+    calls = []
+
+    def docker(command, **_kwargs):
+        """Model Docker --rm removing the owned container and anonymous volume concurrently."""
+        nonlocal ps_calls, volume_ls_calls
+        calls.append(command)
+        if command[1] == "ps":
+            ps_calls += 1
+            # Calls 1 (pre-inspect), 2 (post-stop), 3 (first post-rm poll) still see removal in progress.
+            ids = [old_container, container_id] if ps_calls <= 3 else [old_container]
+            return Mock(stdout=("\n".join(ids) + "\n").encode())
+        if command[1] == "stop":
+            return Mock(stdout=b"")
+        if command[1] == "rm":
+            raise guard.DisposableTargetError(
+                "owned Docker operation failed during docker rm (exit status 1)",
+                category="nonzero_exit",
+                operation="docker rm",
+                returncode=1,
+            )
+        if command[1:3] == ["volume", "ls"]:
+            volume_ls_calls += 1
+            # Calls 1 (post-container) and 2 (first post-volume-rm poll) still see --rm finishing volume removal.
+            vols = [old_volume, volume] if volume_ls_calls <= 2 else [old_volume]
+            return Mock(stdout=("\n".join(vols) + "\n").encode())
+        if command[1:3] == ["volume", "rm"]:
+            raise guard.DisposableTargetError(
+                "owned Docker operation failed during docker volume rm (exit status 1)",
+                category="nonzero_exit",
+                operation="docker volume rm",
+                returncode=1,
+            )
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    report: dict[str, object] = {}
+    result = guard._finalize_harness(
+        "docker", container_id, volume, invocation, {old_container}, {old_volume}, report, tmp_path, 0
+    )
+    assert result == 0
+    assert "cleanup_failure" not in report
+    assert report["container_removed"] is True
+    assert report["owned_volume_removed"] is True
+    assert report["existing_containers_preserved"] is True
+    assert report["existing_volumes_preserved"] is True
+    assert ["docker", "rm", "--force", container_id] in calls
+    assert ["docker", "volume", "rm", volume] in calls
+    assert ["docker", "rm", "--force", old_container] not in calls
+    assert ["docker", "volume", "rm", old_volume] not in calls
+
+
+def test_cleanup_re_raises_when_owned_container_remains_present_after_bounded_wait(monkeypatch, tmp_path) -> None:
+    """A genuine docker rm failure where the container stays present must still fail cleanup."""
+    import time
+
+    container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
+    old_container, old_volume = "e" * 64, "f" * 64
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        """Advance the deterministic clock and record bounded wait intervals."""
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    def docker(command, **_kwargs):
+        """Keep the container present in ps after docker rm fails."""
+        if command[1] == "ps":
+            return Mock(stdout=f"{old_container}\n{container_id}\n".encode())
+        if command[1] == "stop":
+            return Mock(stdout=b"")
+        if command[1] == "rm":
+            raise guard.DisposableTargetError(
+                "owned Docker operation failed during docker rm (exit status 1)",
+                category="nonzero_exit",
+                operation="docker rm",
+                returncode=1,
+            )
+        if command[1:3] == ["volume", "ls"]:
+            return Mock(stdout=f"{old_volume}\n{volume}\n".encode())
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    report: dict[str, object] = {}
+    result = guard._finalize_harness(
+        "docker", container_id, volume, invocation, {old_container}, {old_volume}, report, tmp_path, 0
+    )
+    assert result == 1
+    assert report["cleanup_failure"] == "owned Docker operation failed during docker rm (exit status 1)"
+    assert report["container_removed"] is False
+    assert report["existing_containers_preserved"] is True
+    assert report["existing_volumes_preserved"] is True
+    assert sleeps and sum(sleeps) <= 10.5
+
+
+def test_cleanup_re_raises_when_owned_volume_remains_present_after_bounded_wait(monkeypatch) -> None:
+    """A genuine docker volume rm failure where the volume stays present must still fail cleanup."""
+    import time
+
+    container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        """Advance the deterministic clock and record bounded wait intervals."""
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    removed = False
+
+    def docker(command, **_kwargs):
+        """Remove the container cleanly, then fail volume removal while the volume remains listed."""
+        nonlocal removed
+        if command[1] == "ps":
+            return Mock(stdout=b"" if removed else f"{container_id}\n".encode())
+        if command[1] == "stop":
+            return Mock(stdout=b"")
+        if command[1] == "rm":
+            removed = True
+            return Mock(stdout=b"")
+        if command[1:3] == ["volume", "ls"]:
+            return Mock(stdout=f"{volume}\n".encode())
+        if command[1:3] == ["volume", "rm"]:
+            raise guard.DisposableTargetError(
+                "owned Docker operation failed during docker volume rm (exit status 1)",
+                category="nonzero_exit",
+                operation="docker volume rm",
+                returncode=1,
+            )
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    with pytest.raises(guard.DisposableTargetError, match="docker volume rm"):
+        guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
+    assert sleeps and sum(sleeps) <= 10.5
+
+
+@pytest.mark.parametrize(
+    ("category", "operation", "returncode"),
+    [
+        ("timeout", "docker rm", None),
+        ("os_error", "docker rm", None),
+        ("nonzero_exit", "docker rm", 125),
+        (None, None, None),
+    ],
+)
+def test_cleanup_does_not_suppress_non_race_docker_rm_errors(category, operation, returncode, monkeypatch) -> None:
+    """Timeout, OS, CLI-error and untyped Docker errors propagate immediately without absence polling."""
+    container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+    ps_calls = 0
+
+    def docker(command, **_kwargs):
+        """Raise a non-race rm error and assert no post-failure ps absence poll is attempted."""
+        nonlocal ps_calls
+        if command[1] == "ps":
+            ps_calls += 1
+            return Mock(stdout=f"{container_id}\n".encode() if ps_calls <= 2 else b"")
+        if command[1] == "stop":
+            return Mock(stdout=b"")
+        if command[1] == "rm":
+            raise guard.DisposableTargetError(
+                "non-race docker rm error", category=category, operation=operation, returncode=returncode
+            )
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    with pytest.raises(guard.DisposableTargetError, match="non-race docker rm error"):
+        guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
+    assert ps_calls == 2
+
+
+def test_cleanup_propagates_docker_ps_failure_during_absence_check(monkeypatch) -> None:
+    """A failing inventory probe during absence verification must never be masked."""
+    container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+    ps_calls = 0
+
+    def docker(command, **_kwargs):
+        """Fail docker rm with exit status 1, then fail the follow-up docker ps check."""
+        nonlocal ps_calls
+        if command[1] == "ps":
+            ps_calls += 1
+            if ps_calls <= 2:
+                return Mock(stdout=f"{container_id}\n".encode())
+            raise guard.DisposableTargetError(
+                "owned Docker transport OS error during docker ps: OSError",
+                category="os_error",
+                operation="docker ps",
+            )
+        if command[1] == "stop":
+            return Mock(stdout=b"")
+        if command[1] == "rm":
+            raise guard.DisposableTargetError(
+                "owned Docker operation failed during docker rm (exit status 1)",
+                category="nonzero_exit",
+                operation="docker rm",
+                returncode=1,
+            )
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    with pytest.raises(guard.DisposableTargetError, match="docker ps"):
+        guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
+
+
 @pytest.mark.parametrize("failure", [False, True])
 def test_daemon_lock_rejects_concurrent_versions_and_releases(monkeypatch, failure) -> None:
     """Both majors share the reservation and release it on success or failure."""

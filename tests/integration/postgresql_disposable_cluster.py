@@ -1010,6 +1010,47 @@ def _capture_record(cli: str, container_id: str, major: int, invocation: str, ow
     }
 
 
+_CLEANUP_ABSENCE_TIMEOUT_SECONDS = 10.0
+_CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS = 0.2
+
+
+def _wait_for_docker_resource_absence(
+    list_command: list[str],
+    resource_id: str,
+    *,
+    timeout_seconds: float = _CLEANUP_ABSENCE_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = _CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS,
+) -> bool:
+    """Poll a Docker inventory command within a bounded deadline until resource_id is absent."""
+    import time
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        current = set(_docker_command(list_command).stdout.decode().split())
+        if resource_id not in current:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(poll_interval_seconds, remaining))
+
+
+def _remove_owned_docker_resource(
+    remove_command: list[str],
+    list_command: list[str],
+    resource_id: str,
+    expected_operation: str,
+) -> None:
+    """Remove a positively identified owned Docker resource, tolerating only verified --rm absence."""
+    try:
+        _docker_command(remove_command)
+    except DisposableTargetError as exc:
+        if exc.category != "nonzero_exit" or exc.operation != expected_operation or exc.returncode != 1:
+            raise
+        if not _wait_for_docker_resource_absence(list_command, resource_id):
+            raise
+
+
 def _cleanup_local_container(
     cli: str, container_id: str, volume: str | None, invocation: str, old_ids: set[str], old_volumes: set[str]
 ) -> None:
@@ -1029,7 +1070,12 @@ def _cleanup_local_container(
         pass
     current = set(_docker_command([cli, "ps", "-aq", "--no-trunc"]).stdout.decode().split())
     if container_id in current:
-        _docker_command([cli, "rm", "--force", container_id])
+        _remove_owned_docker_resource(
+            [cli, "rm", "--force", container_id],
+            [cli, "ps", "-aq", "--no-trunc"],
+            container_id,
+            "docker rm",
+        )
     remaining = set(_docker_command([cli, "volume", "ls", "-q"]).stdout.decode().split())
     if (
         volume
@@ -1038,7 +1084,12 @@ def _cleanup_local_container(
         and owned_mount
         and re.fullmatch(r"[0-9a-f]{64}", volume)
     ):
-        _docker_command([cli, "volume", "rm", volume])
+        _remove_owned_docker_resource(
+            [cli, "volume", "rm", volume],
+            [cli, "volume", "ls", "-q"],
+            volume,
+            "docker volume rm",
+        )
 
 
 @contextmanager
