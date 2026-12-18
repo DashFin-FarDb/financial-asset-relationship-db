@@ -547,8 +547,26 @@ def test_cleanup_rejects_changed_ownership_before_stop_or_rm(monkeypatch) -> Non
     assert calls == [["docker", "ps", "-aq", "--no-trunc"]]
 
 
+def test_docker_command_supports_fractional_subprocess_timeout(monkeypatch) -> None:
+    """Fractional remaining budgets pass through to subprocess.run and preserve timeout metadata."""
+    import subprocess
+
+    command = ["docker", "ps", "-aq", "--no-trunc"]
+    run_mock = Mock(side_effect=subprocess.TimeoutExpired(command, 0.35))
+    monkeypatch.setattr(subprocess, "run", run_mock)
+    with pytest.raises(guard.DisposableTargetError) as error:
+        guard._docker_command(command, timeout=0.35)
+
+    assert run_mock.call_args.kwargs["timeout"] == pytest.approx(0.35)
+    assert error.value.__cause__ is None
+    assert error.value.__suppress_context__ is True
+    assert error.value.category == "timeout"
+    assert error.value.operation == "docker ps"
+    assert error.value.timeout == pytest.approx(0.35)
+
+
 def test_cleanup_teardown_race_accepts_owned_container_and_volume_after_verified_absence(monkeypatch, tmp_path) -> None:
-    """Docker --rm teardown races succeed only after bounded absence verification preserves unrelated resources."""
+    """Docker --rm teardown races succeed only after bounded absence verification accounts for probe time."""
     import time
 
     container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
@@ -558,13 +576,15 @@ def test_cleanup_teardown_race_accepts_owned_container_and_volume_after_verified
     monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
 
     now = [0.0]
+    sleeps: list[float] = []
 
     def fake_monotonic() -> float:
-        """Advance a deterministic monotonic clock without wall-clock sleeps."""
+        """Return deterministic monotonic time including simulated Docker probe duration."""
         return now[0]
 
     def fake_sleep(seconds: float) -> None:
-        """Record bounded wait progression on the deterministic clock."""
+        """Record bounded polling cadence progression on the deterministic clock."""
+        sleeps.append(seconds)
         now[0] += seconds
 
     monkeypatch.setattr(time, "monotonic", fake_monotonic)
@@ -572,14 +592,19 @@ def test_cleanup_teardown_race_accepts_owned_container_and_volume_after_verified
 
     ps_calls = 0
     volume_ls_calls = 0
+    ps_probe_timeouts: list[float] = []
+    volume_probe_timeouts: list[float] = []
     calls = []
 
-    def docker(command, **_kwargs):
-        """Model Docker --rm removing the owned container and anonymous volume concurrently."""
+    def docker(command, **kwargs):
+        """Model Docker --rm removing the owned container and anonymous volume with probe latency."""
         nonlocal ps_calls, volume_ls_calls
         calls.append(command)
         if command[1] == "ps":
             ps_calls += 1
+            if "timeout" in kwargs:
+                ps_probe_timeouts.append(kwargs["timeout"])
+                now[0] += 0.35
             # Calls 1 (pre-inspect), 2 (post-stop), 3 (first post-rm poll) still see removal in progress.
             ids = [old_container, container_id] if ps_calls <= 3 else [old_container]
             return Mock(stdout=("\n".join(ids) + "\n").encode())
@@ -594,6 +619,9 @@ def test_cleanup_teardown_race_accepts_owned_container_and_volume_after_verified
             )
         if command[1:3] == ["volume", "ls"]:
             volume_ls_calls += 1
+            if "timeout" in kwargs:
+                volume_probe_timeouts.append(kwargs["timeout"])
+                now[0] += 0.25
             # Calls 1 (post-container) and 2 (first post-volume-rm poll) still see --rm finishing volume removal.
             vols = [old_volume, volume] if volume_ls_calls <= 2 else [old_volume]
             return Mock(stdout=("\n".join(vols) + "\n").encode())
@@ -617,14 +645,137 @@ def test_cleanup_teardown_race_accepts_owned_container_and_volume_after_verified
     assert report["owned_volume_removed"] is True
     assert report["existing_containers_preserved"] is True
     assert report["existing_volumes_preserved"] is True
+    assert ps_probe_timeouts == [pytest.approx(10.0), pytest.approx(9.45)]
+    assert volume_probe_timeouts == [pytest.approx(10.0), pytest.approx(9.55)]
+    assert sleeps == [
+        pytest.approx(guard._CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS),
+        pytest.approx(guard._CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS),
+    ]
     assert ["docker", "rm", "--force", container_id] in calls
     assert ["docker", "volume", "rm", volume] in calls
     assert ["docker", "rm", "--force", old_container] not in calls
     assert ["docker", "volume", "rm", old_volume] not in calls
 
 
+@pytest.mark.parametrize("resource_kind", ["container", "volume"])
+def test_cleanup_rejects_late_absence_verified_after_deadline(resource_kind, monkeypatch) -> None:
+    """Absence reported by a probe finishing after the 10s monotonic deadline must be rejected."""
+    import time
+
+    container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
+    container = _container_fixture()
+    container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
+    monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
+
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        """Advance the deterministic clock by each polling interval."""
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+
+    container_removed = False
+    probe_timeouts: list[float] = []
+
+    def docker(command, **kwargs):
+        """Return absence only after the second probe overruns the monotonic deadline."""
+        nonlocal container_removed
+        if command[1] == "ps":
+            if resource_kind == "container" and "timeout" in kwargs:
+                probe_timeouts.append(kwargs["timeout"])
+                if len(probe_timeouts) == 1:
+                    now[0] += 9.5
+                    return Mock(stdout=f"{container_id}\n".encode())
+                now[0] += 0.4
+                return Mock(stdout=b"")
+            return Mock(stdout=b"" if container_removed else f"{container_id}\n".encode())
+        if command[1] == "stop":
+            return Mock(stdout=b"")
+        if command[1] == "rm":
+            if resource_kind == "container":
+                raise guard.DisposableTargetError(
+                    "owned Docker operation failed during docker rm (exit status 1)",
+                    category="nonzero_exit",
+                    operation="docker rm",
+                    returncode=1,
+                )
+            container_removed = True
+            return Mock(stdout=b"")
+        if command[1:3] == ["volume", "ls"]:
+            if resource_kind == "volume" and "timeout" in kwargs:
+                probe_timeouts.append(kwargs["timeout"])
+                if len(probe_timeouts) == 1:
+                    now[0] += 9.5
+                    return Mock(stdout=f"{volume}\n".encode())
+                now[0] += 0.4
+                return Mock(stdout=b"")
+            return Mock(stdout=f"{volume}\n".encode())
+        if command[1:3] == ["volume", "rm"]:
+            raise guard.DisposableTargetError(
+                "owned Docker operation failed during docker volume rm (exit status 1)",
+                category="nonzero_exit",
+                operation="docker volume rm",
+                returncode=1,
+            )
+        raise AssertionError(f"unexpected docker command: {command}")
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    expected_op = "docker rm" if resource_kind == "container" else "docker volume rm"
+    with pytest.raises(guard.DisposableTargetError, match=expected_op):
+        guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
+    assert probe_timeouts == [pytest.approx(10.0), pytest.approx(0.3)]
+    assert sleeps == [pytest.approx(guard._CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS)]
+
+
+@pytest.mark.parametrize("timeout_seconds", [0.0, -0.5])
+def test_wait_for_docker_resource_absence_does_not_probe_when_budget_expired(timeout_seconds, monkeypatch) -> None:
+    """An already-expired budget must return False without starting any Docker probe or sleep."""
+    import time
+
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    sleep_mock = Mock()
+    docker_mock = Mock()
+    monkeypatch.setattr(time, "sleep", sleep_mock)
+    monkeypatch.setattr(guard, "_docker_command", docker_mock)
+    assert (
+        guard._wait_for_docker_resource_absence(
+            ["docker", "ps", "-aq", "--no-trunc"], "a" * 64, timeout_seconds=timeout_seconds
+        )
+        is False
+    )
+    docker_mock.assert_not_called()
+    sleep_mock.assert_not_called()
+
+
+def test_wait_for_docker_resource_absence_stops_when_remaining_budget_cannot_fit_next_poll(monkeypatch) -> None:
+    """When remaining time after a probe is at or below the poll cadence, stop without extra sleep or probe."""
+    import time
+
+    now = [0.0]
+    probe_timeouts: list[float] = []
+    sleep_mock = Mock()
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", sleep_mock)
+
+    def docker(command, **kwargs):
+        """Consume 9.85s during the first probe while the resource remains present."""
+        assert command == ["docker", "ps", "-aq", "--no-trunc"]
+        probe_timeouts.append(kwargs["timeout"])
+        now[0] += 9.85
+        return Mock(stdout=("a" * 64 + "\n").encode())
+
+    monkeypatch.setattr(guard, "_docker_command", docker)
+    assert guard._wait_for_docker_resource_absence(["docker", "ps", "-aq", "--no-trunc"], "a" * 64) is False
+    assert probe_timeouts == [pytest.approx(guard._CLEANUP_ABSENCE_TIMEOUT_SECONDS)]
+    sleep_mock.assert_not_called()
+
+
 def test_cleanup_re_raises_when_owned_container_remains_present_after_bounded_wait(monkeypatch, tmp_path) -> None:
-    """A genuine docker rm failure where the container stays present must still fail cleanup."""
+    """A genuine docker rm failure where the container stays present fails within the 10s absence budget."""
     import time
 
     container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
@@ -635,6 +786,7 @@ def test_cleanup_re_raises_when_owned_container_remains_present_after_bounded_wa
 
     now = [0.0]
     sleeps: list[float] = []
+    probe_timeouts: list[float] = []
 
     def fake_sleep(seconds: float) -> None:
         """Advance the deterministic clock and record bounded wait intervals."""
@@ -644,9 +796,12 @@ def test_cleanup_re_raises_when_owned_container_remains_present_after_bounded_wa
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     monkeypatch.setattr(time, "sleep", fake_sleep)
 
-    def docker(command, **_kwargs):
-        """Keep the container present in ps after docker rm fails."""
+    def docker(command, **kwargs):
+        """Keep the container present in ps while each probe consumes 1.8s of the 10s budget."""
         if command[1] == "ps":
+            if "timeout" in kwargs:
+                probe_timeouts.append(kwargs["timeout"])
+                now[0] += 1.8
             return Mock(stdout=f"{old_container}\n{container_id}\n".encode())
         if command[1] == "stop":
             return Mock(stdout=b"")
@@ -671,11 +826,21 @@ def test_cleanup_re_raises_when_owned_container_remains_present_after_bounded_wa
     assert report["container_removed"] is False
     assert report["existing_containers_preserved"] is True
     assert report["existing_volumes_preserved"] is True
-    assert sleeps and sum(sleeps) <= 10.5
+    assert probe_timeouts == [
+        pytest.approx(10.0),
+        pytest.approx(8.0),
+        pytest.approx(6.0),
+        pytest.approx(4.0),
+        pytest.approx(2.0),
+    ]
+    assert all(timeout > 0 for timeout in probe_timeouts)
+    assert now[0] == pytest.approx(9.8)
+    assert len(sleeps) == 4
+    assert all(s == pytest.approx(guard._CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS) for s in sleeps)
 
 
 def test_cleanup_re_raises_when_owned_volume_remains_present_after_bounded_wait(monkeypatch) -> None:
-    """A genuine docker volume rm failure where the volume stays present must still fail cleanup."""
+    """A genuine docker volume rm failure where the volume stays present fails within the 10s absence budget."""
     import time
 
     container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
@@ -685,6 +850,7 @@ def test_cleanup_re_raises_when_owned_volume_remains_present_after_bounded_wait(
 
     now = [0.0]
     sleeps: list[float] = []
+    probe_timeouts: list[float] = []
 
     def fake_sleep(seconds: float) -> None:
         """Advance the deterministic clock and record bounded wait intervals."""
@@ -695,8 +861,8 @@ def test_cleanup_re_raises_when_owned_volume_remains_present_after_bounded_wait(
     monkeypatch.setattr(time, "sleep", fake_sleep)
     removed = False
 
-    def docker(command, **_kwargs):
-        """Remove the container cleanly, then fail volume removal while the volume remains listed."""
+    def docker(command, **kwargs):
+        """Remove the container cleanly, then keep volume listed while each probe consumes 1.8s."""
         nonlocal removed
         if command[1] == "ps":
             return Mock(stdout=b"" if removed else f"{container_id}\n".encode())
@@ -706,6 +872,9 @@ def test_cleanup_re_raises_when_owned_volume_remains_present_after_bounded_wait(
             removed = True
             return Mock(stdout=b"")
         if command[1:3] == ["volume", "ls"]:
+            if "timeout" in kwargs:
+                probe_timeouts.append(kwargs["timeout"])
+                now[0] += 1.8
             return Mock(stdout=f"{volume}\n".encode())
         if command[1:3] == ["volume", "rm"]:
             raise guard.DisposableTargetError(
@@ -719,79 +888,138 @@ def test_cleanup_re_raises_when_owned_volume_remains_present_after_bounded_wait(
     monkeypatch.setattr(guard, "_docker_command", docker)
     with pytest.raises(guard.DisposableTargetError, match="docker volume rm"):
         guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
-    assert sleeps and sum(sleeps) <= 10.5
+    assert probe_timeouts == [
+        pytest.approx(10.0),
+        pytest.approx(8.0),
+        pytest.approx(6.0),
+        pytest.approx(4.0),
+        pytest.approx(2.0),
+    ]
+    assert now[0] == pytest.approx(9.8)
+    assert len(sleeps) == 4
 
 
 @pytest.mark.parametrize(
-    ("category", "operation", "returncode"),
+    ("resource_kind", "category", "operation", "returncode"),
     [
-        ("timeout", "docker rm", None),
-        ("os_error", "docker rm", None),
-        ("nonzero_exit", "docker rm", 125),
-        (None, None, None),
+        ("container", "timeout", "docker rm", None),
+        ("container", "os_error", "docker rm", None),
+        ("container", "nonzero_exit", "docker rm", 125),
+        ("container", None, None, None),
+        ("volume", "timeout", "docker volume rm", None),
+        ("volume", "os_error", "docker volume rm", None),
+        ("volume", "nonzero_exit", "docker volume rm", 125),
     ],
 )
-def test_cleanup_does_not_suppress_non_race_docker_rm_errors(category, operation, returncode, monkeypatch) -> None:
-    """Timeout, OS, CLI-error and untyped Docker errors propagate immediately without absence polling."""
+def test_cleanup_does_not_suppress_non_race_docker_rm_errors(
+    resource_kind, category, operation, returncode, monkeypatch
+) -> None:
+    """Timeout, OS, CLI-error and untyped Docker removal errors propagate immediately without absence polling."""
     container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
     container = _container_fixture()
     container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
     monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
-    ps_calls = 0
+    container_removed = False
+    probe_calls = 0
 
-    def docker(command, **_kwargs):
-        """Raise a non-race rm error and assert no post-failure ps absence poll is attempted."""
-        nonlocal ps_calls
+    def docker(command, **kwargs):
+        """Raise a non-race removal error and assert no post-failure absence probe is attempted."""
+        nonlocal container_removed, probe_calls
+        if "timeout" in kwargs:
+            probe_calls += 1
         if command[1] == "ps":
-            ps_calls += 1
-            return Mock(stdout=f"{container_id}\n".encode() if ps_calls <= 2 else b"")
+            return Mock(stdout=b"" if container_removed else f"{container_id}\n".encode())
         if command[1] == "stop":
             return Mock(stdout=b"")
         if command[1] == "rm":
+            if resource_kind == "container":
+                raise guard.DisposableTargetError(
+                    "non-race docker removal error", category=category, operation=operation, returncode=returncode
+                )
+            container_removed = True
+            return Mock(stdout=b"")
+        if command[1:3] == ["volume", "ls"]:
+            return Mock(stdout=f"{volume}\n".encode())
+        if command[1:3] == ["volume", "rm"]:
             raise guard.DisposableTargetError(
-                "non-race docker rm error", category=category, operation=operation, returncode=returncode
+                "non-race docker removal error", category=category, operation=operation, returncode=returncode
             )
         raise AssertionError(f"unexpected docker command: {command}")
 
     monkeypatch.setattr(guard, "_docker_command", docker)
-    with pytest.raises(guard.DisposableTargetError, match="non-race docker rm error"):
+    with pytest.raises(guard.DisposableTargetError, match="non-race docker removal error"):
         guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
-    assert ps_calls == 2
+    assert probe_calls == 0
 
 
-def test_cleanup_propagates_docker_ps_failure_during_absence_check(monkeypatch) -> None:
-    """A failing inventory probe during absence verification must never be masked."""
+@pytest.mark.parametrize(
+    ("resource_kind", "probe_category", "probe_returncode"),
+    [
+        ("container", "timeout", None),
+        ("container", "os_error", None),
+        ("container", "nonzero_exit", 1),
+        ("volume", "timeout", None),
+        ("volume", "os_error", None),
+        ("volume", "nonzero_exit", 1),
+    ],
+)
+def test_cleanup_propagates_inventory_probe_failure_during_absence_check(
+    resource_kind, probe_category, probe_returncode, monkeypatch
+) -> None:
+    """A failing inventory probe during container or volume absence verification must never be masked."""
     container_id, volume, invocation = "a" * 64, "b" * 64, "invocation"
     container = _container_fixture()
     container["Config"]["Labels"] = {"fardb.test.invocation": invocation}
     monkeypatch.setattr(guard, "_inspect_container", Mock(return_value=container))
-    ps_calls = 0
+    container_removed = False
+    probe_op = "docker ps" if resource_kind == "container" else "docker volume ls"
 
-    def docker(command, **_kwargs):
-        """Fail docker rm with exit status 1, then fail the follow-up docker ps check."""
-        nonlocal ps_calls
+    def docker(command, **kwargs):
+        """Fail removal with exit status 1, then fail the follow-up inventory probe."""
+        nonlocal container_removed
         if command[1] == "ps":
-            ps_calls += 1
-            if ps_calls <= 2:
-                return Mock(stdout=f"{container_id}\n".encode())
-            raise guard.DisposableTargetError(
-                "owned Docker transport OS error during docker ps: OSError",
-                category="os_error",
-                operation="docker ps",
-            )
+            if resource_kind == "container" and "timeout" in kwargs:
+                raise guard.DisposableTargetError(
+                    f"probe failure during {probe_op}",
+                    category=probe_category,
+                    operation=probe_op,
+                    timeout=kwargs["timeout"] if probe_category == "timeout" else None,
+                    returncode=probe_returncode,
+                )
+            return Mock(stdout=b"" if container_removed else f"{container_id}\n".encode())
         if command[1] == "stop":
             return Mock(stdout=b"")
         if command[1] == "rm":
+            if resource_kind == "container":
+                raise guard.DisposableTargetError(
+                    "owned Docker operation failed during docker rm (exit status 1)",
+                    category="nonzero_exit",
+                    operation="docker rm",
+                    returncode=1,
+                )
+            container_removed = True
+            return Mock(stdout=b"")
+        if command[1:3] == ["volume", "ls"]:
+            if resource_kind == "volume" and "timeout" in kwargs:
+                raise guard.DisposableTargetError(
+                    f"probe failure during {probe_op}",
+                    category=probe_category,
+                    operation=probe_op,
+                    timeout=kwargs["timeout"] if probe_category == "timeout" else None,
+                    returncode=probe_returncode,
+                )
+            return Mock(stdout=f"{volume}\n".encode())
+        if command[1:3] == ["volume", "rm"]:
             raise guard.DisposableTargetError(
-                "owned Docker operation failed during docker rm (exit status 1)",
+                "owned Docker operation failed during docker volume rm (exit status 1)",
                 category="nonzero_exit",
-                operation="docker rm",
+                operation="docker volume rm",
                 returncode=1,
             )
         raise AssertionError(f"unexpected docker command: {command}")
 
     monkeypatch.setattr(guard, "_docker_command", docker)
-    with pytest.raises(guard.DisposableTargetError, match="docker ps"):
+    with pytest.raises(guard.DisposableTargetError, match=probe_op):
         guard._cleanup_local_container("docker", container_id, volume, invocation, set(), set())
 
 

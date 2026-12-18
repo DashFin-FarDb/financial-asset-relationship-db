@@ -47,7 +47,7 @@ class DisposableTargetError(RuntimeError):
         *,
         category: str | None = None,
         operation: str | None = None,
-        timeout: int | None = None,
+        timeout: int | float | None = None,
         returncode: int | None = None,
     ):
         super().__init__(message)
@@ -546,7 +546,7 @@ def _docker_operation_type(command: list[str]) -> str:
     return f"docker {subcommand}"
 
 
-def _docker_command(command: list[str], *, stdin: IO[bytes] | None = None, timeout: int = 30):
+def _docker_command(command: list[str], *, stdin: IO[bytes] | None = None, timeout: int | float = 30):
     """Run a fixed Docker argv without publishing captured credentials."""
     import subprocess
 
@@ -1010,6 +1010,7 @@ def _capture_record(cli: str, container_id: str, major: int, invocation: str, ow
     }
 
 
+# Per-resource absence-verification budget and cadence (independent of overall harness duration).
 _CLEANUP_ABSENCE_TIMEOUT_SECONDS = 10.0
 _CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS = 0.2
 
@@ -1021,18 +1022,23 @@ def _wait_for_docker_resource_absence(
     timeout_seconds: float = _CLEANUP_ABSENCE_TIMEOUT_SECONDS,
     poll_interval_seconds: float = _CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS,
 ) -> bool:
-    """Poll a Docker inventory command within a bounded deadline until resource_id is absent."""
+    """Poll a Docker inventory command within its bounded absence budget until resource_id is absent."""
     import time
 
     deadline = time.monotonic() + timeout_seconds
     while True:
-        current = set(_docker_command(list_command).stdout.decode().split())
-        if resource_id not in current:
-            return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        time.sleep(min(poll_interval_seconds, remaining))
+        current = set(_docker_command(list_command, timeout=remaining).stdout.decode().split())
+        remaining = deadline - time.monotonic()
+        if remaining < 0:
+            return False
+        if resource_id not in current:
+            return True
+        if remaining <= poll_interval_seconds:
+            return False
+        time.sleep(poll_interval_seconds)
 
 
 def _remove_owned_docker_resource(
