@@ -287,3 +287,51 @@ def test_backend_contract_matches_frontend_fixtures(
         key: fixture_explanation["evidence"][0][key] for key in evidence_fields
     }
     assert payload_503 == fixture_503
+
+
+def test_published_edge_explanation_fails_closed_interim_c4_until_c6(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_wire_runtime,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Interim C4-3B: published-edge explanation fails closed with uniform 404 after credential/header checks."""
+    db_file = tmp_path / "wire_contract_interim_c4.db"
+    db_url = f"sqlite:///{db_file}"
+
+    engine = create_engine_from_url(db_url)
+    request.addfinalizer(engine.dispose)
+    configure_sqlite_engine(engine)
+    init_db(engine)
+    _reset_runtime_state(monkeypatch, db_url)
+
+    client = TestClient(app)
+    request.addfinalizer(client.close)
+
+    # 1. Anonymous request returns uniform 404 + no-store/Vary without probing graph state.
+    anon = client.get(
+        "/api/publications/pub-interim/edges/edge-interim/explanation",
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert anon.status_code == 404
+    assert anon.json() == {"detail": "unknown publication_id or projection_edge_id"}
+    assert anon.headers.get("cache-control") == "no-store"
+    vary_tokens = {tok.strip().lower() for tok in (anon.headers.get("vary") or "").split(",") if tok.strip()}
+    assert {"authorization", "x-tenant-id", "origin"} <= vary_tokens
+
+    # 2. Invalid Authorization header must NOT downgrade to anonymous 404.
+    invalid = client.get(
+        "/api/publications/pub-interim/edges/edge-interim/explanation",
+        headers={"Authorization": "Bearer invalid-token", "Origin": "http://localhost:3000"},
+    )
+    assert invalid.status_code == 401
+    assert invalid.headers.get("www-authenticate") == "Bearer"
+    assert invalid.headers.get("cache-control") == "no-store"
+
+    # 3. Syntactically valid X-Tenant-ID on anonymous request returns fixed 403.
+    anon_tenant = client.get(
+        "/api/publications/pub-interim/edges/edge-interim/explanation",
+        headers={"X-Tenant-ID": "tenant-alpha"},
+    )
+    assert anon_tenant.status_code == 403
+    assert anon_tenant.headers.get("cache-control") == "no-store"

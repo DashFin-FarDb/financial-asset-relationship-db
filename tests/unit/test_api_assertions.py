@@ -162,11 +162,11 @@ def test_supersession_conflict_rolls_back_successor_write(client: TestClient) ->
     )
     assert supersede.status_code == 409
 
-    predecessor_history = client.get(f"/api/assertions/{predecessor_id}/history")
+    predecessor_history = client.get(f"/api/assertions/{predecessor_id}/history", headers=owner_headers)
     assert predecessor_history.status_code == 200
     assert [row["sequence"] for row in predecessor_history.json()["events"]] == [1, 2]
 
-    successor_read = client.get(f"/api/assertions/{successor_id}")
+    successor_read = client.get(f"/api/assertions/{successor_id}", headers=owner_headers)
     assert successor_read.status_code == 404
 
 

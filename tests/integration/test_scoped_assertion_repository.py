@@ -1,13 +1,15 @@
-"""Stage C3 qualification tests for ScopedAssertionRepository (SQLite + PostgreSQL 15/16).
+"""Stage C3–C4 qualification tests for ScopedAssertionRepository (SQLite + PostgreSQL 15/16).
 
 Verifies:
-- ResourceAuthorityScope validation (including ASCII-before-casefolding) and absence of get_as_of() before C4.
+- ResourceAuthorityScope validation (including ASCII-before-casefolding) and mandatory scoped get_as_of() (C4).
 - SQLite enclosing outer transaction semantics and outer-work retention across late failures.
 - 10-table durable state snapshots (7 GRAC + asset_relationships + 2 C2 authority registries).
 - Pre-lock registry preflight preventing absent/unresolved/foreign targets from taking graph or row locks.
+- Authority-before-access SQL query spies, evidence-registry-before-payload enforcement, chunked IN (>400),
+  bitemporal bounds, deferred SQLite read snapshots (BEGIN, not BEGIN IMMEDIATE), and PG REPEATABLE READ.
 - Ordinary and genuinely contended PostgreSQL 15/16 races (propose, register_evidence, supersede_atomic)
   across same-scope, foreign, and unresolved raw winners using restricted runtime login (fardb_login_graph).
-- Strengthened AST architecture guard preventing raw repository, _raw escape, or direct ORM writes in handlers.
+- Strengthened AST architecture guard preventing raw repository, _raw escape, or direct ORM access in handlers.
 """
 
 from __future__ import annotations
@@ -17,14 +19,14 @@ import os
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -266,14 +268,22 @@ class TestResourceAuthorityScopeContract:
             )
 
     @staticmethod
-    def test_scoped_repository_requires_scope_and_omits_get_as_of(sqlite_engine: Engine) -> None:
-        """ScopedAssertionRepository rejects None scope and does not expose get_as_of before C4."""
+    def test_scoped_repository_requires_scope_for_commands_and_reads(sqlite_engine: Engine) -> None:
+        """ScopedAssertionRepository rejects None/non-scope arguments on constructor and get_as_of_for_scopes."""
         session_factory = create_session_factory(sqlite_engine)
         with session_factory() as session:
             with pytest.raises(TypeError, match="ResourceAuthorityScope"):
                 ScopedAssertionRepository(session, None)  # type: ignore[arg-type]
+            with pytest.raises(TypeError, match="ResourceAuthorityScope"):
+                ScopedAssertionRepository.get_as_of_for_scopes(
+                    session,
+                    [None],  # type: ignore[list-item]
+                    str(uuid4()),
+                    known_at=_NOW,
+                )
             repo = ScopedAssertionRepository(session, _tenant_scope("tenant-alpha", "alpha-proposer"))
-            assert not hasattr(repo, "get_as_of")
+            assert repo.get_as_of(str(uuid4()), known_at=_NOW) is None
+            assert ScopedAssertionRepository.get_as_of_for_scopes(session, (), str(uuid4()), known_at=_NOW) is None
 
 
 def _run_late_failure_rollback_matrix(
@@ -735,7 +745,14 @@ def _assert_ast_node_free_of_raw_bypass(
                 pytest.fail(f"{fn_node.name} must not access forbidden attribute .{sub.attr}")
             if sub.attr in _FORBIDDEN_SESSION_METHODS:
                 pytest.fail(f"{fn_node.name} must not execute direct session.{sub.attr}()")
-        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id == "ScopedAssertionRepository":
+        if isinstance(sub, ast.Call) and (
+            (isinstance(sub.func, ast.Name) and sub.func.id == "ScopedAssertionRepository")
+            or (
+                isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "ScopedAssertionRepository"
+            )
+        ):
             used_scoped = True
     return used_scoped
 
@@ -752,26 +769,195 @@ def _called_local_helpers(
     }
 
 
-class TestCommandRouterArchitectureGuard:
-    """Strengthened AST guard forbidding raw repository, _raw escape, or direct ORM writes in command routes."""
+class TestScopedAssertionReadIsolationSQLite:
+    """Stage C4 SQLite tests for authority-before-access, chunked IN, bitemporal bounds, and coherent snapshots."""
 
     @staticmethod
-    def test_assertion_command_handlers_only_use_scoped_repository() -> None:
-        """Command handlers and their called local helpers in assertions.py cannot bypass ScopedAssertionRepository."""
+    def test_authority_checked_before_parent_event_link_and_evidence_queries(sqlite_engine: Engine) -> None:
+        """Denied/unresolved/missing/empty-scope reads never query GRAC content or evidence payload tables."""
+        sf = create_session_factory(sqlite_engine)
+        alpha_id, shared_id, unresolved_id = str(uuid4()), str(uuid4()), str(uuid4())
+        bad_ev_id = str(uuid4())
+
+        with sf() as s:
+            ScopedAssertionRepository(s, _tenant_scope("tenant-alpha", "alpha-proposer")).propose(
+                _proposal(alpha_id, proposition="Alpha Private"), _ctx("alpha-proposer", "proposer")
+            )
+            ScopedAssertionRepository(s, _shared_scope("platform-proposer")).propose(
+                _proposal(shared_id, proposition="Platform Shared"), _ctx("platform-proposer", "proposer")
+            )
+            RelationshipAssertionRepository(s).propose(
+                _proposal(unresolved_id, proposition="Legacy Unbound"), _ctx("legacy-proposer", "proposer")
+            )
+            s.commit()
+
+        executed_sql: list[str] = []
+
+        def _capture_sql(
+            _conn: object, _cursor: object, statement: str, _params: object, _ctx_arg: object, _many: bool
+        ) -> None:
+            executed_sql.append(statement)
+
+        event.listen(sqlite_engine, "before_cursor_execute", _capture_sql)
+        try:
+            # 1. Empty scope list -> zero SQL queries at all.
+            executed_sql.clear()
+            with sf() as s:
+                assert ScopedAssertionRepository.get_as_of_for_scopes(s, (), alpha_id, known_at=_NOW) is None
+            assert executed_sql == []
+
+            # 2. Foreign, unauthorized shared, unresolved, and missing -> ONLY assertion_resource_authority queried.
+            beta_scope = _tenant_scope("tenant-beta", "beta-proposer")
+            for target_id in (alpha_id, shared_id, unresolved_id, str(uuid4())):
+                executed_sql.clear()
+                with sf() as s:
+                    assert ScopedAssertionRepository(s, beta_scope).get_as_of(target_id, known_at=_NOW) is None
+                joined = "\n".join(executed_sql).lower()
+                assert "assertion_resource_authority" in joined
+                assert "relationship_assertions" not in joined
+                assert "relationship_assertion_events" not in joined
+                assert "relationship_assertion_evidence" not in joined
+                assert "relationship_evidence" not in joined
+
+            # 3. Link an UNRESOLVED evidence row to alpha_id; owner read must fail BEFORE touching relationship_evidence.
+            with sf() as s:
+                RelationshipAssertionRepository(s).register_evidence(
+                    RegisterEvidenceRequest(
+                        assertion_id=alpha_id,
+                        evidence=_evidence(bad_ev_id, digest=_SHA_B, source_ref="s3://secret/unbound.pdf"),
+                        polarity="supporting",
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                    )
+                )
+                s.commit()
+
+            executed_sql.clear()
+            with sf() as s:
+                with pytest.raises(ResourceAuthorityIntegrityError) as exc_info:
+                    ScopedAssertionRepository(s, _tenant_scope("tenant-alpha", "alpha-proposer")).get_as_of(
+                        alpha_id,
+                        known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                    )
+            assert bad_ev_id not in str(exc_info.value)
+            assert "secret" not in str(exc_info.value)
+            joined = "\n".join(executed_sql).lower()
+            assert "evidence_resource_authority" in joined
+            assert "from relationship_evidence" not in joined
+        finally:
+            event.remove(sqlite_engine, "before_cursor_execute", _capture_sql)
+
+    @staticmethod
+    def test_chunked_evidence_over_400_and_deferred_sqlite_snapshot_zero_mutation(sqlite_engine: Engine) -> None:
+        """Chunked IN (>400 evidence) succeeds with exact coverage, fails on 405th unbound row, and uses BEGIN."""
+        sf = create_session_factory(sqlite_engine)
+        alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer")
+        assertion_id = str(uuid4())
+        evidence_ids = [str(uuid4()) for _ in range(405)]
+
+        with sf() as s:
+            repo = ScopedAssertionRepository(s, alpha_scope)
+            repo.propose(
+                _proposal(assertion_id, proposition="Bulk Evidence Assertion"), _ctx("alpha-proposer", "proposer")
+            )
+            for idx, ev_id in enumerate(evidence_ids):
+                digest = f"{idx:064x}"
+                repo.register_evidence(
+                    RegisterEvidenceRequest(
+                        assertion_id=assertion_id,
+                        evidence=_evidence(ev_id, digest=digest, source_ref=f"https://alpha.test/ev-{idx}.json"),
+                        polarity="supporting",
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                    )
+                )
+            s.commit()
+
+        # Verify SQLite fresh read starts deferred BEGIN (never BEGIN IMMEDIATE) and leaves all 10 tables unchanged.
+        executed_sql: list[str] = []
+
+        def _capture_sql(
+            _conn: object, _cursor: object, statement: str, _params: object, _ctx_arg: object, _many: bool
+        ) -> None:
+            executed_sql.append(statement.strip().upper())
+
+        with sf() as snap_s:
+            before_snap = _ten_table_snapshot(snap_s)
+
+        event.listen(sqlite_engine, "before_cursor_execute", _capture_sql)
+        try:
+            with sf() as read_session:
+                authorized = ScopedAssertionRepository(read_session, alpha_scope).get_as_of(
+                    assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                )
+                assert authorized is not None
+                assert len(authorized.evidence_by_id) == 405
+                assert set(authorized.evidence_by_id) == set(evidence_ids)
+                assert any(stmt == "BEGIN" for stmt in executed_sql)
+                assert not any("BEGIN IMMEDIATE" in stmt for stmt in executed_sql)
+        finally:
+            event.remove(sqlite_engine, "before_cursor_execute", _capture_sql)
+
+        with sf() as snap_s:
+            assert _ten_table_snapshot(snap_s) == before_snap
+
+        # Add a 406th evidence row via raw repository (unbound) -> fails closed with generic integrity error.
+        unbound_406 = str(uuid4())
+        with sf() as s:
+            RelationshipAssertionRepository(s).register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=assertion_id,
+                    evidence=_evidence(unbound_406, digest="f" * 64, source_ref="https://secret.test/406.json"),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+            s.commit()
+
+        with sf() as read_session:
+            with pytest.raises(ResourceAuthorityIntegrityError) as exc_info:
+                ScopedAssertionRepository(read_session, alpha_scope).get_as_of(
+                    assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                )
+            assert unbound_406 not in str(exc_info.value)
+
+
+class TestCommandRouterArchitectureGuard:
+    """Strengthened AST guard forbidding raw repository, _raw escape, or direct ORM access in assertion routes."""
+
+    @staticmethod
+    def test_assertion_command_and_read_handlers_only_use_scoped_repository() -> None:
+        """All command and read handlers (and helpers) in assertions.py cannot bypass ScopedAssertionRepository."""
         router_path = _REPO_ROOT / "api" / "routers" / "assertions.py"
         tree = ast.parse(router_path.read_text(encoding="utf-8"))
         aliased_forbidden = _collect_aliased_forbidden(tree)
+        # Module-level imports must not import raw RelationshipAssertionRepository or RelationshipEvidenceORM.
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                imported = {alias.name for alias in node.names}
+                assert imported.isdisjoint(
+                    _FORBIDDEN_RAW_SYMBOLS
+                ), f"assertions.py must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
+
         local_funcs = {
             node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
-        command_handlers = {"create_assertion", "decide_assertion", "supersede_assertion"}
-        assert command_handlers <= set(local_funcs)
+        scoped_handlers = {
+            "create_assertion",
+            "decide_assertion",
+            "supersede_assertion",
+            "get_assertion",
+            "get_assertion_history",
+        }
+        all_handlers = scoped_handlers | {"get_published_edge_explanation"}
+        assert all_handlers <= set(local_funcs)
 
         visited_helpers: set[str] = set()
-        for handler_name in sorted(command_handlers):
+        for handler_name in sorted(all_handlers):
             handler = local_funcs[handler_name]
             used_scoped = _assert_ast_node_free_of_raw_bypass(handler, aliased_forbidden)
-            assert used_scoped, f"Command handler {handler_name} must construct ScopedAssertionRepository"
+            if handler_name in scoped_handlers:
+                assert used_scoped, f"Handler {handler_name} must use ScopedAssertionRepository"
             pending = list(_called_local_helpers(handler, local_funcs))
             while pending:
                 helper_name = pending.pop()
@@ -1348,6 +1534,154 @@ def _verify_pg_concurrent_successor_races(
     return succ_foreign, succ_raw, succ_same
 
 
+def _verify_pg_scoped_reads_and_repeatable_read_snapshot(
+    pg: _PgClusterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    alpha_id: str,
+    alpha_succ_id: str,
+    beta_id: str,
+    shared_id: str,
+    shared_succ_id: str,
+    unresolved_id: str,
+    expected_alpha_evidence: set[str],
+) -> None:
+    """Prove Stage C4 restricted-runtime reads, integrity failures, and PG REPEATABLE READ snapshot isolation."""
+    alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer", "pg-c4-read")
+    beta_scope = _tenant_scope("tenant-beta", "beta-proposer", "pg-c4-read")
+    platform_scope = _shared_scope("platform-proposer", "pg-c4-read")
+    future_bound = datetime.now(tz=_UTC) + timedelta(days=1)
+
+    with pg.session_factory() as snap_s:
+        before_snap = _ten_table_snapshot(snap_s)
+
+    # 1. Authorized private + shared reads (with linked evidence and superseded successor) succeed under restricted role.
+    with pg.session_factory() as read_s:
+        alpha_read = ScopedAssertionRepository(read_s, alpha_scope).get_as_of(alpha_id, known_at=future_bound)
+        assert alpha_read is not None
+        assert alpha_read.as_of.state == "Superseded"
+        assert alpha_read.as_of.events[-1].successor_assertion_id == alpha_succ_id
+        assert set(alpha_read.evidence_by_id) == expected_alpha_evidence
+        assert (alpha_read.resource_class, alpha_read.owner_tenant_id) == ("tenant_private", "tenant-alpha")
+
+    with pg.session_factory() as read_s:
+        shared_read = ScopedAssertionRepository.get_as_of_for_scopes(
+            read_s, (alpha_scope, platform_scope), shared_id, known_at=future_bound
+        )
+        assert shared_read is not None
+        assert shared_read.as_of.state == "Superseded"
+        assert shared_read.as_of.events[-1].successor_assertion_id == shared_succ_id
+        assert (shared_read.resource_class, shared_read.owner_tenant_id) == ("shared", None)
+
+    # 2. Foreign, unauthorized shared, unresolved, and missing return None with zero mutation across 10 tables.
+    with pg.session_factory() as read_s:
+        beta_repo = ScopedAssertionRepository(read_s, beta_scope)
+        for denied_id in (alpha_id, shared_id, unresolved_id, str(uuid4())):
+            assert beta_repo.get_as_of(denied_id, known_at=future_bound) is None
+        assert ScopedAssertionRepository(read_s, alpha_scope).get_as_of(shared_id, known_at=future_bound) is None
+        assert ScopedAssertionRepository(read_s, alpha_scope).get_as_of(beta_id, known_at=future_bound) is None
+
+    with pg.session_factory() as snap_s:
+        assert _ten_table_snapshot(snap_s) == before_snap
+
+    # 3. Real PostgreSQL REPEATABLE READ concurrent-commit snapshot proof on a fresh restricted session.
+    snap_assertion_id = str(uuid4())
+    with pg.session_factory() as seed_s:
+        ScopedAssertionRepository(seed_s, alpha_scope).propose(
+            _proposal(snap_assertion_id, proposition="PG Snapshot Proof"),
+            _ctx("alpha-proposer", "proposer"),
+        )
+        seed_s.commit()
+
+    eng_reader = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
+    eng_writer = create_engine(pg.runtime_url, future=True, connect_args=_PG_CONNECT_ARGS)
+    sf_reader = create_session_factory(eng_reader)
+    sf_writer = create_session_factory(eng_writer)
+    concurrent_ev_id = str(uuid4())
+    original_reconstruct = RelationshipAssertionRepository._reconstruct_as_of
+    observed_isolation: list[str] = []
+
+    def _commit_concurrent_update_before_reconstruct(
+        self_repo: RelationshipAssertionRepository,
+        assertion_id: str,
+        *,
+        known_at: datetime,
+        effective_at: datetime | None = None,
+    ):
+        """Commit a concurrent transition + evidence link on a second PG connection mid-read."""
+        iso = str(self_repo._session.execute(text("SHOW transaction_isolation")).scalar_one()).lower()
+        observed_isolation.append(iso)
+        if assertion_id == snap_assertion_id and len(observed_isolation) == 1:
+            with sf_writer() as writer_s:
+                ScopedAssertionRepository(writer_s, _tenant_scope("tenant-alpha", "alpha-reviewer")).transition(
+                    _accept_request(snap_assertion_id, "alpha-reviewer")
+                )
+                ScopedAssertionRepository(writer_s, alpha_scope).register_evidence(
+                    RegisterEvidenceRequest(
+                        assertion_id=snap_assertion_id,
+                        evidence=_evidence(concurrent_ev_id, digest=_SHA_C, source_ref="s3://alpha/concurrent.pdf"),
+                        polarity="supporting",
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                    )
+                )
+                writer_s.commit()
+        return original_reconstruct(self_repo, assertion_id, known_at=known_at, effective_at=effective_at)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                RelationshipAssertionRepository,
+                "_reconstruct_as_of",
+                _commit_concurrent_update_before_reconstruct,
+            )
+            with sf_reader() as reader_s:
+                snap_read = ScopedAssertionRepository(reader_s, alpha_scope).get_as_of(
+                    snap_assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+                )
+        assert observed_isolation == ["repeatable read"]
+        assert snap_read is not None
+        # Fresh REPEATABLE READ snapshot MUST observe pre-commit Proposed state & zero concurrent evidence links!
+        assert snap_read.as_of.state == "Proposed"
+        assert len(snap_read.as_of.events) == 1
+        assert snap_read.evidence_by_id == {}
+
+        # A subsequent new read session DOES see the committed Accepted state + evidence link.
+        with sf_reader() as after_s:
+            after_read = ScopedAssertionRepository(after_s, alpha_scope).get_as_of(
+                snap_assertion_id,
+                known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+            )
+        assert after_read is not None
+        assert after_read.as_of.state == "Accepted"
+        assert set(after_read.evidence_by_id) == {concurrent_ev_id}
+
+        # 4. Link an UNRESOLVED evidence row to snap_assertion_id; owner read fails closed with integrity error.
+        unbound_pg_ev = str(uuid4())
+        with sf_writer() as raw_s:
+            RelationshipAssertionRepository(raw_s).register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=snap_assertion_id,
+                    evidence=_evidence(unbound_pg_ev, digest=_SHA_B, source_ref="s3://secret/pg-unbound.pdf"),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+            raw_s.commit()
+
+        with sf_reader() as err_s:
+            with pytest.raises(ResourceAuthorityIntegrityError) as exc_info:
+                ScopedAssertionRepository(err_s, alpha_scope).get_as_of(
+                    snap_assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+                )
+            assert unbound_pg_ev not in str(exc_info.value)
+            assert "secret" not in str(exc_info.value)
+    finally:
+        eng_reader.dispose()
+        eng_writer.dispose()
+
+
 def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypatch: pytest.MonkeyPatch) -> None:
     """Qualify ScopedAssertionRepository on attested disposable PG 15/16 via restricted fardb_login_graph login."""
     base_url = _disposable_postgres_url()
@@ -1531,6 +1865,19 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
             }
             ev_same_links = {row[1] for row in snap["relationship_assertion_evidence"] if row[2] == ev_same}
             assert ev_same_links == {race_foreign_id, race_same_id}
+
+        # 9. Stage C4 restricted-runtime scoped reads + real PostgreSQL REPEATABLE READ snapshot proof.
+        _verify_pg_scoped_reads_and_repeatable_read_snapshot(
+            pg,
+            monkeypatch,
+            alpha_id=race_foreign_id,
+            alpha_succ_id=alpha_succ,
+            beta_id=beta_id,
+            shared_id=shared_pred,
+            shared_succ_id=shared_succ,
+            unresolved_id=race_unresolved_id,
+            expected_alpha_evidence={ev_foreign, ev_same},
+        )
     except Exception:
         test_failed = True
         raise

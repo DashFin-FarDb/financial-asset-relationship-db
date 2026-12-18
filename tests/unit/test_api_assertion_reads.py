@@ -1,19 +1,36 @@
-"""Focused tests for public governed assertion explanation and history APIs."""
+"""Focused tests for authority-isolated governed assertion explanation, history, and interim publication APIs."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 from uuid import uuid4
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 
+from api import auth as api_auth
 from api.main import app
+from api.resource_authority import resolve_read_authority
+from api.routers import assertions as assertions_router
 from api.routers.assertions import _assertion_repository_session
-from src.data.relationship_assertion_repository import RegisterEvidenceRequest, RelationshipAssertionRepository
-from src.governance.relationship_assertion import AssertionAsOf, AuthorityContext, EvidenceRecord
+from src.config.settings import get_settings
+from src.data.relationship_assertion_repository import (
+    AuthorizedAssertionRead,
+    RegisterEvidenceRequest,
+    RelationshipAssertionRepository,
+)
+from src.data.resource_authority import ResourceAuthorityScope
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
+from src.governance.relationship_assertion import (
+    AssertionAsOf,
+    AssertionProposal,
+    AuthorityContext,
+    EvidenceRecord,
+)
 
 # Autouse fixtures are imported directly (rather than via `pytest_plugins`) so
 # their autouse behavior stays scoped to this module instead of leaking into
@@ -22,6 +39,7 @@ from src.governance.relationship_assertion import AssertionAsOf, AuthorityContex
 # redeclared locally instead of imported, since importing it would collide
 # with the `client` parameter name used throughout this module's tests.
 from .api_assertion_test_support import (
+    TEST_TENANT_ID,
     UTC,
     _assert_error_response,
     _decision_payload,
@@ -39,6 +57,10 @@ from .api_assertion_test_support import (
 # lint-stable block instead of flip-flopping between merged/split import styles.
 _ = (configure_graph_persistence, initialize_assertion_store, seed_users)
 
+_GENERIC_404 = "Assertion not found."
+_PUBLICATION_404 = "unknown publication_id or projection_edge_id"
+_INTEGRITY_503 = "Resource authority verification failed."
+
 
 @pytest.fixture
 def client() -> TestClient:
@@ -46,29 +68,83 @@ def client() -> TestClient:
     return TestClient(app)
 
 
+def _assert_no_store_and_vary(response: Response, *, expect_origin: bool = False) -> None:
+    """Assert Cache-Control: no-store and duplicate-free Vary tokens (preserving Origin when present)."""
+    assert response.headers.get("cache-control") == "no-store"
+    raw_vary = response.headers.get("vary")
+    assert raw_vary is not None
+    tokens = [token.strip() for token in raw_vary.split(",") if token.strip()]
+    lowered = [token.lower() for token in tokens]
+    assert len(lowered) == len(set(lowered)), f"duplicate Vary tokens: {tokens}"
+    assert "authorization" in lowered
+    assert "x-tenant-id" in lowered
+    if expect_origin:
+        assert "origin" in lowered
+
+
+def _create_private_assertion(
+    client: TestClient,
+    *,
+    proposer: str = "proposer_a",
+    tenant_id: str = TEST_TENANT_ID,
+    assertion_id: str | None = None,
+) -> str:
+    """Create one tenant-private assertion via the governed command API."""
+    target_id = assertion_id or str(uuid4())
+    resp = client.post(
+        "/api/assertions",
+        json=_proposal_payload(target_id),
+        headers=_headers(_token(proposer, tenant_id=tenant_id)),
+    )
+    assert resp.status_code == 200
+    return target_id
+
+
+def _create_shared_assertion(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    proposer: str = "proposer_a",
+    assertion_id: str | None = None,
+) -> str:
+    """Create one platform-shared assertion via the governed command API."""
+    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "admin,proposer_a")
+    get_settings.cache_clear()
+    target_id = assertion_id or str(uuid4())
+    payload = _proposal_payload(target_id)
+    payload["resource_class"] = "shared"
+    resp = client.post("/api/assertions", json=payload, headers=_headers(_token(proposer)))
+    assert resp.status_code == 200
+    return target_id
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("path_suffix", ["", "/history"], ids=["explanation", "history"])
-def test_unexpected_public_read_failure_is_sanitized(
+def test_unexpected_read_failure_is_sanitized_with_cache_headers(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
     path_suffix: str,
 ) -> None:
-    """Unexpected explanation persistence failures become generic JSON 500 responses."""
+    """Unexpected explanation persistence failures become generic JSON 500 responses with no-store/Vary."""
 
     def fail_read(*_args: object, **_kwargs: object) -> None:
         """Simulate an unexpected persistence failure containing private detail."""
         raise RuntimeError("private persistence detail")
 
-    monkeypatch.setattr(RelationshipAssertionRepository, "get_as_of", fail_read)
+    monkeypatch.setattr(ScopedAssertionRepository, "get_as_of_for_scopes", fail_read)
 
-    response = client.get(f"/api/assertions/{uuid4()}{path_suffix}")
+    response = client.get(
+        f"/api/assertions/{uuid4()}{path_suffix}",
+        headers={**_headers(_token("proposer_a")), "Origin": "http://localhost:3000"},
+    )
 
     _assert_error_response(response, 500, "An internal error occurred. Please try again later.")
+    _assert_no_store_and_vary(response, expect_origin=True)
 
 
 @pytest.mark.unit
 def test_history_is_monotonic_and_redacted_reads_hide_non_public_evidence(client: TestClient) -> None:
-    """History remains ordered and explanation reads redact restricted evidence."""
+    """Authorized tenant history remains ordered and explanation reads redact restricted evidence."""
     assertion_id = str(uuid4())
     owner_headers = _headers(_token("proposer_a"))
     reviewer_headers = _headers(_token("admin"))
@@ -89,7 +165,14 @@ def test_history_is_monotonic_and_redacted_reads_hide_non_public_evidence(client
     assert dispute.status_code == 200
 
     with _assertion_repository_session() as session:
-        repository = RelationshipAssertionRepository(session)
+        repository = ScopedAssertionRepository(
+            session,
+            ResourceAuthorityScope.for_tenant(
+                tenant_id=TEST_TENANT_ID,
+                principal_id="proposer_a",
+                classification_source="test:evidence",
+            ),
+        )
         repository.register_evidence(
             RegisterEvidenceRequest(
                 assertion_id=assertion_id,
@@ -113,16 +196,18 @@ def test_history_is_monotonic_and_redacted_reads_hide_non_public_evidence(client
         )
         session.commit()
 
-    history = client.get(f"/api/assertions/{assertion_id}/history")
+    history = client.get(f"/api/assertions/{assertion_id}/history", headers=owner_headers)
     assert history.status_code == 200
+    _assert_no_store_and_vary(history)
     events = history.json()["events"]
     assert [row["sequence"] for row in events] == [1, 2, 3]
     assert [row["recorded_at"] for row in events] == sorted(row["recorded_at"] for row in events)
     sensitive_event_fields = {"actor_id", "rationale", "policy_version", "correlation_id"}
     assert all(sensitive_event_fields.isdisjoint(row) for row in events)
 
-    read = client.get(f"/api/assertions/{assertion_id}")
+    read = client.get(f"/api/assertions/{assertion_id}", headers=owner_headers)
     assert read.status_code == 200
+    _assert_no_store_and_vary(read)
     read_payload = read.json()
     assert "proposer_actor_id" not in read_payload
     evidence_rows = read_payload["evidence"]
@@ -133,7 +218,7 @@ def test_history_is_monotonic_and_redacted_reads_hide_non_public_evidence(client
 
 @pytest.mark.unit
 def test_explanation_loads_only_linked_evidence(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Explanation reads avoid the full projection-source snapshot."""
+    """Authorized explanation reads avoid the full projection-source snapshot."""
     assertion_id = str(uuid4())
     evidence_id = str(uuid4())
     owner_headers = _headers(_token("proposer_a"))
@@ -141,7 +226,14 @@ def test_explanation_loads_only_linked_evidence(client: TestClient, monkeypatch:
     assert create.status_code == 200
 
     with _assertion_repository_session() as session:
-        repository = RelationshipAssertionRepository(session)
+        repository = ScopedAssertionRepository(
+            session,
+            ResourceAuthorityScope.for_tenant(
+                tenant_id=TEST_TENANT_ID,
+                principal_id="proposer_a",
+                classification_source="test:public-evidence",
+            ),
+        )
         repository.register_evidence(
             RegisterEvidenceRequest(
                 assertion_id=assertion_id,
@@ -170,10 +262,12 @@ def test_explanation_loads_only_linked_evidence(client: TestClient, monkeypatch:
         lambda _repository: pytest.fail("explanation must not load the full projection snapshot"),
     )
 
-    read = client.get(f"/api/assertions/{assertion_id}")
+    read = client.get(f"/api/assertions/{assertion_id}", headers=owner_headers)
 
     assert read.status_code == 200
+    _assert_no_store_and_vary(read)
     assert [row["evidence_id"] for row in read.json()["evidence"]] == [evidence_id]
+    assert read.json()["evidence"][0]["source_ref"] == "https://example.test/public-proof.json"
 
 
 @pytest.mark.unit
@@ -181,21 +275,479 @@ def test_empty_repository_event_view_fails_closed(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An invalid eventless repository view produces a bounded internal error."""
-    empty_view = cast(AssertionAsOf, SimpleNamespace(events=()))
+    """An invalid eventless repository view produces a bounded internal error with cache headers."""
+    empty_view = cast(
+        AuthorizedAssertionRead,
+        SimpleNamespace(as_of=cast(AssertionAsOf, SimpleNamespace(events=())), evidence_by_id={}),
+    )
 
-    def get_empty_view(
-        _repository: RelationshipAssertionRepository,
-        _assertion_id: str,
-        *,
-        known_at: datetime,
-        effective_at: datetime | None = None,
-    ) -> AssertionAsOf:
+    def get_empty_view(*_args: object, **_kwargs: object) -> AuthorizedAssertionRead:
         """Return an invalid view to exercise the API boundary guard."""
         return empty_view
 
-    monkeypatch.setattr(RelationshipAssertionRepository, "get_as_of", get_empty_view)
+    monkeypatch.setattr(ScopedAssertionRepository, "get_as_of_for_scopes", get_empty_view)
 
-    response = client.get(f"/api/assertions/{uuid4()}")
+    response = client.get(f"/api/assertions/{uuid4()}", headers=_headers(_token("proposer_a")))
 
     _assert_error_response(response, 500, "An internal error occurred. Please try again later.")
+    _assert_no_store_and_vary(response)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path_suffix", ["", "/history"], ids=["direct", "history"])
+def test_direct_read_disclosure_matrix_private_shared_unresolved_missing(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path_suffix: str,
+) -> None:
+    """Verify uniform 404 vs authorized 200 across private, shared, unresolved, and nonexistent resources."""
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,admin:tenant-alpha,proposer_b:tenant-beta")
+    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "admin")
+    get_settings.cache_clear()
+
+    private_id = _create_private_assertion(client, proposer="proposer_a", tenant_id="tenant-alpha")
+
+    shared_id = str(uuid4())
+    shared_payload = _proposal_payload(shared_id)
+    shared_payload["resource_class"] = "shared"
+    assert (
+        client.post(
+            "/api/assertions",
+            json=shared_payload,
+            headers=_headers(_token("admin", tenant_id="tenant-alpha")),
+        ).status_code
+        == 200
+    )
+
+    unresolved_id = str(uuid4())
+    with _assertion_repository_session() as session:
+        RelationshipAssertionRepository(session).propose(
+            AssertionProposal(
+                assertion_id=unresolved_id,
+                predicate_id="financial.bond.issuer_reference@1",
+                subject_id="AAPL_BOND_2030",
+                object_id="AAPL",
+                method_id="bond.issuer_id.resolution@1",
+                proposition="Unbound historical row",
+                effective_from=datetime.now(tz=UTC),
+            ),
+            AuthorityContext(actor_id="legacy", roles=frozenset({"proposer"}), policy_version="grac.v1"),
+        )
+        session.commit()
+
+    missing_id = str(uuid4())
+    alpha_headers = _headers(_token("proposer_a", tenant_id="tenant-alpha"))
+    beta_headers = _headers(_token("proposer_b", tenant_id="tenant-beta"))
+    platform_headers = _headers(_token("admin", tenant_id="tenant-alpha"))
+
+    # Private assertion: owning tenant (and platform user in same tenant) -> 200; foreign & anonymous -> uniform 404.
+    for ok_headers in (alpha_headers, {**alpha_headers, "X-Tenant-ID": "tenant-alpha"}, platform_headers):
+        resp = client.get(f"/api/assertions/{private_id}{path_suffix}", headers=ok_headers)
+        assert resp.status_code == 200
+        _assert_no_store_and_vary(resp)
+    for denied_headers in ({}, beta_headers, {**beta_headers, "X-Tenant-ID": "tenant-beta"}):
+        resp = client.get(f"/api/assertions/{private_id}{path_suffix}", headers=denied_headers)
+        _assert_error_response(resp, 404, _GENERIC_404)
+        _assert_no_store_and_vary(resp)
+
+    # Shared assertion: platform governance (no X-Tenant-ID) -> 200;
+    # platform WITH X-Tenant-ID (tenant-scoped context), ordinary tenant, anonymous -> uniform 404.
+    shared_ok = client.get(f"/api/assertions/{shared_id}{path_suffix}", headers=platform_headers)
+    assert shared_ok.status_code == 200
+    _assert_no_store_and_vary(shared_ok)
+    for denied_headers in (
+        {},
+        alpha_headers,
+        beta_headers,
+        {**platform_headers, "X-Tenant-ID": "tenant-alpha"},
+    ):
+        resp = client.get(f"/api/assertions/{shared_id}{path_suffix}", headers=denied_headers)
+        _assert_error_response(resp, 404, _GENERIC_404)
+        _assert_no_store_and_vary(resp)
+
+    # Unresolved & nonexistent assertions: uniform 404 for every principal (indistinguishable detail).
+    for target_id in (unresolved_id, missing_id):
+        for hdrs in ({}, alpha_headers, beta_headers, platform_headers):
+            resp = client.get(f"/api/assertions/{target_id}{path_suffix}", headers=hdrs)
+            _assert_error_response(resp, 404, _GENERIC_404)
+            _assert_no_store_and_vary(resp)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "endpoint_template",
+    [
+        "/api/assertions/{assertion_id}",
+        "/api/assertions/{assertion_id}/history",
+        "/api/publications/pub-1/edges/edge-1/explanation",
+    ],
+    ids=["direct", "history", "publication-explanation"],
+)
+def test_invalid_credentials_and_headers_never_downgrade_across_all_three_get_routes(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_template: str,
+) -> None:
+    """All three GET routes reject invalid credentials/headers without downgrading to anonymous."""
+    assertion_id = _create_private_assertion(client)
+    url = endpoint_template.format(assertion_id=assertion_id)
+    origin = {"Origin": "http://localhost:3000"}
+
+    # 1. Empty / malformed / non-Bearer / bad JWT / missing exp / missing jti / non-ASCII claim -> 401 + WWW-Authenticate.
+    expired_tok = api_auth.create_access_token(
+        {"sub": "proposer_a", "tenant_id": TEST_TENANT_ID},
+        expires_delta=timedelta(seconds=-30),
+    )
+    revoked_tok = _token("proposer_a")
+    claims = jwt.decode(revoked_tok, api_auth.SECRET_KEY, algorithms=[api_auth.ALGORITHM])
+    api_auth.revoke_token(claims["jti"], expires_at=datetime.fromtimestamp(claims["exp"], tz=UTC))
+    kelvin_tok = _token("proposer_a", tenant_id="\u212aey-tenant")
+    no_jti_tok = jwt.encode(
+        {
+            "sub": "proposer_a",
+            "tenant_id": TEST_TENANT_ID,
+            "exp": int((datetime.now(tz=UTC) + timedelta(minutes=5)).timestamp()),
+        },
+        api_auth.SECRET_KEY,
+        algorithm=api_auth.ALGORITHM,
+    )
+
+    for bad_auth in (
+        "",
+        "   ",
+        "Basic dXNlcjpwYXNz",
+        "Bearer ",
+        "Bearer not-a-jwt",
+        f"Bearer {expired_tok}",
+        f"Bearer {revoked_tok}",
+        f"Bearer {kelvin_tok}",
+        f"Bearer {no_jti_tok}",
+    ):
+        resp = client.get(url, headers={"Authorization": bad_auth, **origin})
+        assert resp.status_code == 401, f"expected 401 for Authorization={bad_auth!r}, got {resp.status_code}"
+        assert resp.headers.get("www-authenticate") == "Bearer"
+        _assert_no_store_and_vary(resp, expect_origin=True)
+
+    # 2. Duplicate Authorization header -> 400.
+    valid_tok = _token("proposer_a")
+    dup_auth = client.get(
+        url,
+        headers=[
+            ("Authorization", f"Bearer {valid_tok}"),
+            ("Authorization", f"Bearer {valid_tok}"),
+            ("Origin", "http://localhost:3000"),
+        ],
+    )
+    assert dup_auth.status_code == 400
+    _assert_no_store_and_vary(dup_auth, expect_origin=True)
+
+    # 3. Disabled user -> 400.
+    user_repo = api_auth.UserRepository()
+    disabled_tok = _token("proposer_b")
+    user_repo.create_or_update_user(
+        username="proposer_b",
+        hashed_password=api_auth.get_password_hash("proposer_b-pw"),
+        user_profile={"is_disabled": True},
+    )
+    try:
+        disabled_resp = client.get(url, headers={**_headers(disabled_tok), **origin})
+        assert disabled_resp.status_code == 400
+        _assert_no_store_and_vary(disabled_resp, expect_origin=True)
+    finally:
+        user_repo.create_or_update_user(
+            username="proposer_b",
+            hashed_password=api_auth.get_password_hash("proposer_b-pw"),
+            user_profile={"is_disabled": False},
+        )
+
+    # 4. Duplicate or malformed X-Tenant-ID -> 400 even when anonymous.
+    dup_tenant = client.get(
+        url,
+        headers=[("X-Tenant-ID", TEST_TENANT_ID), ("X-Tenant-ID", TEST_TENANT_ID), ("Origin", "http://localhost:3000")],
+    )
+    assert dup_tenant.status_code == 400
+    _assert_no_store_and_vary(dup_tenant, expect_origin=True)
+    for bad_tenant in ("", "bad tenant!", "../escape"):
+        bad_t_resp = client.get(url, headers={"X-Tenant-ID": bad_tenant, **origin})
+        assert bad_t_resp.status_code == 400
+        _assert_no_store_and_vary(bad_t_resp, expect_origin=True)
+
+    # Non-ASCII Kelvin-sign X-Tenant-ID (rejected at ASGI boundary before casefolding).
+    from fastapi import HTTPException as FastAPIHTTPException
+    from starlette.requests import Request as StarletteRequest
+
+    non_ascii_req = StarletteRequest(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": url,
+            "headers": [(b"x-tenant-id", b"\x80ey-tenant")],
+        }
+    )
+    with pytest.raises(FastAPIHTTPException) as non_ascii_exc:
+        resolve_read_authority(None, request=non_ascii_req, settings=get_settings())
+    assert non_ascii_exc.value.status_code == 400
+
+    # 5. Syntactically valid X-Tenant-ID without an authenticated matching scope -> fixed 403 (incl. anonymous).
+    anon_header = client.get(url, headers={"X-Tenant-ID": TEST_TENANT_ID, **origin})
+    assert anon_header.status_code == 403
+    _assert_no_store_and_vary(anon_header, expect_origin=True)
+    spoof_header = client.get(url, headers={**_headers(valid_tok), "X-Tenant-ID": "tenant-foreign", **origin})
+    assert spoof_header.status_code == 403
+    _assert_no_store_and_vary(spoof_header, expect_origin=True)
+
+    # 6. Stale JWT tenant claim mismatch -> 403 before resource lookup.
+    stale_tok = _token("proposer_a", tenant_id="tenant-stale")
+    stale_resp = client.get(url, headers={**_headers(stale_tok), **origin})
+    assert stale_resp.status_code == 403
+    _assert_no_store_and_vary(stale_resp, expect_origin=True)
+
+    # 7. Reserved "default" JWT tenant claim -> 403.
+    default_tok = _token("proposer_a", tenant_id="default")
+    default_resp = client.get(url, headers={**_headers(default_tok), **origin})
+    assert default_resp.status_code == 403
+    _assert_no_store_and_vary(default_resp, expect_origin=True)
+
+    # 8. Duplicate, malformed, or reserved current server TENANT_USER_BINDINGS -> deterministic 403.
+    for bad_bindings in (
+        "proposer_a:tenant-test,proposer_a:tenant-other",
+        "proposer_a:default",
+        "proposer_a:\u212aey-tenant",
+    ):
+        monkeypatch.setenv("TENANT_USER_BINDINGS", bad_bindings)
+        bad_b_resp = client.get(url, headers={**_headers(valid_tok), **origin})
+        assert bad_b_resp.status_code == 403
+        _assert_no_store_and_vary(bad_b_resp, expect_origin=True)
+
+
+@pytest.mark.unit
+def test_missing_jwt_tenant_claim_never_adopts_server_binding_or_platform_authority(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Enrolled tenant and platform users missing a JWT tenant_id claim receive empty scopes (404 / 403 with header)."""
+    monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "false")
+    monkeypatch.setenv("TENANT_USER_BINDINGS", f"proposer_a:{TEST_TENANT_ID},admin:{TEST_TENANT_ID}")
+    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "admin")
+    get_settings.cache_clear()
+
+    private_id = _create_private_assertion(client, proposer="proposer_a", tenant_id=TEST_TENANT_ID)
+    shared_id = _create_shared_assertion(client, monkeypatch, proposer="admin")
+
+    # Positive control under TENANT_ISOLATION_ENFORCED=false: explicit verified claim succeeds.
+    assert client.get(f"/api/assertions/{private_id}", headers=_headers(_token("proposer_a"))).status_code == 200
+    assert client.get(f"/api/assertions/{shared_id}", headers=_headers(_token("admin"))).status_code == 200
+
+    # JWTs with NO tenant_id claim must NEVER adopt TENANT_USER_BINDINGS or User.tenant_id.
+    exp_ts = int((datetime.now(tz=UTC) + timedelta(minutes=10)).timestamp())
+    no_claim_tenant_tok = jwt.encode(
+        {"sub": "proposer_a", "jti": uuid4().hex, "exp": exp_ts},
+        api_auth.SECRET_KEY,
+        algorithm=api_auth.ALGORITHM,
+    )
+    no_claim_platform_tok = jwt.encode(
+        {"sub": "admin", "jti": uuid4().hex, "exp": exp_ts},
+        api_auth.SECRET_KEY,
+        algorithm=api_auth.ALGORITHM,
+    )
+
+    for target_id in (private_id, shared_id):
+        for suffix in ("", "/history"):
+            for tok in (no_claim_tenant_tok, no_claim_platform_tok):
+                resp = client.get(f"/api/assertions/{target_id}{suffix}", headers=_headers(tok))
+                _assert_error_response(resp, 404, _GENERIC_404)
+                _assert_no_store_and_vary(resp)
+                with_hdr = client.get(
+                    f"/api/assertions/{target_id}{suffix}",
+                    headers={**_headers(tok), "X-Tenant-ID": TEST_TENANT_ID},
+                )
+                assert with_hdr.status_code == 403
+                _assert_no_store_and_vary(with_hdr)
+
+    # Also verify create_access_token without explicit tenant_id (which injects reserved "default") fails with 403.
+    default_fallback_tok = api_auth.create_access_token({"sub": "proposer_a"})
+    default_resp = client.get(f"/api/assertions/{private_id}", headers=_headers(default_fallback_tok))
+    assert default_resp.status_code == 403
+    _assert_no_store_and_vary(default_resp)
+
+
+@pytest.mark.unit
+def test_incompatible_evidence_and_successor_fail_closed_without_disclosure(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unresolved or cross-scope evidence/successors return generic 503 to owner and uniform 404 to non-owners."""
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,admin:tenant-alpha,proposer_b:tenant-beta")
+    get_settings.cache_clear()
+
+    alpha_headers = _headers(_token("proposer_a", tenant_id="tenant-alpha"))
+    beta_headers = _headers(_token("proposer_b", tenant_id="tenant-beta"))
+    assertion_id = _create_private_assertion(client, proposer="proposer_a", tenant_id="tenant-alpha")
+
+    # Capture timestamp BEFORE linking an unbound legacy evidence row.
+    before_bad_ev = client.get(f"/api/assertions/{assertion_id}", headers=alpha_headers)
+    assert before_bad_ev.status_code == 200
+    t_before_link = before_bad_ev.json()["recorded_at"]
+
+    # Link an UNRESOLVED evidence record directly via raw repository (simulating historical/corrupted state).
+    unbound_ev_id = str(uuid4())
+    with _assertion_repository_session() as session:
+        RelationshipAssertionRepository(session).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=assertion_id,
+                polarity="supporting",
+                ctx=AuthorityContext(actor_id="proposer_a", roles=frozenset({"proposer"}), policy_version="grac.v1"),
+                evidence=EvidenceRecord(
+                    evidence_id=unbound_ev_id,
+                    source_ref="s3://secret-foreign/leak.pdf",
+                    content_sha256="c" * 64,
+                    media_type="application/pdf",
+                    visibility="public",
+                    custody_id="custody-unbound",
+                    recorded_at=datetime.now(tz=UTC),
+                ),
+            )
+        )
+        session.commit()
+
+    # Historical read BEFORE the unbound link was recorded still succeeds (validates exact <= known_at links).
+    historical_ok = client.get(
+        f"/api/assertions/{assertion_id}",
+        params={"known_at": t_before_link},
+        headers=alpha_headers,
+    )
+    assert historical_ok.status_code == 200
+    assert historical_ok.json()["evidence"] == []
+
+    # Current read for authorized owner fails closed with generic 503 (never leaks unbound_ev_id or source_ref!).
+    for suffix in ("", "/history"):
+        owner_fail = client.get(f"/api/assertions/{assertion_id}{suffix}", headers=alpha_headers)
+        _assert_error_response(owner_fail, 503, _INTEGRITY_503)
+        assert unbound_ev_id not in owner_fail.text
+        assert "secret-foreign" not in owner_fail.text
+        _assert_no_store_and_vary(owner_fail)
+
+        # Foreign & anonymous callers STILL get uniform 404 (never 503 oracle!).
+        for denied_hdrs in ({}, beta_headers):
+            denied = client.get(f"/api/assertions/{assertion_id}{suffix}", headers=denied_hdrs)
+            _assert_error_response(denied, 404, _GENERIC_404)
+            _assert_no_store_and_vary(denied)
+
+    # Corrupted successor (unbound successor referenced by raw supersede_atomic):
+    pred_id = _create_private_assertion(client, proposer="proposer_a", tenant_id="tenant-alpha")
+    accept_resp = client.post(
+        f"/api/assertions/{pred_id}/decisions",
+        json=_decision_payload("Accepted", 1, "accept"),
+        headers=_headers(_token("admin", tenant_id="tenant-alpha")),
+    )
+    assert accept_resp.status_code == 200
+    t_before_supersede = accept_resp.json()["event"]["recorded_at"]
+
+    unbound_succ_id = str(uuid4())
+    with _assertion_repository_session() as session:
+        raw = RelationshipAssertionRepository(session)
+        from src.data.relationship_assertion_repository import SupersedeAtomicRequest
+
+        raw.supersede_atomic(
+            SupersedeAtomicRequest(
+                predecessor_id=pred_id,
+                successor_proposal=AssertionProposal(
+                    assertion_id=unbound_succ_id,
+                    predicate_id="financial.bond.issuer_reference@1",
+                    subject_id="AAPL_BOND_2030",
+                    object_id="AAPL",
+                    method_id="bond.issuer_id.resolution@1",
+                    proposition="Unbound successor",
+                    effective_from=datetime.now(tz=UTC),
+                ),
+                proposal_ctx=AuthorityContext(
+                    actor_id="proposer_a", roles=frozenset({"proposer"}), policy_version="grac.v1"
+                ),
+                determination_ctx=AuthorityContext(
+                    actor_id="admin", roles=frozenset({"acceptor"}), policy_version="grac.v1"
+                ),
+                expected_sequence=2,
+                rationale="raw supersede",
+                accept_rationale="raw accept",
+            )
+        )
+        session.commit()
+
+    # Before supersession: succeeds; after supersession: generic 503 to owner, uniform 404 to non-owner.
+    hist_pre = client.get(
+        f"/api/assertions/{pred_id}/history", params={"known_at": t_before_supersede}, headers=alpha_headers
+    )
+    assert hist_pre.status_code == 200
+    assert hist_pre.json()["state"] == "Accepted"
+
+    for suffix in ("", "/history"):
+        owner_succ_fail = client.get(f"/api/assertions/{pred_id}{suffix}", headers=alpha_headers)
+        _assert_error_response(owner_succ_fail, 503, _INTEGRITY_503)
+        assert unbound_succ_id not in owner_succ_fail.text
+        _assert_no_store_and_vary(owner_succ_fail)
+        foreign_succ_fail = client.get(f"/api/assertions/{pred_id}{suffix}", headers=beta_headers)
+        _assert_error_response(foreign_succ_fail, 404, _GENERIC_404)
+
+
+@pytest.mark.unit
+def test_bitemporal_bounds_validation_422_and_out_of_bounds_404_carry_cache_headers(client: TestClient) -> None:
+    """Malformed datetime returns 422 with cache headers; out-of-bounds bitemporal reads return uniform 404."""
+    assertion_id = _create_private_assertion(client)
+    owner_headers = _headers(_token("proposer_a"))
+
+    bad_dt = client.get(
+        f"/api/assertions/{assertion_id}",
+        params={"known_at": "not-a-timestamp"},
+        headers={**owner_headers, "Origin": "http://localhost:3000"},
+    )
+    assert bad_dt.status_code == 422
+    _assert_no_store_and_vary(bad_dt, expect_origin=True)
+
+    # Before recorded_at -> uniform 404 (indistinguishable from nonexistent/unauthorized).
+    past = (datetime.now(tz=UTC) - timedelta(days=365)).isoformat()
+    too_early = client.get(f"/api/assertions/{assertion_id}", params={"known_at": past}, headers=owner_headers)
+    _assert_error_response(too_early, 404, _GENERIC_404)
+    _assert_no_store_and_vary(too_early)
+
+
+@pytest.mark.unit
+def test_published_edge_explanation_fails_closed_interim_c4_without_graph_query(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Decision C4-3B: published-edge explanation returns uniform 404 without querying graph DB until C6."""
+    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "admin")
+    get_settings.cache_clear()
+    monkeypatch.setattr(
+        assertions_router,
+        "_assertion_repository_session",
+        lambda: pytest.fail("interim C4-3B must fail closed without touching the graph store"),
+    )
+
+    for hdrs in (
+        {"Origin": "http://localhost:3000"},
+        {**_headers(_token("proposer_a")), "Origin": "http://localhost:3000"},
+        {**_headers(_token("admin")), "Origin": "http://localhost:3000"},
+    ):
+        resp = client.get("/api/publications/pub-any/edges/edge-any/explanation", headers=hdrs)
+        _assert_error_response(resp, 404, _PUBLICATION_404)
+        _assert_no_store_and_vary(resp, expect_origin=True)
+
+
+@pytest.mark.unit
+def test_openapi_declares_optional_bearer_on_get_routes_and_required_on_post_commands(client: TestClient) -> None:
+    """OpenAPI accurately expresses optional anonymous/bearer GET security and preserves required POST security."""
+    schema = client.get("/openapi.json").json()
+    for get_path in (
+        "/api/assertions/{assertion_id}",
+        "/api/assertions/{assertion_id}/history",
+        "/api/publications/{publication_id}/edges/{projection_edge_id}/explanation",
+    ):
+        assert schema["paths"][get_path]["get"].get("security") == [{"OAuth2PasswordBearer": []}, {}]
+
+    for post_path in (
+        "/api/assertions",
+        "/api/assertions/{assertion_id}/decisions",
+        "/api/assertions/{assertion_id}/supersessions",
+    ):
+        assert schema["paths"][post_path]["post"].get("security") == [{"OAuth2PasswordBearer": []}]

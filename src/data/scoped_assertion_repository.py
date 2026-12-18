@@ -1,20 +1,22 @@
-"""Mandatory scope-bound FarDb repository facade for governed assertion commands (Stage C3).
+"""Mandatory scope-bound FarDb repository facade for governed assertion commands and reads (Stages C3–C4).
 
-Production command paths MUST use ``ScopedAssertionRepository`` with a verified
-``ResourceAuthorityScope`` minted by a trusted server/adapter resolver. This
-facade shares the single canonical GRAC lifecycle implementation in
-``RelationshipAssertionRepository`` without exposing raw unscoped writes or an
-incompletely authorized ``get_as_of()`` read view prior to Stage C4.
+Production command and direct read paths MUST use ``ScopedAssertionRepository``
+with verified ``ResourceAuthorityScope`` instance(s) minted by a trusted
+server/adapter resolver. This facade shares the single canonical GRAC lifecycle
+and bitemporal reconstruction implementation in
+``RelationshipAssertionRepository`` without exposing raw unscoped writes or
+reads.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 
 from sqlalchemy.orm import Session
 
 from src.data.relationship_assertion_repository import (
+    AuthorizedAssertionRead,
     RegisterEvidenceRequest,
     RelationshipAssertionRepository,
     RepositoryTransitionRequest,
@@ -99,5 +101,39 @@ class ScopedAssertionRepository:
         """Return highest event sequence for an assertion authorized under this scope."""
         return self._raw._max_sequence_with_authority(assertion_id, self._authority)  # noqa: SLF001
 
+    def get_as_of(
+        self,
+        assertion_id: str,
+        *,
+        known_at: datetime,
+        effective_at: datetime | None = None,
+    ) -> AuthorizedAssertionRead | None:
+        """Authorize assertion ownership before canonical bitemporal reconstruction and evidence loading."""
+        return self._raw._get_as_of_with_authority(  # noqa: SLF001
+            assertion_id,
+            known_at=known_at,
+            effective_at=effective_at,
+            authority_scopes=(self._authority,),
+        )
 
-__all__ = ["ScopedAssertionRepository"]
+    @classmethod
+    def get_as_of_for_scopes(
+        cls,
+        session: Session,
+        authority_scopes: Sequence[ResourceAuthorityScope],
+        assertion_id: str,
+        *,
+        known_at: datetime,
+        effective_at: datetime | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> AuthorizedAssertionRead | None:
+        """Authorize against one or more verified read scopes before canonical bitemporal reconstruction."""
+        return RelationshipAssertionRepository(session, clock=clock)._get_as_of_with_authority(  # noqa: SLF001
+            assertion_id,
+            known_at=known_at,
+            effective_at=effective_at,
+            authority_scopes=authority_scopes,
+        )
+
+
+__all__ = ["AuthorizedAssertionRead", "ScopedAssertionRepository"]

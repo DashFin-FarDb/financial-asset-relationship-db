@@ -1,11 +1,11 @@
-"""Server-side command authentication and FarDb resource authority resolution (Stage C3).
+"""Server-side command/read authentication and FarDb resource authority resolution (Stages C3–C4).
 
 Reuses the existing ``api.auth`` JWT verification, revocation, and user lookup
 machinery without altering global auth defaults (PR 3 / PR 4 boundaries).
 Resolves explicit verified JWT claims against current server-controlled
-``TENANT_USER_BINDINGS`` and ``PLATFORM_GOVERNANCE_USERNAMES`` on every command,
-failing closed on missing, stale, duplicate, or reserved bindings even when
-``TENANT_ISOLATION_ENFORCED`` is disabled.
+``TENANT_USER_BINDINGS`` and ``PLATFORM_GOVERNANCE_USERNAMES`` on every command
+and read, failing closed on missing, stale, duplicate, or reserved bindings
+even when ``TENANT_ISOLATION_ENFORCED`` is disabled.
 """
 
 from __future__ import annotations
@@ -74,6 +74,14 @@ class CommandAuthorityRequest:
     operation: str
     command_id: str
     check_tenant_header: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ReadAuthorityContext:
+    """Verified optional read principal and zero-or-more authorized read scopes."""
+
+    principal: AuthenticatedCommandPrincipal | None
+    scopes: tuple[ResourceAuthorityScope, ...]
 
 
 _PRIMARY_BEARER_SPEC = _BearerAuthSpec(
@@ -188,6 +196,31 @@ def get_proposal_command_principal(request: Request) -> AuthenticatedCommandPrin
     return _authenticate_command_bearer(request, _PROPOSAL_BEARER_SPEC)
 
 
+def get_optional_read_principal(
+    request: Request,
+    _oauth2_token: Annotated[str | None, Depends(_PRIMARY_OAUTH2_SCHEME)] = None,
+) -> AuthenticatedCommandPrincipal | None:
+    """Authenticate optional ``Authorization`` credentials without downgrading invalid ones to anonymous."""
+    del _oauth2_token  # Declared for OpenAPI security; raw header list is verified once via Request.
+    if not request.headers.getlist(_PRIMARY_BEARER_SPEC.header_name):
+        return None
+    return _authenticate_command_bearer(request, _PRIMARY_BEARER_SPEC)
+
+
+def _lookup_raw_server_tenant_bindings(actor_name: str) -> list[str]:
+    """Return every raw server-configured ``TENANT_USER_BINDINGS`` target for ``actor_name``."""
+    raw_bindings = os.getenv("TENANT_USER_BINDINGS", "")
+    matches: list[str] = []
+    for entry in raw_bindings.split(","):
+        item = entry.strip()
+        if not item or ":" not in item:
+            continue
+        bound_user, bound_tenant = item.split(":", 1)
+        if bound_user.strip() == actor_name:
+            matches.append(bound_tenant.strip())
+    return matches
+
+
 def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) -> str:
     """Require an explicit verified tenant claim matching an exact singleton server binding."""
     claim_tenant = principal.verified_tenant_claim
@@ -206,17 +239,7 @@ def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) 
             detail="Explicit current tenant binding required.",
         ) from exc
 
-    raw_bindings = os.getenv("TENANT_USER_BINDINGS", "")
-    actor_name = principal.user.username.strip()
-    matches: list[str] = []
-    for entry in raw_bindings.split(","):
-        item = entry.strip()
-        if not item or ":" not in item:
-            continue
-        bound_user, bound_tenant = item.split(":", 1)
-        if bound_user.strip() == actor_name:
-            matches.append(bound_tenant.strip())
-
+    matches = _lookup_raw_server_tenant_bindings(principal.user.username.strip())
     if len(matches) != 1:
         record_auth_access_denied("tenant_boundary")
         raise HTTPException(
@@ -241,6 +264,28 @@ def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) 
     return current_server_tenant
 
 
+def _parse_optional_tenant_header(request: Request) -> str | None:
+    """Validate optional ``X-Tenant-ID`` header cardinality and syntax, returning cleaned lowercase value."""
+    headers = request.headers.getlist("x-tenant-id")
+    if len(headers) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Multiple X-Tenant-ID headers are not allowed",
+        )
+    if not headers:
+        return None
+    raw_requested = headers[0]
+    if not raw_requested.isascii() or "\x00" in raw_requested:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid X-Tenant-ID header")
+    cleaned = raw_requested.strip().lower()
+    if not cleaned or not _HEADER_TENANT_SYNTAX.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters",
+        )
+    return cleaned
+
+
 def _validate_tenant_header(
     request: Request,
     *,
@@ -262,16 +307,8 @@ def _validate_tenant_header(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="X-Tenant-ID header is not permitted for shared resource commands.",
         )
-    raw_requested = headers[0]
-    if not raw_requested.isascii() or "\x00" in raw_requested:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid X-Tenant-ID header")
-    cleaned = raw_requested.strip().lower()
-    if not cleaned or not _HEADER_TENANT_SYNTAX.fullmatch(cleaned):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters",
-        )
-    if cleaned in RESERVED_TENANT_IDS or cleaned != expected_tenant:
+    cleaned = _parse_optional_tenant_header(request)
+    if cleaned is None or cleaned in RESERVED_TENANT_IDS or cleaned != expected_tenant:
         record_auth_access_denied("tenant_boundary")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -331,10 +368,102 @@ def resolve_command_resource_authority(
     )
 
 
+def _deny_read_tenant_boundary(detail: str) -> HTTPException:
+    """Record a tenant-boundary denial metric and return the bounded 403 exception."""
+    record_auth_access_denied("tenant_boundary")
+    return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+
+
+def _resolve_read_server_tenant(principal_id: str) -> str | None:
+    """Return the validated singleton server tenant binding, ``None`` if unbound, or raise 403 if invalid."""
+    matches = _lookup_raw_server_tenant_bindings(principal_id)
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise _deny_read_tenant_boundary("Explicit current tenant binding required.")
+    try:
+        return normalize_canonical_tenant_id(matches[0])
+    except ResourceAccessDeniedError as exc:
+        raise _deny_read_tenant_boundary("Explicit current tenant binding required.") from exc
+
+
+def resolve_read_authority(
+    principal: AuthenticatedCommandPrincipal | None,
+    *,
+    request: Request,
+    settings: Settings,
+    operation: str = "read",
+) -> ReadAuthorityContext:
+    """Resolve verified read authority scopes for one governed assertion GET request.
+
+    Tenant-private and platform-shared read scopes are minted ONLY when an
+    authenticated active principal presents a verified JWT carrying an explicit
+    canonical non-reserved ``tenant_id`` claim that matches a unique current
+    valid entry in ``TENANT_USER_BINDINGS``. Missing JWT tenant claims never
+    adopt current bindings or ``User.tenant_id``. Any syntactically valid
+    ``X-Tenant-ID`` without a matching authenticated scope fails closed with
+    HTTP 403; malformed or duplicate ``X-Tenant-ID`` headers fail with HTTP 400.
+    """
+    requested_tenant = _parse_optional_tenant_header(request)
+    if principal is None:
+        if requested_tenant is not None:
+            raise _deny_read_tenant_boundary("Cross-tenant access denied.")
+        return ReadAuthorityContext(principal=None, scopes=())
+
+    principal_id = _validate_command_principal_id(principal.user.username)
+    current_server_tenant = _resolve_read_server_tenant(principal_id)
+
+    canonical_claim: str | None = None
+    if principal.verified_tenant_claim is not None:
+        try:
+            canonical_claim = normalize_canonical_tenant_id(principal.verified_tenant_claim)
+        except ResourceAccessDeniedError as exc:
+            raise _deny_read_tenant_boundary("Explicit current tenant binding required.") from exc
+
+    if current_server_tenant is None:
+        if canonical_claim is not None:
+            raise _deny_read_tenant_boundary("Stale or mismatched tenant binding.")
+        if requested_tenant is not None:
+            raise _deny_read_tenant_boundary("Cross-tenant access denied.")
+        return ReadAuthorityContext(principal=principal, scopes=())
+
+    if canonical_claim is None:
+        if requested_tenant is not None:
+            raise _deny_read_tenant_boundary("Cross-tenant access denied.")
+        return ReadAuthorityContext(principal=principal, scopes=())
+
+    if canonical_claim != current_server_tenant:
+        raise _deny_read_tenant_boundary("Stale or mismatched tenant binding.")
+
+    if requested_tenant is not None:
+        if requested_tenant in RESERVED_TENANT_IDS or requested_tenant != current_server_tenant:
+            raise _deny_read_tenant_boundary("Cross-tenant access denied.")
+
+    provenance = f"api:assertions:{operation}"
+    scopes: list[ResourceAuthorityScope] = [
+        ResourceAuthorityScope.for_tenant(
+            tenant_id=current_server_tenant,
+            principal_id=principal_id,
+            classification_source=provenance,
+        )
+    ]
+    if requested_tenant is None and principal_id in settings.platform_governance_usernames:
+        scopes.append(
+            ResourceAuthorityScope.for_platform_shared(
+                principal_id=principal_id,
+                classification_source=provenance,
+            )
+        )
+    return ReadAuthorityContext(principal=principal, scopes=tuple(scopes))
+
+
 __all__ = [
     "AuthenticatedCommandPrincipal",
     "CommandAuthorityRequest",
+    "ReadAuthorityContext",
+    "get_optional_read_principal",
     "get_primary_command_principal",
     "get_proposal_command_principal",
     "resolve_command_resource_authority",
+    "resolve_read_authority",
 ]

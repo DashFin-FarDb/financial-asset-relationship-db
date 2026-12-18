@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -33,6 +33,7 @@ from src.data.resource_authority import (
     ResourceAuthorityConflictError,
     ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
+    ResourceClass,
 )
 from src.data.resource_authority_db_models import (
     AssertionResourceAuthorityORM,
@@ -81,8 +82,11 @@ from src.logic.snapshot_attestation import ATTESTATION_VERSION_V1, ATTESTATION_V
 UTC = timezone.utc
 _SUPERSESSION_LOCK_NAMESPACE = 0x46415244
 _SUPERSESSION_LOCK_RESOURCE = 0x47524143
+_IN_CLAUSE_CHUNK_SIZE = 400
+_AUTHORITY_INTEGRITY_ERROR_DETAIL = "Resource authority verification failed"
 
 __all__ = [
+    "AuthorizedAssertionRead",
     "FinalizeProjectionPublicationRequest",
     "PersistProjectionRequest",
     "PersistedProjectionRevision",
@@ -93,6 +97,22 @@ __all__ = [
     "RepositoryTransitionRequest",
     "SupersedeAtomicRequest",
 ]
+
+
+def _chunked_ids(values: Sequence[str]) -> Iterator[Sequence[str]]:
+    """Yield bounded chunks for SQL ``IN`` clauses."""
+    for start in range(0, len(values), _IN_CLAUSE_CHUNK_SIZE):
+        yield values[start : start + _IN_CLAUSE_CHUNK_SIZE]
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedAssertionRead:
+    """Authority-verified bitemporal assertion view paired with verified linked evidence."""
+
+    as_of: AssertionAsOf
+    evidence_by_id: Mapping[str, EvidenceRecord]
+    resource_class: ResourceClass
+    owner_tenant_id: str | None
 
 
 @dataclass(frozen=True)
@@ -494,6 +514,30 @@ class RelationshipAssertionRepository:
         raw_conn = getattr(connection.connection, "dbapi_connection", None)
         if raw_conn is not None and not getattr(raw_conn, "in_transaction", True):
             connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+    def _ensure_coherent_read_snapshot(self) -> None:
+        """Start a coherent read snapshot on a fresh session before the first graph query.
+
+        On PostgreSQL this binds a fresh session to ``REPEATABLE READ`` before
+        any query executes. On SQLite it opens a deferred read transaction
+        (``BEGIN``, not writer-reserving ``BEGIN IMMEDIATE``) so authority,
+        parent, event, and evidence reads observe one consistent snapshot.
+
+        If the caller already owns an enclosing session transaction, this
+        helper leaves that transaction untouched; callers managing an explicit
+        transaction are responsible for its isolation level.
+        """
+        if self._session.in_transaction():
+            return
+        bind = self._session.get_bind()
+        if bind.dialect.name == "postgresql":
+            self._session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            return
+        if bind.dialect.name == "sqlite":
+            connection = self._session.connection()
+            raw_conn = getattr(connection.connection, "dbapi_connection", None)
+            if raw_conn is not None and not getattr(raw_conn, "in_transaction", True):
+                connection.exec_driver_sql("BEGIN")
 
     def _assertion_exists_id_only(self, assertion_id: str) -> bool:
         """Check assertion presence by primary key only without loading parent payload columns."""
@@ -987,14 +1031,14 @@ class RelationshipAssertionRepository:
             self._session.flush()
         return successor, propose_event, accept_event, supersede_event
 
-    def get_as_of(
+    def _reconstruct_as_of(
         self,
         assertion_id: str,
         *,
         known_at: datetime,
         effective_at: datetime | None = None,
     ) -> AssertionAsOf | None:
-        """Reconstruct assertion state from events/links with ``recorded_at <= known_at``."""
+        """Canonical GRAC bitemporal reconstruction primitive shared by raw and scoped reads."""
         row = self._session.get(RelationshipAssertionORM, assertion_id)
         if row is None:
             return None
@@ -1020,6 +1064,140 @@ class RelationshipAssertionRepository:
             evidence_links=links,
             effective_at=effective,
             known_at=known,
+        )
+
+    def get_as_of(
+        self,
+        assertion_id: str,
+        *,
+        known_at: datetime,
+        effective_at: datetime | None = None,
+    ) -> AssertionAsOf | None:
+        """Reconstruct assertion state from events/links with ``recorded_at <= known_at``."""
+        return self._reconstruct_as_of(assertion_id, known_at=known_at, effective_at=effective_at)
+
+    def _verify_successor_authority_for_read(
+        self,
+        events: Sequence[AssertionEvent],
+        assertion_binding: AssertionResourceAuthorityORM,
+        matching_scope: ResourceAuthorityScope,
+    ) -> None:
+        """Verify every historical successor reference has a compatible binding and parent row."""
+        successor_ids = sorted(
+            {event.successor_assertion_id for event in events if event.successor_assertion_id is not None}
+        )
+        if not successor_ids:
+            return
+        expected_boundary = (assertion_binding.resource_class, assertion_binding.owner_tenant_id)
+        found_bindings: set[str] = set()
+        for chunk in _chunked_ids(successor_ids):
+            rows = (
+                self._session.execute(
+                    select(AssertionResourceAuthorityORM).where(AssertionResourceAuthorityORM.assertion_id.in_(chunk))
+                )
+                .scalars()
+                .all()
+            )
+            for succ_binding in rows:
+                if (
+                    not matching_scope.matches_binding(succ_binding)
+                    or (succ_binding.resource_class, succ_binding.owner_tenant_id) != expected_boundary
+                ):
+                    raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+                found_bindings.add(succ_binding.assertion_id)
+        if len(found_bindings) != len(successor_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+
+        found_parents: set[str] = set()
+        for chunk in _chunked_ids(successor_ids):
+            parent_ids = (
+                self._session.execute(select(RelationshipAssertionORM.id).where(RelationshipAssertionORM.id.in_(chunk)))
+                .scalars()
+                .all()
+            )
+            found_parents.update(parent_ids)
+        if len(found_parents) != len(successor_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+
+    def _load_authorized_evidence_by_id(
+        self,
+        links: Sequence[EvidenceLink],
+        assertion_binding: AssertionResourceAuthorityORM,
+        matching_scope: ResourceAuthorityScope,
+    ) -> dict[str, EvidenceRecord]:
+        """Verify exact evidence registry compatibility BEFORE loading evidence payloads."""
+        evidence_ids = sorted({link.evidence_id for link in links})
+        if not evidence_ids:
+            return {}
+        expected_boundary = (assertion_binding.resource_class, assertion_binding.owner_tenant_id)
+        found_bindings: set[str] = set()
+        for chunk in _chunked_ids(evidence_ids):
+            rows = (
+                self._session.execute(
+                    select(EvidenceResourceAuthorityORM).where(EvidenceResourceAuthorityORM.evidence_id.in_(chunk))
+                )
+                .scalars()
+                .all()
+            )
+            for ev_binding in rows:
+                if (
+                    not matching_scope.matches_binding(ev_binding)
+                    or (ev_binding.resource_class, ev_binding.owner_tenant_id) != expected_boundary
+                ):
+                    raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+                found_bindings.add(ev_binding.evidence_id)
+        if len(found_bindings) != len(evidence_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+
+        evidence_by_id: dict[str, EvidenceRecord] = {}
+        for chunk in _chunked_ids(evidence_ids):
+            ev_rows = (
+                self._session.execute(select(RelationshipEvidenceORM).where(RelationshipEvidenceORM.id.in_(chunk)))
+                .scalars()
+                .all()
+            )
+            for ev_row in ev_rows:
+                evidence_by_id[ev_row.id] = _evidence_from_orm(ev_row)
+        if len(evidence_by_id) != len(evidence_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+        return evidence_by_id
+
+    def _get_as_of_with_authority(
+        self,
+        assertion_id: str,
+        *,
+        known_at: datetime,
+        effective_at: datetime | None = None,
+        authority_scopes: Sequence[ResourceAuthorityScope],
+    ) -> AuthorizedAssertionRead | None:
+        """Authorize assertion ownership BEFORE reconstructing canonical bitemporal state & evidence."""
+        validated_scopes: list[ResourceAuthorityScope] = []
+        for scope in authority_scopes:
+            if not isinstance(scope, ResourceAuthorityScope):
+                raise TypeError("Scoped assertion reads require verified ResourceAuthorityScope instances")
+            validated_scopes.append(scope)
+        if not validated_scopes:
+            return None
+
+        self._ensure_coherent_read_snapshot()
+        binding = self._session.get(AssertionResourceAuthorityORM, assertion_id)
+        if binding is None:
+            return None
+        matching_scope = next((scope for scope in validated_scopes if scope.matches_binding(binding)), None)
+        if matching_scope is None:
+            return None
+
+        as_of = self._reconstruct_as_of(assertion_id, known_at=known_at, effective_at=effective_at)
+        if as_of is None:
+            return None
+
+        self._verify_successor_authority_for_read(as_of.events, binding, matching_scope)
+        evidence_by_id = self._load_authorized_evidence_by_id(as_of.evidence_links, binding, matching_scope)
+        return AuthorizedAssertionRead(
+            as_of=as_of,
+            evidence_by_id=evidence_by_id,
+            resource_class=cast(ResourceClass, binding.resource_class),
+            owner_tenant_id=binding.owner_tenant_id,
         )
 
     def persist_projection_revision(self, request: PersistProjectionRequest) -> PersistedProjectionRevision:

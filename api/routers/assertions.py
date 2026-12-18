@@ -2,25 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from threading import Lock
-from typing import Annotated, NoReturn, cast
+from typing import Annotated, Any, NoReturn, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.config.settings import Settings, get_settings
 from src.data.database import create_engine_from_url, create_session_factory
-from src.data.relationship_assertion_db_models import RelationshipEvidenceORM
 from src.data.relationship_assertion_repository import (
-    RelationshipAssertionRepository,
     RepositoryTransitionRequest,
     SupersedeAtomicRequest,
 )
@@ -40,6 +40,7 @@ from src.governance.relationship_assertion import (
     AuthorityRole,
     ConcurrencyConflict,
     EvidenceLink,
+    EvidenceRecord,
     IllegalTransition,
     SupersessionCycle,
     UnauthorizedTransition,
@@ -59,10 +60,7 @@ from ..assertion_models import (
     AssertionReadResponse,
     AssertionSuccessorProposalRequest,
     AssertionSupersessionRequest,
-    PublishedAssertionBundleResponse,
     PublishedEdgeExplanationResponse,
-    PublishedProjectionContextResponse,
-    PublishedProjectionEdgeResponse,
 )
 from ..auth import (
     enforce_assertion_proposer_rbac,
@@ -80,18 +78,104 @@ from ..metrics import record_auth_access_denied
 from ..resource_authority import (
     AuthenticatedCommandPrincipal,
     CommandAuthorityRequest,
+    get_optional_read_principal,
     get_primary_command_principal,
     get_proposal_command_principal,
     resolve_command_resource_authority,
+    resolve_read_authority,
 )
 
-router = APIRouter()
+_READ_CACHE_CONTROL = "no-store"
+_READ_VARY_TOKENS = ("Authorization", "X-Tenant-ID")
+# FastAPI appends openapi_extra["security"] onto Depends(_PRIMARY_OAUTH2_SCHEME),
+# yielding [{"OAuth2PasswordBearer": []}, {}] without duplicating the bearer scheme.
+_OPTIONAL_BEARER_OPENAPI_EXTRA: dict[str, Any] = {
+    "security": [{}],
+}
+
+
+def _merge_vary_header(existing: str | None) -> str:
+    """Append required Vary tokens without overwriting existing tokens (e.g. Origin) or duplicating."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    if existing:
+        for raw_token in existing.split(","):
+            token = raw_token.strip()
+            if not token:
+                continue
+            key = token.lower()
+            if key not in seen:
+                seen.add(key)
+                tokens.append(token)
+    for required in _READ_VARY_TOKENS:
+        key = required.lower()
+        if key not in seen:
+            seen.add(key)
+            tokens.append(required)
+    return ", ".join(tokens)
+
+
+def _apply_read_cache_headers_to_mapping(headers: dict[str, str]) -> dict[str, str]:
+    """Return a header dict with no-store and merged Vary while preserving existing headers (e.g. WWW-Authenticate)."""
+    merged = dict(headers)
+    existing_vary_key = next((key for key in merged if key.lower() == "vary"), None)
+    existing_vary = merged.pop(existing_vary_key) if existing_vary_key is not None else None
+    existing_cc_key = next((key for key in merged if key.lower() == "cache-control"), None)
+    if existing_cc_key is not None:
+        merged.pop(existing_cc_key)
+    merged["Cache-Control"] = _READ_CACHE_CONTROL
+    merged["Vary"] = _merge_vary_header(existing_vary)
+    return merged
+
+
+def _apply_read_cache_headers_to_response(response: Response) -> Response:
+    """Apply no-store and merged Vary headers directly to a Starlette/FastAPI response."""
+    existing_vary = response.headers.get("vary")
+    response.headers["Cache-Control"] = _READ_CACHE_CONTROL
+    response.headers["Vary"] = _merge_vary_header(existing_vary)
+    return response
+
+
+class _AssertionReadCacheRoute(APIRoute):
+    """Apply bounded no-store/Vary cache isolation to ALL outcomes on GET assertion routes only."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_route_handler = super().get_route_handler()
+        if "GET" not in self.methods:
+            return original_route_handler
+
+        async def cache_isolated_get_handler(request: Request) -> Response:
+            try:
+                response = await original_route_handler(request)
+                return _apply_read_cache_headers_to_response(response)
+            except HTTPException as exc:
+                merged_headers = _apply_read_cache_headers_to_mapping(dict(exc.headers or {}))
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=exc.detail,
+                    headers=merged_headers,
+                ) from exc
+            except RequestValidationError as exc:
+                validation_response = await request_validation_exception_handler(request, exc)
+                return _apply_read_cache_headers_to_response(validation_response)
+            except Exception:
+                return _apply_read_cache_headers_to_response(
+                    JSONResponse(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        content={"detail": _INTERNAL_ERROR_DETAIL},
+                    )
+                )
+
+        return cache_isolated_get_handler
+
+
+router = APIRouter(route_class=_AssertionReadCacheRoute)
 _UTC = timezone.utc
 _INTERNAL_ERROR_DETAIL = "An internal error occurred. Please try again later."
 _ACCESS_DENIED_DETAIL = "Access denied."
+_ASSERTION_NOT_FOUND_DETAIL = "Assertion not found."
 _RESOURCE_AUTHORITY_INTEGRITY_DETAIL = "Resource authority verification failed."
 _PUBLICATION_EDGE_NOT_FOUND_DETAIL = "unknown publication_id or projection_edge_id"
-_PUBLICATION_INCONSISTENT_DETAIL = "Graph publication metadata is inconsistent"
 _DOMAIN_ERROR_STATUSES: dict[type[Exception], int] = {
     ConcurrencyConflict: status.HTTP_409_CONFLICT,
     SupersessionCycle: status.HTTP_409_CONFLICT,
@@ -244,36 +328,18 @@ def _assertion_repository_session() -> Iterator[Session]:
         ) from exc
 
 
-def _load_evidence_by_id(
-    evidence_ids: set[str],
-    session: Session,
-) -> dict[str, RelationshipEvidenceORM]:
-    """Load the bounded evidence subset linked to one assertion view."""
-    if not evidence_ids:
-        return {}
-    evidence_rows = session.execute(
-        select(RelationshipEvidenceORM).where(RelationshipEvidenceORM.id.in_(sorted(evidence_ids)))
-    ).scalars()
-    return {item.id: item for item in evidence_rows}
-
-
 def _evidence_response(
     link: EvidenceLink,
-    evidence_by_id: Mapping[str, RelationshipEvidenceORM],
+    evidence_by_id: Mapping[str, EvidenceRecord],
 ) -> AssertionEvidenceMetadataResponse:
-    """Return one public evidence row, redacting missing or non-public metadata."""
+    """Return one authorized evidence row, preserving visibility redaction without fabricating missing stubs."""
     evidence = evidence_by_id.get(link.evidence_id)
     if evidence is None:
-        return AssertionEvidenceMetadataResponse(
-            evidence_id=link.evidence_id,
-            polarity=link.polarity,
-            visibility="restricted",
-            redacted=True,
-        )
+        raise ResourceAuthorityIntegrityError("Resource authority verification failed")
     visibility = cast(Visibility, evidence.visibility)
     is_public = visibility == "public"
     return AssertionEvidenceMetadataResponse(
-        evidence_id=evidence.id,
+        evidence_id=evidence.evidence_id,
         polarity=link.polarity,
         visibility=visibility,
         redacted=not is_public,
@@ -290,11 +356,9 @@ def _evidence_response(
 
 def _assertion_evidence(
     as_of: AssertionAsOf,
-    session: Session,
+    evidence_by_id: Mapping[str, EvidenceRecord],
 ) -> list[AssertionEvidenceMetadataResponse]:
-    """Load and redact only evidence linked to the requested assertion view."""
-    evidence_ids = {link.evidence_id for link in as_of.evidence_links}
-    evidence_by_id = _load_evidence_by_id(evidence_ids, session)
+    """Map authorized linked evidence records to visibility-redacted API response models."""
     return [_evidence_response(link, evidence_by_id) for link in as_of.evidence_links]
 
 
@@ -307,9 +371,9 @@ def _require_assertion_events(as_of: AssertionAsOf) -> tuple[AssertionEvent, ...
 
 def _assertion_read_response(
     as_of: AssertionAsOf,
-    session: Session,
+    evidence_by_id: Mapping[str, EvidenceRecord],
 ) -> AssertionReadResponse:
-    """Build a public explanation from a validated non-empty event view."""
+    """Build a disclosure-safe explanation from an authority-verified non-empty event view."""
     events = _require_assertion_events(as_of)
     return AssertionReadResponse(
         assertion_id=as_of.assertion.assertion_id,
@@ -329,7 +393,7 @@ def _assertion_read_response(
         known_at=as_of.known_at,
         effective_at=as_of.effective_at,
         sequence=events[-1].sequence,
-        evidence=_assertion_evidence(as_of, session),
+        evidence=_assertion_evidence(as_of, evidence_by_id),
     )
 
 
@@ -569,95 +633,82 @@ def supersede_assertion(
             _raise_domain_error(exc)
 
 
-@router.get("/api/assertions/{assertion_id}")
+@router.get("/api/assertions/{assertion_id}", openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA)
 def get_assertion(
     assertion_id: str,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
     known_at: Annotated[datetime | None, Query()] = None,
     effective_at: Annotated[datetime | None, Query()] = None,
 ) -> AssertionReadResponse:
-    """Return a redacted assertion explanation as-of the requested bitemporal bounds."""
+    """Return an authority-verified, visibility-redacted assertion explanation as-of the requested bounds."""
+    read_ctx = resolve_read_authority(principal, request=request, settings=get_settings(), operation="read")
     with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
-        as_of = repo.get_as_of(
-            assertion_id,
-            known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
-            effective_at=_as_utc(effective_at),
-        )
-        if as_of is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown assertion_id: {assertion_id}")
-        return _assertion_read_response(as_of, session)
+        try:
+            authorized = ScopedAssertionRepository.get_as_of_for_scopes(
+                session,
+                read_ctx.scopes,
+                assertion_id,
+                known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
+                effective_at=_as_utc(effective_at),
+            )
+            if authorized is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+            return _assertion_read_response(authorized.as_of, authorized.evidence_by_id)
+        except HTTPException:
+            raise
+        except ResourceAuthorityIntegrityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
 
 
-@router.get("/api/assertions/{assertion_id}/history")
+@router.get("/api/assertions/{assertion_id}/history", openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA)
 def get_assertion_history(
     assertion_id: str,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
     known_at: Annotated[datetime | None, Query()] = None,
     effective_at: Annotated[datetime | None, Query()] = None,
 ) -> AssertionHistoryResponse:
-    """Return immutable ordered lifecycle events with bitemporal bounds."""
+    """Return authority-verified immutable ordered lifecycle events with bitemporal bounds."""
+    read_ctx = resolve_read_authority(principal, request=request, settings=get_settings(), operation="history")
     with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
-        as_of = repo.get_as_of(
-            assertion_id,
-            known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
-            effective_at=_as_utc(effective_at),
-        )
-        if as_of is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown assertion_id: {assertion_id}")
-        return _assertion_history_response(as_of)
+        try:
+            authorized = ScopedAssertionRepository.get_as_of_for_scopes(
+                session,
+                read_ctx.scopes,
+                assertion_id,
+                known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
+                effective_at=_as_utc(effective_at),
+            )
+            if authorized is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+            return _assertion_history_response(authorized.as_of)
+        except HTTPException:
+            raise
+        except ResourceAuthorityIntegrityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
 
 
-@router.get("/api/publications/{publication_id}/edges/{projection_edge_id}/explanation")
+@router.get(
+    "/api/publications/{publication_id}/edges/{projection_edge_id}/explanation",
+    openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA,
+)
 def get_published_edge_explanation(
     publication_id: str,
     projection_edge_id: str,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
 ) -> PublishedEdgeExplanationResponse:
-    """Return the public redacted explanation/history for one publication-owned projection edge."""
-    with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
-        try:
-            result = repo.get_published_edge(publication_id, projection_edge_id)
-            if result is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=_PUBLICATION_EDGE_NOT_FOUND_DETAIL,
-                )
-            published, published_edge = result
-
-            if len(published.persisted.edge_ids) != len(published.persisted.revision.edges):
-                raise ValidationError("edge_ids length must match revision.edges")
-
-            as_of = repo.get_as_of(
-                published_edge.assertion_id,
-                known_at=published.persisted.revision.known_at,
-                effective_at=published.persisted.revision.effective_at,
-            )
-            if as_of is None:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=_PUBLICATION_INCONSISTENT_DETAIL,
-                )
-
-            return PublishedEdgeExplanationResponse(
-                publication=PublishedProjectionContextResponse.from_source(published),
-                edge=PublishedProjectionEdgeResponse(
-                    projection_edge_id=projection_edge_id,
-                    source=published_edge.source_id,
-                    target=published_edge.target_id,
-                    relationship_type=published_edge.edge_type,
-                    strength=published_edge.strength,
-                    direction=published_edge.direction,
-                    assertion_id=published_edge.assertion_id,
-                ),
-                assertion=PublishedAssertionBundleResponse(
-                    explanation=_assertion_read_response(as_of, session),
-                    history=_assertion_history_response(as_of),
-                ),
-            )
-        except HTTPException:
-            raise
-        except (ValidationError, PydanticValidationError, ValueError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=_PUBLICATION_INCONSISTENT_DETAIL,
-            ) from exc
+    """Fail closed with uniform 404 after credential/header checks until C6 establishes shared publication authority."""
+    del publication_id, projection_edge_id
+    resolve_read_authority(principal, request=request, settings=get_settings(), operation="publication_explanation")
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=_PUBLICATION_EDGE_NOT_FOUND_DETAIL,
+    )
