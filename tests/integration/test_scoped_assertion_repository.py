@@ -921,6 +921,178 @@ class TestScopedAssertionReadIsolationSQLite:
                 )
             assert unbound_406 not in str(exc_info.value)
 
+    @staticmethod
+    def test_sqlite_prior_select_autobegin_caller_txn_and_unsupported_connection_guards(
+        sqlite_engine: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """SQLite establishes deferred BEGIN after prior SELECT autobegin, preserves caller work, and rejects broken DBAPI."""
+        with sqlite_engine.connect() as wal_conn:
+            wal_conn.exec_driver_sql("PRAGMA journal_mode=WAL")
+        sf = create_session_factory(sqlite_engine)
+        alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer")
+        alpha_rev = _tenant_scope("tenant-alpha", "alpha-reviewer")
+        assertion_id = str(uuid4())
+
+        with sf() as s:
+            ScopedAssertionRepository(s, alpha_scope).propose(
+                _proposal(assertion_id, proposition="SQLite Snapshot Proof"),
+                _ctx("alpha-proposer", "proposer"),
+            )
+            s.commit()
+
+        # 1. Prior SELECT triggers SQLAlchemy autobegin (in_transaction=True) while sqlite3 raw_conn.in_transaction=False.
+        # Scoped read MUST establish deferred BEGIN so a concurrent commit mid-read cannot bleed into the snapshot.
+        original_reconstruct = RelationshipAssertionRepository._reconstruct_as_of
+        concurrent_ev_id = str(uuid4())
+        fired = False
+
+        def _commit_mid_read(
+            self_repo: RelationshipAssertionRepository,
+            target_id: str,
+            *,
+            known_at: datetime,
+            effective_at: datetime | None = None,
+        ):
+            nonlocal fired
+            if target_id == assertion_id and not fired:
+                fired = True
+                with sf() as writer_s:
+                    ScopedAssertionRepository(writer_s, alpha_rev).transition(
+                        _accept_request(assertion_id, "alpha-reviewer")
+                    )
+                    ScopedAssertionRepository(writer_s, alpha_scope).register_evidence(
+                        RegisterEvidenceRequest(
+                            assertion_id=assertion_id,
+                            evidence=_evidence(concurrent_ev_id, digest=_SHA_C, source_ref="s3://alpha/sqlite-c.pdf"),
+                            polarity="supporting",
+                            ctx=_ctx("alpha-proposer", "proposer"),
+                        )
+                    )
+                    writer_s.commit()
+            return original_reconstruct(self_repo, target_id, known_at=known_at, effective_at=effective_at)
+
+        with sf() as reader_s:
+            reader_s.execute(text("SELECT 1")).scalar_one()
+            assert reader_s.in_transaction()
+            raw_before = reader_s.connection().connection.dbapi_connection
+            assert raw_before is not None and not raw_before.in_transaction
+            with monkeypatch.context() as mp:
+                mp.setattr(RelationshipAssertionRepository, "_reconstruct_as_of", _commit_mid_read)
+                snap_read = ScopedAssertionRepository(reader_s, alpha_scope).get_as_of(
+                    assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                )
+            assert raw_before.in_transaction is True
+            assert fired is True
+            assert snap_read is not None
+            assert snap_read.as_of.state == "Proposed"
+            assert snap_read.evidence_by_id == {}
+            reader_s.rollback()
+
+        # 2. Genuine caller-owned SQLite transaction with uncommitted AssetORM is preserved without committing caller work.
+        outer_id = f"SQLITE_OUTER_{uuid4().hex[:6]}"
+        with sf() as caller_s:
+            caller_s.add(_make_outer_asset(outer_id))
+            caller_s.flush()
+            caller_raw = caller_s.connection().connection.dbapi_connection
+            assert caller_raw is not None and caller_raw.in_transaction is True
+            post_read = ScopedAssertionRepository(caller_s, alpha_scope).get_as_of(
+                assertion_id,
+                known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+            )
+            assert post_read is not None and post_read.as_of.state == "Accepted"
+            assert set(post_read.evidence_by_id) == {concurrent_ev_id}
+            caller_s.rollback()
+        with sf() as verify_s:
+            assert verify_s.get(AssetORM, outer_id) is None
+
+        # 3. Unsupported SQLite connection unable to enter DBAPI transaction fails closed explicitly.
+        with sf() as bad_s:
+            fake_raw = type("_NoTxnRaw", (), {"in_transaction": False})()
+            fake_conn = type(
+                "_NoTxnConn",
+                (),
+                {
+                    "connection": type("_Fairy", (), {"dbapi_connection": fake_raw})(),
+                    "exec_driver_sql": staticmethod(lambda _sql: None),
+                },
+            )()
+            with monkeypatch.context() as mp:
+                mp.setattr(bad_s, "connection", lambda **_kw: fake_conn)
+                with pytest.raises(ResourceAuthorityIntegrityError):
+                    ScopedAssertionRepository(bad_s, alpha_scope).get_as_of(
+                        assertion_id,
+                        known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                    )
+
+    @staticmethod
+    def test_history_id_only_evidence_verification_avoids_payload_materialization(sqlite_engine: Engine) -> None:
+        """History mode (include_evidence_payloads=False) verifies bindings + parent IDs without loading payloads."""
+        sf = create_session_factory(sqlite_engine)
+        alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer")
+        assertion_id = str(uuid4())
+        ev_id = str(uuid4())
+
+        with sf() as s:
+            repo = ScopedAssertionRepository(s, alpha_scope)
+            repo.propose(_proposal(assertion_id, proposition="History ID-Only"), _ctx("alpha-proposer", "proposer"))
+            repo.register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=assertion_id,
+                    evidence=_evidence(ev_id, digest=_SHA_A, source_ref="https://alpha.test/heavy-payload.pdf"),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+            s.commit()
+
+        executed_sql: list[str] = []
+
+        def _capture(
+            _conn: object, _cursor: object, statement: str, _params: object, _ctx_arg: object, _many: bool
+        ) -> None:
+            executed_sql.append(statement.lower())
+
+        event.listen(sqlite_engine, "before_cursor_execute", _capture)
+        try:
+            with sf() as s:
+                hist_read = ScopedAssertionRepository(s, alpha_scope).get_as_of(
+                    assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                    include_evidence_payloads=False,
+                )
+        finally:
+            event.remove(sqlite_engine, "before_cursor_execute", _capture)
+
+        assert hist_read is not None
+        assert hist_read.evidence_by_id == {}
+        assert len(hist_read.as_of.evidence_links) == 1
+        joined = "\n".join(executed_sql)
+        assert "evidence_resource_authority" in joined
+        assert "relationship_evidence.id" in joined
+        assert "relationship_evidence.source_ref" not in joined
+        assert "relationship_evidence.content_sha256" not in joined
+
+        # Unresolved evidence still fails closed under include_evidence_payloads=False.
+        with sf() as s:
+            RelationshipAssertionRepository(s).register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=assertion_id,
+                    evidence=_evidence(str(uuid4()), digest=_SHA_B, source_ref="s3://secret/bad.pdf"),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+            s.commit()
+        with sf() as s:
+            with pytest.raises(ResourceAuthorityIntegrityError):
+                ScopedAssertionRepository(s, alpha_scope).get_as_of(
+                    assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=1),
+                    include_evidence_payloads=False,
+                )
+
 
 class TestCommandRouterArchitectureGuard:
     """Strengthened AST guard forbidding raw repository, _raw escape, or direct ORM access in assertion routes."""
@@ -1656,7 +1828,50 @@ def _verify_pg_scoped_reads_and_repeatable_read_snapshot(
         assert after_read.as_of.state == "Accepted"
         assert set(after_read.evidence_by_id) == {concurrent_ev_id}
 
-        # 4. Link an UNRESOLVED evidence row to snap_assertion_id; owner read fails closed with integrity error.
+        # 3b. History ID-only evidence check on live PG restricted role avoids payload materialization.
+        with sf_reader() as hist_s:
+            hist_pg = ScopedAssertionRepository(hist_s, alpha_scope).get_as_of(
+                snap_assertion_id,
+                known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+                include_evidence_payloads=False,
+            )
+            assert hist_pg is not None
+            assert hist_pg.as_of.state == "Accepted"
+            assert hist_pg.evidence_by_id == {}
+            assert len(hist_pg.as_of.evidence_links) == 1
+
+        # 3c. Existing caller-owned READ COMMITTED transaction (prior SELECT autobegin) MUST be rejected explicitly.
+        with sf_reader() as rc_s:
+            rc_s.execute(text("SELECT 1")).scalar_one()
+            assert rc_s.in_transaction()
+            assert (
+                str(rc_s.execute(text("SHOW transaction_isolation")).scalar_one()).strip().lower() == "read committed"
+            )
+            with pytest.raises(ResourceAuthorityIntegrityError):
+                ScopedAssertionRepository(rc_s, alpha_scope).get_as_of(
+                    snap_assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+                )
+            rc_s.rollback()
+
+        # 3d. Correctly isolated caller-owned REPEATABLE READ and SERIALIZABLE transactions succeed without committing caller work.
+        for iso_level in ("REPEATABLE READ", "SERIALIZABLE"):
+            outer_pg_asset = f"PG_ISO_{iso_level[0]}_{uuid4().hex[:6]}"
+            with sf_reader() as iso_s:
+                iso_s.connection(execution_options={"isolation_level": iso_level})
+                iso_s.add(_make_outer_asset(outer_pg_asset))
+                iso_s.flush()
+                assert iso_s.in_transaction()
+                iso_read = ScopedAssertionRepository(iso_s, alpha_scope).get_as_of(
+                    snap_assertion_id,
+                    known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+                )
+                assert iso_read is not None and iso_read.as_of.state == "Accepted"
+                iso_s.rollback()
+            with sf_reader() as verify_s:
+                assert verify_s.get(AssetORM, outer_pg_asset) is None
+
+        # 4. Link an UNRESOLVED evidence row to snap_assertion_id; owner read fails closed in both full and history modes.
         unbound_pg_ev = str(uuid4())
         with sf_writer() as raw_s:
             RelationshipAssertionRepository(raw_s).register_evidence(
@@ -1669,14 +1884,16 @@ def _verify_pg_scoped_reads_and_repeatable_read_snapshot(
             )
             raw_s.commit()
 
-        with sf_reader() as err_s:
-            with pytest.raises(ResourceAuthorityIntegrityError) as exc_info:
-                ScopedAssertionRepository(err_s, alpha_scope).get_as_of(
-                    snap_assertion_id,
-                    known_at=datetime.now(tz=_UTC) + timedelta(days=2),
-                )
-            assert unbound_pg_ev not in str(exc_info.value)
-            assert "secret" not in str(exc_info.value)
+        for include_payloads in (True, False):
+            with sf_reader() as err_s:
+                with pytest.raises(ResourceAuthorityIntegrityError) as exc_info:
+                    ScopedAssertionRepository(err_s, alpha_scope).get_as_of(
+                        snap_assertion_id,
+                        known_at=datetime.now(tz=_UTC) + timedelta(days=2),
+                        include_evidence_payloads=include_payloads,
+                    )
+                assert unbound_pg_ev not in str(exc_info.value)
+                assert "secret" not in str(exc_info.value)
     finally:
         eng_reader.dispose()
         eng_writer.dispose()

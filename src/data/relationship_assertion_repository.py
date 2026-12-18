@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import NoReturn, cast
 from uuid import uuid4
 
-from sqlalchemy import func, select, union_all
+from sqlalchemy import func, select, text, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -97,6 +97,9 @@ __all__ = [
     "RepositoryTransitionRequest",
     "SupersedeAtomicRequest",
 ]
+
+
+_SUPPORTED_PG_READ_ISOLATIONS = frozenset({"repeatable read", "serializable"})
 
 
 def _chunked_ids(values: Sequence[str]) -> Iterator[Sequence[str]]:
@@ -516,28 +519,35 @@ class RelationshipAssertionRepository:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
 
     def _ensure_coherent_read_snapshot(self) -> None:
-        """Start a coherent read snapshot on a fresh session before the first graph query.
+        """Enforce a coherent read snapshot before the first scoped authority or graph query.
 
-        On PostgreSQL this binds a fresh session to ``REPEATABLE READ`` before
-        any query executes. On SQLite it opens a deferred read transaction
-        (``BEGIN``, not writer-reserving ``BEGIN IMMEDIATE``) so authority,
-        parent, event, and evidence reads observe one consistent snapshot.
-
-        If the caller already owns an enclosing session transaction, this
-        helper leaves that transaction untouched; callers managing an explicit
-        transaction are responsible for its isolation level.
+        - PostgreSQL: binds a fresh session to ``REPEATABLE READ``; for an existing
+          caller-owned transaction (including autobegin after a prior ``SELECT``),
+          requires active ``REPEATABLE READ`` or ``SERIALIZABLE`` isolation and
+          fails closed rather than silently accepting ``READ COMMITTED``.
+        - SQLite: verifies an actual enclosing DBAPI transaction (``in_transaction``)
+          or establishes a safe deferred read transaction (``BEGIN``, never
+          writer-reserving ``BEGIN IMMEDIATE``), failing closed if the DBAPI
+          connection cannot hold a coherent read snapshot.
         """
-        if self._session.in_transaction():
-            return
         bind = self._session.get_bind()
         if bind.dialect.name == "postgresql":
-            self._session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            if not self._session.in_transaction():
+                self._session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                return
+            isolation = str(self._session.execute(text("SHOW transaction_isolation")).scalar_one()).strip().lower()
+            if isolation not in _SUPPORTED_PG_READ_ISOLATIONS:
+                raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
             return
         if bind.dialect.name == "sqlite":
             connection = self._session.connection()
             raw_conn = getattr(connection.connection, "dbapi_connection", None)
-            if raw_conn is not None and not getattr(raw_conn, "in_transaction", True):
+            if raw_conn is None:
+                raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+            if not getattr(raw_conn, "in_transaction", False):
                 connection.exec_driver_sql("BEGIN")
+            if not getattr(raw_conn, "in_transaction", False):
+                raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
 
     def _assertion_exists_id_only(self, assertion_id: str) -> bool:
         """Check assertion presence by primary key only without loading parent payload columns."""
@@ -1124,8 +1134,10 @@ class RelationshipAssertionRepository:
         links: Sequence[EvidenceLink],
         assertion_binding: AssertionResourceAuthorityORM,
         matching_scope: ResourceAuthorityScope,
+        *,
+        include_payloads: bool = True,
     ) -> dict[str, EvidenceRecord]:
-        """Verify exact evidence registry compatibility BEFORE loading evidence payloads."""
+        """Verify exact evidence registry compatibility BEFORE loading payloads or ID-only parent checks."""
         evidence_ids = sorted({link.evidence_id for link in links})
         if not evidence_ids:
             return {}
@@ -1149,6 +1161,21 @@ class RelationshipAssertionRepository:
         if len(found_bindings) != len(evidence_ids):
             raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
 
+        if not include_payloads:
+            found_parents: set[str] = set()
+            for chunk in _chunked_ids(evidence_ids):
+                parent_ids = (
+                    self._session.execute(
+                        select(RelationshipEvidenceORM.id).where(RelationshipEvidenceORM.id.in_(chunk))
+                    )
+                    .scalars()
+                    .all()
+                )
+                found_parents.update(parent_ids)
+            if len(found_parents) != len(evidence_ids):
+                raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+            return {}
+
         evidence_by_id: dict[str, EvidenceRecord] = {}
         for chunk in _chunked_ids(evidence_ids):
             ev_rows = (
@@ -1169,6 +1196,7 @@ class RelationshipAssertionRepository:
         known_at: datetime,
         effective_at: datetime | None = None,
         authority_scopes: Sequence[ResourceAuthorityScope],
+        include_evidence_payloads: bool = True,
     ) -> AuthorizedAssertionRead | None:
         """Authorize assertion ownership BEFORE reconstructing canonical bitemporal state & evidence."""
         validated_scopes: list[ResourceAuthorityScope] = []
@@ -1192,7 +1220,12 @@ class RelationshipAssertionRepository:
             return None
 
         self._verify_successor_authority_for_read(as_of.events, binding, matching_scope)
-        evidence_by_id = self._load_authorized_evidence_by_id(as_of.evidence_links, binding, matching_scope)
+        evidence_by_id = self._load_authorized_evidence_by_id(
+            as_of.evidence_links,
+            binding,
+            matching_scope,
+            include_payloads=include_evidence_payloads,
+        )
         return AuthorizedAssertionRead(
             as_of=as_of,
             evidence_by_id=evidence_by_id,

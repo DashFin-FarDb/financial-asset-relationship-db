@@ -472,7 +472,7 @@ def test_invalid_credentials_and_headers_never_downgrade_across_all_three_get_ro
         assert bad_t_resp.status_code == 400
         _assert_no_store_and_vary(bad_t_resp, expect_origin=True)
 
-    # Non-ASCII Kelvin-sign X-Tenant-ID (rejected at ASGI boundary before casefolding).
+    # Raw non-ASCII Latin-1 X-Tenant-ID header byte (0x80) and Unicode Kelvin sign (\u212a) rejected before casefolding.
     from fastapi import HTTPException as FastAPIHTTPException
     from starlette.requests import Request as StarletteRequest
 
@@ -487,6 +487,16 @@ def test_invalid_credentials_and_headers_never_downgrade_across_all_three_get_ro
     with pytest.raises(FastAPIHTTPException) as non_ascii_exc:
         resolve_read_authority(None, request=non_ascii_req, settings=get_settings())
     assert non_ascii_exc.value.status_code == 400
+
+    kelvin_header_req = cast(
+        StarletteRequest,
+        SimpleNamespace(
+            headers=SimpleNamespace(getlist=lambda name: ["\u212aey-tenant"] if name.lower() == "x-tenant-id" else [])
+        ),
+    )
+    with pytest.raises(FastAPIHTTPException) as kelvin_header_exc:
+        resolve_read_authority(None, request=kelvin_header_req, settings=get_settings())
+    assert kelvin_header_exc.value.status_code == 400
 
     # 5. Syntactically valid X-Tenant-ID without an authenticated matching scope -> fixed 403 (incl. anonymous).
     anon_header = client.get(url, headers={"X-Tenant-ID": TEST_TENANT_ID, **origin})
@@ -751,3 +761,123 @@ def test_openapi_declares_optional_bearer_on_get_routes_and_required_on_post_com
         "/api/assertions/{assertion_id}/supersessions",
     ):
         assert schema["paths"][post_path]["post"].get("security") == [{"OAuth2PasswordBearer": []}]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("path_suffix", ["", "/history"], ids=["direct", "history"])
+def test_empty_direct_read_scopes_return_uniform_404_before_persistence_resolution(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    path_suffix: str,
+) -> None:
+    """Anonymous and missing-claim direct/history reads return 404 without touching graph persistence."""
+    exp_ts = int((datetime.now(tz=UTC) + timedelta(minutes=10)).timestamp())
+    missing_claim_tok = jwt.encode(
+        {"sub": "proposer_a", "jti": uuid4().hex, "exp": exp_ts},
+        api_auth.SECRET_KEY,
+        algorithm=api_auth.ALGORITHM,
+    )
+
+    # 1. Fail immediately if URL resolution or session creation is invoked for empty read scopes.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            assertions_router,
+            "_resolve_assertion_persistence_url",
+            lambda: pytest.fail("empty read scopes must not resolve graph persistence URL"),
+        )
+        mp.setattr(
+            assertions_router,
+            "_assertion_repository_session",
+            lambda **_kw: pytest.fail("empty read scopes must not open a repository session"),
+        )
+        for hdrs in (
+            {"Origin": "http://localhost:3000"},
+            {**_headers(missing_claim_tok), "Origin": "http://localhost:3000"},
+        ):
+            resp = client.get(f"/api/assertions/{uuid4()}{path_suffix}", headers=hdrs)
+            _assert_error_response(resp, 404, _GENERIC_404)
+            _assert_no_store_and_vary(resp, expect_origin=True)
+
+    # 2. When graph persistence is genuinely unconfigured, empty scopes still get uniform 404 while authorized gets 503.
+    unconfigured = SimpleNamespace(
+        asset_graph_database_url=None,
+        database_url=None,
+        env="development",
+        vercel_env="development",
+    )
+    monkeypatch.setattr(assertions_router, "get_graph_lifecycle_settings", lambda: unconfigured)
+
+    for hdrs in ({}, _headers(missing_claim_tok)):
+        resp = client.get(f"/api/assertions/{uuid4()}{path_suffix}", headers=hdrs)
+        _assert_error_response(resp, 404, _GENERIC_404)
+        _assert_no_store_and_vary(resp)
+
+    authorized_resp = client.get(
+        f"/api/assertions/{uuid4()}{path_suffix}",
+        headers={**_headers(_token("proposer_a")), "Origin": "http://localhost:3000"},
+    )
+    _assert_error_response(authorized_resp, 503, "Graph persistence database not configured")
+    _assert_no_store_and_vary(authorized_resp, expect_origin=True)
+
+
+@pytest.mark.unit
+def test_unexpected_get_failures_emit_sanitized_logs_without_leaking_secrets_or_payloads(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unexpected GET persistence and route errors log sanitized structural metadata only."""
+    secret_marker = "Bearer top-secret-jwt-value s3://private-bucket/confidential.pdf"
+    target_id = str(uuid4())
+    auth_headers = {
+        **_headers(_token("proposer_a")),
+        "Origin": "http://localhost:3000",
+        "X-Correlation-ID": "corr-sanitized-500",
+    }
+
+    # 1. Persistence/session-mapped unexpected failure.
+    with caplog.at_level("ERROR", logger=assertions_router.logger.name):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ScopedAssertionRepository,
+                "get_as_of_for_scopes",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(secret_marker)),
+            )
+            resp_session = client.get(f"/api/assertions/{target_id}", headers=auth_headers)
+    _assert_error_response(resp_session, 500, "An internal error occurred. Please try again later.")
+    _assert_no_store_and_vary(resp_session, expect_origin=True)
+    assert any(
+        "error_type=RuntimeError" in rec.getMessage()
+        and "route=/api/assertions/{assertion_id}" in rec.getMessage()
+        and "correlation_id=corr-sanitized-500" in rec.getMessage()
+        for rec in caplog.records
+    )
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        assert "top-secret-jwt-value" not in msg
+        assert "confidential.pdf" not in msg
+        assert target_id not in msg
+
+    # 2. Route-wrapper unexpected failure outside _assertion_repository_session (e.g. authority resolver).
+    caplog.clear()
+    with caplog.at_level("ERROR", logger=assertions_router.logger.name):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                assertions_router,
+                "resolve_read_authority",
+                lambda *_a, **_kw: (_ for _ in ()).throw(ValueError(secret_marker)),
+            )
+            resp_route = client.get(f"/api/assertions/{target_id}/history", headers=auth_headers)
+    _assert_error_response(resp_route, 500, "An internal error occurred. Please try again later.")
+    _assert_no_store_and_vary(resp_route, expect_origin=True)
+    assert any(
+        "error_type=ValueError" in rec.getMessage()
+        and "route=/api/assertions/{assertion_id}/history" in rec.getMessage()
+        and "correlation_id=corr-sanitized-500" in rec.getMessage()
+        for rec in caplog.records
+    )
+    for rec in caplog.records:
+        msg = rec.getMessage()
+        assert "top-secret-jwt-value" not in msg
+        assert "confidential.pdf" not in msg
+        assert target_id not in msg

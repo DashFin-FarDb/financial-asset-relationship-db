@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -85,6 +86,7 @@ from ..resource_authority import (
     resolve_read_authority,
 )
 
+logger = logging.getLogger(__name__)
 _READ_CACHE_CONTROL = "no-store"
 _READ_VARY_TOKENS = ("Authorization", "X-Tenant-ID")
 # FastAPI appends openapi_extra["security"] onto Depends(_PRIMARY_OAUTH2_SCHEME),
@@ -136,6 +138,21 @@ def _apply_read_cache_headers_to_response(response: Response) -> Response:
     return response
 
 
+def _log_unexpected_read_failure(*, operation: str, exc: Exception, request: Request | None = None) -> None:
+    """Emit sanitized structural observability for unexpected GET failures without leaking secrets or payloads."""
+    raw_corr = request.headers.get("x-correlation-id") if request is not None else None
+    correlation_id = raw_corr.strip()[:64] if isinstance(raw_corr, str) and raw_corr.strip() else "none"
+    route_obj = request.scope.get("route") if request is not None else None
+    route_template = getattr(route_obj, "path", None) or "unknown"
+    logger.error(
+        "Unexpected governed assertion %s failure: error_type=%s route=%s correlation_id=%s",
+        operation,
+        type(exc).__name__,
+        route_template,
+        correlation_id,
+    )
+
+
 class _AssertionReadCacheRoute(APIRoute):
     """Apply bounded no-store/Vary cache isolation to ALL outcomes on GET assertion routes only."""
 
@@ -158,7 +175,8 @@ class _AssertionReadCacheRoute(APIRoute):
             except RequestValidationError as exc:
                 validation_response = await request_validation_exception_handler(request, exc)
                 return _apply_read_cache_headers_to_response(validation_response)
-            except Exception:
+            except Exception as exc:
+                _log_unexpected_read_failure(operation="get_route", exc=exc, request=request)
                 return _apply_read_cache_headers_to_response(
                     JSONResponse(
                         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -307,7 +325,11 @@ def _assertion_session_factory_for_url(persistence_url: str) -> sessionmaker[Ses
 
 
 @contextmanager
-def _assertion_repository_session() -> Iterator[Session]:
+def _assertion_repository_session(
+    *,
+    operation: str = "persistence",
+    request: Request | None = None,
+) -> Iterator[Session]:
     """Yield a repository session bound only to durable graph persistence."""
     try:
         persistence_url = _resolve_assertion_persistence_url()
@@ -322,6 +344,7 @@ def _assertion_repository_session() -> Iterator[Session]:
             detail="Graph persistence database is unavailable",
         ) from exc
     except Exception as exc:
+        _log_unexpected_read_failure(operation=operation, exc=exc, request=request)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=_INTERNAL_ERROR_DETAIL,
@@ -643,7 +666,9 @@ def get_assertion(
 ) -> AssertionReadResponse:
     """Return an authority-verified, visibility-redacted assertion explanation as-of the requested bounds."""
     read_ctx = resolve_read_authority(principal, request=request, settings=get_settings(), operation="read")
-    with _assertion_repository_session() as session:
+    if not read_ctx.scopes:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+    with _assertion_repository_session(operation="read", request=request) as session:
         try:
             authorized = ScopedAssertionRepository.get_as_of_for_scopes(
                 session,
@@ -651,6 +676,7 @@ def get_assertion(
                 assertion_id,
                 known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
                 effective_at=_as_utc(effective_at),
+                include_evidence_payloads=True,
             )
             if authorized is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
@@ -674,7 +700,9 @@ def get_assertion_history(
 ) -> AssertionHistoryResponse:
     """Return authority-verified immutable ordered lifecycle events with bitemporal bounds."""
     read_ctx = resolve_read_authority(principal, request=request, settings=get_settings(), operation="history")
-    with _assertion_repository_session() as session:
+    if not read_ctx.scopes:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+    with _assertion_repository_session(operation="history", request=request) as session:
         try:
             authorized = ScopedAssertionRepository.get_as_of_for_scopes(
                 session,
@@ -682,6 +710,7 @@ def get_assertion_history(
                 assertion_id,
                 known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
                 effective_at=_as_utc(effective_at),
+                include_evidence_payloads=False,
             )
             if authorized is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
@@ -698,6 +727,14 @@ def get_assertion_history(
 @router.get(
     "/api/publications/{publication_id}/edges/{projection_edge_id}/explanation",
     openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA,
+    responses={
+        404: {
+            "description": (
+                "Publication or edge not found (interim fail-closed C4-3B until C6 establishes "
+                "approved shared publication authority)."
+            )
+        }
+    },
 )
 def get_published_edge_explanation(
     publication_id: str,

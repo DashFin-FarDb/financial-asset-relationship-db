@@ -107,13 +107,15 @@ class ScopedAssertionRepository:
         *,
         known_at: datetime,
         effective_at: datetime | None = None,
+        include_evidence_payloads: bool = True,
     ) -> AuthorizedAssertionRead | None:
-        """Authorize assertion ownership before canonical bitemporal reconstruction and evidence loading."""
+        """Authorize assertion ownership before canonical bitemporal reconstruction and evidence verification."""
         return self._raw._get_as_of_with_authority(  # noqa: SLF001
             assertion_id,
             known_at=known_at,
             effective_at=effective_at,
             authority_scopes=(self._authority,),
+            include_evidence_payloads=include_evidence_payloads,
         )
 
     @classmethod
@@ -125,6 +127,7 @@ class ScopedAssertionRepository:
         *,
         known_at: datetime,
         effective_at: datetime | None = None,
+        include_evidence_payloads: bool = True,
         clock: Callable[[], datetime] | None = None,
     ) -> AuthorizedAssertionRead | None:
         """Authorize against one or more verified read scopes before canonical bitemporal reconstruction."""
@@ -133,6 +136,7 @@ class ScopedAssertionRepository:
             known_at=known_at,
             effective_at=effective_at,
             authority_scopes=authority_scopes,
+            include_evidence_payloads=include_evidence_payloads,
         )
 
 

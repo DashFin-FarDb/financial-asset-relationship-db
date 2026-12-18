@@ -321,7 +321,7 @@ def test_assertion_store_does_not_fall_back_in_development(
     )
     monkeypatch.setattr(assertions_router, "get_graph_lifecycle_settings", lambda: settings)
 
-    response = client.get(f"/api/assertions/{uuid4()}")
+    response = client.get(f"/api/assertions/{uuid4()}", headers=_headers(_token("proposer_a")))
 
     _assert_error_response(response, 503, "Graph persistence database not configured")
 
@@ -342,7 +342,7 @@ def test_assertion_store_uses_hosted_database_fallback(
     )
     monkeypatch.setattr(assertions_router, "get_graph_lifecycle_settings", lambda: settings)
 
-    response = client.get(f"/api/assertions/{uuid4()}")
+    response = client.get(f"/api/assertions/{uuid4()}", headers=_headers(_token("proposer_a")))
 
     assert response.status_code == 404
 
@@ -356,7 +356,7 @@ def test_invalid_assertion_persistence_url_maps_to_service_unavailable(
     settings = SimpleNamespace(asset_graph_database_url="not a database url", database_url=None)
     monkeypatch.setattr(assertions_router, "get_graph_lifecycle_settings", lambda: settings)
 
-    response = client.get(f"/api/assertions/{uuid4()}")
+    response = client.get(f"/api/assertions/{uuid4()}", headers=_headers(_token("proposer_a")))
 
     _assert_error_response(response, 503, "Graph persistence database is misconfigured")
 
