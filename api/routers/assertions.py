@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -89,6 +90,8 @@ from ..resource_authority import (
 logger = logging.getLogger(__name__)
 _READ_CACHE_CONTROL = "no-store"
 _READ_VARY_TOKENS = ("Authorization", "X-Tenant-ID")
+_SAFE_LOG_CORRELATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$", flags=re.ASCII)
+_NEUTRAL_CORRELATION_ID = "none"
 # FastAPI appends openapi_extra["security"] onto Depends(_PRIMARY_OAUTH2_SCHEME),
 # yielding [{"OAuth2PasswordBearer": []}, {}] without duplicating the bearer scheme.
 _OPTIONAL_BEARER_OPENAPI_EXTRA: dict[str, Any] = {
@@ -138,10 +141,21 @@ def _apply_read_cache_headers_to_response(response: Response) -> Response:
     return response
 
 
+def _sanitize_log_correlation_id(raw_value: object) -> str:
+    """Validate an entire client-supplied correlation ID against a bounded safe ASCII charset."""
+    if (
+        isinstance(raw_value, str)
+        and raw_value.isascii()
+        and _SAFE_LOG_CORRELATION_ID_PATTERN.fullmatch(raw_value) is not None
+    ):
+        return raw_value
+    return _NEUTRAL_CORRELATION_ID
+
+
 def _log_unexpected_read_failure(*, operation: str, exc: Exception, request: Request | None = None) -> None:
     """Emit sanitized structural observability for unexpected GET failures without leaking secrets or payloads."""
     raw_corr = request.headers.get("x-correlation-id") if request is not None else None
-    correlation_id = raw_corr.strip()[:64] if isinstance(raw_corr, str) and raw_corr.strip() else "none"
+    correlation_id = _sanitize_log_correlation_id(raw_corr)
     route_obj = request.scope.get("route") if request is not None else None
     route_template = getattr(route_obj, "path", None) or "unknown"
     logger.error(
@@ -157,8 +171,9 @@ class _AssertionReadCacheRoute(APIRoute):
     """Apply bounded no-store/Vary cache isolation to ALL outcomes on GET assertion routes only."""
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        """Wrap GET route handlers with cache-isolation headers while leaving non-GET routes untouched."""
         original_route_handler = super().get_route_handler()
-        if "GET" not in self.methods:
+        if not self.methods or "GET" not in self.methods:
             return original_route_handler
 
         async def cache_isolated_get_handler(request: Request) -> Response:

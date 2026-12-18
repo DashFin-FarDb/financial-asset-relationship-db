@@ -835,15 +835,14 @@ def test_unexpected_get_failures_emit_sanitized_logs_without_leaking_secrets_or_
         "X-Correlation-ID": "corr-sanitized-500",
     }
 
-    # 1. Persistence/session-mapped unexpected failure.
-    with caplog.at_level("ERROR", logger=assertions_router.logger.name):
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                ScopedAssertionRepository,
-                "get_as_of_for_scopes",
-                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(secret_marker)),
-            )
-            resp_session = client.get(f"/api/assertions/{target_id}", headers=auth_headers)
+    # 1. Persistence/session-mapped unexpected failure with ordinary valid correlation ID.
+    with caplog.at_level("ERROR", logger=assertions_router.logger.name), monkeypatch.context() as mp:
+        mp.setattr(
+            ScopedAssertionRepository,
+            "get_as_of_for_scopes",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(secret_marker)),
+        )
+        resp_session = client.get(f"/api/assertions/{target_id}", headers=auth_headers)
     _assert_error_response(resp_session, 500, "An internal error occurred. Please try again later.")
     _assert_no_store_and_vary(resp_session, expect_origin=True)
     assert any(
@@ -858,22 +857,22 @@ def test_unexpected_get_failures_emit_sanitized_logs_without_leaking_secrets_or_
         assert "confidential.pdf" not in msg
         assert target_id not in msg
 
-    # 2. Route-wrapper unexpected failure outside _assertion_repository_session (e.g. authority resolver).
+    # 2. Route-wrapper unexpected failure outside _assertion_repository_session with valid dotted/underscored ID.
     caplog.clear()
-    with caplog.at_level("ERROR", logger=assertions_router.logger.name):
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                assertions_router,
-                "resolve_read_authority",
-                lambda *_a, **_kw: (_ for _ in ()).throw(ValueError(secret_marker)),
-            )
-            resp_route = client.get(f"/api/assertions/{target_id}/history", headers=auth_headers)
+    valid_dotted_headers = {**auth_headers, "X-Correlation-ID": "req_01.trace-abc"}
+    with caplog.at_level("ERROR", logger=assertions_router.logger.name), monkeypatch.context() as mp:
+        mp.setattr(
+            assertions_router,
+            "resolve_read_authority",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError(secret_marker)),
+        )
+        resp_route = client.get(f"/api/assertions/{target_id}/history", headers=valid_dotted_headers)
     _assert_error_response(resp_route, 500, "An internal error occurred. Please try again later.")
     _assert_no_store_and_vary(resp_route, expect_origin=True)
     assert any(
         "error_type=ValueError" in rec.getMessage()
         and "route=/api/assertions/{assertion_id}/history" in rec.getMessage()
-        and "correlation_id=corr-sanitized-500" in rec.getMessage()
+        and "correlation_id=req_01.trace-abc" in rec.getMessage()
         for rec in caplog.records
     )
     for rec in caplog.records:
@@ -881,3 +880,75 @@ def test_unexpected_get_failures_emit_sanitized_logs_without_leaking_secrets_or_
         assert "top-secret-jwt-value" not in msg
         assert "confidential.pdf" not in msg
         assert target_id not in msg
+
+    # 3. Missing, oversized (>64 chars), and space/tab-bearing headers via HTTP fall back to neutral "none".
+    base_no_corr = {**_headers(_token("proposer_a")), "Origin": "http://localhost:3000"}
+    oversized_id = "a" * 65
+    http_invalid_headers: list[dict[str, str]] = [
+        base_no_corr,
+        {**base_no_corr, "X-Correlation-ID": oversized_id},
+        {**base_no_corr, "X-Correlation-ID": "bad id with spaces"},
+        {**base_no_corr, "X-Correlation-ID": "bad\tid"},
+    ]
+    for hdrs in http_invalid_headers:
+        caplog.clear()
+        with caplog.at_level("ERROR", logger=assertions_router.logger.name), monkeypatch.context() as mp:
+            mp.setattr(
+                assertions_router,
+                "resolve_read_authority",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError(secret_marker)),
+            )
+            resp_bad = client.get(f"/api/assertions/{target_id}", headers=hdrs)
+        _assert_error_response(resp_bad, 500, "An internal error occurred. Please try again later.")
+        _assert_no_store_and_vary(resp_bad, expect_origin=True)
+        assert any("correlation_id=none" in rec.getMessage() for rec in caplog.records)
+        for rec in caplog.records:
+            msg = rec.getMessage()
+            assert oversized_id[:64] not in msg
+            assert "bad id" not in msg
+            assert "\t" not in msg
+
+    # 4. Direct log-helper verification for embedded control chars (CR/LF/NUL/ESC), non-ASCII, oversized, and None.
+    invalid_direct_values: tuple[object, ...] = (
+        None,
+        "",
+        "   ",
+        "ok\nforged=1",
+        "ok\r\nforged=2",
+        "ok\tforged",
+        "ok\x00nul",
+        "ok\x1b[31mred",
+        "corr-\u212a",
+        "corr-\u0080",
+        "corr-é",
+        "a" * 65,
+        " corr-leading-space",
+    )
+    for bad_val in invalid_direct_values:
+        caplog.clear()
+        fake_req = cast(
+            assertions_router.Request,
+            SimpleNamespace(
+                headers={"x-correlation-id": bad_val} if bad_val is not None else {},
+                scope={"route": SimpleNamespace(path="/api/assertions/{assertion_id}")},
+            ),
+        )
+        with caplog.at_level("ERROR", logger=assertions_router.logger.name):
+            assertions_router._log_unexpected_read_failure(
+                operation="read",
+                exc=RuntimeError(secret_marker),
+                request=fake_req,
+            )
+        assert len(caplog.records) == 1
+        logged = caplog.records[0].getMessage()
+        assert "correlation_id=none" in logged
+        assert "\n" not in logged
+        assert "\r" not in logged
+        assert "\x00" not in logged
+        assert "\x1b" not in logged
+        assert "forged" not in logged
+        assert "top-secret-jwt-value" not in logged
+
+    # Boundary-valid 64-char ASCII correlation ID is preserved verbatim.
+    exact_64 = "A" * 64
+    assert assertions_router._sanitize_log_correlation_id(exact_64) == exact_64

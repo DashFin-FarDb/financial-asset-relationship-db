@@ -1129,18 +1129,13 @@ class RelationshipAssertionRepository:
         if len(found_parents) != len(successor_ids):
             raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
 
-    def _load_authorized_evidence_by_id(
+    def _verify_evidence_bindings_for_read(
         self,
-        links: Sequence[EvidenceLink],
+        evidence_ids: Sequence[str],
         assertion_binding: AssertionResourceAuthorityORM,
         matching_scope: ResourceAuthorityScope,
-        *,
-        include_payloads: bool = True,
-    ) -> dict[str, EvidenceRecord]:
-        """Verify exact evidence registry compatibility BEFORE loading payloads or ID-only parent checks."""
-        evidence_ids = sorted({link.evidence_id for link in links})
-        if not evidence_ids:
-            return {}
+    ) -> None:
+        """Verify every linked evidence ID has a compatible registry binding before parent/payload access."""
         expected_boundary = (assertion_binding.resource_class, assertion_binding.owner_tenant_id)
         found_bindings: set[str] = set()
         for chunk in _chunked_ids(evidence_ids):
@@ -1160,6 +1155,20 @@ class RelationshipAssertionRepository:
                 found_bindings.add(ev_binding.evidence_id)
         if len(found_bindings) != len(evidence_ids):
             raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+
+    def _load_authorized_evidence_by_id(
+        self,
+        links: Sequence[EvidenceLink],
+        assertion_binding: AssertionResourceAuthorityORM,
+        matching_scope: ResourceAuthorityScope,
+        *,
+        include_payloads: bool = True,
+    ) -> dict[str, EvidenceRecord]:
+        """Verify exact evidence registry compatibility BEFORE loading payloads or ID-only parent checks."""
+        evidence_ids = sorted({link.evidence_id for link in links})
+        if not evidence_ids:
+            return {}
+        self._verify_evidence_bindings_for_read(evidence_ids, assertion_binding, matching_scope)
 
         if not include_payloads:
             found_parents: set[str] = set()

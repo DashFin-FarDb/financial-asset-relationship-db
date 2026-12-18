@@ -201,7 +201,7 @@ def get_optional_read_principal(
     _oauth2_token: Annotated[str | None, Depends(_PRIMARY_OAUTH2_SCHEME)] = None,
 ) -> AuthenticatedCommandPrincipal | None:
     """Authenticate optional ``Authorization`` credentials without downgrading invalid ones to anonymous."""
-    del _oauth2_token  # Declared for OpenAPI security; raw header list is verified once via Request.
+    # _oauth2_token is declared for OpenAPI security; the raw Authorization header list is verified once via Request.
     if not request.headers.getlist(_PRIMARY_BEARER_SPEC.header_name):
         return None
     return _authenticate_command_bearer(request, _PRIMARY_BEARER_SPEC)
@@ -435,9 +435,10 @@ def resolve_read_authority(
     if canonical_claim != current_server_tenant:
         raise _deny_read_tenant_boundary("Stale or mismatched tenant binding.")
 
-    if requested_tenant is not None:
-        if requested_tenant in RESERVED_TENANT_IDS or requested_tenant != current_server_tenant:
-            raise _deny_read_tenant_boundary("Cross-tenant access denied.")
+    if requested_tenant is not None and (
+        requested_tenant in RESERVED_TENANT_IDS or requested_tenant != current_server_tenant
+    ):
+        raise _deny_read_tenant_boundary("Cross-tenant access denied.")
 
     provenance = f"api:assertions:{operation}"
     scopes: list[ResourceAuthorityScope] = [
