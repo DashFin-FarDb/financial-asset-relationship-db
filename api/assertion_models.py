@@ -17,8 +17,8 @@ from src.governance.relationship_assertion import (
 )
 
 
-class AssertionProposalRequest(BaseModel):
-    """Request body for authenticated assertion proposal creation."""
+class AssertionSuccessorProposalRequest(BaseModel):
+    """Nested successor proposal body for supersession (inherits predecessor class/owner)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -50,6 +50,12 @@ class AssertionProposalRequest(BaseModel):
         return self
 
 
+class AssertionProposalRequest(AssertionSuccessorProposalRequest):
+    """Request body for authenticated assertion proposal creation."""
+
+    resource_class: Literal["tenant_private", "shared"] = "tenant_private"
+
+
 class AssertionDecisionRequest(BaseModel):
     """Request body for lifecycle decisions."""
 
@@ -58,6 +64,7 @@ class AssertionDecisionRequest(BaseModel):
     to_state: Literal["Accepted", "Rejected", "Withdrawn", "Disputed", "Retracted"]
     expected_sequence: int = Field(ge=1)
     rationale: str = Field(min_length=1, max_length=4096)
+    resource_class: Literal["tenant_private", "shared"] = "tenant_private"
 
 
 class AssertionSupersessionRequest(BaseModel):
@@ -68,7 +75,8 @@ class AssertionSupersessionRequest(BaseModel):
     expected_sequence: int = Field(ge=1)
     rationale: str = Field(min_length=1, max_length=4096)
     accept_rationale: str = Field(min_length=1, max_length=4096)
-    successor_proposal: AssertionProposalRequest
+    successor_proposal: AssertionSuccessorProposalRequest
+    resource_class: Literal["tenant_private", "shared"] = "tenant_private"
 
 
 class AssertionEventResponse(BaseModel):

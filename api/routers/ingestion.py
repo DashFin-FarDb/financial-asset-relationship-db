@@ -19,6 +19,7 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
     status,
@@ -31,7 +32,13 @@ from sqlalchemy.orm import Session
 from src.config.settings import Settings, get_settings
 from src.data.database import create_engine_from_url
 from src.data.db_models import AssetORM
-from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    ResourceAuthorityConflictError,
+    ResourceAuthorityIntegrityError,
+    ResourceAuthorityScope,
+)
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import (
     AssertionProposal,
     AuthorityRole,
@@ -56,7 +63,6 @@ from src.ingestion.security import (
     SignatureVerificationError,
     SignedPacketVerificationRequest,
     compute_raw_sha256,
-    is_json_batch_document,
     validate_source_identifier,
     verify_hmac_envelope,
 )
@@ -73,16 +79,10 @@ from src.ingestion.staging_repository import AirlockStagingRepository
 
 from ..auth import (
     _SECURITY_AUDIT_ACCESS_DENIED,
-    User,
-    _build_credentials_exception,
-    _build_expired_exception,
-    _decode_token_claims,
     _log_security_event,
     _SecurityAuditEvent,
     enforce_assertion_proposer_rbac,
-    get_current_active_user,
     get_current_rebuild_operator_user,
-    get_user,
 )
 from ..graph_lifecycle import get_graph
 from ..graph_lifecycle_providers import (
@@ -113,7 +113,13 @@ from ..ingestion_models import (
     QuarantineInspectionResponse,
     QuarantineReceiptResponse,
 )
-from ..tenant_context import DEFAULT_TENANT_ID, TenantContext, get_tenant_context, normalize_tenant_id
+from ..metrics import record_auth_access_denied
+from ..resource_authority import (
+    AuthenticatedCommandPrincipal,
+    authenticate_bearer_token_string,
+    get_primary_command_principal,
+    resolve_tenant_private_authority,
+)
 from .assertions import _assertion_repository_session, _authority_context
 
 logger = logging.getLogger(__name__)
@@ -131,6 +137,31 @@ _shared_replay_cache = NonceReplayCache()
 ingestion_idempotency_store = IdempotencyStore()
 _INTERNAL_ERROR_DETAIL = "An internal error occurred. Please try again later."
 _MAX_KNOWN_AT = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+_INGEST_BATCH_IDEMPOTENCY_SCOPE = "grac_ingest_batch_v2"
+_PRIVATE_INGESTION_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+    "Vary": "Authorization, X-Tenant-ID",
+}
+
+
+def _apply_private_cache_headers(response: Response) -> None:
+    """Prevent shared caching of authenticated tenant-private ingestion and staging responses."""
+    for header_name, header_value in _PRIVATE_INGESTION_HEADERS.items():
+        response.headers[header_name] = header_value
+
+
+def _require_scope_tenant_id(scope: ResourceAuthorityScope) -> str:
+    """Return the verified non-empty tenant ID from a tenant-private scope or fail closed with 403."""
+    if not scope.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit current tenant binding required.",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        )
+    return scope.tenant_id
+
+
 _METADATA_PROPOSAL_EXACT_FIELDS: tuple[str, ...] = (
     "predicate_id",
     "subject_id",
@@ -318,20 +349,44 @@ def get_airlock_staging_repository() -> AirlockStagingRepository:
 
 
 def _raise_airlock_error(exc: Exception) -> NoReturn:
-    """Map ADR 0014 airlock and GRAC domain errors to bounded HTTP responses."""
+    """Map ADR 0014 airlock, resource-authority, and GRAC domain errors to bounded HTTP responses."""
     if isinstance(exc, HTTPException):
         raise exc
+    if isinstance(exc, ResourceAccessDeniedError):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Resource access denied",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+    if isinstance(exc, ResourceAuthorityConflictError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Resource authority conflict",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+    if isinstance(exc, ResourceAuthorityIntegrityError):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Resource authority verification unavailable",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
     if isinstance(exc, SQLAlchemyError):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Airlock staging database is unavailable",
+            headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
     for exc_type, code in _AIRLOCK_ERROR_STATUSES.items():
         if isinstance(exc, exc_type):
-            raise HTTPException(status_code=code, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=code,
+                detail=str(exc),
+                headers=_PRIVATE_INGESTION_HEADERS,
+            ) from exc
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail=_INTERNAL_ERROR_DETAIL,
+        headers=_PRIVATE_INGESTION_HEADERS,
     ) from exc
 
 
@@ -442,15 +497,17 @@ def build_runtime_pipeline(
     session: Session | None,
     settings: Settings,
     *,
+    tenant_id: str,
     allow_fuzzy: bool = True,
-    tenant_id: str = DEFAULT_TENANT_ID,
+    dry_run: bool = False,
 ) -> IngestionAirlockPipeline:
-    """Construct an ``IngestionAirlockPipeline`` bound to current settings and entity universe."""
+    """Construct an ``IngestionAirlockPipeline`` bound to verified tenant authority and settings."""
     resolver = build_entity_resolver_from_session(session, settings)
+    ledger = QuarantineLedger() if dry_run else get_shared_quarantine_ledger(settings)
     return IngestionAirlockPipeline(
         entity_resolver=resolver,
         normalizer=DirtyRecordNormalizer(),
-        quarantine_ledger=get_shared_quarantine_ledger(settings),
+        quarantine_ledger=ledger,
         max_packet_bytes=settings.grac_ingestion_max_packet_bytes,
         max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
         max_batch_records=settings.grac_ingestion_max_batch_records,
@@ -527,8 +584,8 @@ async def _read_bounded_request_body(request: Request, *, max_bytes: int) -> byt
 @router.post("/api/ingestion/batches", response_model=IngestionBatchResponse)
 async def ingest_json_batch(
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     source_id: Annotated[str, Query(min_length=1, max_length=64)] = "rest_api",
     dry_run: Annotated[bool, Query()] = False,
     allow_fuzzy: Annotated[bool, Query()] = True,
@@ -536,22 +593,45 @@ async def ingest_json_batch(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> IngestionBatchResponse:
     """Ingest a JSON batch of clean or messy records into GRAC ``Proposed`` assertions."""
+    _apply_private_cache_headers(response)
     settings = get_settings()
-    enforce_assertion_proposer_rbac(current_user, settings, request=request)
-    idempotency_actor = f"{tenant_ctx.tenant_id}:{current_user.username}"
+    enforce_assertion_proposer_rbac(principal.user, settings, request=request)
+    base_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:batch",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
 
     try:
         safe_source = validate_source_identifier(source_id)
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid source_id") from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid source_id",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+
+    verified_tenant = _require_scope_tenant_id(base_scope)
+    authority_scope = ResourceAuthorityScope.for_tenant(
+        tenant_id=verified_tenant,
+        principal_id=base_scope.principal_id,
+        classification_source=f"api:ingestion:batch:{safe_source}",
+    )
+    idempotency_actor = f"{authority_scope.resource_class}:{verified_tenant}:{authority_scope.principal_id}"
 
     try:
         normalized_idem_key = normalize_idempotency_key(idempotency_key)
     except InvalidIdempotencyKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
 
     raw_bytes = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
     req_fingerprint = fingerprint_request(
+        authority_scope.resource_class,
+        verified_tenant,
         safe_source,
         str(dry_run),
         str(allow_fuzzy),
@@ -562,18 +642,22 @@ async def ingest_json_batch(
     if normalized_idem_key is not None:
         try:
             is_replay, cached = ingestion_idempotency_store.begin(
-                scope="grac_ingest_batch",
+                scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
                 actor=idempotency_actor,
                 key=normalized_idem_key,
                 fingerprint=req_fingerprint,
             )
         except IdempotencyConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+                headers=_PRIVATE_INGESTION_HEADERS,
+            ) from exc
         if is_replay and isinstance(cached, IngestionBatchResponse):
             return cached
 
     proposer_ctx = build_proposer_authority_context(
-        current_user.username,
+        authority_scope.principal_id,
         correlation_id=request.headers.get("x-correlation-id"),
     )
 
@@ -583,8 +667,9 @@ async def ingest_json_batch(
                 pipeline = build_runtime_pipeline(
                     session,
                     settings,
+                    tenant_id=verified_tenant,
                     allow_fuzzy=allow_fuzzy,
-                    tenant_id=tenant_ctx.tenant_id,
+                    dry_run=dry_run,
                 )
                 report = pipeline.ingest_raw_json_batch(
                     raw_bytes,
@@ -592,6 +677,7 @@ async def ingest_json_batch(
                     transport="rest_batch",
                     proposer_ctx=proposer_ctx,
                     session=None if dry_run else session,
+                    authority_scope=authority_scope,
                     default_effective_from=default_effective_from,
                     dry_run=dry_run,
                 )
@@ -599,7 +685,7 @@ async def ingest_json_batch(
         except BaseException:
             if normalized_idem_key is not None:
                 ingestion_idempotency_store.abort(
-                    scope="grac_ingest_batch",
+                    scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
                     actor=idempotency_actor,
                     key=normalized_idem_key,
                 )
@@ -607,7 +693,7 @@ async def ingest_json_batch(
 
         if normalized_idem_key is not None:
             ingestion_idempotency_store.complete(
-                scope="grac_ingest_batch",
+                scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
                 actor=idempotency_actor,
                 key=normalized_idem_key,
                 fingerprint=req_fingerprint,
@@ -621,27 +707,44 @@ async def ingest_json_batch(
 @router.post("/api/ingestion/packets/stream", response_model=IngestionBatchResponse)
 async def ingest_ndjson_packet_stream(
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     source_id: Annotated[str, Query(min_length=1, max_length=64)] = "ndjson_stream",
     dry_run: Annotated[bool, Query()] = False,
     allow_fuzzy: Annotated[bool, Query()] = True,
     default_effective_from: Annotated[datetime | None, Query()] = None,
 ) -> IngestionBatchResponse:
     """Ingest a chunked/streaming NDJSON packet body with per-line framing and byte limits."""
+    _apply_private_cache_headers(response)
     settings = get_settings()
-    enforce_assertion_proposer_rbac(current_user, settings, request=request)
+    enforce_assertion_proposer_rbac(principal.user, settings, request=request)
+    base_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:stream",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
 
     try:
         safe_source = validate_source_identifier(source_id)
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid source_id") from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid source_id",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+
+    verified_tenant = _require_scope_tenant_id(base_scope)
+    authority_scope = ResourceAuthorityScope.for_tenant(
+        tenant_id=verified_tenant,
+        principal_id=base_scope.principal_id,
+        classification_source=f"api:ingestion:stream:{safe_source}",
+    )
 
     raw_body = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
     lines = raw_body.splitlines()
 
     proposer_ctx = build_proposer_authority_context(
-        current_user.username,
+        authority_scope.principal_id,
         correlation_id=request.headers.get("x-correlation-id"),
     )
 
@@ -650,8 +753,9 @@ async def ingest_ndjson_packet_stream(
             pipeline = build_runtime_pipeline(
                 session,
                 settings,
+                tenant_id=verified_tenant,
                 allow_fuzzy=allow_fuzzy,
-                tenant_id=_tenant_ctx.tenant_id,
+                dry_run=dry_run,
             )
             report = pipeline.ingest_ndjson_lines(
                 lines,
@@ -659,6 +763,7 @@ async def ingest_ndjson_packet_stream(
                 transport="ndjson_stream",
                 proposer_ctx=proposer_ctx,
                 session=None if dry_run else session,
+                authority_scope=authority_scope,
                 default_effective_from=default_effective_from,
                 dry_run=dry_run,
             )
@@ -671,16 +776,22 @@ async def ingest_ndjson_packet_stream(
 async def ingest_signed_webhook(
     source_id: str,
     request: Request,
+    response: Response,
     signature: Annotated[str | None, Header(alias="X-Ingestion-Signature-256")] = None,
     timestamp_hdr: Annotated[str | None, Header(alias="X-Ingestion-Timestamp")] = None,
     nonce_hdr: Annotated[str | None, Header(alias="X-Ingestion-Nonce")] = None,
 ) -> IngestionBatchResponse:
-    """Verify HMAC-SHA256 + timestamp + single-use nonce and ingest webhook packet or batch."""
+    """Verify HMAC-SHA256 + timestamp + single-use nonce and fail closed until trusted tenant mapping exists."""
+    _apply_private_cache_headers(response)
     settings = get_settings()
     try:
         safe_source = validate_source_identifier(source_id)
     except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid source_id") from exc
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid source_id",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
 
     try:
         secrets_by_id = settings.grac_ingestion_hmac_secrets
@@ -688,12 +799,14 @@ async def ingest_signed_webhook(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Webhook HMAC secrets are misconfigured",
+            headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
     if not secrets_by_id:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Webhook HMAC verification is not configured",
+            headers=_PRIVATE_INGESTION_HEADERS,
         )
 
     raw_bytes = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
@@ -724,82 +837,53 @@ async def ingest_signed_webhook(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Webhook signature verification failed",
+            headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    proposer_ctx = build_proposer_authority_context(
-        f"webhook:{safe_source}",
-        correlation_id=request.headers.get("x-correlation-id"),
+    # Per docs/governance/fardb-resource-authority-v1.md §7, webhook sources without a trusted
+    # server-side tenant mapping MUST fail closed for assertion creation until PR 8 establishes it.
+    record_auth_access_denied("tenant_boundary")
+    _log_security_event(
+        _SecurityAuditEvent(
+            event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+            attempted_username=f"webhook:{safe_source}",
+            request=request,
+            metadata={"reason": "webhook_tenant_mapping_unconfigured"},
+            level=logging.WARNING,
+        )
     )
-    stripped = raw_bytes.lstrip()
-
-    def _run_webhook_sync() -> IngestionBatchResponse:
-        with _assertion_repository_session() as session:
-            pipeline = build_runtime_pipeline(session, settings)
-            if stripped.startswith(b"[") or is_json_batch_document(raw_bytes):
-                report = pipeline.ingest_raw_json_batch(
-                    raw_bytes,
-                    source_id=safe_source,
-                    transport="webhook",
-                    proposer_ctx=proposer_ctx,
-                    session=session,
-                )
-            else:
-                item = pipeline.ingest_raw_packet(
-                    raw_bytes,
-                    source_id=safe_source,
-                    transport="webhook",
-                    proposer_ctx=proposer_ctx,
-                    session=session,
-                )
-                report = IngestionBatchReport(
-                    source_id=safe_source,
-                    transport="webhook",
-                    total_count=1,
-                    proposed_count=1 if item.outcome == "proposed" else 0,
-                    idempotent_reuse_count=1 if item.outcome == "idempotent_reuse" else 0,
-                    dry_run_valid_count=0,
-                    quarantined_count=1 if item.outcome == "quarantined" else 0,
-                    items=(item,),
-                )
-            return _batch_to_response(report)
-
-    return await asyncio.to_thread(_run_webhook_sync)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Webhook source lacks a trusted tenant authority mapping.",
+        headers=_PRIVATE_INGESTION_HEADERS,
+    )
 
 
-def _authenticate_websocket_proposer(websocket: WebSocket, settings: Settings) -> User | None:
-    """Authenticate Bearer JWT from WebSocket headers; refuse URL query-string tokens."""
+def _authenticate_websocket_proposer(
+    websocket: WebSocket,
+    settings: Settings,
+    *,
+    source_id: str,
+) -> ResourceAuthorityScope | None:
+    """Authenticate Bearer JWT and resolve verified current singleton tenant authority for WebSocket."""
     if any(k.lower() in {"token", "access_token", "jwt", "auth"} for k in websocket.query_params):
         return None
-    auth_header = websocket.headers.get("authorization") or ""
-    match = _BEARER_RE.fullmatch(auth_header.strip())
+    auth_headers = websocket.headers.getlist("authorization")
+    if len(auth_headers) != 1:
+        return None
+    match = _BEARER_RE.fullmatch(auth_headers[0].strip())
     if match is None:
         return None
     token = match.group("token")
     try:
-        username, token_payload = _decode_token_claims(
-            token=token,
-            credentials_exception=_build_credentials_exception(),
-            expired_exception=_build_expired_exception(),
-            request=None,
+        principal = authenticate_bearer_token_string(token, request=None)
+        enforce_assertion_proposer_rbac(principal.user, settings, request=None)
+        return resolve_tenant_private_authority(
+            principal,
+            classification_source=f"api:ingestion:websocket:{source_id}",
+            x_tenant_id_headers=websocket.headers.getlist("x-tenant-id"),
         )
-        user = get_user(username)
-        if user is None or user.disabled:
-            return None
-        token_tenant = token_payload.get("tenant_id")
-        if token_tenant is not None:
-            if not isinstance(token_tenant, str) or not token_tenant.strip():
-                return None
-            user = user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
-        elif settings.tenant_isolation_enforced:
-            return None
-        get_tenant_context(
-            current_user=user,
-            settings=settings,
-            x_tenant_id=websocket.headers.get("x-tenant-id"),
-        )
-        enforce_assertion_proposer_rbac(user, settings, request=None)
-        return user
-    except HTTPException:
+    except (HTTPException, ResourceAccessDeniedError):
         return None
 
 
@@ -817,26 +901,25 @@ async def ingest_websocket_packets(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    user = _authenticate_websocket_proposer(websocket, settings)
-    if user is None:
+    initial_scope = _authenticate_websocket_proposer(websocket, settings, source_id=safe_source)
+    if initial_scope is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
     await websocket.accept()
     proposer_ctx = build_proposer_authority_context(
-        user.username,
+        initial_scope.principal_id,
         correlation_id=websocket.headers.get("x-correlation-id"),
     )
 
-    ws_tenant_id = normalize_tenant_id(getattr(user, "tenant_id", None))
-
-    def _run_ws_packet_sync(packet_bytes: bytes) -> dict[str, object]:
+    def _run_ws_packet_sync(packet_bytes: bytes, frame_scope: ResourceAuthorityScope) -> dict[str, object]:
+        frame_tenant = _require_scope_tenant_id(frame_scope)
         with _assertion_repository_session() as session:
             ws_pipeline = build_runtime_pipeline(
                 session,
                 settings,
+                tenant_id=frame_tenant,
                 allow_fuzzy=allow_fuzzy,
-                tenant_id=ws_tenant_id,
             )
             outcome = ws_pipeline.ingest_raw_packet(
                 packet_bytes,
@@ -844,6 +927,7 @@ async def ingest_websocket_packets(
                 transport="websocket",
                 proposer_ctx=proposer_ctx,
                 session=session,
+                authority_scope=frame_scope,
             )
             return _item_to_response(outcome).model_dump()
 
@@ -856,8 +940,22 @@ async def ingest_websocket_packets(
             if message.get("type") == "websocket.disconnect":
                 break
 
-            # Re-verify token expiry/revocation and proposer RBAC before processing each packet.
-            if await asyncio.to_thread(_authenticate_websocket_proposer, websocket, settings) is None:
+            # Re-verify token expiry/revocation, proposer RBAC, and unchanged tenant binding before each packet.
+            frame_scope = await asyncio.to_thread(
+                _authenticate_websocket_proposer,
+                websocket,
+                settings,
+                source_id=safe_source,
+            )
+            if frame_scope is None or (
+                frame_scope.principal_id,
+                frame_scope.tenant_id,
+                frame_scope.resource_class,
+            ) != (
+                initial_scope.principal_id,
+                initial_scope.tenant_id,
+                initial_scope.resource_class,
+            ):
                 await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
                 return
 
@@ -877,7 +975,7 @@ async def ingest_websocket_packets(
             else:
                 continue
 
-            payload = await asyncio.to_thread(_run_ws_packet_sync, raw_packet)
+            payload = await asyncio.to_thread(_run_ws_packet_sync, raw_packet, frame_scope)
             await websocket.send_json(payload)
     except WebSocketDisconnect:
         return
@@ -886,20 +984,26 @@ async def ingest_websocket_packets(
 @router.get("/api/ingestion/quarantine", response_model=QuarantineInspectionResponse)
 def inspect_quarantine_ledger(
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> QuarantineInspectionResponse:
     """Operator-only read endpoint returning recent digest-only quarantine receipts & chain proof."""
+    _apply_private_cache_headers(response)
     settings = get_settings()
     get_current_rebuild_operator_user(
-        current_user=current_user,
+        current_user=principal.user,
         settings=settings,
         request=request,
     )
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:quarantine:read",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
     ledger = get_shared_quarantine_ledger(settings)
     is_valid, verified_count, err = ledger.verify_integrity()
-    receipts = ledger.recent_receipts(limit=limit, tenant_id=tenant_ctx.tenant_id)
+    receipts = ledger.recent_receipts(limit=limit, tenant_id=authority_scope.tenant_id)
     return QuarantineInspectionResponse(
         chain_valid=is_valid,
         verified_receipt_count=verified_count,
@@ -914,19 +1018,26 @@ def inspect_quarantine_ledger(
 def stage_airlock_item(
     payload: AirlockStageItemRequest,
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
 ) -> AirlockStageItemResponse:
     """Stage a metadata-only item in the tenant-isolated ADR 0014 airlock staging store."""
-    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    _apply_private_cache_headers(response)
+    enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:staging:create",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     try:
         create_req = AirlockStagingCreate(
-            tenant_id=tenant_ctx.tenant_id,
+            tenant_id=verified_tenant,
             delivery_key=payload.delivery_key,
             raw_packet_sha256=payload.raw_packet_sha256,
             source_id=payload.source_id,
-            actor_id=current_user.username,
+            actor_id=authority_scope.principal_id,
             payload_metadata=payload.payload_metadata,
             envelope_digest_sha256=payload.envelope_digest_sha256,
             staging_id=payload.staging_id,
@@ -983,18 +1094,25 @@ def _validate_proposal_matches_approved_metadata(
 @router.get("/api/ingestion/staging", response_model=AirlockStagingListResponse)
 def list_airlock_staging_items(
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
     state: Annotated[AirlockStagingState | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> AirlockStagingListResponse:
-    """List ADR 0014 airlock staging items strictly scoped to the caller's tenant."""
-    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    """List ADR 0014 airlock staging items strictly scoped to the caller's verified tenant."""
+    _apply_private_cache_headers(response)
+    enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:staging:list",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     try:
         items, total = staging_repo.list_items(
-            tenant_id=tenant_ctx.tenant_id,
+            tenant_id=verified_tenant,
             state=state,
             limit=limit,
             offset=offset,
@@ -1013,20 +1131,28 @@ def list_airlock_staging_items(
 def get_airlock_staging_item(
     staging_id: str,
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
 ) -> AirlockStageItemResponse:
-    """Fetch one ADR 0014 airlock staging item strictly scoped to the caller's tenant."""
-    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
+    """Fetch one ADR 0014 airlock staging item strictly scoped to the caller's verified tenant."""
+    _apply_private_cache_headers(response)
+    enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:staging:get",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     try:
-        item = staging_repo.get_item(tenant_id=tenant_ctx.tenant_id, staging_id=staging_id)
+        item = staging_repo.get_item(tenant_id=verified_tenant, staging_id=staging_id)
     except Exception as exc:
         _raise_airlock_error(exc)
     if item is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"airlock staging item {staging_id!r} not found",
+            headers=_PRIVATE_INGESTION_HEADERS,
         )
     return _staging_item_to_response(item)
 
@@ -1036,16 +1162,23 @@ def decide_airlock_staging_item(
     staging_id: str,
     payload: AirlockStagingDecisionRequest,
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
 ) -> AirlockStageItemResponse:
     """Apply an authorized reviewer decision (approve/reject/revoke/supersede) to a staged item."""
+    _apply_private_cache_headers(response)
     reviewer = get_current_rebuild_operator_user(
-        current_user=current_user,
+        current_user=principal.user,
         settings=get_settings(),
         request=request,
     )
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:staging:decision",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     reviewer_role: AuthorityRole = "retractor" if payload.decision == "revoke" else "acceptor"
     reviewer_ctx = _authority_context(reviewer.username, reviewer_role, request)
     decision_handlers = {
@@ -1057,7 +1190,7 @@ def decide_airlock_staging_item(
     handler = decision_handlers[payload.decision]
     try:
         updated = handler(
-            tenant_id=tenant_ctx.tenant_id,
+            tenant_id=verified_tenant,
             staging_id=staging_id,
             reviewer_ctx=reviewer_ctx,
             rationale=payload.rationale,
@@ -1072,13 +1205,20 @@ def emit_airlock_staging_item(
     delivery_key: str,
     payload: AirlockStagingEmitRequest,
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    response: Response,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
     staging_repo: Annotated[AirlockStagingRepository, Depends(get_airlock_staging_repository)],
 ) -> AirlockStagingEmitResponse:
     """Execute the idempotent two-step outbox handoff from ADR 0014 staging into GRAC ``Proposed``."""
-    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
-    proposer_ctx = _authority_context(current_user.username, "proposer", request)
+    _apply_private_cache_headers(response)
+    enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source="api:ingestion:staging:emit",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
+    proposer_ctx = _authority_context(authority_scope.principal_id, "proposer", request)
 
     def _build_proposal(item: AirlockStagingItem, target_assertion_id: str) -> AssertionProposal:
         """Build an ``AssertionProposal`` verified against approved immutable staging metadata."""
@@ -1099,10 +1239,10 @@ def emit_airlock_staging_item(
         )
 
     with _assertion_repository_session() as graph_session:
-        graph_repo = RelationshipAssertionRepository(graph_session)
+        graph_repo = ScopedAssertionRepository(graph_session, authority_scope)
         try:
             emitted_item, assertion, event, action = staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id=tenant_ctx.tenant_id,
+                tenant_id=verified_tenant,
                 delivery_key=delivery_key,
                 proposal_builder=_build_proposal,
                 proposer_ctx=proposer_ctx,
@@ -1112,9 +1252,14 @@ def emit_airlock_staging_item(
             )
             current_state = event.to_state
             if action != "emit":
-                current_as_of = graph_repo.get_as_of(assertion.assertion_id, known_at=_MAX_KNOWN_AT)
-                if current_as_of is not None:
-                    current_state = current_as_of.state
+                current_read = graph_repo.get_as_of(
+                    assertion.assertion_id,
+                    known_at=_MAX_KNOWN_AT,
+                    include_evidence_payloads=False,
+                )
+                if current_read is None:
+                    raise AirlockConflictError("unable to verify live graph assertion state")
+                current_state = current_read.as_of.state
             return AirlockStagingEmitResponse(
                 staging_item=_staging_item_to_response(emitted_item),
                 assertion_id=assertion.assertion_id,

@@ -265,12 +265,14 @@ def test_published_projection_binding_for_rebuild_job_success(
     """Successful repository binding returns revision_id and publication_id."""
 
     class FakeRepository:
-        """Fake repository double for publication lookup."""
+        """Fake scoped shared publication repository double for binding lookup."""
 
-        def __init__(self, _session: object) -> None:
-            """Initialize fake repository with session."""
-
-        def published_projection_binding_for_rebuild_job(self, rebuild_job_id: str) -> tuple[str, str] | None:
+        @classmethod
+        def qualified_shared_publication_binding_for_rebuild_job(
+            cls,
+            _session: object,
+            rebuild_job_id: str,
+        ) -> tuple[str, str] | None:
             """Return publication binding double for rebuild job."""
             if rebuild_job_id == "job-1":
                 return ("rev-1", "pub-1")
@@ -293,7 +295,7 @@ def test_published_projection_binding_for_rebuild_job_success(
         return FakeSession()
 
     monkeypatch.setattr(relationship_index, "_governance_session_factory", lambda: create_fake_session)
-    monkeypatch.setattr(relationship_index, "RelationshipAssertionRepository", FakeRepository)
+    monkeypatch.setattr(relationship_index, "ScopedSharedPublicationRepository", FakeRepository)
 
     result = relationship_index._published_projection_binding_for_rebuild_job_from_persistence("job-1")
     assert result == ("rev-1", "pub-1")

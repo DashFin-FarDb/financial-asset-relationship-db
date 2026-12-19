@@ -29,7 +29,6 @@ from src.data.db_models import RebuildJobORM, RebuildJobStatus
 from src.data.distributed_lock import DistributedLock, LockAcquisitionTimeout, LockLifecycleState, LockState
 from src.data.relationship_assertion_repository import (
     FinalizeProjectionPublicationRequest,
-    RelationshipAssertionRepository,
 )
 from src.data.relationship_projection_persistence import PersistProjectionRequest
 from src.data.repository import (
@@ -38,6 +37,14 @@ from src.data.repository import (
     RebuildCancellationRequestedError,
     RebuildFailureDetails,
     session_scope,
+)
+from src.data.resource_authority import (
+    ResourceAuthorityIntegrityError,
+    ResourceAuthorityScope,
+)
+from src.data.scoped_assertion_repository import (
+    ScopedSharedPublicationRepository,
+    UnprovableGovernedScopeContinuityError,
 )
 from src.governance.relationship_assertion_contract import load_contract_bundle
 from src.logic.asset_graph import AssetRelationshipGraph
@@ -73,8 +80,10 @@ from ..graph_lifecycle_providers import (
     GraphPersistenceSaveError,
     GraphRebuildSource,
     GraphRebuildSourceError,
+    VerifiedPublicationBinding,
     build_rebuild_graph,
     get_graph_lifecycle_settings,
+    record_verified_binding_for_graph,
     resolve_durable_graph_persistence_url,
     resolve_hosted_graph_database_url,
     stage_graph_snapshot,
@@ -300,6 +309,12 @@ def _map_rebuild_error(exc: Exception | asyncio.CancelledError) -> HTTPException
     ):
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(root_exc))
 
+    if isinstance(root_exc, ResourceAuthorityIntegrityError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Shared publication authority or historical scope continuity verification failed.",
+        )
+
     if isinstance(root_exc, AuthoritativeGraphUnavailableError):
         return HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -340,7 +355,12 @@ def _rebuild_status_code(exc: Exception | asyncio.CancelledError) -> int:
         return status.HTTP_409_CONFLICT
     if isinstance(
         root_exc,
-        (_DistributedLockLostError, ExecutionBlockedError, AuthoritativeGraphUnavailableError),
+        (
+            _DistributedLockLostError,
+            ExecutionBlockedError,
+            AuthoritativeGraphUnavailableError,
+            ResourceAuthorityIntegrityError,
+        ),
     ):
         return status.HTTP_503_SERVICE_UNAVAILABLE
     if isinstance(
@@ -472,6 +492,8 @@ def _rebuild_failure_category(exc: Exception | asyncio.CancelledError) -> str:
         GraphRebuildSourceError: "rebuild_source_error",
         GraphPersistenceSaveError: "persistence_save_error",
         AuthoritativeGraphUnavailableError: "authoritative_graph_unavailable",
+        ResourceAuthorityIntegrityError: "resource_authority_integrity_error",
+        UnprovableGovernedScopeContinuityError: "unprovable_governed_scope_continuity",
     }
     return categories.get(type(root_exc), "unexpected_error")
 
@@ -1675,6 +1697,7 @@ def _sanitize_failure_message(exc: Exception | asyncio.CancelledError) -> str:
         GraphPersistenceSaveError,
         AuthoritativeGraphUnavailableError,
         ExecutionBlockedError,
+        ResourceAuthorityIntegrityError,
     )
 
     # Materialize safe message
@@ -1710,15 +1733,15 @@ def _sanitize_failure_message(exc: Exception | asyncio.CancelledError) -> str:
 
 
 def _prepare_projection_publication(
-    assertion_repo: RelationshipAssertionRepository,
+    assertion_repo: ScopedSharedPublicationRepository,
     graph: AssetRelationshipGraph,
     source: GraphRebuildSource,
     publication_time: datetime,
     cancel_event: threading.Event,
 ) -> tuple[ProjectionRevision, AssetRelationshipGraph, GraphRebuildResponse]:
-    """Construct the governed projection, staged graph copy, and response."""
+    """Construct the governed shared projection, staged graph copy, and response."""
     _contract, predicates, _transitions = load_contract_bundle()
-    snapshot = assertion_repo.load_projection_source_snapshot(cancel_check=cancel_event.is_set)
+    snapshot = assertion_repo.load_shared_projection_source_snapshot(cancel_check=cancel_event.is_set)
     asset_ids = frozenset(graph.assets)
     eligible_assertions = tuple(
         assertion
@@ -1735,7 +1758,7 @@ def _prepare_projection_publication(
             purpose=_GRAC_CURRENT_PURPOSE,
             effective_at=publication_time,
             known_at=publication_time,
-            previously_published_scopes=assertion_repo.latest_published_scopes(_GRAC_CURRENT_PURPOSE),
+            previously_published_scopes=assertion_repo.latest_qualified_shared_scopes(_GRAC_CURRENT_PURPOSE),
         )
     )
     publication_graph = copy(graph)
@@ -1772,8 +1795,14 @@ def _publication_transactions(
         raise
 
     try:
-        if domain_session.get_bind().dialect.name == "postgresql":
+        dialect_name = domain_session.get_bind().dialect.name
+        if dialect_name == "postgresql":
             domain_session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        elif dialect_name == "sqlite":
+            conn = domain_session.connection()
+            raw_conn = getattr(conn.connection, "dbapi_connection", None)
+            if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
+                conn.exec_driver_sql("BEGIN")
         yield domain_session, coordination_session
         if pre_domain_commit is not None:
             pre_domain_commit()
@@ -1913,7 +1942,11 @@ def _finalize_rebuild_success(
             expected_fencing_token=active_fencing_token,
         )
 
-        assertion_repo = RelationshipAssertionRepository(session)
+        publication_scope = ResourceAuthorityScope.for_platform_shared(
+            principal_id="system:graph_rebuild_publisher",
+            classification_source=f"api:graph_admin:projection_publication:{job_id}:{execution_id}",
+        )
+        assertion_repo = ScopedSharedPublicationRepository(session, publication_scope)
         publication_time = assertion_repo.next_publication_time(_GRAC_CURRENT_PURPOSE)
         revision, publication_graph, response = _prepare_projection_publication(
             assertion_repo,
@@ -1958,7 +1991,7 @@ def _finalize_rebuild_success(
             )
             _verify_execution_state(lock_lost, cancel_event, "publication-pre-commit")
 
-        assertion_repo.finalize_projection_publication(
+        published = assertion_repo.finalize_projection_publication(
             FinalizeProjectionPublicationRequest(
                 projection=PersistProjectionRequest(revision=revision, created_at=publication_time),
                 rebuild_job_id=job_id,
@@ -1973,6 +2006,15 @@ def _finalize_rebuild_success(
             pre_success_check=pre_success_check,
             pre_commit_check=pre_commit_check,
         )
+    record_verified_binding_for_graph(
+        publication_graph,
+        VerifiedPublicationBinding(
+            rebuild_job_id=job_id,
+            publication_id=published.publication_id,
+            revision_id=published.persisted.revision_id,
+            execution_id=published.execution_id,
+        ),
+    )
     invalidate_governed_relationship_index_cache()
     if not synchronize_runtime_graph(
         publication_graph,

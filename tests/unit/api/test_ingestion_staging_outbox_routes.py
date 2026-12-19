@@ -12,14 +12,18 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import make_url
 
-from api.auth import create_access_token
+from api.auth import UserRepository, create_access_token, get_password_hash
+from api.database import execute
 from api.main import app
 from api.routers import ingestion as ingestion_router
+from api.routers.assertions import _assertion_repository_session
 from api.routers.ingestion import get_airlock_staging_repository, reset_ingestion_runtime_state
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url
-from src.governance.relationship_assertion import UnauthorizedTransition
+from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from src.governance.relationship_assertion import AssertionProposal, UnauthorizedTransition
 from src.ingestion.outbox_emitter import derive_deterministic_assertion_id
+from src.ingestion.pipeline import build_proposer_authority_context
 from src.ingestion.staging_repository import AirlockStagingRepository
 
 # Import shared assertion/ingestion test fixtures locally so autouse stays scoped to this module.
@@ -114,15 +118,33 @@ def client(staging_repo: AirlockStagingRepository) -> TestClient:
 
 
 @pytest.fixture(autouse=True)
-def _reset_state_and_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Reset singleton ingestion state and settings cache around every test."""
+def _reset_state_and_settings(
+    configure_graph_persistence: None,
+    seed_users: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[None]:
+    """Reset singleton ingestion state, settings cache, and real server tenant bindings around every test."""
+    _ = (configure_graph_persistence, seed_users)
     reset_ingestion_runtime_state()
-    monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin")
+    repo = UserRepository()
+    repo.create_or_update_user(
+        username="beta_admin",
+        hashed_password=get_password_hash("beta_admin-pw"),
+        user_profile={"is_disabled": False},
+    )
+    monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin,beta_admin")
     monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "true")
+    monkeypatch.setenv(
+        "TENANT_USER_BINDINGS",
+        "proposer_a:tenant-alpha,admin:tenant-alpha,proposer_b:tenant-beta,beta_admin:tenant-beta",
+    )
     get_settings.cache_clear()
-    yield
-    reset_ingestion_runtime_state()
-    get_settings.cache_clear()
+    try:
+        yield
+    finally:
+        execute("DELETE FROM user_credentials WHERE username = ?", ("beta_admin",))
+        reset_ingestion_runtime_state()
+        get_settings.cache_clear()
 
 
 class TestAirlockStagingLifecycle:
@@ -197,8 +219,18 @@ class TestAirlockStagingLifecycle:
         assert emitted["staging_item"]["emitted_assertion_id"] == expected_assertion_id
         assert emitted["staging_item"]["emitted_event_id"] == emitted["event_id"]
 
-        # Verify assertion is durably readable in GRAC
-        grac_resp = client.get(f"/api/assertions/{expected_assertion_id}")
+        # Verify assertion is durably readable in GRAC by owning tenant (and hidden from anonymous/foreign)
+        assert emit_resp.headers.get("cache-control") == "no-store"
+        assert "Authorization" in (emit_resp.headers.get("vary") or "")
+        assert client.get(f"/api/assertions/{expected_assertion_id}").status_code == 404
+        assert (
+            client.get(
+                f"/api/assertions/{expected_assertion_id}",
+                headers=_tenant_headers("proposer_b", "tenant-beta"),
+            ).status_code
+            == 404
+        )
+        grac_resp = client.get(f"/api/assertions/{expected_assertion_id}", headers=proposer_headers)
         assert grac_resp.status_code == 200
         assert grac_resp.json()["state"] == "Proposed"
 
@@ -267,7 +299,7 @@ class TestAirlockStagingTenantIsolation:
         proposer_a = _tenant_headers("proposer_a", "tenant-alpha")
         reviewer_a = _tenant_headers("admin", "tenant-alpha")
         proposer_b = _tenant_headers("proposer_b", "tenant-beta")
-        reviewer_b = _tenant_headers("admin", "tenant-beta")
+        reviewer_b = _tenant_headers("beta_admin", "tenant-beta")
         delivery_key = "dk-tenant-isolated-001"
 
         stage_resp = client.post(
@@ -336,8 +368,12 @@ class TestAirlockStagingSeparationOfDutiesAndRBAC:
         assert self_approve.status_code == 403
 
     @staticmethod
-    def test_non_operator_cannot_decide_staged_item(client: TestClient) -> None:
+    def test_non_operator_cannot_decide_staged_item(
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         """A regular proposer without operator privileges receives 403 on decision route."""
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-alpha,admin:tenant-alpha")
         proposer_a = _tenant_headers("proposer_a", "tenant-alpha")
         proposer_b = _tenant_headers("proposer_b", "tenant-alpha")
 
@@ -364,6 +400,7 @@ class TestAirlockStagingSeparationOfDutiesAndRBAC:
         """Under strict proposer RBAC, unauthorized users receive 403 on staging list and get."""
         monkeypatch.setenv("STRICT_ASSERTION_PROPOSER_RBAC", "true")
         monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a")
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-alpha,admin:tenant-alpha")
         get_settings.cache_clear()
 
         proposer_a = _tenant_headers("proposer_a", "tenant-alpha")
@@ -599,6 +636,93 @@ class TestAirlockStagingFailClosedValidation:
             headers=proposer_headers,
         )
         assert slash_sid.status_code == 422
+
+    @staticmethod
+    def test_staging_routes_enforce_server_bindings_reject_default_and_block_unresolved_graph_collision(
+        client: TestClient,
+        staging_repo: AirlockStagingRepository,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Staging/outbox routes reject stale bindings, reserved default tenant, and unresolved graph collisions."""
+        # Reserved "default" tenant fails closed even when TENANT_ISOLATION_ENFORCED=false.
+        monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "false")
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:default")
+        get_settings.cache_clear()
+        default_headers = _tenant_headers("proposer_a", "default")
+        assert (
+            client.post(
+                "/api/ingestion/staging", json=_stage_payload(delivery_key="dk-def"), headers=default_headers
+            ).status_code
+            == 403
+        )
+        assert client.get("/api/ingestion/staging", headers=default_headers).status_code == 403
+
+        # Restore valid bindings and stage + approve an item whose target deterministic ID already exists UNRESOLVED.
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,admin:tenant-alpha")
+        get_settings.cache_clear()
+        proposer_headers = _tenant_headers("proposer_a", "tenant-alpha")
+        reviewer_headers = _tenant_headers("admin", "tenant-alpha")
+        delivery_key = "dk-unresolved-collision-001"
+        target_id = derive_deterministic_assertion_id("tenant-alpha", delivery_key)
+
+        with _assertion_repository_session() as graph_session:
+            RelationshipAssertionRepository(graph_session).propose(
+                AssertionProposal(
+                    assertion_id=target_id,
+                    predicate_id="financial.bond.issuer_reference@1",
+                    subject_id="AAPL_BOND_2030",
+                    object_id="AAPL",
+                    method_id="bond.issuer_id.resolution@1",
+                    proposition="Unresolved legacy assertion",
+                    effective_from=datetime(2026, 12, 1, 0, 0, tzinfo=UTC),
+                    confidence_status="assessed",
+                    confidence_bp=9500,
+                    confidence_type="calibrated",
+                    confidence_method="airlock_staging_v1",
+                ),
+                build_proposer_authority_context("proposer_a"),
+            )
+            graph_session.commit()
+
+        stage_resp = client.post(
+            "/api/ingestion/staging", json=_stage_payload(delivery_key=delivery_key), headers=proposer_headers
+        )
+        assert stage_resp.status_code == 200
+        assert stage_resp.headers.get("cache-control") == "no-store"
+        staging_id = stage_resp.json()["staging_id"]
+        assert (
+            client.post(
+                f"/api/ingestion/staging/{staging_id}/decision",
+                json={"decision": "approve", "rationale": "Approved before collision check"},
+                headers=reviewer_headers,
+            ).status_code
+            == 200
+        )
+
+        emit_collision = client.post(
+            f"/api/ingestion/staging/{delivery_key}/emit",
+            json=_emit_payload(),
+            headers=proposer_headers,
+        )
+        assert emit_collision.status_code == 409
+        assert "Unresolved legacy assertion" not in emit_collision.text
+        # Staging item MUST remain APPROVED_PENDING_EMIT without acknowledgement.
+        after = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=delivery_key)
+        assert after is not None
+        assert after.state == "APPROVED_PENDING_EMIT"
+        assert after.emitted_assertion_id is None
+
+        # Stale tenant binding on staging emit/get must fail closed with 403.
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-gamma,admin:tenant-alpha")
+        assert client.get(f"/api/ingestion/staging/{staging_id}", headers=proposer_headers).status_code == 403
+        assert (
+            client.post(
+                f"/api/ingestion/staging/{delivery_key}/emit",
+                json=_emit_payload(),
+                headers=proposer_headers,
+            ).status_code
+            == 403
+        )
 
 
 class TestAirlockStagingDialectWiring:

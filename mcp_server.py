@@ -90,38 +90,32 @@ def _get_3d_layout_resource() -> str:
     )
 
 
-def _verify_mcp_operator_token(auth_token: str) -> str | None:
-    """Verify an operator JWT for MCP quarantine inspection; return a JSON error string on failure."""
+def _verify_mcp_operator_authority(auth_token: str) -> tuple[str | None, str | None]:
+    """Verify an operator JWT and current singleton tenant binding for MCP quarantine inspection."""
     token_clean = (auth_token or "").strip()
     if not token_clean:
-        return json.dumps(
-            {"error": "authentication_required", "detail": "Operator auth_token is required"},
-            sort_keys=True,
+        return (
+            None,
+            json.dumps(
+                {"error": "authentication_required", "detail": "Operator auth_token is required"},
+                sort_keys=True,
+            ),
         )
     try:
-        from api.auth import (
-            _build_credentials_exception,
-            _build_expired_exception,
-            _decode_username_from_token,
-            get_current_rebuild_operator_user,
-            get_user,
-        )
+        from api.auth import get_current_rebuild_operator_user
+        from api.resource_authority import authenticate_bearer_token_string, resolve_tenant_private_authority
         from src.config.settings import get_settings
 
         settings = get_settings()
-        username = _decode_username_from_token(
-            token=token_clean,
-            credentials_exception=_build_credentials_exception(),
-            expired_exception=_build_expired_exception(),
-            request=None,
+        principal = authenticate_bearer_token_string(token_clean, request=None)
+        get_current_rebuild_operator_user(current_user=principal.user, settings=settings, request=None)
+        scope = resolve_tenant_private_authority(
+            principal,
+            classification_source="mcp:quarantine:read",
         )
-        user = get_user(username)
-        if user is None or user.disabled:
-            return json.dumps({"error": "unauthorized", "detail": "Invalid or disabled principal"}, sort_keys=True)
-        get_current_rebuild_operator_user(current_user=user, settings=settings, request=None)
-        return None
+        return scope.tenant_id, None
     except Exception as exc:  # pylint: disable=broad-exception-caught
-        return json.dumps({"error": "forbidden", "detail": type(exc).__name__}, sort_keys=True)
+        return None, json.dumps({"error": "forbidden", "detail": type(exc).__name__}, sort_keys=True)
 
 
 def _resolve_active_mcp_quarantine_ledger() -> QuarantineLedger:
@@ -140,8 +134,9 @@ def _run_mcp_dry_run_ingestion(
     source_id: str,
     allow_fuzzy: bool,
 ) -> str:
-    """Execute dry-run GRAC ingestion over in-memory assets without touching the durable spool."""
+    """Execute dry-run GRAC ingestion over in-memory assets with zero shared or durable mutations."""
     assets_snapshot = list(graph.assets.values())
+    ephemeral_ledger = QuarantineLedger(spool_path=None)
     try:
         from src.config.settings import get_settings
 
@@ -153,7 +148,7 @@ def _run_mcp_dry_run_ingestion(
         )
         pipeline = IngestionAirlockPipeline(
             entity_resolver=resolver,
-            quarantine_ledger=_mcp_quarantine_ledger,
+            quarantine_ledger=ephemeral_ledger,
             max_packet_bytes=cfg.grac_ingestion_max_packet_bytes,
             max_batch_bytes=cfg.grac_ingestion_max_batch_bytes,
             max_batch_records=cfg.grac_ingestion_max_batch_records,
@@ -163,7 +158,7 @@ def _run_mcp_dry_run_ingestion(
         resolver = DeterministicEntityResolver.from_fardb_assets(assets_snapshot)
         pipeline = IngestionAirlockPipeline(
             entity_resolver=resolver,
-            quarantine_ledger=_mcp_quarantine_ledger,
+            quarantine_ledger=ephemeral_ledger,
             allow_fuzzy=allow_fuzzy,
         )
     ctx = build_proposer_authority_context("mcp:dry_run")
@@ -196,48 +191,52 @@ def _run_mcp_durable_ingestion(
     token_clean: str,
     allow_fuzzy: bool,
 ) -> str:
-    """Authenticate ``token_clean`` and persist GRAC proposals through the runtime pipeline."""
-    from api.auth import (
-        _build_credentials_exception,
-        _build_expired_exception,
-        _decode_username_from_token,
-        enforce_assertion_proposer_rbac,
-        get_user,
-    )
+    """Authenticate ``token_clean`` against current server bindings and persist tenant-private proposals."""
+    from api.auth import enforce_assertion_proposer_rbac
+    from api.resource_authority import authenticate_bearer_token_string, resolve_tenant_private_authority
     from api.routers.assertions import _assertion_repository_session
     from api.routers.ingestion import build_runtime_pipeline
     from src.config.settings import get_settings
+    from src.ingestion.security import validate_source_identifier
 
     settings = get_settings()
-    username = _decode_username_from_token(
-        token=token_clean,
-        credentials_exception=_build_credentials_exception(),
-        expired_exception=_build_expired_exception(),
-        request=None,
+    principal = authenticate_bearer_token_string(token_clean, request=None)
+    enforce_assertion_proposer_rbac(principal.user, settings, request=None)
+    safe_source = validate_source_identifier(source_id)
+    authority_scope = resolve_tenant_private_authority(
+        principal,
+        classification_source=f"mcp:ingest:{safe_source}",
     )
-    user = get_user(username)
-    if user is None or user.disabled:
-        return json.dumps({"error": "unauthorized", "detail": "Invalid or disabled proposer principal"})
-    enforce_assertion_proposer_rbac(user, settings, request=None)
+    if authority_scope.tenant_id is None:
+        from src.data.resource_authority import ResourceAccessDeniedError
 
-    ctx = build_proposer_authority_context(user.username)
+        raise ResourceAccessDeniedError("Explicit tenant-private scope required for MCP ingestion")
+
+    ctx = build_proposer_authority_context(authority_scope.principal_id)
     with _assertion_repository_session() as session:
-        pipeline = build_runtime_pipeline(session, settings, allow_fuzzy=allow_fuzzy)
+        pipeline = build_runtime_pipeline(
+            session,
+            settings,
+            tenant_id=authority_scope.tenant_id,
+            allow_fuzzy=allow_fuzzy,
+        )
         if is_batch:
             report = pipeline.ingest_raw_json_batch(
                 raw_bytes,
-                source_id=source_id,
+                source_id=safe_source,
                 transport="mcp_tool",
                 proposer_ctx=ctx,
                 session=session,
+                authority_scope=authority_scope,
             )
             return json.dumps(report.to_dict(), sort_keys=True)
         item = pipeline.ingest_raw_packet(
             raw_bytes,
-            source_id=source_id,
+            source_id=safe_source,
             transport="mcp_tool",
             proposer_ctx=ctx,
             session=session,
+            authority_scope=authority_scope,
         )
         return json.dumps(item.to_dict(), sort_keys=True)
 
@@ -338,14 +337,19 @@ def _register_mcp_handlers(mcp: FastMCP) -> None:
             return json.dumps({"error": "ingestion_rejected", "detail": type(exc).__name__})
 
     def get_grac_quarantine_summary(auth_token: str = "", limit: int = 20) -> str:
-        """Return recent digest-only quarantine receipts for an authenticated rebuild operator."""
-        auth_error = _verify_mcp_operator_token(auth_token)
-        if auth_error is not None:
-            return auth_error
+        """Return recent tenant-scoped digest-only quarantine receipts for an authenticated rebuild operator."""
+        verified_tenant_id, auth_error = _verify_mcp_operator_authority(auth_token)
+        if auth_error is not None or verified_tenant_id is None:
+            return auth_error or json.dumps(
+                {"error": "forbidden", "detail": "Tenant authority required"}, sort_keys=True
+            )
 
         active_ledger = _resolve_active_mcp_quarantine_ledger()
         valid, count, err = active_ledger.verify_integrity()
-        receipts = [r.to_dict() for r in active_ledger.recent_receipts(limit=max(1, min(limit, 100)))]
+        receipts = [
+            r.to_dict()
+            for r in active_ledger.recent_receipts(limit=max(1, min(limit, 100)), tenant_id=verified_tenant_id)
+        ]
         return json.dumps(
             {
                 "chain_valid": valid,

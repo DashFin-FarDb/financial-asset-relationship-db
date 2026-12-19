@@ -17,13 +17,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, create_session_factory
 from src.data.db_models import AssetORM
 from src.data.repository import session_scope
+from src.data.resource_authority import ResourceAccessDeniedError, ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
 from src.ingestion.connectors.api_connector import ResilientGRACAPIConnector
 from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
@@ -38,15 +40,29 @@ from src.ingestion.security import PathConfinementError, validate_confined_file_
 
 
 @contextmanager
-def _optional_db_session(database_url: str | None) -> Iterator[Session | None]:
+def _optional_db_session(database_url: str | None, *, read_only: bool = False) -> Iterator[Session | None]:
     if not database_url:
         yield None
         return
+    parsed_url = make_url(database_url)
+    is_sqlite = parsed_url.get_backend_name() == "sqlite"
+    if read_only and is_sqlite and parsed_url.database and parsed_url.database != ":memory:":
+        if not Path(parsed_url.database).is_file():
+            raise RuntimeError("dry_run_database_not_found")
     engine = create_engine_from_url(database_url)
     factory = create_session_factory(engine)
     try:
-        with session_scope(factory) as session:
-            yield session
+        if read_only:
+            with factory() as session:
+                try:
+                    if is_sqlite:
+                        session.execute(text("PRAGMA query_only = ON"))
+                    yield session
+                finally:
+                    session.rollback()
+        else:
+            with session_scope(factory) as session:
+                yield session
     finally:
         engine.dispose()
 
@@ -117,6 +133,7 @@ def _ingest_local_file(
     source_id: str,
     proposer_actor: str,
     session: Session | None,
+    authority_scope: ResourceAuthorityScope | None,
     default_effective_from_raw: str | None,
     dry_run: bool,
 ) -> IngestionBatchReport:
@@ -137,6 +154,7 @@ def _ingest_local_file(
             transport="cli_file",
             proposer_ctx=ctx,
             session=None if dry_run else session,
+            authority_scope=authority_scope,
             fallback_source_ref=source_ref,
             default_effective_from=default_eff,
             dry_run=dry_run,
@@ -148,6 +166,7 @@ def _ingest_local_file(
             transport="cli_file",
             proposer_ctx=ctx,
             session=None if dry_run else session,
+            authority_scope=authority_scope,
             fallback_source_ref=source_ref,
             default_effective_from=default_eff,
             dry_run=dry_run,
@@ -158,6 +177,7 @@ def _ingest_local_file(
         transport="cli_file",
         proposer_ctx=ctx,
         session=None if dry_run else session,
+        authority_scope=authority_scope,
         fallback_source_ref=source_ref,
         default_effective_from=default_eff,
         dry_run=dry_run,
@@ -189,6 +209,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--entities-json", help="Optional canonical entity JSON file within --allowed-root.")
     parser.add_argument("--source-id", default="cli_batch", help="Bounded source identifier (default: cli_batch).")
     parser.add_argument("--proposer", default="cli:operator", help="GRAC proposer principal actor_id.")
+    parser.add_argument(
+        "--tenant-id",
+        default=None,
+        help="Canonical non-reserved tenant ID matching TENANT_USER_BINDINGS for --proposer (required unless --dry-run).",
+    )
     parser.add_argument("--default-effective-from", help="Fallback UTC ISO-8601 effective_from timestamp.")
     parser.add_argument(
         "--min-confidence-bp",
@@ -209,27 +234,108 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_cli_authority(args: argparse.Namespace) -> ResourceAuthorityScope | None:
+    """Resolve verified tenant-private operator authority for durable CLI runs."""
+    if args.dry_run:
+        return None
+    from api.resource_authority import resolve_operator_cli_tenant_authority
+
+    return resolve_operator_cli_tenant_authority(
+        principal_id=args.proposer,
+        tenant_id=args.tenant_id,
+        classification_source=f"cli:ingest_grac_data:{args.source_id}",
+    )
+
+
+def _execute_cli_source(
+    args: argparse.Namespace,
+    *,
+    settings: object,
+    pipeline: IngestionAirlockPipeline,
+    session: Session | None,
+    authority_scope: ResourceAuthorityScope | None,
+) -> IngestionBatchReport | None:
+    """Execute either local file or allowlisted API ingestion; return None on handled CLI error."""
+    if args.file:
+        try:
+            confined = validate_confined_file_path(args.file, allowed_root=args.allowed_root)
+        except PathConfinementError as exc:
+            print(json.dumps({"error": exc.reason_code}, sort_keys=True), file=sys.stderr)
+            return None
+        return _ingest_local_file(
+            confined,
+            pipeline=pipeline,
+            source_id=args.source_id,
+            proposer_actor=args.proposer,
+            session=session,
+            authority_scope=authority_scope,
+            default_effective_from_raw=args.default_effective_from,
+            dry_run=args.dry_run,
+        )
+
+    allowed_hosts = (
+        frozenset(args.allow_host) if args.allow_host else settings.grac_ingestion_allowed_outbound_hosts  # type: ignore[attr-defined]
+    )
+    connector = ResilientGRACAPIConnector(
+        provider_name=args.source_id,
+        allowed_hosts=allowed_hosts,
+        pipeline=pipeline,
+        max_batch_bytes=settings.grac_ingestion_max_batch_bytes,  # type: ignore[attr-defined]
+    )
+    try:
+        default_eff = (
+            parse_strict_bitemporal_utc(args.default_effective_from, field_name="default_effective_from")
+            if args.default_effective_from
+            else None
+        )
+        return connector.pull_and_ingest(
+            args.pull_api,
+            proposer_ctx=build_proposer_authority_context(args.proposer),
+            session=session,
+            authority_scope=authority_scope,
+            default_effective_from=default_eff,
+            dry_run=args.dry_run,
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        if session is not None:
+            session.rollback()
+        reason = getattr(exc, "reason_code", type(exc).__name__)
+        print(json.dumps({"error": str(reason)}, sort_keys=True), file=sys.stderr)
+        return None
+
+
 def main(argv: list[str] | None = None) -> int:
     """Execute the GRAC Ingestion Airlock CLI."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
     if args.verify_quarantine:
-        valid, count, err = verify_quarantine_spool_file(
-            args.verify_quarantine,
-            require_exists=True,
+        valid, count, err = verify_quarantine_spool_file(args.verify_quarantine, require_exists=True)
+        print(
+            json.dumps(
+                {"chain_valid": valid, "verified_receipt_count": count, "verification_error": err},
+                indent=2,
+                sort_keys=True,
+            )
         )
-        summary = {"chain_valid": valid, "verified_receipt_count": count, "verification_error": err}
-        print(json.dumps(summary, indent=2, sort_keys=True))
         return 0 if valid else 2
 
     if not args.file and not args.pull_api:
         parser.error("Provide --file, --pull-api, or --verify-quarantine.")
-
+    if args.dry_run and args.quarantine_spool:
+        parser.error("--quarantine-spool cannot be used with --dry-run (dry-run forbids persistent mutations).")
     if not args.dry_run and not args.database_url:
         parser.error("--database-url is required unless --dry-run is specified.")
+    if not args.dry_run and not args.tenant_id:
+        parser.error("--tenant-id is required unless --dry-run is specified.")
 
     settings = get_settings()
+    try:
+        authority_scope = _resolve_cli_authority(args)
+    except (ResourceAccessDeniedError, ValueError) as exc:
+        print(json.dumps({"error": "authority_denied", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
+        return 2
+
     min_confidence_bp = (
         args.min_confidence_bp if args.min_confidence_bp is not None else settings.grac_ingestion_min_confidence_bp
     )
@@ -237,7 +343,9 @@ def main(argv: list[str] | None = None) -> int:
         args.min_tie_margin_bp if args.min_tie_margin_bp is not None else settings.grac_ingestion_min_tie_margin_bp
     )
     try:
-        spool_target = args.quarantine_spool or settings.grac_ingestion_quarantine_spool_path
+        spool_target = (
+            None if args.dry_run else (args.quarantine_spool or settings.grac_ingestion_quarantine_spool_path)
+        )
         ledger = QuarantineLedger(spool_path=spool_target)
         entities_path = (
             validate_confined_file_path(args.entities_json, allowed_root=args.allowed_root)
@@ -248,71 +356,39 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": exc.reason_code}, sort_keys=True), file=sys.stderr)
         return 2
 
-    with _optional_db_session(args.database_url) as session:
-        try:
+    try:
+        with _optional_db_session(args.database_url, read_only=args.dry_run) as session:
             entities = _load_entities(session, entities_path, dry_run=args.dry_run)
-        except RuntimeError as exc:
-            print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
-            return 2
-        resolver = DeterministicEntityResolver(
-            entities,
-            min_confidence_bp=min_confidence_bp,
-            min_tie_margin_bp=min_tie_margin_bp,
-        )
-        pipeline = IngestionAirlockPipeline(
-            entity_resolver=resolver,
-            normalizer=DirtyRecordNormalizer(),
-            quarantine_ledger=ledger,
-            max_packet_bytes=settings.grac_ingestion_max_packet_bytes,
-            max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
-            max_batch_records=settings.grac_ingestion_max_batch_records,
-            allow_fuzzy=not args.no_fuzzy,
-        )
+            resolver = DeterministicEntityResolver(
+                entities,
+                min_confidence_bp=min_confidence_bp,
+                min_tie_margin_bp=min_tie_margin_bp,
+            )
+            pipeline_kwargs: dict[str, object] = {
+                "entity_resolver": resolver,
+                "normalizer": DirtyRecordNormalizer(),
+                "quarantine_ledger": ledger,
+                "max_packet_bytes": settings.grac_ingestion_max_packet_bytes,
+                "max_batch_bytes": settings.grac_ingestion_max_batch_bytes,
+                "max_batch_records": settings.grac_ingestion_max_batch_records,
+                "allow_fuzzy": not args.no_fuzzy,
+            }
+            if authority_scope is not None and authority_scope.tenant_id is not None:
+                pipeline_kwargs["tenant_id"] = authority_scope.tenant_id
+            pipeline = IngestionAirlockPipeline(**pipeline_kwargs)  # type: ignore[arg-type]
 
-        if args.file:
-            try:
-                confined = validate_confined_file_path(args.file, allowed_root=args.allowed_root)
-            except PathConfinementError as exc:
-                print(json.dumps({"error": exc.reason_code}, sort_keys=True), file=sys.stderr)
-                return 2
-            report = _ingest_local_file(
-                confined,
+            report = _execute_cli_source(
+                args,
+                settings=settings,
                 pipeline=pipeline,
-                source_id=args.source_id,
-                proposer_actor=args.proposer,
                 session=session,
-                default_effective_from_raw=args.default_effective_from,
-                dry_run=args.dry_run,
+                authority_scope=authority_scope,
             )
-        else:
-            allowed_hosts = (
-                frozenset(args.allow_host) if args.allow_host else settings.grac_ingestion_allowed_outbound_hosts
-            )
-            connector = ResilientGRACAPIConnector(
-                provider_name=args.source_id,
-                allowed_hosts=allowed_hosts,
-                pipeline=pipeline,
-                max_batch_bytes=settings.grac_ingestion_max_batch_bytes,
-            )
-            try:
-                default_eff = (
-                    parse_strict_bitemporal_utc(args.default_effective_from, field_name="default_effective_from")
-                    if args.default_effective_from
-                    else None
-                )
-                report = connector.pull_and_ingest(
-                    args.pull_api,
-                    proposer_ctx=build_proposer_authority_context(args.proposer),
-                    session=session,
-                    default_effective_from=default_eff,
-                    dry_run=args.dry_run,
-                )
-            except Exception as exc:  # pylint: disable=broad-exception-caught
-                if session is not None:
-                    session.rollback()
-                reason = getattr(exc, "reason_code", type(exc).__name__)
-                print(json.dumps({"error": str(reason)}, sort_keys=True), file=sys.stderr)
+            if report is None:
                 return 2
+    except RuntimeError as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
+        return 2
 
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0

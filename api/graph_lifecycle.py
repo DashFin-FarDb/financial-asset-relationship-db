@@ -21,7 +21,12 @@ from src.observability.events import ObservabilityEvent
 from src.observability.logger import log_event
 
 from . import graph_lifecycle_providers
-from .graph_lifecycle_providers import AuthoritativeGraphUnavailableError
+from .graph_lifecycle_providers import (
+    AuthoritativeGraphUnavailableError,
+    LegacyPublicationNeedsRebuild,
+    UnqualifiedPublicationNeedsRebuild,
+    VerifiedPublicationBinding,
+)
 
 UTC = timezone.utc
 
@@ -203,6 +208,7 @@ class _GraphState:
         self.startup_metadata: GraphStartupMetadata | None = None
         self.lifecycle_state = GraphRuntimeLifecycleState.UNINITIALIZED
         self.last_synced_job_id: str | None = None
+        self.verified_publication_binding: VerifiedPublicationBinding | None = None
 
     def clear_graph_runtime_state(self) -> None:
         """Clear graph instance state that must not survive lifecycle resets."""
@@ -210,6 +216,7 @@ class _GraphState:
         self.graph = None
         self.startup_metadata = None
         self.last_synced_job_id = None
+        self.verified_publication_binding = None
 
 
 graph_state = _GraphState()
@@ -319,7 +326,46 @@ def set_graph(graph_instance: AssetRelationshipGraph) -> None:
         graph_state.graph_factory = None
         graph_state.startup_metadata = None
         graph_state.last_synced_job_id = None
+        graph_state.verified_publication_binding = None
         _transition_lifecycle_state(GraphRuntimeLifecycleState.READY)
+
+
+def _evict_runtime_graph_if_unchanged(
+    *,
+    expected_graph: AssetRelationshipGraph | None,
+    expected_last_synced_job_id: str | None,
+    expected_binding: VerifiedPublicationBinding | None,
+) -> bool:
+    """Atomically evict an unverified/unqualified runtime graph only if runtime state has not advanced."""
+    from .services.relationship_index import invalidate_governed_relationship_index_cache
+
+    evicted = False
+    with graph_lock:
+        if graph_state.lifecycle_state in (
+            GraphRuntimeLifecycleState.REBUILDING,
+            GraphRuntimeLifecycleState.SHUTTING_DOWN,
+            GraphRuntimeLifecycleState.STOPPED,
+        ):
+            return False
+        if (
+            graph_state.graph is not expected_graph
+            or graph_state.last_synced_job_id != expected_last_synced_job_id
+            or graph_state.verified_publication_binding != expected_binding
+        ):
+            return False
+        graph_state.clear_graph_runtime_state()
+        if graph_state.lifecycle_state == GraphRuntimeLifecycleState.READY:
+            _transition_lifecycle_state(GraphRuntimeLifecycleState.REBUILDING)
+            _transition_lifecycle_state(GraphRuntimeLifecycleState.FAILED)
+        elif graph_state.lifecycle_state == GraphRuntimeLifecycleState.INITIALIZING:
+            _transition_lifecycle_state(GraphRuntimeLifecycleState.FAILED)
+        api_main = sys.modules.get("api.main")
+        if api_main is not None:
+            setattr(api_main, "graph", None)
+        evicted = True
+    if evicted:
+        invalidate_governed_relationship_index_cache()
+    return evicted
 
 
 def synchronize_runtime_graph(
@@ -339,6 +385,8 @@ def synchronize_runtime_graph(
         False if publishing is skipped because runtime is SHUTTING_DOWN/STOPPED or
         expected_last_synced_job_id no longer matches current sync state.
     """
+    verified_binding = graph_lifecycle_providers.get_verified_binding_for_loaded_graph(graph_instance)
+    effective_job_id = verified_binding.rebuild_job_id if verified_binding is not None else job_id
     with graph_lock:
         if graph_state.lifecycle_state in (
             GraphRuntimeLifecycleState.SHUTTING_DOWN,
@@ -356,27 +404,39 @@ def synchronize_runtime_graph(
         graph_state.graph = graph_instance
         graph_state.graph_factory = None
         graph_state.startup_metadata = None
-        if job_id:
-            graph_state.last_synced_job_id = job_id
+        graph_state.verified_publication_binding = verified_binding
+        if effective_job_id:
+            graph_state.last_synced_job_id = effective_job_id
+        else:
+            graph_state.last_synced_job_id = None
         if not preserve_rebuild:
             _transition_lifecycle_state(GraphRuntimeLifecycleState.READY)
 
         api_main = sys.modules.get("api.main")
         if api_main is not None:
             setattr(api_main, "graph", graph_instance)
-        return True
+
+    from .services.relationship_index import register_runtime_graph_publication_binding
+
+    register_runtime_graph_publication_binding(
+        graph_instance,
+        effective_job_id,
+        publication_id=verified_binding.publication_id if verified_binding is not None else None,
+        revision_id=verified_binding.revision_id if verified_binding is not None else None,
+    )
+    return True
 
 
 def _query_latest_successful_rebuild_job_id(
     settings: graph_lifecycle_providers.GraphLifecycleSettings,
 ) -> str | None:
-    """Return the latest successful rebuild job id using durable persistence."""
+    """Return the latest succeeded publication's rebuild job id without skipping unattested rows."""
     from sqlalchemy import select
 
     from src.data.database import create_engine_from_url, create_session_factory
     from src.data.db_models import RebuildJobORM
     from src.data.relationship_assertion_db_models import RelationshipProjectionPublicationORM
-    from src.data.repository import AssetGraphRepository, session_scope
+    from src.data.repository import session_scope
 
     resolved_url = graph_lifecycle_providers.resolve_durable_graph_persistence_url(
         _settings_asset_graph_database_url(settings)
@@ -389,21 +449,14 @@ def _query_latest_successful_rebuild_job_id(
                 select(RelationshipProjectionPublicationORM.rebuild_job_id)
                 .join(RebuildJobORM, RebuildJobORM.job_id == RelationshipProjectionPublicationORM.rebuild_job_id)
                 .where(RebuildJobORM.status == "succeeded")
-                .where(RelationshipProjectionPublicationORM.snapshot_sha256.isnot(None))
                 .order_by(
                     RelationshipProjectionPublicationORM.published_at.desc(),
+                    RelationshipProjectionPublicationORM.rebuild_job_id.desc(),
                     RelationshipProjectionPublicationORM.id.desc(),
                 )
                 .limit(1)
             )
-            job_id = session.execute(stmt).scalar_one_or_none()
-            if job_id is not None:
-                return job_id
-            repo = AssetGraphRepository(session)
-            latest_job = repo.get_latest_successful_rebuild_job()
-            if latest_job is None:
-                return None
-            return latest_job.job_id
+            return session.execute(stmt).scalar_one_or_none()
     finally:
         engine.dispose()
 
@@ -418,6 +471,7 @@ def set_graph_factory(
         graph_state.graph = None
         graph_state.startup_metadata = None
         graph_state.last_synced_job_id = None
+        graph_state.verified_publication_binding = None
         _shutdown_to_uninitialized()
 
 
@@ -438,6 +492,7 @@ def reset_graph() -> None:
         graph_state.graph = None
         graph_state.startup_metadata = None
         graph_state.last_synced_job_id = None
+        graph_state.verified_publication_binding = None
         _shutdown_to_uninitialized()
 
 
@@ -590,7 +645,21 @@ def initialize_graph_runtime() -> tuple[AssetRelationshipGraph, GraphStartupMeta
                 metadata={"source": "persisted_graph_store"},
             ),
         )
-        _try_initialize_last_synced_job_id(settings)
+        loaded_binding = graph_lifecycle_providers.get_verified_binding_for_loaded_graph(persisted_graph)
+        if loaded_binding is not None:
+            graph_state.last_synced_job_id = loaded_binding.rebuild_job_id
+            graph_state.verified_publication_binding = loaded_binding
+            from .services.relationship_index import register_runtime_graph_publication_binding
+
+            register_runtime_graph_publication_binding(
+                persisted_graph,
+                loaded_binding.rebuild_job_id,
+                publication_id=loaded_binding.publication_id,
+                revision_id=loaded_binding.revision_id,
+            )
+        else:
+            graph_state.verified_publication_binding = None
+            _try_initialize_last_synced_job_id(settings)
         return persisted_graph, _create_metadata(
             GraphStartupSource.PERSISTED,
             persisted_graph,
@@ -598,7 +667,10 @@ def initialize_graph_runtime() -> tuple[AssetRelationshipGraph, GraphStartupMeta
             persistence_loaded=True,
         )
 
-    # 3. Persistence disabled: attempt cache or real-data fetcher, fail closed if not loaded
+    # 3. Persistence disabled: unattested cache/real-data fallback is restricted to explicit dev/test modes.
+    if not graph_lifecycle_providers.is_explicit_dev_or_test_environment(settings):
+        raise AuthoritativeGraphUnavailableError(_NO_AUTHORITATIVE_GRAPH_MESSAGE)
+
     cache_path = getattr(settings, "graph_cache_path", None)
     use_real_data = bool(getattr(settings, "use_real_data_fetcher", False))
 
@@ -653,6 +725,56 @@ def initialize_graph_runtime() -> tuple[AssetRelationshipGraph, GraphStartupMeta
     )
 
 
+def _handle_unqualified_sync_failure(
+    *,
+    resolved_url: str,
+    observed_graph: AssetRelationshipGraph | None,
+    expected_last_synced_job_id: str | None,
+    observed_binding: VerifiedPublicationBinding | None,
+) -> None:
+    """Evict an unverified or no-longer-qualified runtime graph via CAS when replica adoption fails."""
+    has_verified_binding = isinstance(observed_binding, VerifiedPublicationBinding)
+    still_qualified = (
+        has_verified_binding
+        and observed_binding is not None
+        and graph_lifecycle_providers.is_publication_qualified_in_store(
+            resolved_url,
+            observed_binding.publication_id,
+        )
+    )
+    if not still_qualified:
+        _evict_runtime_graph_if_unchanged(
+            expected_graph=observed_graph,
+            expected_last_synced_job_id=expected_last_synced_job_id,
+            expected_binding=observed_binding if has_verified_binding else None,
+        )
+
+
+def _capture_sync_observation(
+    latest_job_id: str | None,
+) -> tuple[bool, AssetRelationshipGraph | None, str | None, VerifiedPublicationBinding | None]:
+    """Snapshot current runtime state under ``graph_lock`` and decide whether sync should proceed."""
+    with graph_lock:
+        if graph_state.lifecycle_state in (
+            GraphRuntimeLifecycleState.SHUTTING_DOWN,
+            GraphRuntimeLifecycleState.STOPPED,
+        ):
+            return False, None, None, None
+        observed_graph = graph_state.graph
+        observed_binding = graph_state.verified_publication_binding
+        expected_last_synced_job_id = graph_state.last_synced_job_id
+        has_verified_binding = isinstance(observed_binding, VerifiedPublicationBinding)
+        if latest_job_id is None and observed_graph is None:
+            return False, None, None, None
+        if (
+            latest_job_id is not None
+            and (has_verified_binding or observed_graph is None)
+            and latest_job_id == expected_last_synced_job_id
+        ):
+            return False, None, None, None
+        return True, observed_graph, expected_last_synced_job_id, observed_binding
+
+
 def sync_with_latest_rebuild() -> None:
     """
     Check durable persistence for a newer successful rebuild.
@@ -669,10 +791,9 @@ def sync_with_latest_rebuild() -> None:
     if not _settings_asset_graph_database_url(settings):
         return
 
-    # Don't sync while we're already rebuilding locally
-    if get_runtime_lifecycle_state() == GraphRuntimeLifecycleState.REBUILDING:
-        return
-    if get_runtime_lifecycle_state() in (
+    lifecycle = get_runtime_lifecycle_state()
+    if lifecycle in (
+        GraphRuntimeLifecycleState.REBUILDING,
         GraphRuntimeLifecycleState.SHUTTING_DOWN,
         GraphRuntimeLifecycleState.STOPPED,
     ):
@@ -680,42 +801,66 @@ def sync_with_latest_rebuild() -> None:
 
     try:
         latest_job_id = _query_latest_successful_rebuild_job_id(settings)
-        if not latest_job_id:
+        should_sync, observed_graph, expected_last_synced_job_id, observed_binding = _capture_sync_observation(
+            latest_job_id
+        )
+        if not should_sync:
             return
 
-        with graph_lock:
-            if graph_state.lifecycle_state in (
-                GraphRuntimeLifecycleState.SHUTTING_DOWN,
-                GraphRuntimeLifecycleState.STOPPED,
-            ):
-                return
-            if latest_job_id == graph_state.last_synced_job_id:
-                return
-            expected_last_synced_job_id = graph_state.last_synced_job_id
-
-        log_event(
-            logger,
-            logging.INFO,
-            ObservabilityEvent(
-                event="new_rebuild_detected",
-                message=f"New successful rebuild detected (job_id: {latest_job_id}). Synchronizing...",
-                metadata={"job_id": latest_job_id},
-            ),
-        )
+        if latest_job_id is not None:
+            log_event(
+                logger,
+                logging.INFO,
+                ObservabilityEvent(
+                    event="new_rebuild_detected",
+                    message=f"New successful rebuild detected (job_id: {latest_job_id}). Synchronizing...",
+                    metadata={"job_id": latest_job_id},
+                ),
+            )
 
         resolved_url = graph_lifecycle_providers.resolve_durable_graph_persistence_url(
             _settings_asset_graph_database_url(settings)
         )
-        new_graph = graph_lifecycle_providers._load_persisted_graph_from_configured_store(resolved_url)
-        if new_graph is None:
+        try:
+            new_graph = graph_lifecycle_providers._load_persisted_graph_from_configured_store(resolved_url)
+        except (LegacyPublicationNeedsRebuild, UnqualifiedPublicationNeedsRebuild) as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                ObservabilityEvent(
+                    event="graph_sync_unqualified_publication",
+                    message=f"Refused to adopt unqualified or legacy persisted publication: {type(exc).__name__}",
+                    metadata={"error": type(exc).__name__},
+                ),
+            )
+            _handle_unqualified_sync_failure(
+                resolved_url=resolved_url,
+                observed_graph=observed_graph,
+                expected_last_synced_job_id=expected_last_synced_job_id,
+                observed_binding=observed_binding,
+            )
             return
+
+        if new_graph is None:
+            if observed_graph is not None and not isinstance(observed_binding, VerifiedPublicationBinding):
+                _evict_runtime_graph_if_unchanged(
+                    expected_graph=observed_graph,
+                    expected_last_synced_job_id=expected_last_synced_job_id,
+                    expected_binding=None,
+                )
+            return
+
+        loaded_binding = graph_lifecycle_providers.get_verified_binding_for_loaded_graph(new_graph)
+        resolved_job_id = loaded_binding.rebuild_job_id if loaded_binding is not None else latest_job_id
         from .metrics import update_graph_metrics
+        from .services.relationship_index import invalidate_governed_relationship_index_cache
 
         if synchronize_runtime_graph(
             new_graph,
-            job_id=latest_job_id,
+            job_id=resolved_job_id,
             expected_last_synced_job_id=expected_last_synced_job_id,
         ):
+            invalidate_governed_relationship_index_cache()
             update_graph_metrics(
                 len(new_graph.assets),
                 sum(len(items) for items in new_graph.relationships.values()),

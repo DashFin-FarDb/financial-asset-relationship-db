@@ -40,7 +40,9 @@
         "relationship_assertion_events",
         "relationship_projection_revisions",
         "relationship_projection_edges",
-        "relationship_projection_publications"
+        "relationship_projection_publications",
+        "assertion_resource_authority",
+        "evidence_resource_authority"
       ],
       "migrations": [
         {
@@ -72,6 +74,11 @@
           "timestamp": "20261210150000",
           "filename": "20261210150000_add_rebuild_job_tenant_id.sql",
           "sha256": "1c3f0c4d5ee818acfeb47448793e45fd891e34602c3d1363f10b73cf1ffa55b0"
+        },
+        {
+          "timestamp": "20261215235900",
+          "filename": "20261215235900_add_resource_authority_registries.sql",
+          "sha256": "51d7bac90bd73ec15df30d13ec9857ea2cacc694ba4af34fa63da28b12898a43"
         }
       ]
     },
@@ -100,7 +107,7 @@
       "components": [
         "graph"
       ],
-      "catalog_sha256": "69830e8a494d4a14bd0196fcf45ccaa1f7c0fcfcc1c44433b873a5b060691be5"
+      "catalog_sha256": "a2646e3ae14017101510eb9ef0e870e783763e4be39b9ddde73dd53a43d44f8c"
     },
     "coordination": {
       "components": [
@@ -114,7 +121,7 @@
         "graph",
         "coordination"
       ],
-      "catalog_sha256": "3d587306145f8c5f8ff71c90746cc0a7abbea4c308f01728dc260cb0e7012372"
+      "catalog_sha256": "9539818399d81951b9a8f932d12c39e8f4308d7e8ee0ba48d448063429b6557c"
     }
   },
   "lineages": {

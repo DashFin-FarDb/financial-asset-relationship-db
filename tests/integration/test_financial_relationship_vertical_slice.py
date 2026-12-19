@@ -26,7 +26,9 @@ from src.data.relationship_assertion_repository import (
     RepositoryTransitionRequest,
 )
 from src.data.repository import AssetGraphRepository, CoordinationLockRepository, session_scope
+from src.data.resource_authority import ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext, ValidationError
 from src.logic.reconciliation_engine import RebuildCancelledError
 
@@ -350,10 +352,16 @@ def test_final_safety_gate_rolls_back_graph_candidate_success_and_publication(
 
 
 def _accept_issuer_assertion(publication_session_factory: sessionmaker) -> None:
-    """Create and independently accept the canonical issuer assertion."""
+    """Create and independently accept an authorized shared canonical issuer assertion."""
     with session_scope(publication_session_factory) as session:
-        repo = RelationshipAssertionRepository(session)
-        repo.propose(
+        proposer_repo = ScopedAssertionRepository(
+            session,
+            ResourceAuthorityScope.for_platform_shared(
+                principal_id="actor-proposer",
+                classification_source="test:vertical_slice:propose",
+            ),
+        )
+        proposer_repo.propose(
             AssertionProposal(
                 assertion_id="assertion-issuer",
                 predicate_id=PREDICATE_ID,
@@ -366,7 +374,13 @@ def _accept_issuer_assertion(publication_session_factory: sessionmaker) -> None:
             _authority("actor-proposer", "proposer"),
             event_id="event-proposed",
         )
-        repo.transition(
+        ScopedAssertionRepository(
+            session,
+            ResourceAuthorityScope.for_platform_shared(
+                principal_id="actor-determiner",
+                classification_source="test:vertical_slice:accept",
+            ),
+        ).transition(
             RepositoryTransitionRequest(
                 assertion_id="assertion-issuer",
                 to_state="Accepted",
@@ -405,18 +419,18 @@ def test_ambiguous_shared_scope_refuses_publication_without_mutation(
 def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
     publication_session_factory: sessionmaker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Combined post-#2084 verification: airlock proposal rolls back on incomplete shared scope and publishes when complete."""
+    """Private airlock assertions are excluded from shared publications; authorized shared assertions roll back on incomplete scope and publish when complete."""
     import json
 
     from src.ingestion.entity_resolver import DeterministicEntityResolver
     from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
     from src.logic.relationship_projection import ProjectionError
 
-    job_id = _create_running_job(publication_session_factory)
+    private_job_id = _create_running_job(publication_session_factory, execution_id="exec-private-excluded")
     with session_scope(publication_session_factory) as session:
         persisted_graph = AssetGraphRepository(session).load_graph()
         resolver = DeterministicEntityResolver.from_fardb_assets(persisted_graph.assets.values())
-        airlock = IngestionAirlockPipeline(entity_resolver=resolver)
+        airlock = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-slice")
         raw_dirty = json.dumps(
             {
                 "subjekt": "AAPL_BND_2030",
@@ -431,14 +445,26 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
             transport="rest_batch",
             proposer_ctx=build_proposer_authority_context("airlock-proposer"),
             session=session,
+            authority_scope=ResourceAuthorityScope.for_tenant(
+                tenant_id="tenant-slice",
+                principal_id="airlock-proposer",
+                classification_source="test:vertical_slice:airlock_pub_test",
+            ),
         )
         assert ingested.outcome == "proposed"
         assert ingested.assertion_id is not None
-        assertion_id = ingested.assertion_id
+        private_assertion_id = ingested.assertion_id
 
-        RelationshipAssertionRepository(session).transition(
+        ScopedAssertionRepository(
+            session,
+            ResourceAuthorityScope.for_tenant(
+                tenant_id="tenant-slice",
+                principal_id="independent-reviewer",
+                classification_source="test:vertical_slice:airlock_accept",
+            ),
+        ).transition(
             RepositoryTransitionRequest(
-                assertion_id=assertion_id,
+                assertion_id=private_assertion_id,
                 to_state="Accepted",
                 ctx=_authority("independent-reviewer", "acceptor"),
                 expected_sequence=1,
@@ -446,7 +472,20 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
                 event_id="event-airlock-accepted",
             )
         )
-        before = _canonical_relationships(persisted_graph.relationships)
+
+    # Tenant-private airlock assertions MUST NOT enter the shared publication.
+    _finalize(publication_session_factory, private_job_id, execution_id="exec-private-excluded")
+    with session_scope(publication_session_factory) as session:
+        first_pub = RelationshipAssertionRepository(session).latest_published_projection(PURPOSE)
+        assert first_pub is not None
+        assert first_pub.revision.edges == ()
+        assert first_pub.revision.governed_scopes == ()
+
+    # Now add an authorized shared assertion and verify rollback on incomplete scope + publication when complete.
+    _accept_issuer_assertion(publication_session_factory)
+    job_id = _create_running_job(publication_session_factory, persist_graph=False)
+    with session_scope(publication_session_factory) as session:
+        before = _canonical_relationships(AssetGraphRepository(session).load_graph().relationships)
 
     contract, predicates, transitions = graph_admin.load_contract_bundle()
     original = predicates.predicates[0]
@@ -460,16 +499,17 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
 
     with session_scope(publication_session_factory) as session:
         assert _canonical_relationships(AssetGraphRepository(session).load_graph().relationships) == before
-        assert _publication_count(session) == 0
-        assert _revision_count(session) == 0
+        assert _publication_count(session) == 1
+        assert _revision_count(session) == 1
 
-    # With the complete single-predicate scope, finalizing publishes the airlock-ingested assertion cleanly.
+    # With the complete single-predicate scope, finalizing publishes ONLY the authorized shared assertion.
     _finalize(publication_session_factory, job_id)
     with session_scope(publication_session_factory) as session:
-        assert _publication_count(session) == 1
+        assert _publication_count(session) == 2
         published = RelationshipAssertionRepository(session).latest_published_projection(PURPOSE)
         assert published is not None
-        assert published.revision.edges[0].assertion_id == assertion_id
+        assert [edge.assertion_id for edge in published.revision.edges] == ["assertion-issuer"]
+        assert private_assertion_id not in {edge.assertion_id for edge in published.revision.edges}
         restarted = AssetGraphRepository(session).load_graph()
         assert ("AAPL", "corporate_link", 0.8) in restarted.relationships["AAPL_BOND_2030"]
 
