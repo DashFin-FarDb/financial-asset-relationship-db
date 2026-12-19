@@ -990,3 +990,308 @@ class TestOperatorCLI:
         )
         assert csv_rep.quarantined_count == 1
         assert csv_rep.items[0].quarantine_reason == "malformed_csv"
+
+    @staticmethod
+    @pytest.mark.asyncio
+    async def test_durable_mode_requires_both_verified_authority_and_session_across_pipeline_and_connectors(
+        tmp_path: Path,
+    ) -> None:
+        """dry_run=False fails closed on missing scope or missing session before parsing, fetching, or quarantining."""
+        from src.data.database import create_engine_from_url, create_session_factory, init_db
+        from src.data.repository import session_scope
+        from src.data.resource_authority import ResourceAccessDeniedError, ResourceAuthorityScope
+        from src.data.sample_data import create_sample_database
+
+        db_path = tmp_path / "durable_guard.db"
+        spool_path = tmp_path / "durable_guard_quarantine.ndjson"
+        engine = create_engine_from_url(f"sqlite:///{db_path.as_posix()}")
+        init_db(engine)
+        sf = create_session_factory(engine)
+        try:
+            ledger = QuarantineLedger(spool_path=spool_path)
+            resolver = DeterministicEntityResolver.from_fardb_assets(create_sample_database().assets.values())
+            pipeline = IngestionAirlockPipeline(
+                entity_resolver=resolver,
+                quarantine_ledger=ledger,
+                tenant_id="tenant-alpha",
+            )
+            ctx = build_proposer_authority_context("durable_actor")
+            valid_scope = ResourceAuthorityScope.for_tenant(
+                tenant_id="tenant-alpha",
+                principal_id="durable_actor",
+                classification_source="test:durable_guard",
+            )
+
+            with session_scope(sf) as live_session:
+                # Every pipeline entry point rejects (session=None, scope=None), (session=None, scope=valid),
+                # and (session=live, scope=None) on malformed input with ZERO durable quarantine writes.
+                for sess_arg, scope_arg in ((None, None), (None, valid_scope), (live_session, None)):
+                    with pytest.raises(ResourceAccessDeniedError):
+                        pipeline.ingest_raw_packet(
+                            b"{not-valid-json",
+                            source_id="feed",
+                            transport="rest_batch",
+                            proposer_ctx=ctx,
+                            session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                    with pytest.raises(ResourceAccessDeniedError):
+                        pipeline.ingest_structured_record(
+                            {"subject": "UNKNOWN_BAD"},
+                            source_id="feed",
+                            transport="rest_batch",
+                            proposer_ctx=ctx,
+                            session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                    with pytest.raises(ResourceAccessDeniedError):
+                        pipeline.ingest_raw_json_batch(
+                            b"{not-a-batch",
+                            source_id="feed",
+                            transport="rest_batch",
+                            proposer_ctx=ctx,
+                            session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                    with pytest.raises(ResourceAccessDeniedError):
+                        pipeline.ingest_ndjson_lines(
+                            [b"{bad-line"],
+                            source_id="feed",
+                            transport="ndjson_stream",
+                            proposer_ctx=ctx,
+                            session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                    with pytest.raises(ResourceAccessDeniedError):
+                        pipeline.ingest_csv_bytes(
+                            b"subject,subject\nA,B\n",
+                            source_id="feed",
+                            transport="cli_file",
+                            proposer_ctx=ctx,
+                            session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+
+                # API connector rejects dry_run=False with missing scope or session BEFORE invoking transport.
+                http_calls = {"count": 0}
+
+                def _forbidden_transport(*_args):
+                    http_calls["count"] += 1
+                    raise AssertionError("HTTP transport must not run without verified authority and DB session")
+
+                api_conn = ResilientGRACAPIConnector(
+                    provider_name="sec_feed",
+                    allowed_hosts=frozenset({"feeds.example.com"}),
+                    pipeline=pipeline,
+                    transport_fn=_forbidden_transport,
+                    dns_resolver=_public_dns,
+                )
+                for sess_arg, scope_arg in ((None, None), (None, valid_scope), (live_session, None)):
+                    with pytest.raises(ResourceAccessDeniedError):
+                        api_conn.pull_and_ingest(
+                            "https://feeds.example.com/feed.json",
+                            proposer_ctx=ctx,
+                            session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                assert http_calls["count"] == 0
+
+                # MCP pull connector rejects dry_run=False with missing scope or session BEFORE invoking remote MCP.
+                mcp_calls = {"count": 0}
+
+                class _ForbiddenMCP:
+                    async def read_resource(self, _uri: str):
+                        mcp_calls["count"] += 1
+                        raise AssertionError("read_resource must not run without verified authority and DB session")
+
+                    async def call_tool(self, _name: str, _args: dict[str, object]):
+                        mcp_calls["count"] += 1
+                        raise AssertionError("call_tool must not run without verified authority and DB session")
+
+                mcp_conn = GRACMCPPullConnector(source_id="mcp_feed", pipeline=pipeline)
+                for sess_arg, scope_arg in ((None, None), (None, valid_scope), (live_session, None)):
+                    with pytest.raises(ResourceAccessDeniedError):
+                        await mcp_conn.pull_resource_and_ingest(
+                            _ForbiddenMCP(),
+                            "bonds://feed/latest",
+                            proposer_ctx=ctx,
+                            db_session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                    with pytest.raises(ResourceAccessDeniedError):
+                        await mcp_conn.call_tool_and_ingest(
+                            _ForbiddenMCP(),
+                            "fetch_bonds",
+                            proposer_ctx=ctx,
+                            db_session=sess_arg,
+                            authority_scope=scope_arg,
+                            dry_run=False,
+                        )
+                assert mcp_calls["count"] == 0
+
+            assert ledger.total_sequence == 0
+            assert spool_path.read_text(encoding="utf-8") == ""
+        finally:
+            engine.dispose()
+
+    @staticmethod
+    def test_cli_authority_enforces_configured_auth_store_disabled_users_and_unconfigured_operator_mode(
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """CLI fails closed for disabled users or failing configured auth stores; permits intentionally unconfigured mode."""
+        from sqlalchemy import select
+
+        import api.resource_authority as ra_mod
+        from api.auth import UserRepository, get_password_hash
+        from api.database import execute
+        from src.config.settings import get_settings
+        from src.data.database import create_engine_from_url, create_session_factory, init_db
+        from src.data.relationship_assertion_db_models import RelationshipAssertionORM
+        from src.data.repository import AssetGraphRepository, session_scope
+        from src.data.resource_authority_db_models import AssertionResourceAuthorityORM
+        from src.data.sample_data import create_sample_database
+
+        drops = tmp_path / "cli_auth_drops"
+        drops.mkdir()
+        packet = drops / "feed.json"
+        packet.write_text(
+            json.dumps(
+                [
+                    {
+                        "subject": "AAPL_BOND_2030",
+                        "object": "AAPL",
+                        "predicate": "bond_issuer",
+                        "effective_from": "2026-12-11T00:00:00Z",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        spool = tmp_path / "cli_auth_spool.ndjson"
+        db_path = tmp_path / "cli_auth_graph.db"
+        db_url = f"sqlite:///{db_path.as_posix()}"
+        engine = create_engine_from_url(db_url)
+        init_db(engine)
+        sf = create_session_factory(engine)
+        with session_scope(sf) as session:
+            AssetGraphRepository(session).save_graph(create_sample_database())
+
+        try:
+            # 0. Dry-run with nonexistent SQLite DB path fails closed and NEVER creates the file on disk.
+            missing_db = tmp_path / "must_not_be_created.db"
+            missing_rc = cli_main(
+                [
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    f"sqlite:///{missing_db.as_posix()}",
+                    "--dry-run",
+                ]
+            )
+            assert missing_rc == 2
+            assert not missing_db.exists()
+            capsys.readouterr()
+
+            # 1. Disabled user in configured auth store is denied with zero DB or spool writes.
+            user_repo = UserRepository()
+            user_repo.create_or_update_user(
+                username="cli_disabled_op",
+                hashed_password=get_password_hash("cli-disabled-pw"),
+                user_profile={"is_disabled": True},
+            )
+            monkeypatch.setenv("TENANT_USER_BINDINGS", "cli_disabled_op:tenant-alpha,cli_host_op:tenant-alpha")
+            get_settings.cache_clear()
+
+            disabled_rc = cli_main(
+                [
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    db_url,
+                    "--proposer",
+                    "cli_disabled_op",
+                    "--tenant-id",
+                    "tenant-alpha",
+                    "--quarantine-spool",
+                    str(spool),
+                ]
+            )
+            assert disabled_rc == 2
+            assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+            assert not spool.exists()
+
+            # 2. Configured auth store throwing an error on get_user() MUST fail closed (never bypass disabled check).
+            with monkeypatch.context() as mp:
+                mp.setattr(ra_mod, "get_user", lambda _u: (_ for _ in ()).throw(RuntimeError("auth db unavailable")))
+                broken_rc = cli_main(
+                    [
+                        "--file",
+                        str(packet),
+                        "--allowed-root",
+                        str(drops),
+                        "--database-url",
+                        db_url,
+                        "--proposer",
+                        "cli_disabled_op",
+                        "--tenant-id",
+                        "tenant-alpha",
+                        "--quarantine-spool",
+                        str(spool),
+                    ]
+                )
+            assert broken_rc == 2
+            assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+            assert not spool.exists()
+            with session_scope(sf) as session:
+                assert session.execute(select(RelationshipAssertionORM)).scalars().all() == []
+
+            # 3. Positively unconfigured auth store (neither DATABASE_URL nor POSTGRES_URL set) permits operator mode.
+            with monkeypatch.context() as mp:
+                mp.delenv("DATABASE_URL", raising=False)
+                mp.delenv("POSTGRES_URL", raising=False)
+                mp.setattr(
+                    ra_mod,
+                    "get_user",
+                    lambda _u: (_ for _ in ()).throw(
+                        AssertionError("get_user must not run when auth store unconfigured")
+                    ),
+                )
+                get_settings.cache_clear()
+                ok_rc = cli_main(
+                    [
+                        "--file",
+                        str(packet),
+                        "--allowed-root",
+                        str(drops),
+                        "--database-url",
+                        db_url,
+                        "--proposer",
+                        "cli_host_op",
+                        "--tenant-id",
+                        "tenant-alpha",
+                    ]
+                )
+            assert ok_rc == 0
+            ok_out = json.loads(capsys.readouterr().out)
+            assert ok_out["proposed_count"] == 1
+            with session_scope(sf) as session:
+                bindings = session.execute(select(AssertionResourceAuthorityORM)).scalars().all()
+                assert len(bindings) == 1
+                assert bindings[0].owner_tenant_id == "tenant-alpha"
+        finally:
+            get_settings.cache_clear()
+            execute("DELETE FROM user_credentials WHERE username = ?", ("cli_disabled_op",))
+            engine.dispose()

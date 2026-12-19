@@ -207,13 +207,17 @@ def _run_mcp_durable_ingestion(
         principal,
         classification_source=f"mcp:ingest:{safe_source}",
     )
+    if authority_scope.tenant_id is None:
+        from src.data.resource_authority import ResourceAccessDeniedError
+
+        raise ResourceAccessDeniedError("Explicit tenant-private scope required for MCP ingestion")
 
     ctx = build_proposer_authority_context(authority_scope.principal_id)
     with _assertion_repository_session() as session:
         pipeline = build_runtime_pipeline(
             session,
             settings,
-            tenant_id=authority_scope.tenant_id or "",
+            tenant_id=authority_scope.tenant_id,
             allow_fuzzy=allow_fuzzy,
         )
         if is_batch:

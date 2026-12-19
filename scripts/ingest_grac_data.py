@@ -17,7 +17,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from src.config.settings import get_settings
@@ -43,12 +44,19 @@ def _optional_db_session(database_url: str | None, *, read_only: bool = False) -
     if not database_url:
         yield None
         return
+    parsed_url = make_url(database_url)
+    is_sqlite = parsed_url.get_backend_name() == "sqlite"
+    if read_only and is_sqlite and parsed_url.database and parsed_url.database != ":memory:":
+        if not Path(parsed_url.database).is_file():
+            raise RuntimeError("dry_run_database_not_found")
     engine = create_engine_from_url(database_url)
     factory = create_session_factory(engine)
     try:
         if read_only:
             with factory() as session:
                 try:
+                    if is_sqlite:
+                        session.execute(text("PRAGMA query_only = ON"))
                     yield session
                 finally:
                     session.rollback()
@@ -348,39 +356,39 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"error": exc.reason_code}, sort_keys=True), file=sys.stderr)
         return 2
 
-    with _optional_db_session(args.database_url, read_only=args.dry_run) as session:
-        try:
+    try:
+        with _optional_db_session(args.database_url, read_only=args.dry_run) as session:
             entities = _load_entities(session, entities_path, dry_run=args.dry_run)
-        except RuntimeError as exc:
-            print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
-            return 2
-        resolver = DeterministicEntityResolver(
-            entities,
-            min_confidence_bp=min_confidence_bp,
-            min_tie_margin_bp=min_tie_margin_bp,
-        )
-        pipeline_kwargs: dict[str, object] = {
-            "entity_resolver": resolver,
-            "normalizer": DirtyRecordNormalizer(),
-            "quarantine_ledger": ledger,
-            "max_packet_bytes": settings.grac_ingestion_max_packet_bytes,
-            "max_batch_bytes": settings.grac_ingestion_max_batch_bytes,
-            "max_batch_records": settings.grac_ingestion_max_batch_records,
-            "allow_fuzzy": not args.no_fuzzy,
-        }
-        if authority_scope is not None and authority_scope.tenant_id is not None:
-            pipeline_kwargs["tenant_id"] = authority_scope.tenant_id
-        pipeline = IngestionAirlockPipeline(**pipeline_kwargs)  # type: ignore[arg-type]
+            resolver = DeterministicEntityResolver(
+                entities,
+                min_confidence_bp=min_confidence_bp,
+                min_tie_margin_bp=min_tie_margin_bp,
+            )
+            pipeline_kwargs: dict[str, object] = {
+                "entity_resolver": resolver,
+                "normalizer": DirtyRecordNormalizer(),
+                "quarantine_ledger": ledger,
+                "max_packet_bytes": settings.grac_ingestion_max_packet_bytes,
+                "max_batch_bytes": settings.grac_ingestion_max_batch_bytes,
+                "max_batch_records": settings.grac_ingestion_max_batch_records,
+                "allow_fuzzy": not args.no_fuzzy,
+            }
+            if authority_scope is not None and authority_scope.tenant_id is not None:
+                pipeline_kwargs["tenant_id"] = authority_scope.tenant_id
+            pipeline = IngestionAirlockPipeline(**pipeline_kwargs)  # type: ignore[arg-type]
 
-        report = _execute_cli_source(
-            args,
-            settings=settings,
-            pipeline=pipeline,
-            session=session,
-            authority_scope=authority_scope,
-        )
-        if report is None:
-            return 2
+            report = _execute_cli_source(
+                args,
+                settings=settings,
+                pipeline=pipeline,
+                session=session,
+                authority_scope=authority_scope,
+            )
+            if report is None:
+                return 2
+    except RuntimeError as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
+        return 2
 
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return 0

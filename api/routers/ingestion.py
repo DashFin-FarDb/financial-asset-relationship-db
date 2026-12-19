@@ -151,6 +151,17 @@ def _apply_private_cache_headers(response: Response) -> None:
         response.headers[header_name] = header_value
 
 
+def _require_scope_tenant_id(scope: ResourceAuthorityScope) -> str:
+    """Return the verified non-empty tenant ID from a tenant-private scope or fail closed with 403."""
+    if not scope.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Explicit current tenant binding required.",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        )
+    return scope.tenant_id
+
+
 _METADATA_PROPOSAL_EXACT_FIELDS: tuple[str, ...] = (
     "predicate_id",
     "subject_id",
@@ -600,12 +611,13 @@ async def ingest_json_batch(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
+    verified_tenant = _require_scope_tenant_id(base_scope)
     authority_scope = ResourceAuthorityScope.for_tenant(
-        tenant_id=base_scope.tenant_id or "",
+        tenant_id=verified_tenant,
         principal_id=base_scope.principal_id,
         classification_source=f"api:ingestion:batch:{safe_source}",
     )
-    idempotency_actor = f"{authority_scope.resource_class}:{authority_scope.tenant_id}:{authority_scope.principal_id}"
+    idempotency_actor = f"{authority_scope.resource_class}:{verified_tenant}:{authority_scope.principal_id}"
 
     try:
         normalized_idem_key = normalize_idempotency_key(idempotency_key)
@@ -619,7 +631,7 @@ async def ingest_json_batch(
     raw_bytes = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
     req_fingerprint = fingerprint_request(
         authority_scope.resource_class,
-        authority_scope.tenant_id or "",
+        verified_tenant,
         safe_source,
         str(dry_run),
         str(allow_fuzzy),
@@ -655,7 +667,7 @@ async def ingest_json_batch(
                 pipeline = build_runtime_pipeline(
                     session,
                     settings,
-                    tenant_id=authority_scope.tenant_id or "",
+                    tenant_id=verified_tenant,
                     allow_fuzzy=allow_fuzzy,
                     dry_run=dry_run,
                 )
@@ -721,8 +733,9 @@ async def ingest_ndjson_packet_stream(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
+    verified_tenant = _require_scope_tenant_id(base_scope)
     authority_scope = ResourceAuthorityScope.for_tenant(
-        tenant_id=base_scope.tenant_id or "",
+        tenant_id=verified_tenant,
         principal_id=base_scope.principal_id,
         classification_source=f"api:ingestion:stream:{safe_source}",
     )
@@ -740,7 +753,7 @@ async def ingest_ndjson_packet_stream(
             pipeline = build_runtime_pipeline(
                 session,
                 settings,
-                tenant_id=authority_scope.tenant_id or "",
+                tenant_id=verified_tenant,
                 allow_fuzzy=allow_fuzzy,
                 dry_run=dry_run,
             )
@@ -900,11 +913,12 @@ async def ingest_websocket_packets(
     )
 
     def _run_ws_packet_sync(packet_bytes: bytes, frame_scope: ResourceAuthorityScope) -> dict[str, object]:
+        frame_tenant = _require_scope_tenant_id(frame_scope)
         with _assertion_repository_session() as session:
             ws_pipeline = build_runtime_pipeline(
                 session,
                 settings,
-                tenant_id=frame_scope.tenant_id or "",
+                tenant_id=frame_tenant,
                 allow_fuzzy=allow_fuzzy,
             )
             outcome = ws_pipeline.ingest_raw_packet(
@@ -1013,12 +1027,13 @@ def stage_airlock_item(
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
     authority_scope = resolve_tenant_private_authority(
         principal,
-        classification_source=f"api:ingestion:staging:create:{payload.delivery_key}",
+        classification_source="api:ingestion:staging:create",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     try:
         create_req = AirlockStagingCreate(
-            tenant_id=authority_scope.tenant_id or "",
+            tenant_id=verified_tenant,
             delivery_key=payload.delivery_key,
             raw_packet_sha256=payload.raw_packet_sha256,
             source_id=payload.source_id,
@@ -1094,9 +1109,10 @@ def list_airlock_staging_items(
         classification_source="api:ingestion:staging:list",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     try:
         items, total = staging_repo.list_items(
-            tenant_id=authority_scope.tenant_id or "",
+            tenant_id=verified_tenant,
             state=state,
             limit=limit,
             offset=offset,
@@ -1124,11 +1140,12 @@ def get_airlock_staging_item(
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
     authority_scope = resolve_tenant_private_authority(
         principal,
-        classification_source=f"api:ingestion:staging:get:{staging_id}",
+        classification_source="api:ingestion:staging:get",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     try:
-        item = staging_repo.get_item(tenant_id=authority_scope.tenant_id or "", staging_id=staging_id)
+        item = staging_repo.get_item(tenant_id=verified_tenant, staging_id=staging_id)
     except Exception as exc:
         _raise_airlock_error(exc)
     if item is None:
@@ -1158,9 +1175,10 @@ def decide_airlock_staging_item(
     )
     authority_scope = resolve_tenant_private_authority(
         principal,
-        classification_source=f"api:ingestion:staging:decision:{staging_id}",
+        classification_source="api:ingestion:staging:decision",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     reviewer_role: AuthorityRole = "retractor" if payload.decision == "revoke" else "acceptor"
     reviewer_ctx = _authority_context(reviewer.username, reviewer_role, request)
     decision_handlers = {
@@ -1172,7 +1190,7 @@ def decide_airlock_staging_item(
     handler = decision_handlers[payload.decision]
     try:
         updated = handler(
-            tenant_id=authority_scope.tenant_id or "",
+            tenant_id=verified_tenant,
             staging_id=staging_id,
             reviewer_ctx=reviewer_ctx,
             rationale=payload.rationale,
@@ -1196,9 +1214,10 @@ def emit_airlock_staging_item(
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
     authority_scope = resolve_tenant_private_authority(
         principal,
-        classification_source=f"api:ingestion:staging:emit:{delivery_key}",
+        classification_source="api:ingestion:staging:emit",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     proposer_ctx = _authority_context(authority_scope.principal_id, "proposer", request)
 
     def _build_proposal(item: AirlockStagingItem, target_assertion_id: str) -> AssertionProposal:
@@ -1223,7 +1242,7 @@ def emit_airlock_staging_item(
         graph_repo = ScopedAssertionRepository(graph_session, authority_scope)
         try:
             emitted_item, assertion, event, action = staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id=authority_scope.tenant_id or "",
+                tenant_id=verified_tenant,
                 delivery_key=delivery_key,
                 proposal_builder=_build_proposal,
                 proposer_ctx=proposer_ctx,

@@ -19,7 +19,7 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 
-from src.config.settings import Settings
+from src.config.settings import Settings, get_settings
 from src.data.resource_authority import (
     RESERVED_TENANT_IDS,
     ResourceAccessDeniedError,
@@ -546,12 +546,15 @@ def resolve_operator_cli_tenant_authority(
     bound_tenant = normalize_canonical_tenant_id(matches[0])
     if bound_tenant != canonical_tenant:
         raise ResourceAccessDeniedError("CLI tenant_id does not match current server tenant binding")
-    try:
-        existing_user = get_user(clean_principal)
-    except Exception:
-        existing_user = None
-    if existing_user is not None and existing_user.disabled:
-        raise ResourceAccessDeniedError("CLI principal is disabled")
+    settings = get_settings()
+    auth_store_configured = bool((settings.database_url or "").strip())
+    if auth_store_configured:
+        try:
+            existing_user = get_user(clean_principal)
+        except Exception as exc:
+            raise ResourceAccessDeniedError("CLI authentication store lookup failed") from exc
+        if existing_user is not None and existing_user.disabled:
+            raise ResourceAccessDeniedError("CLI principal is disabled")
     return ResourceAuthorityScope.for_tenant(
         tenant_id=bound_tenant,
         principal_id=clean_principal,

@@ -12,8 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy import event as sql_event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -561,7 +560,7 @@ class TestAirlockStagingRepositorySQLite:
         both_entered = Event()
         ready = Barrier(2, action=both_entered.set)
 
-        @sql_event.listens_for(coordination, "before_cursor_execute")
+        @event.listens_for(coordination, "before_cursor_execute")
         def synchronize_writers(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
             """Require both workers to reach the staging write boundary before either can proceed."""
             if statement == "BEGIN IMMEDIATE":
@@ -653,14 +652,22 @@ class TestAirlockStagingRepositorySQLite:
                     expected_digest_sha256=_sha256(b"wrong-digest"),
                 )
 
-            # Wrong proposer actor must fail before touching graph_repo.
-            with pytest.raises(AirlockAuthorityError, match="does not match"):
+            # Wrong proposer actor (even with matching repository scope) must fail the staged-actor check.
+            impostor_repo = ScopedAssertionRepository(
+                graph_session,
+                ResourceAuthorityScope.for_tenant(
+                    tenant_id="tenant-alpha",
+                    principal_id="impostor-actor",
+                    classification_source="test:outbox:impostor",
+                ),
+            )
+            with pytest.raises(AirlockAuthorityError, match="staged upstream actor_id"):
                 staging_repo.emit_approved_to_grac(
                     tenant_id="tenant-alpha",
                     delivery_key="dk-outbox-42",
                     proposal_builder=_sample_proposal,
                     proposer_ctx=_proposer_ctx("impostor-actor"),
-                    graph_repo=graph_repo,
+                    graph_repo=impostor_repo,
                     commit_graph=graph_session.commit,
                 )
 
@@ -825,18 +832,19 @@ class TestAirlockStagingRepositorySQLite:
             tmp_path, tenant_id="tenant-alpha", principal_id="ingest-svc-alpha"
         )
         try:
-            # Reserved "default" tenant is rejected at staging boundary.
-            with pytest.raises(AirlockValidationError, match="reserved tenant_id"):
-                staging_repo.stage_item(
-                    AirlockStagingCreate(
-                        tenant_id="default",
-                        delivery_key="dk-default-forbidden",
-                        raw_packet_sha256=_sha256(b"default"),
-                        source_id="sec-13d",
-                        actor_id="ingest-svc-alpha",
-                        payload_metadata={},
+            # Reserved "default" and noncanonical / oversized tenant IDs are rejected at staging boundary.
+            for bad_tenant in ("default", "t" * 65, "bad tenant!"):
+                with pytest.raises(AirlockValidationError):
+                    staging_repo.stage_item(
+                        AirlockStagingCreate(
+                            tenant_id=bad_tenant,
+                            delivery_key=f"dk-bad-{len(bad_tenant)}",
+                            raw_packet_sha256=_sha256(b"default"),
+                            source_id="sec-13d",
+                            actor_id="ingest-svc-alpha",
+                            payload_metadata={},
+                        )
                     )
-                )
 
             staged = staging_repo.stage_item(
                 AirlockStagingCreate(

@@ -150,6 +150,8 @@ class TestGRACIngestionAirlockEndToEnd:
         assert read_resp.status_code == 200
         assert resp.headers.get("cache-control") == "no-store"
         assert "Authorization" in (resp.headers.get("vary") or "")
+        assert read_resp.headers.get("cache-control") == "no-store"
+        assert "Authorization" in (read_resp.headers.get("vary") or "")
         read_body = read_resp.json()
         assert read_body["state"] == "Proposed"
         assert read_body["confidence_status"] == "assessed"

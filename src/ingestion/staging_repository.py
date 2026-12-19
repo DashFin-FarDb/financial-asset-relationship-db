@@ -28,6 +28,7 @@ from src.data.resource_authority import (
     RESERVED_TENANT_IDS,
     ResourceAccessDeniedError,
     ResourceAuthorityConflictError,
+    normalize_canonical_tenant_id,
 )
 from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
 from src.data.scoped_assertion_repository import AuthorizedAssertionRead, ScopedAssertionRepository
@@ -103,11 +104,14 @@ def _require_utc(value: datetime | None, field_name: str) -> datetime:
 
 
 def _validate_staging_tenant_id(tenant_id: str) -> str:
-    """Validate bounded non-reserved ``tenant_id`` for ADR 0014 staging isolation."""
+    """Validate canonical non-reserved ``tenant_id`` matching ``ResourceAuthorityScope`` rules."""
     clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
     if clean_tenant.lower() in RESERVED_TENANT_IDS:
         raise AirlockValidationError("reserved tenant_id is not permitted")
-    return clean_tenant
+    try:
+        return normalize_canonical_tenant_id(clean_tenant)
+    except ResourceAccessDeniedError as exc:
+        raise AirlockValidationError("tenant_id must be a valid canonical tenant identifier") from exc
 
 
 def _orm_to_item(row: AirlockStagingItemORM) -> AirlockStagingItem:
@@ -549,7 +553,8 @@ class AirlockStagingRepository:
             raise AirlockAuthorityError("existing graph assertion lacks matching tenant-private authority")
         if existing_read.as_of.assertion.assertion_id != target_assertion_id:
             raise AirlockConflictError(
-                f"existing graph assertion identity does not match delivery target for delivery_key={item.delivery_key!r}"
+                f"existing graph assertion identity does not match delivery target "
+                f"for delivery_key={item.delivery_key!r}"
             )
         propose_event = existing_read.as_of.events[0]
         if propose_event.sequence != 1 or propose_event.to_state != "Proposed" or not propose_event.event_id:

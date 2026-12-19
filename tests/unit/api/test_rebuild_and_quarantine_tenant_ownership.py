@@ -433,7 +433,9 @@ class TestQuarantineLedgerTenantOwnership:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """IngestionAirlockPipeline stamps tenant_id on quarantined items and GET /api/ingestion/quarantine filters."""
-        client, _session_factory = router_db_setup
+        client, session_factory = router_db_setup
+        from src.data.resource_authority import ResourceAuthorityScope
+
         shared_ledger = QuarantineLedger()
         resolver = DeterministicEntityResolver(())
         proposer_ctx = build_proposer_authority_context("admin")
@@ -448,21 +450,34 @@ class TestQuarantineLedgerTenantOwnership:
             quarantine_ledger=shared_ledger,
             tenant_id="tenant-beta",
         )
+        alpha_scope = ResourceAuthorityScope.for_tenant(
+            tenant_id="tenant-alpha",
+            principal_id="admin",
+            classification_source="test:quarantine:alpha",
+        )
+        beta_scope = ResourceAuthorityScope.for_tenant(
+            tenant_id="tenant-beta",
+            principal_id="admin",
+            classification_source="test:quarantine:beta",
+        )
 
-        alpha_outcome = alpha_pipeline.ingest_raw_packet(
-            b"not-valid-json",
-            source_id="feed_alpha",
-            transport="rest_batch",
-            proposer_ctx=proposer_ctx,
-            session=None,
-        )
-        beta_outcome = beta_pipeline.ingest_raw_packet(
-            b"also-not-json",
-            source_id="feed_beta",
-            transport="rest_batch",
-            proposer_ctx=proposer_ctx,
-            session=None,
-        )
+        with session_scope(session_factory) as db_session:
+            alpha_outcome = alpha_pipeline.ingest_raw_packet(
+                b"not-valid-json",
+                source_id="feed_alpha",
+                transport="rest_batch",
+                proposer_ctx=proposer_ctx,
+                session=db_session,
+                authority_scope=alpha_scope,
+            )
+            beta_outcome = beta_pipeline.ingest_raw_packet(
+                b"also-not-json",
+                source_id="feed_beta",
+                transport="rest_batch",
+                proposer_ctx=proposer_ctx,
+                session=db_session,
+                authority_scope=beta_scope,
+            )
         assert alpha_outcome.outcome == "quarantined"
         assert beta_outcome.outcome == "quarantined"
 

@@ -29,9 +29,9 @@ from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
 from src.ingestion.pipeline import (
     IngestionAirlockPipeline,
     IngestionItemOutcome,
+    _default_metrics_recorder,
     build_proposer_authority_context,
 )
-from src.ingestion.quarantine import QuarantineLedger
 from src.ingestion.security import (
     DEFAULT_MAX_PACKET_BYTES,
     DEFAULT_REPLAY_WINDOW_SECONDS,
@@ -186,52 +186,64 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
         self.processed_outcomes: deque[IngestionItemOutcome] = deque(maxlen=1024)
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:  # noqa: ARG002
-        """Verify and process a single UDP datagram fail-closed."""
-        with self._session_provider() as session:
-            pipeline = self._pipeline_factory(session)
-            try:
-                key_id, data_bytes, data_dict = verify_and_extract_signed_packet_frame(
-                    data,
-                    secrets_by_id=self._secrets,
-                    replay_cache=self._replay_cache,
-                    max_packet_bytes=self._config.max_packet_bytes,
-                    replay_window_seconds=self._config.replay_window_seconds,
-                )
-            except IngestionSecurityError as exc:
-                target_ledger = QuarantineLedger() if self._dry_run else pipeline.quarantine_ledger
-                receipt = target_ledger.record(
-                    source_id="udp_unverified",
-                    transport="udp_packet",
-                    raw_packet_sha256=compute_raw_sha256(data),
-                    reason_code=exc.reason_code,
-                    diagnostics=exc.diagnostics,
-                    tenant_id=pipeline.tenant_id,
-                )
-                self.processed_outcomes.append(
-                    IngestionItemOutcome(
-                        outcome="quarantined",
-                        raw_packet_sha256=receipt.raw_packet_sha256,
-                        quarantine_receipt_id=receipt.receipt_id,
-                        quarantine_reason=receipt.reason_code,
-                    )
-                )
-                return
-
-            authority_scope, authority_error = _resolve_listener_authority_scope(
-                key_id=key_id,
-                dry_run=self._dry_run,
-                authority_resolver=self._authority_resolver,
+        """Verify HMAC signature and trusted source authority before opening any durable session or pipeline."""
+        try:
+            key_id, data_bytes, data_dict = verify_and_extract_signed_packet_frame(
+                data,
+                secrets_by_id=self._secrets,
+                replay_cache=self._replay_cache,
+                max_packet_bytes=self._config.max_packet_bytes,
+                replay_window_seconds=self._config.replay_window_seconds,
             )
-            if authority_error is not None:
+        except IngestionSecurityError as exc:
+            _default_metrics_recorder("udp_packet", "quarantined", exc.reason_code)
+            self.processed_outcomes.append(
+                IngestionItemOutcome(
+                    outcome="quarantined",
+                    raw_packet_sha256=compute_raw_sha256(data),
+                    quarantine_reason=exc.reason_code,
+                )
+            )
+            return
+
+        authority_scope, authority_error = _resolve_listener_authority_scope(
+            key_id=key_id,
+            dry_run=self._dry_run,
+            authority_resolver=self._authority_resolver,
+        )
+        if authority_error is not None:
+            _default_metrics_recorder("udp_packet", "quarantined", authority_error)
+            self.processed_outcomes.append(
+                IngestionItemOutcome(
+                    outcome="quarantined",
+                    raw_packet_sha256=compute_raw_sha256(data_bytes),
+                    quarantine_reason=authority_error,
+                )
+            )
+            return
+
+        with self._session_provider() as session:
+            if not self._dry_run and session is None:
+                _default_metrics_recorder("udp_packet", "quarantined", "invalid_packet_source_authority")
                 self.processed_outcomes.append(
                     IngestionItemOutcome(
                         outcome="quarantined",
                         raw_packet_sha256=compute_raw_sha256(data_bytes),
-                        quarantine_reason=authority_error,
+                        quarantine_reason="invalid_packet_source_authority",
                     )
                 )
                 return
-
+            pipeline = self._pipeline_factory(session)
+            if authority_scope is not None and authority_scope.tenant_id != pipeline.tenant_id:
+                _default_metrics_recorder("udp_packet", "quarantined", "invalid_packet_source_authority")
+                self.processed_outcomes.append(
+                    IngestionItemOutcome(
+                        outcome="quarantined",
+                        raw_packet_sha256=compute_raw_sha256(data_bytes),
+                        quarantine_reason="invalid_packet_source_authority",
+                    )
+                )
+                return
             proposer_ctx = build_proposer_authority_context(f"packet:{key_id}")
             outcome = pipeline.ingest_structured_record(
                 data_dict,
@@ -363,45 +375,51 @@ class SignedTCPPacketServer:
                     await writer.wait_closed()
 
     def _process_frame_sync(self, frame: bytes) -> dict[str, Any]:
-        with self._session_provider() as session:
-            pipeline = self._pipeline_factory(session)
-            try:
-                key_id, data_bytes, data_dict = verify_and_extract_signed_packet_frame(
-                    frame,
-                    secrets_by_id=self._secrets,
-                    replay_cache=self._replay_cache,
-                    max_packet_bytes=self._config.max_packet_bytes,
-                    replay_window_seconds=self._config.replay_window_seconds,
-                )
-            except IngestionSecurityError as exc:
-                target_ledger = QuarantineLedger() if self._dry_run else pipeline.quarantine_ledger
-                receipt = target_ledger.record(
-                    source_id="tcp_unverified",
-                    transport="tcp_packet",
-                    raw_packet_sha256=compute_raw_sha256(frame),
-                    reason_code=exc.reason_code,
-                    diagnostics=exc.diagnostics,
-                    tenant_id=pipeline.tenant_id,
-                )
-                return IngestionItemOutcome(
-                    outcome="quarantined",
-                    raw_packet_sha256=receipt.raw_packet_sha256,
-                    quarantine_receipt_id=receipt.receipt_id,
-                    quarantine_reason=receipt.reason_code,
-                ).to_dict()
-
-            authority_scope, authority_error = _resolve_listener_authority_scope(
-                key_id=key_id,
-                dry_run=self._dry_run,
-                authority_resolver=self._authority_resolver,
+        try:
+            key_id, data_bytes, data_dict = verify_and_extract_signed_packet_frame(
+                frame,
+                secrets_by_id=self._secrets,
+                replay_cache=self._replay_cache,
+                max_packet_bytes=self._config.max_packet_bytes,
+                replay_window_seconds=self._config.replay_window_seconds,
             )
-            if authority_error is not None:
+        except IngestionSecurityError as exc:
+            _default_metrics_recorder("tcp_packet", "quarantined", exc.reason_code)
+            return IngestionItemOutcome(
+                outcome="quarantined",
+                raw_packet_sha256=compute_raw_sha256(frame),
+                quarantine_reason=exc.reason_code,
+            ).to_dict()
+
+        authority_scope, authority_error = _resolve_listener_authority_scope(
+            key_id=key_id,
+            dry_run=self._dry_run,
+            authority_resolver=self._authority_resolver,
+        )
+        if authority_error is not None:
+            _default_metrics_recorder("tcp_packet", "quarantined", authority_error)
+            return IngestionItemOutcome(
+                outcome="quarantined",
+                raw_packet_sha256=compute_raw_sha256(data_bytes),
+                quarantine_reason=authority_error,
+            ).to_dict()
+
+        with self._session_provider() as session:
+            if not self._dry_run and session is None:
+                _default_metrics_recorder("tcp_packet", "quarantined", "invalid_packet_source_authority")
                 return IngestionItemOutcome(
                     outcome="quarantined",
                     raw_packet_sha256=compute_raw_sha256(data_bytes),
-                    quarantine_reason=authority_error,
+                    quarantine_reason="invalid_packet_source_authority",
                 ).to_dict()
-
+            pipeline = self._pipeline_factory(session)
+            if authority_scope is not None and authority_scope.tenant_id != pipeline.tenant_id:
+                _default_metrics_recorder("tcp_packet", "quarantined", "invalid_packet_source_authority")
+                return IngestionItemOutcome(
+                    outcome="quarantined",
+                    raw_packet_sha256=compute_raw_sha256(data_bytes),
+                    quarantine_reason="invalid_packet_source_authority",
+                ).to_dict()
             proposer_ctx = build_proposer_authority_context(f"packet:{key_id}")
             outcome = pipeline.ingest_structured_record(
                 data_dict,

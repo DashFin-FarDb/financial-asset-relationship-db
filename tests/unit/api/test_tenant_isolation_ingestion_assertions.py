@@ -147,6 +147,17 @@ class TestIngestionTenantIsolation:
         )
         assert beta_resp.status_code == 200
 
+        # Same actor rebound to a second tenant using the same Idempotency-Key + different payload must not collide.
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-beta,proposer_b:tenant-beta")
+        rebound_same_actor_token = _tenant_token("proposer_a", "tenant-beta")
+        rebound_resp = client.post(
+            "/api/ingestion/batches?source_id=idem_scope&dry_run=true",
+            json=beta_payload,
+            headers={**_headers(rebound_same_actor_token), "X-Tenant-ID": "tenant-beta", "Idempotency-Key": shared_key},
+        )
+        assert rebound_resp.status_code == 200
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-beta")
+
         # Same tenant + same username + same Idempotency-Key + different payload must still conflict (409).
         conflict_resp = client.post(
             "/api/ingestion/batches?source_id=idem_scope&dry_run=true",

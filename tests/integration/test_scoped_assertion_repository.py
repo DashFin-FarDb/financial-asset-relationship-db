@@ -28,6 +28,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, event, func, select, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.data.database import create_engine_from_url, create_session_factory, init_db
@@ -2395,7 +2396,7 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
             return _proposal(aid, proposition=f"PG outbox {item.delivery_key}")
 
         with pg.session_factory() as gs:
-            with pytest.raises((ValidationError, ConcurrencyConflict, AirlockConflictError)):
+            with pytest.raises(ValidationError, match="violated persistence integrity constraints") as rr_exc:
                 staging_repo.emit_approved_to_grac_with_outcome(
                     tenant_id="tenant-alpha",
                     delivery_key=dk_rr,
@@ -2404,6 +2405,7 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
                     graph_repo=ScopedAssertionRepository(gs, alpha_scope),
                     commit_graph=gs.commit,
                 )
+            assert isinstance(rr_exc.value.__cause__, IntegrityError)
             gs.rollback()
         rr_after_conflict = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_rr)
         assert rr_after_conflict is not None and rr_after_conflict.state == "APPROVED_PENDING_EMIT"

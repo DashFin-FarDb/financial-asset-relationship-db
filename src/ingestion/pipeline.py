@@ -283,18 +283,28 @@ class IngestionAirlockPipeline:
         session: Session | None,
         dry_run: bool,
     ) -> ResourceAuthorityScope | None:
-        """Fail closed before parsing or quarantine when durable ingestion lacks valid tenant-private authority."""
-        durable_write = (not dry_run) and (session is not None)
+        """Fail closed before parsing or quarantine when durable ingestion lacks authority or a DB session."""
+        if dry_run:
+            if authority_scope is None:
+                return None
+            scope = _require_tenant_private_scope(authority_scope)
+            if scope.tenant_id != self.tenant_id:
+                raise ResourceAccessDeniedError("Resource access denied")
+            scope.require_principal(proposer_ctx.actor_id)
+            return scope
+
         if authority_scope is None:
-            if durable_write:
-                raise ResourceAccessDeniedError(
-                    "Durable ingestion requires a verified tenant-private ResourceAuthorityScope"
-                )
-            return None
+            raise ResourceAccessDeniedError(
+                "Durable ingestion requires a verified tenant-private ResourceAuthorityScope"
+            )
         scope = _require_tenant_private_scope(authority_scope)
         if scope.tenant_id != self.tenant_id:
             raise ResourceAccessDeniedError("Resource access denied")
         scope.require_principal(proposer_ctx.actor_id)
+        if session is None:
+            raise ResourceAccessDeniedError(
+                "Durable ingestion requires an active database session (set dry_run=True for non-durable validation)"
+            )
         return scope
 
     def _quarantine(
