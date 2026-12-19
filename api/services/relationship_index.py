@@ -12,18 +12,16 @@ from weakref import WeakKeyDictionary
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from src.data.database import create_engine_from_url, create_session_factory
-from src.data.relationship_assertion_db_models import (
-    RelationshipAssertionORM,
-)
-from src.data.relationship_assertion_repository import PublishedProjectionRevision, RelationshipAssertionRepository
+from src.data.relationship_assertion_repository import PublishedProjectionRevision
 from src.data.relationship_projection_persistence import PersistedProjectionRevision
 from src.data.repository import session_scope
+from src.data.resource_authority import ResourceAuthorityIntegrityError
+from src.data.scoped_assertion_repository import ScopedSharedPublicationRepository
 from src.governance.relationship_assertion import ValidationError
 from src.governance.relationship_assertion_contract import PredicatesDocument, PredicateSpec, load_contract_bundle
 from src.logic.asset_graph import AssetRelationshipGraph
@@ -34,6 +32,7 @@ from ..graph_lifecycle_providers import (
     GraphPersistenceNonDurableError,
     GraphPersistenceNotConfiguredError,
     get_graph_lifecycle_settings,
+    is_explicit_dev_or_test_environment,
     resolve_durable_graph_persistence_url,
     resolve_hosted_graph_database_url,
 )
@@ -67,6 +66,7 @@ class _PersistenceRuntime:
 _cache_generation = _CacheGeneration()
 _persistence_runtime = _PersistenceRuntime()
 _runtime_graph_bindings: WeakKeyDictionary[AssetRelationshipGraph, str | None] = WeakKeyDictionary()
+_runtime_graph_publication_identities: WeakKeyDictionary[AssetRelationshipGraph, tuple[str, str]] = WeakKeyDictionary()
 
 
 class GovernanceMetadata(TypedDict):
@@ -179,6 +179,7 @@ def _reset_governance_persistence_runtime() -> None:
             engine.dispose()
     with _runtime_graph_bindings_lock:
         _runtime_graph_bindings.clear()
+        _runtime_graph_publication_identities.clear()
     _load_governed_relationship_snapshot.cache_clear()
     _load_bound_governed_relationship_snapshot.cache_clear()
     _load_governed_relationship_index.cache_clear()
@@ -189,30 +190,8 @@ def _assertion_predicates_for_edges(
     session: Session,
     published: PersistedProjectionRevision,
 ) -> dict[str, str]:
-    """Load the exact predicate owner for every assertion referenced by the revision."""
-    assertion_ids = sorted({edge.assertion_id for edge in published.revision.edges})
-    if not assertion_ids:
-        return {}
-
-    assertion_predicates: dict[str, str] = {}
-    for start in range(0, len(assertion_ids), _IN_CLAUSE_CHUNK_SIZE):
-        assertion_id_chunk = assertion_ids[start : start + _IN_CLAUSE_CHUNK_SIZE]
-        rows = (
-            session.execute(
-                select(RelationshipAssertionORM.id, RelationshipAssertionORM.predicate_id)
-                .where(RelationshipAssertionORM.id.in_(assertion_id_chunk))
-                .order_by(RelationshipAssertionORM.id)
-            )
-            .tuples()
-            .all()
-        )
-        for assertion_id, predicate_id in rows:
-            assertion_predicates[assertion_id] = predicate_id
-
-    missing = sorted(set(assertion_ids) - assertion_predicates.keys())
-    if missing:
-        raise ValidationError(f"published projection references missing assertions: {missing}")
-    return assertion_predicates
+    """Load the verified shared predicate owner for every assertion referenced by the revision."""
+    return ScopedSharedPublicationRepository.assertion_predicates_for_qualified_shared_edges(session, published)
 
 
 def _predicate_id_for_edge(
@@ -360,22 +339,26 @@ def _published_projection_context(
 
 
 def _latest_published_projection_binding_from_persistence() -> PublicationBinding | None:
-    """Return the shared latest ``(rebuild_job_id, revision_id, publication_id)`` version."""
+    """Return the shared latest qualified ``(rebuild_job_id, revision_id, publication_id)`` version."""
     try:
         with session_scope(_governance_session_factory()) as session:
-            repository = RelationshipAssertionRepository(session)
-            return repository.latest_published_projection_binding(_GRAC_CURRENT_PURPOSE)
+            return ScopedSharedPublicationRepository.latest_qualified_shared_publication_binding(
+                session,
+                _GRAC_CURRENT_PURPOSE,
+            )
     except GraphPersistenceInvalidUrlError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PERSISTENCE_MISCONFIGURED_DETAIL,
         ) from exc
-    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
-        # Optional governance persistence with no durable backing: callers already
-        # treat a missing publication binding as "omit optional governance metadata",
-        # so surface the same signal here instead of failing closed with a 503.
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError) as exc:
+        if not is_explicit_dev_or_test_environment(get_graph_lifecycle_settings()):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_GRAPH_PERSISTENCE_UNAVAILABLE_DETAIL,
+            ) from exc
         return None
-    except (ValidationError, PydanticValidationError) as exc:
+    except (ValidationError, PydanticValidationError, ResourceAuthorityIntegrityError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
@@ -390,11 +373,13 @@ def _latest_published_projection_binding_from_persistence() -> PublicationBindin
 def _published_projection_binding_for_rebuild_job_from_persistence(
     rebuild_job_id: str,
 ) -> tuple[str, str] | None:
-    """Return the successful publication bound to one rebuild job."""
+    """Return the qualified shared publication bound to one rebuild job."""
     try:
         with session_scope(_governance_session_factory()) as session:
-            repository = RelationshipAssertionRepository(session)
-            return repository.published_projection_binding_for_rebuild_job(rebuild_job_id)
+            return ScopedSharedPublicationRepository.qualified_shared_publication_binding_for_rebuild_job(
+                session,
+                rebuild_job_id,
+            )
     except GraphPersistenceInvalidUrlError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -403,9 +388,14 @@ def _published_projection_binding_for_rebuild_job_from_persistence(
     except (
         GraphPersistenceNotConfiguredError,
         GraphPersistenceNonDurableError,
-    ):
+    ) as exc:
+        if not is_explicit_dev_or_test_environment(get_graph_lifecycle_settings()):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_GRAPH_PERSISTENCE_UNAVAILABLE_DETAIL,
+            ) from exc
         return None
-    except (ValidationError, PydanticValidationError) as exc:
+    except (ValidationError, PydanticValidationError, ResourceAuthorityIntegrityError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
@@ -421,31 +411,46 @@ def _load_governed_relationship_snapshot_for_publication(
     revision_id: str,
     publication_id: str,
 ) -> PublishedRelationshipSnapshot:
-    """Load governed metadata and bindings for one immutable publication."""
+    """Load governed metadata and bindings for one qualified immutable shared publication."""
     try:
         with session_scope(_governance_session_factory()) as session:
-            repository = RelationshipAssertionRepository(session)
-            published = repository.get_published_projection(publication_id)
-            if published is None:
+            qualified = ScopedSharedPublicationRepository.qualify_shared_publication(
+                session,
+                publication_id,
+                fail_on_corrupt_metadata=True,
+            )
+            if qualified is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
                 )
+            published = qualified.published
             if published.persisted.revision_id != revision_id:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
                 )
             publication = _published_projection_context(published)
-            return _build_published_relationship_index(session, published.persisted, publication)
+            predicates = _load_contract_predicates()
+            return _published_relationship_snapshot(
+                published.persisted,
+                publication,
+                predicates,
+                qualified.assertion_predicates,
+            )
     except GraphPersistenceInvalidUrlError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PERSISTENCE_MISCONFIGURED_DETAIL,
         ) from exc
-    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError) as exc:
+        if not is_explicit_dev_or_test_environment(get_graph_lifecycle_settings()):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_GRAPH_PERSISTENCE_UNAVAILABLE_DETAIL,
+            ) from exc
         return PublishedRelationshipSnapshot(publication=None, governance_index={}, projection_bindings={})
-    except (ValidationError, PydanticValidationError) as exc:
+    except (ValidationError, PydanticValidationError, ResourceAuthorityIntegrityError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
@@ -458,23 +463,37 @@ def _load_governed_relationship_snapshot_for_publication(
 
 
 def _load_governed_relationship_snapshot_from_persistence() -> PublishedRelationshipSnapshot:
-    """Load latest governed metadata for unmanaged/test graph instances."""
+    """Load latest qualified shared governed metadata for dev/test unmanaged graph instances."""
     try:
         with session_scope(_governance_session_factory()) as session:
-            repository = RelationshipAssertionRepository(session)
-            published = repository.latest_published_projection_record(_GRAC_CURRENT_PURPOSE)
-            if published is None:
+            qualified = ScopedSharedPublicationRepository.latest_qualified_shared_publication_record(
+                session,
+                _GRAC_CURRENT_PURPOSE,
+            )
+            if qualified is None:
                 return PublishedRelationshipSnapshot(publication=None, governance_index={}, projection_bindings={})
+            published = qualified.published
             publication = _published_projection_context(published)
-            return _build_published_relationship_index(session, published.persisted, publication)
+            predicates = _load_contract_predicates()
+            return _published_relationship_snapshot(
+                published.persisted,
+                publication,
+                predicates,
+                qualified.assertion_predicates,
+            )
     except GraphPersistenceInvalidUrlError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PERSISTENCE_MISCONFIGURED_DETAIL,
         ) from exc
-    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError) as exc:
+        if not is_explicit_dev_or_test_environment(get_graph_lifecycle_settings()):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_GRAPH_PERSISTENCE_UNAVAILABLE_DETAIL,
+            ) from exc
         return PublishedRelationshipSnapshot(publication=None, governance_index={}, projection_bindings={})
-    except (ValidationError, PydanticValidationError) as exc:
+    except (ValidationError, PydanticValidationError, ResourceAuthorityIntegrityError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
@@ -513,10 +532,20 @@ def _runtime_graph_publication_binding(graph: AssetRelationshipGraph) -> tuple[b
 def register_runtime_graph_publication_binding(
     graph: AssetRelationshipGraph,
     rebuild_job_id: str | None,
+    *,
+    publication_id: str | None = None,
+    revision_id: str | None = None,
 ) -> None:
-    """Retain the publication binding captured with a lifecycle-managed graph."""
+    """Retain the publication binding captured atomically with a lifecycle-managed graph."""
     with _runtime_graph_bindings_lock:
-        _runtime_graph_bindings[graph] = rebuild_job_id
+        try:
+            _runtime_graph_bindings[graph] = rebuild_job_id
+            if publication_id is not None and revision_id is not None:
+                _runtime_graph_publication_identities[graph] = (revision_id, publication_id)
+            else:
+                _runtime_graph_publication_identities.pop(graph, None)
+        except TypeError:
+            return
 
 
 @lru_cache(maxsize=4)
@@ -561,10 +590,22 @@ def load_governed_relationship_snapshot(graph: AssetRelationshipGraph) -> Publis
     """Return publication envelope, governed index, and persisted edge bindings for ``graph``."""
     managed, rebuild_job_id = _runtime_graph_publication_binding(graph)
     generation = _current_cache_generation()
+    settings = get_graph_lifecycle_settings()
+    dev_or_test = is_explicit_dev_or_test_environment(settings)
     if not managed:
+        if not dev_or_test:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
+            )
         return _load_governed_relationship_snapshot(graph, generation)
 
     if rebuild_job_id is None:
+        if not dev_or_test:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Graph publication synchronization is pending",
+            )
         try:
             _resolve_governance_persistence_url()
         except GraphPersistenceInvalidUrlError as exc:
@@ -585,6 +626,13 @@ def load_governed_relationship_snapshot(graph: AssetRelationshipGraph) -> Publis
         )
 
     revision_id, publication_id = binding
+    with _runtime_graph_bindings_lock:
+        expected_identity = _runtime_graph_publication_identities.get(graph)
+    if expected_identity is not None and expected_identity != (revision_id, publication_id):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_GRAPH_PUBLICATION_INCONSISTENT_DETAIL,
+        )
 
     return _load_bound_governed_relationship_snapshot(
         revision_id,

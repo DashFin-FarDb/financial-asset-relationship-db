@@ -31,11 +31,12 @@ from src.data.database import (
 from src.data.relationship_assertion_repository import (
     EvidenceRecord,
     RegisterEvidenceRequest,
-    RelationshipAssertionRepository,
     RepositoryTransitionRequest,
 )
 from src.data.repository import AssetGraphRepository, session_scope
+from src.data.resource_authority import ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext
 
 UTC = timezone.utc
@@ -118,7 +119,15 @@ def test_backend_contract_matches_frontend_fixtures(
         execution_id = "exec-wire-contract-001"
         graph_repo.mark_rebuild_job_running(job_id, execution_id)
 
-        assertion_repo = RelationshipAssertionRepository(session)
+        shared_proposer_scope = ResourceAuthorityScope.for_platform_shared(
+            principal_id="proposer-wire",
+            classification_source="test:wire_contract:propose",
+        )
+        shared_determiner_scope = ResourceAuthorityScope.for_platform_shared(
+            principal_id="determiner-wire",
+            classification_source="test:wire_contract:accept",
+        )
+        proposer_repo = ScopedAssertionRepository(session, shared_proposer_scope)
         proposal = AssertionProposal(
             assertion_id="as-wire-1",
             predicate_id=PREDICATE_ID,
@@ -138,7 +147,7 @@ def test_backend_contract_matches_frontend_fixtures(
             policy_version="grac.v1-policy",
             correlation_id="corr-wire-propose",
         )
-        assertion_repo.propose(proposal, proposer_ctx, event_id="ev-wire-propose")
+        proposer_repo.propose(proposal, proposer_ctx, event_id="ev-wire-propose")
 
         evidence_record = EvidenceRecord(
             evidence_id="evd-wire-1",
@@ -149,7 +158,7 @@ def test_backend_contract_matches_frontend_fixtures(
             custody_id="custody-wire-1",
             recorded_at=now - timedelta(hours=2),
         )
-        assertion_repo.register_evidence(
+        proposer_repo.register_evidence(
             RegisterEvidenceRequest(
                 assertion_id="as-wire-1",
                 evidence=evidence_record,
@@ -165,7 +174,7 @@ def test_backend_contract_matches_frontend_fixtures(
             policy_version="grac.v1-policy",
             correlation_id="corr-wire-accept",
         )
-        assertion_repo.transition(
+        ScopedAssertionRepository(session, shared_determiner_scope).transition(
             RepositoryTransitionRequest(
                 assertion_id="as-wire-1",
                 to_state="Accepted",
@@ -289,13 +298,13 @@ def test_backend_contract_matches_frontend_fixtures(
     assert payload_503 == fixture_503
 
 
-def test_published_edge_explanation_fails_closed_interim_c4_until_c6(
+def test_published_edge_explanation_fails_closed_for_unknown_or_invalid_credentials(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reset_wire_runtime,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Interim C4-3B: published-edge explanation fails closed with uniform 404 after credential/header checks."""
+    """C6: unknown/unqualified published-edge explanations fail closed with uniform 404 and strict optional auth."""
     db_file = tmp_path / "wire_contract_interim_c4.db"
     db_url = f"sqlite:///{db_file}"
 

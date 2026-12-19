@@ -12,18 +12,27 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
 
 from src.data.relationship_assertion_repository import (
     AuthorizedAssertionRead,
+    FinalizeProjectionPublicationRequest,
+    PersistedProjectionRevision,
+    ProjectionSourceSnapshot,
+    PublishedProjectionRevision,
+    QualifiedPublishedEdgeExplanation,
+    QualifiedSharedPublication,
     RegisterEvidenceRequest,
     RelationshipAssertionRepository,
     RepositoryTransitionRequest,
     ScopedIngestProposalRequest,
     SupersedeAtomicRequest,
+    UnprovableGovernedScopeContinuityError,
 )
-from src.data.resource_authority import ResourceAuthorityScope
+from src.data.resource_authority import ResourceAccessDeniedError, ResourceAuthorityScope
+from src.data.resource_authority_db_models import RESOURCE_CLASS_SHARED
 from src.governance.relationship_assertion import (
     Assertion,
     AssertionEvent,
@@ -33,6 +42,10 @@ from src.governance.relationship_assertion import (
     EvidenceRecord,
     LifecycleState,
 )
+from src.logic.relationship_projection import GovernedScope
+
+if TYPE_CHECKING:
+    from src.logic.asset_graph import AssetRelationshipGraph
 
 
 class ScopedAssertionRepository:
@@ -150,4 +163,166 @@ class ScopedAssertionRepository:
         )
 
 
-__all__ = ["AuthorizedAssertionRead", "ScopedAssertionRepository", "ScopedIngestProposalRequest"]
+class ScopedSharedPublicationRepository:
+    """Narrow read-source and publication-only facade for authorized shared GRAC projections (Stage C6).
+
+    Unlike ``ScopedAssertionRepository``, this class exposes ZERO assertion or
+    evidence creation/mutation methods so operational rebuild/publication paths
+    cannot write or reclassify governed assertion/evidence records.
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        authority: ResourceAuthorityScope,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        """Bind a SQLAlchemy session and a mandatory platform-shared ``ResourceAuthorityScope``."""
+        if not isinstance(authority, ResourceAuthorityScope):
+            raise TypeError("ScopedSharedPublicationRepository requires a verified ResourceAuthorityScope")
+        if authority.resource_class != RESOURCE_CLASS_SHARED or authority.tenant_id is not None:
+            raise ResourceAccessDeniedError("Shared resource authority required")
+        self._authority = authority
+        self._raw = RelationshipAssertionRepository(session, clock=clock)
+
+    @property
+    def authority(self) -> ResourceAuthorityScope:
+        """Return the immutable platform-shared scope bound to this publication facade."""
+        return self._authority
+
+    def load_shared_projection_source_snapshot(
+        self,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> ProjectionSourceSnapshot:
+        """Load all lifecycle states of authorized shared assertions and verified shared dependencies."""
+        return self._raw._load_shared_projection_source_snapshot(  # noqa: SLF001
+            self._authority,
+            cancel_check=cancel_check,
+        )
+
+    def latest_qualified_shared_scopes(self, purpose: str) -> tuple[GovernedScope, ...]:
+        """Return established prior governed scopes after proving unbroken shared lineage."""
+        return self._raw._latest_qualified_shared_scopes(purpose, self._authority)  # noqa: SLF001
+
+    def next_publication_time(self, purpose: str) -> datetime:
+        """Return a monotonic database-derived timestamp ordered after prior successful publications."""
+        return self._raw._next_shared_publication_time(purpose, self._authority)  # noqa: SLF001
+
+    def finalize_projection_publication(
+        self,
+        request: FinalizeProjectionPublicationRequest,
+        *,
+        pre_success_check: Callable[[], None],
+        pre_commit_check: Callable[[], None],
+    ) -> PublishedProjectionRevision:
+        """Atomically persist one shared candidate revision, succeed its job, and publish it."""
+        return self._raw._finalize_shared_projection_publication(  # noqa: SLF001
+            request,
+            self._authority,
+            pre_success_check=pre_success_check,
+            pre_commit_check=pre_commit_check,
+        )
+
+    @classmethod
+    def qualify_shared_publication(
+        cls,
+        session: Session,
+        publication_id: str,
+        *,
+        persisted_graph: AssetRelationshipGraph | None = None,
+        fail_on_corrupt_metadata: bool = True,
+        clock: Callable[[], datetime] | None = None,
+    ) -> QualifiedSharedPublication | None:
+        """Qualify one attested succeeded publication against shared lineage and canonical replay."""
+        return RelationshipAssertionRepository(session, clock=clock)._qualify_shared_publication(  # noqa: SLF001
+            publication_id,
+            persisted_graph=persisted_graph,
+            fail_on_corrupt_metadata=fail_on_corrupt_metadata,
+        )
+
+    @classmethod
+    def get_qualified_shared_published_edge_explanation(
+        cls,
+        session: Session,
+        publication_id: str,
+        projection_edge_id: str,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> QualifiedPublishedEdgeExplanation | None:
+        """Authorization-first lookup of one qualified shared published edge and bitemporal explanation."""
+        return RelationshipAssertionRepository(  # noqa: SLF001
+            session,
+            clock=clock,
+        )._get_qualified_shared_published_edge_explanation(
+            publication_id,
+            projection_edge_id,
+        )
+
+    @classmethod
+    def latest_qualified_shared_publication_binding(
+        cls,
+        session: Session,
+        purpose: str,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> tuple[str, str, str] | None:
+        """Return ``(rebuild_job_id, revision_id, publication_id)`` only when latest publication qualifies."""
+        return RelationshipAssertionRepository(  # noqa: SLF001
+            session,
+            clock=clock,
+        )._latest_qualified_shared_publication_binding(purpose)
+
+    @classmethod
+    def qualified_shared_publication_binding_for_rebuild_job(
+        cls,
+        session: Session,
+        rebuild_job_id: str,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> tuple[str, str] | None:
+        """Return ``(revision_id, publication_id)`` for ``rebuild_job_id`` only when it qualifies."""
+        return RelationshipAssertionRepository(  # noqa: SLF001
+            session,
+            clock=clock,
+        )._qualified_shared_publication_binding_for_rebuild_job(rebuild_job_id)
+
+    @classmethod
+    def latest_qualified_shared_publication_record(
+        cls,
+        session: Session,
+        purpose: str,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> QualifiedSharedPublication | None:
+        """Load and qualify the latest succeeded publication record for ``purpose``."""
+        return RelationshipAssertionRepository(  # noqa: SLF001
+            session,
+            clock=clock,
+        )._latest_qualified_shared_publication_record(purpose)
+
+    @classmethod
+    def assertion_predicates_for_qualified_shared_edges(
+        cls,
+        session: Session,
+        persisted: PersistedProjectionRevision,
+        *,
+        clock: Callable[[], datetime] | None = None,
+    ) -> dict[str, str]:
+        """Load verified shared ``assertion_id -> predicate_id`` owners for ``persisted`` edges."""
+        return RelationshipAssertionRepository(  # noqa: SLF001
+            session,
+            clock=clock,
+        )._assertion_predicates_for_qualified_shared_edges(persisted)
+
+
+__all__ = [
+    "AuthorizedAssertionRead",
+    "QualifiedPublishedEdgeExplanation",
+    "QualifiedSharedPublication",
+    "ScopedAssertionRepository",
+    "ScopedIngestProposalRequest",
+    "ScopedSharedPublicationRepository",
+    "UnprovableGovernedScopeContinuityError",
+]

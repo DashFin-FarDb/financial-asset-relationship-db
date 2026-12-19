@@ -721,18 +721,13 @@ def test_bitemporal_bounds_validation_422_and_out_of_bounds_404_carry_cache_head
 
 
 @pytest.mark.unit
-def test_published_edge_explanation_fails_closed_interim_c4_without_graph_query(
+def test_published_edge_explanation_uniform_404_and_no_store_headers_for_unknown_publication(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Decision C4-3B: published-edge explanation returns uniform 404 without querying graph DB until C6."""
+    """C6: unknown/unqualified published-edge explanations return uniform 404 with no-store/Vary for all callers."""
     monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "admin")
     get_settings.cache_clear()
-    monkeypatch.setattr(
-        assertions_router,
-        "_assertion_repository_session",
-        lambda: pytest.fail("interim C4-3B must fail closed without touching the graph store"),
-    )
 
     for hdrs in (
         {"Origin": "http://localhost:3000"},

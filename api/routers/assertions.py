@@ -16,6 +16,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
@@ -33,7 +34,10 @@ from src.data.resource_authority import (
     ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
 )
-from src.data.scoped_assertion_repository import ScopedAssertionRepository
+from src.data.scoped_assertion_repository import (
+    ScopedAssertionRepository,
+    ScopedSharedPublicationRepository,
+)
 from src.governance.relationship_assertion import (
     AssertionAsOf,
     AssertionEvent,
@@ -62,7 +66,10 @@ from ..assertion_models import (
     AssertionReadResponse,
     AssertionSuccessorProposalRequest,
     AssertionSupersessionRequest,
+    PublishedAssertionBundleResponse,
     PublishedEdgeExplanationResponse,
+    PublishedProjectionContextResponse,
+    PublishedProjectionEdgeResponse,
 )
 from ..auth import (
     enforce_assertion_proposer_rbac,
@@ -209,6 +216,7 @@ _ACCESS_DENIED_DETAIL = "Access denied."
 _ASSERTION_NOT_FOUND_DETAIL = "Assertion not found."
 _RESOURCE_AUTHORITY_INTEGRITY_DETAIL = "Resource authority verification failed."
 _PUBLICATION_EDGE_NOT_FOUND_DETAIL = "unknown publication_id or projection_edge_id"
+_PUBLICATION_INCONSISTENT_DETAIL = "Graph publication metadata is inconsistent"
 _DOMAIN_ERROR_STATUSES: dict[type[Exception], int] = {
     ConcurrencyConflict: status.HTTP_409_CONFLICT,
     SupersessionCycle: status.HTTP_409_CONFLICT,
@@ -743,12 +751,8 @@ def get_assertion_history(
     "/api/publications/{publication_id}/edges/{projection_edge_id}/explanation",
     openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA,
     responses={
-        404: {
-            "description": (
-                "Publication or edge not found (interim fail-closed C4-3B until C6 establishes "
-                "approved shared publication authority)."
-            )
-        }
+        404: {"description": "Publication or edge not found or not authorized for shared disclosure."},
+        503: {"description": "Qualified publication metadata is inconsistent or persistence is unavailable."},
     },
 )
 def get_published_edge_explanation(
@@ -757,10 +761,49 @@ def get_published_edge_explanation(
     request: Request,
     principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
 ) -> PublishedEdgeExplanationResponse:
-    """Fail closed with uniform 404 after credential/header checks until C6 establishes shared publication authority."""
-    del publication_id, projection_edge_id
+    """Return the redacted public explanation/history for one qualified attested shared publication edge."""
     resolve_read_authority(principal, request=request, settings=get_settings(), operation="publication_explanation")
-    raise HTTPException(
-        status_code=status.HTTP_404_NOT_FOUND,
-        detail=_PUBLICATION_EDGE_NOT_FOUND_DETAIL,
-    )
+    with _assertion_repository_session(operation="publication_explanation", request=request) as session:
+        try:
+            result = ScopedSharedPublicationRepository.get_qualified_shared_published_edge_explanation(
+                session,
+                publication_id,
+                projection_edge_id,
+            )
+            if result is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=_PUBLICATION_EDGE_NOT_FOUND_DETAIL,
+                )
+            published = result.published
+            published_edge = result.edge
+            if len(published.persisted.edge_ids) != len(published.persisted.revision.edges):
+                raise ValidationError("edge_ids length must match revision.edges")
+
+            authorized_assertion = result.authorized_assertion
+            return PublishedEdgeExplanationResponse(
+                publication=PublishedProjectionContextResponse.from_source(published),
+                edge=PublishedProjectionEdgeResponse(
+                    projection_edge_id=projection_edge_id,
+                    source=published_edge.source_id,
+                    target=published_edge.target_id,
+                    relationship_type=published_edge.edge_type,
+                    strength=published_edge.strength,
+                    direction=published_edge.direction,
+                    assertion_id=published_edge.assertion_id,
+                ),
+                assertion=PublishedAssertionBundleResponse(
+                    explanation=_assertion_read_response(
+                        authorized_assertion.as_of,
+                        authorized_assertion.evidence_by_id,
+                    ),
+                    history=_assertion_history_response(authorized_assertion.as_of),
+                ),
+            )
+        except HTTPException:
+            raise
+        except (ValidationError, PydanticValidationError, ResourceAuthorityIntegrityError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_PUBLICATION_INCONSISTENT_DETAIL,
+            ) from exc

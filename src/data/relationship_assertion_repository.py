@@ -7,19 +7,21 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import NoReturn, cast
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, NoReturn, cast
 from uuid import uuid4
 
 from sqlalchemy import func, select, text, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from src.data.db_models import RebuildJobORM
+from src.data.db_models import AssetORM, RebuildJobORM
 from src.data.relationship_assertion_db_models import (
     RelationshipAssertionEventORM,
     RelationshipAssertionEvidenceORM,
     RelationshipAssertionORM,
     RelationshipEvidenceORM,
+    RelationshipProjectionEdgeORM,
     RelationshipProjectionPublicationORM,
     RelationshipProjectionRevisionORM,
 )
@@ -27,6 +29,7 @@ from src.data.relationship_projection_persistence import (
     PersistedProjectionRevision,
     PersistProjectionRequest,
     ProjectionRevisionStore,
+    _deserialize_governed_scopes,
 )
 from src.data.resource_authority import (
     ResourceAccessDeniedError,
@@ -36,6 +39,7 @@ from src.data.resource_authority import (
     ResourceClass,
 )
 from src.data.resource_authority_db_models import (
+    RESOURCE_CLASS_SHARED,
     RESOURCE_CLASS_TENANT_PRIVATE,
     AssertionResourceAuthorityORM,
     EvidenceResourceAuthorityORM,
@@ -59,6 +63,12 @@ from src.governance.relationship_assertion import (
     ValidationError,
     Visibility,
 )
+from src.governance.relationship_assertion_contract import (
+    CONTRACT_VERSION,
+    PredicatesDocument,
+    PredicateSpec,
+    load_contract_bundle,
+)
 from src.governance.relationship_assertion_lifecycle import (
     EvidenceRegistrationPlan,
     SupersedePlan,
@@ -78,14 +88,28 @@ from src.governance.relationship_assertion_lifecycle import (
     validate_proposal,
 )
 from src.logic.reconciliation_engine import RebuildCancelledError
-from src.logic.relationship_projection import GovernedScope, ProjectionEdge
+from src.logic.relationship_projection import (
+    PROJECTOR_VERSION,
+    GovernedScope,
+    ProjectionEdge,
+    ProjectionError,
+    ProjectionRevision,
+    ProjectRequest,
+    canonicalize_governed_scopes,
+    project,
+)
 from src.logic.snapshot_attestation import ATTESTATION_VERSION_V1, ATTESTATION_VERSION_V2
+
+if TYPE_CHECKING:
+    from src.logic.asset_graph import AssetRelationshipGraph
 
 UTC = timezone.utc
 _SUPERSESSION_LOCK_NAMESPACE = 0x46415244
 _SUPERSESSION_LOCK_RESOURCE = 0x47524143
 _IN_CLAUSE_CHUNK_SIZE = 400
 _AUTHORITY_INTEGRITY_ERROR_DETAIL = "Resource authority verification failed"
+_SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$", flags=re.ASCII)
+_SUPPORTED_ATTESTATION_VERSIONS = frozenset({ATTESTATION_VERSION_V1, ATTESTATION_VERSION_V2})
 
 __all__ = [
     "AuthorizedAssertionRead",
@@ -94,15 +118,66 @@ __all__ = [
     "PersistedProjectionRevision",
     "ProjectionSourceSnapshot",
     "PublishedProjectionRevision",
+    "QualifiedPublishedEdgeExplanation",
+    "QualifiedSharedPublication",
     "RegisterEvidenceRequest",
     "RelationshipAssertionRepository",
     "RepositoryTransitionRequest",
     "ScopedIngestProposalRequest",
     "SupersedeAtomicRequest",
+    "UnprovableGovernedScopeContinuityError",
 ]
 
 
 _SUPPORTED_PG_READ_ISOLATIONS = frozenset({"repeatable read", "serializable"})
+
+
+class UnprovableGovernedScopeContinuityError(ResourceAuthorityIntegrityError):
+    """Raised when prior governed scopes lack provable authorized shared lineage."""
+
+
+@dataclass(frozen=True, slots=True)
+class QualifiedSharedPublication:
+    """Authority- and lineage-verified shared projection publication with edge predicate owners."""
+
+    published: PublishedProjectionRevision
+    assertion_predicates: Mapping[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class QualifiedPublishedEdgeExplanation:
+    """Authority-verified published shared edge paired with its bitemporal assertion view."""
+
+    published: PublishedProjectionRevision
+    edge: ProjectionEdge
+    projection_edge_id: str
+    authorized_assertion: AuthorizedAssertionRead
+
+
+@dataclass(frozen=True, slots=True)
+class _LineagePublicationEntry:
+    """One chronological succeeded publication record inspected during lineage qualification."""
+
+    publication: RelationshipProjectionPublicationORM
+    revision_row: RelationshipProjectionRevisionORM
+    job: RebuildJobORM
+    edge_rows: tuple[RelationshipProjectionEdgeORM, ...]
+    edges: tuple[ProjectionEdge, ...]
+    governed_scopes: tuple[GovernedScope, ...]
+    effective_at: datetime
+    known_at: datetime
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _SharedSnapshotIndex:
+    """Indexed coherent snapshot of authorized shared assertions, events, links, and evidence."""
+
+    assertions_by_id: Mapping[str, Assertion]
+    events_by_assertion: Mapping[str, tuple[AssertionEvent, ...]]
+    links_by_assertion: Mapping[str, tuple[EvidenceLink, ...]]
+    evidence_by_id: Mapping[str, EvidenceRecord]
+    invalid_dependency_assertions: frozenset[str]
 
 
 def _chunked_ids(values: Sequence[str]) -> Iterator[Sequence[str]]:
@@ -1621,6 +1696,1011 @@ class RelationshipAssertionRepository:
             snapshot_sha256=request.snapshot_sha256,
             snapshot_attestation_version=request.snapshot_attestation_version,
         )
+
+    @staticmethod
+    def _require_shared_publication_authority(authority: ResourceAuthorityScope) -> None:
+        """Require a verified platform-shared scope for shared projection/publication operations."""
+        if (
+            not isinstance(authority, ResourceAuthorityScope)
+            or authority.resource_class != RESOURCE_CLASS_SHARED
+            or authority.tenant_id is not None
+        ):
+            raise ResourceAccessDeniedError("Shared resource authority required")
+
+    @staticmethod
+    def _publication_has_valid_attestation(
+        publication: RelationshipProjectionPublicationORM,
+        job: RebuildJobORM,
+    ) -> bool:
+        """Return True iff publication and succeeded rebuild job carry matching valid attestation metadata."""
+        pub_exec = publication.execution_id
+        job_exec = job.execution_id
+        if not isinstance(pub_exec, str) or not pub_exec.strip() or pub_exec != job_exec:
+            return False
+        pub_digest = publication.snapshot_sha256
+        if (
+            not isinstance(pub_digest, str)
+            or _SHA256_HEX_PATTERN.fullmatch(pub_digest) is None
+            or job.snapshot_sha256 != pub_digest
+        ):
+            return False
+        pub_ver = publication.snapshot_attestation_version
+        return pub_ver in _SUPPORTED_ATTESTATION_VERSIONS and job.snapshot_attestation_version == pub_ver
+
+    @staticmethod
+    def _edge_from_orm(row: RelationshipProjectionEdgeORM) -> ProjectionEdge:
+        """Map one ``RelationshipProjectionEdgeORM`` row to its frozen domain ``ProjectionEdge``."""
+        return ProjectionEdge(
+            source_id=row.source_id,
+            target_id=row.target_id,
+            edge_type=row.edge_type,
+            strength=row.strength,
+            direction=row.direction,
+            assertion_id=row.assertion_id,
+        )
+
+    def _load_shared_events_for_snapshot(
+        self,
+        shared_ids: Sequence[str],
+        shared_id_set: frozenset[str],
+        *,
+        cancel_check: Callable[[], bool] | None,
+    ) -> list[AssertionEvent]:
+        """Load events for authorized shared assertions and fail closed on non-shared successors."""
+        events: list[AssertionEvent] = []
+        for chunk in _chunked_ids(shared_ids):
+            _check_rebuild_cancelled(cancel_check)
+            event_rows = (
+                self._session.execute(
+                    select(RelationshipAssertionEventORM)
+                    .where(RelationshipAssertionEventORM.assertion_id.in_(chunk))
+                    .order_by(
+                        RelationshipAssertionEventORM.assertion_id,
+                        RelationshipAssertionEventORM.sequence,
+                        RelationshipAssertionEventORM.id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for event_row in event_rows:
+                _check_rebuild_cancelled(cancel_check)
+                event = _event_from_orm(event_row)
+                if event.successor_assertion_id is not None and event.successor_assertion_id not in shared_id_set:
+                    raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+                events.append(event)
+        events.sort(key=lambda item: (item.assertion_id, item.sequence, item.event_id))
+        return events
+
+    def _load_verified_shared_evidence_for_snapshot(
+        self,
+        evidence_ids: Sequence[str],
+        *,
+        cancel_check: Callable[[], bool] | None,
+    ) -> list[EvidenceRecord]:
+        """Verify shared authority for every linked evidence ID before loading parent evidence rows."""
+        if not evidence_ids:
+            return []
+        verified_evidence_ids: set[str] = set()
+        for chunk in _chunked_ids(evidence_ids):
+            _check_rebuild_cancelled(cancel_check)
+            binding_rows = (
+                self._session.execute(
+                    select(EvidenceResourceAuthorityORM).where(EvidenceResourceAuthorityORM.evidence_id.in_(chunk))
+                )
+                .scalars()
+                .all()
+            )
+            for ev_binding in binding_rows:
+                if ev_binding.resource_class != RESOURCE_CLASS_SHARED or ev_binding.owner_tenant_id is not None:
+                    raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+                verified_evidence_ids.add(ev_binding.evidence_id)
+        if len(verified_evidence_ids) != len(evidence_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+
+        evidence: list[EvidenceRecord] = []
+        for chunk in _chunked_ids(evidence_ids):
+            _check_rebuild_cancelled(cancel_check)
+            ev_rows = (
+                self._session.execute(
+                    select(RelationshipEvidenceORM)
+                    .where(RelationshipEvidenceORM.id.in_(chunk))
+                    .order_by(RelationshipEvidenceORM.id)
+                )
+                .scalars()
+                .all()
+            )
+            for ev_row in ev_rows:
+                _check_rebuild_cancelled(cancel_check)
+                evidence.append(_evidence_from_orm(ev_row))
+        if len(evidence) != len(evidence_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+        evidence.sort(key=lambda item: item.evidence_id)
+        return evidence
+
+    def _load_shared_projection_source_snapshot(
+        self,
+        authority: ResourceAuthorityScope,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> ProjectionSourceSnapshot:
+        """Load all lifecycle states of authorized shared assertions and verified shared dependencies."""
+        self._require_shared_publication_authority(authority)
+        self._ensure_coherent_read_snapshot()
+
+        _check_rebuild_cancelled(cancel_check)
+        assertion_rows = (
+            self._session.execute(
+                select(RelationshipAssertionORM)
+                .join(
+                    AssertionResourceAuthorityORM,
+                    AssertionResourceAuthorityORM.assertion_id == RelationshipAssertionORM.id,
+                )
+                .where(AssertionResourceAuthorityORM.resource_class == RESOURCE_CLASS_SHARED)
+                .where(AssertionResourceAuthorityORM.owner_tenant_id.is_(None))
+                .order_by(RelationshipAssertionORM.id)
+            )
+            .scalars()
+            .all()
+        )
+        assertions = []
+        for row in assertion_rows:
+            _check_rebuild_cancelled(cancel_check)
+            assertions.append(_fix_assertion_mapping(row))
+
+        shared_ids = sorted(assertion.assertion_id for assertion in assertions)
+        if not shared_ids:
+            return ProjectionSourceSnapshot(assertions=(), events=(), evidence=(), evidence_links=())
+
+        events = self._load_shared_events_for_snapshot(
+            shared_ids,
+            frozenset(shared_ids),
+            cancel_check=cancel_check,
+        )
+
+        evidence_links: list[EvidenceLink] = []
+        for chunk in _chunked_ids(shared_ids):
+            _check_rebuild_cancelled(cancel_check)
+            link_rows = (
+                self._session.execute(
+                    select(RelationshipAssertionEvidenceORM)
+                    .where(RelationshipAssertionEvidenceORM.assertion_id.in_(chunk))
+                    .order_by(
+                        RelationshipAssertionEvidenceORM.assertion_id,
+                        RelationshipAssertionEvidenceORM.evidence_id,
+                        RelationshipAssertionEvidenceORM.id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for link_row in link_rows:
+                _check_rebuild_cancelled(cancel_check)
+                evidence_links.append(_link_from_orm(link_row))
+        evidence_links.sort(key=lambda item: (item.assertion_id, item.evidence_id, item.link_id))
+
+        evidence_ids = sorted({link.evidence_id for link in evidence_links})
+        evidence = self._load_verified_shared_evidence_for_snapshot(evidence_ids, cancel_check=cancel_check)
+
+        _check_rebuild_cancelled(cancel_check)
+        return ProjectionSourceSnapshot(
+            assertions=tuple(assertions),
+            events=tuple(events),
+            evidence=tuple(evidence),
+            evidence_links=tuple(evidence_links),
+        )
+
+    def _next_shared_publication_time(
+        self,
+        purpose: str,
+        authority: ResourceAuthorityScope,
+    ) -> datetime:
+        """Return a monotonic database-derived publication timestamp under verified shared authority."""
+        self._require_shared_publication_authority(authority)
+        return self.next_publication_time(purpose)
+
+    def _finalize_shared_projection_publication(
+        self,
+        request: FinalizeProjectionPublicationRequest,
+        authority: ResourceAuthorityScope,
+        *,
+        pre_success_check: Callable[[], None],
+        pre_commit_check: Callable[[], None],
+    ) -> PublishedProjectionRevision:
+        """Atomically persist one shared candidate revision, succeed its job, and publish it."""
+        self._require_shared_publication_authority(authority)
+        return self.finalize_projection_publication(
+            request,
+            pre_success_check=pre_success_check,
+            pre_commit_check=pre_commit_check,
+        )
+
+    def _load_shared_snapshot_index(self) -> _SharedSnapshotIndex:
+        """Load indexed authorized shared assertions, events, links, and shared evidence in one snapshot."""
+        assertion_rows = (
+            self._session.execute(
+                select(RelationshipAssertionORM)
+                .join(
+                    AssertionResourceAuthorityORM,
+                    AssertionResourceAuthorityORM.assertion_id == RelationshipAssertionORM.id,
+                )
+                .where(AssertionResourceAuthorityORM.resource_class == RESOURCE_CLASS_SHARED)
+                .where(AssertionResourceAuthorityORM.owner_tenant_id.is_(None))
+                .order_by(RelationshipAssertionORM.id)
+            )
+            .scalars()
+            .all()
+        )
+        assertions_by_id: dict[str, Assertion] = {row.id: _fix_assertion_mapping(row) for row in assertion_rows}
+        shared_ids = sorted(assertions_by_id)
+        if not shared_ids:
+            return _SharedSnapshotIndex(
+                assertions_by_id={},
+                events_by_assertion={},
+                links_by_assertion={},
+                evidence_by_id={},
+                invalid_dependency_assertions=frozenset(),
+            )
+
+        events_map: dict[str, list[AssertionEvent]] = {aid: [] for aid in shared_ids}
+        for chunk in _chunked_ids(shared_ids):
+            ev_rows = (
+                self._session.execute(
+                    select(RelationshipAssertionEventORM)
+                    .where(RelationshipAssertionEventORM.assertion_id.in_(chunk))
+                    .order_by(
+                        RelationshipAssertionEventORM.assertion_id,
+                        RelationshipAssertionEventORM.sequence,
+                        RelationshipAssertionEventORM.id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ev_row in ev_rows:
+                events_map[ev_row.assertion_id].append(_event_from_orm(ev_row))
+
+        links_map: dict[str, list[EvidenceLink]] = {aid: [] for aid in shared_ids}
+        referenced_evidence_ids: set[str] = set()
+        for chunk in _chunked_ids(shared_ids):
+            link_rows = (
+                self._session.execute(
+                    select(RelationshipAssertionEvidenceORM)
+                    .where(RelationshipAssertionEvidenceORM.assertion_id.in_(chunk))
+                    .order_by(
+                        RelationshipAssertionEvidenceORM.assertion_id,
+                        RelationshipAssertionEvidenceORM.evidence_id,
+                        RelationshipAssertionEvidenceORM.id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for link_row in link_rows:
+                link = _link_from_orm(link_row)
+                links_map[link.assertion_id].append(link)
+                referenced_evidence_ids.add(link.evidence_id)
+
+        shared_evidence_ids: set[str] = set()
+        sorted_ev_ids = sorted(referenced_evidence_ids)
+        for chunk in _chunked_ids(sorted_ev_ids):
+            binding_rows = (
+                self._session.execute(
+                    select(EvidenceResourceAuthorityORM).where(EvidenceResourceAuthorityORM.evidence_id.in_(chunk))
+                )
+                .scalars()
+                .all()
+            )
+            for binding in binding_rows:
+                if binding.resource_class == RESOURCE_CLASS_SHARED and binding.owner_tenant_id is None:
+                    shared_evidence_ids.add(binding.evidence_id)
+
+        evidence_by_id: dict[str, EvidenceRecord] = {}
+        for chunk in _chunked_ids(sorted(shared_evidence_ids)):
+            parent_rows = (
+                self._session.execute(
+                    select(RelationshipEvidenceORM)
+                    .where(RelationshipEvidenceORM.id.in_(chunk))
+                    .order_by(RelationshipEvidenceORM.id)
+                )
+                .scalars()
+                .all()
+            )
+            for parent_row in parent_rows:
+                evidence_by_id[parent_row.id] = _evidence_from_orm(parent_row)
+
+        return _SharedSnapshotIndex(
+            assertions_by_id=assertions_by_id,
+            events_by_assertion={aid: tuple(items) for aid, items in events_map.items()},
+            links_by_assertion={aid: tuple(items) for aid, items in links_map.items()},
+            evidence_by_id=evidence_by_id,
+            invalid_dependency_assertions=frozenset(),
+        )
+
+    @staticmethod
+    def _assertion_dependencies_valid_as_of(
+        assertion_id: str,
+        known_at: datetime,
+        snapshot_index: _SharedSnapshotIndex,
+    ) -> bool:
+        """Verify all successor events and evidence links visible at ``known_at`` are verified shared."""
+        if assertion_id not in snapshot_index.assertions_by_id:
+            return False
+        for event in snapshot_index.events_by_assertion.get(assertion_id, ()):
+            if event.recorded_at <= known_at and event.successor_assertion_id is not None:
+                if event.successor_assertion_id not in snapshot_index.assertions_by_id:
+                    return False
+        for link in snapshot_index.links_by_assertion.get(assertion_id, ()):
+            if link.recorded_at <= known_at:
+                record = snapshot_index.evidence_by_id.get(link.evidence_id)
+                if record is None or record.recorded_at > known_at:
+                    return False
+        return True
+
+    @classmethod
+    def _canonical_shared_witness_predicate(
+        cls,
+        entry: _LineagePublicationEntry,
+        edge: ProjectionEdge,
+        snapshot_index: _SharedSnapshotIndex,
+        predicates: PredicatesDocument,
+    ) -> str | None:
+        """Verify ``edge`` is a canonically derived authorized shared witness at ``entry``'s exact bounds."""
+        assertion = snapshot_index.assertions_by_id.get(edge.assertion_id)
+        if assertion is None:
+            return None
+        scope = GovernedScope(purpose=entry.revision_row.purpose, predicate_id=assertion.predicate_id)
+        if scope not in entry.governed_scopes:
+            return None
+        if not cls._assertion_dependencies_valid_as_of(assertion.assertion_id, entry.known_at, snapshot_index):
+            return None
+        events = tuple(
+            ev
+            for ev in snapshot_index.events_by_assertion.get(assertion.assertion_id, ())
+            if ev.recorded_at <= entry.known_at
+        )
+        links = tuple(
+            lk
+            for lk in snapshot_index.links_by_assertion.get(assertion.assertion_id, ())
+            if lk.recorded_at <= entry.known_at
+        )
+        evidence = tuple(snapshot_index.evidence_by_id[eid] for eid in sorted({lk.evidence_id for lk in links}))
+        try:
+            witness_revision = project(
+                ProjectRequest(
+                    assertions=(assertion,),
+                    events=events,
+                    evidence=evidence,
+                    evidence_links=links,
+                    predicate_registry=predicates,
+                    purpose=entry.revision_row.purpose,
+                    effective_at=entry.effective_at,
+                    known_at=entry.known_at,
+                    previously_published_scopes=(),
+                )
+            )
+        except (ProjectionError, ValidationError):
+            return None
+        if len(witness_revision.edges) != 1 or witness_revision.edges[0] != edge:
+            return None
+        return assertion.predicate_id
+
+    def _load_chronological_lineage_entries(
+        self,
+        purpose: str,
+        *,
+        fail_on_corrupt_metadata: bool = True,
+    ) -> list[_LineagePublicationEntry] | None:
+        """Load all succeeded publications for ``purpose`` in deterministic chronological order."""
+        rows = self._session.execute(
+            select(
+                RelationshipProjectionPublicationORM,
+                RelationshipProjectionRevisionORM,
+                RebuildJobORM,
+            )
+            .join(
+                RelationshipProjectionRevisionORM,
+                RelationshipProjectionRevisionORM.id == RelationshipProjectionPublicationORM.revision_id,
+            )
+            .join(
+                RebuildJobORM,
+                RebuildJobORM.job_id == RelationshipProjectionPublicationORM.rebuild_job_id,
+            )
+            .where(RelationshipProjectionRevisionORM.purpose == purpose)
+            .where(RebuildJobORM.status == "succeeded")
+            .order_by(
+                RelationshipProjectionPublicationORM.published_at.asc(),
+                RelationshipProjectionPublicationORM.rebuild_job_id.asc(),
+                RelationshipProjectionPublicationORM.id.asc(),
+            )
+        ).all()
+
+        if not rows:
+            return []
+
+        seen_job_ids: set[str] = set()
+        revision_ids: list[str] = []
+        for pub, rev_row, job in rows:
+            if pub.rebuild_job_id in seen_job_ids:
+                if fail_on_corrupt_metadata:
+                    raise ValidationError(
+                        f"published projection has impossible cardinality for rebuild job {pub.rebuild_job_id}"
+                    )
+                return None
+            seen_job_ids.add(pub.rebuild_job_id)
+            pub_exec = pub.execution_id
+            if not isinstance(pub_exec, str) or not pub_exec.strip() or pub_exec != job.execution_id:
+                if fail_on_corrupt_metadata:
+                    raise ValidationError("published projection execution_id does not match succeeded rebuild job")
+                return None
+            revision_ids.append(rev_row.id)
+
+        edges_by_revision: dict[str, list[RelationshipProjectionEdgeORM]] = {rid: [] for rid in revision_ids}
+        for chunk in _chunked_ids(sorted(set(revision_ids))):
+            edge_rows = (
+                self._session.execute(
+                    select(RelationshipProjectionEdgeORM)
+                    .where(RelationshipProjectionEdgeORM.revision_id.in_(chunk))
+                    .order_by(
+                        RelationshipProjectionEdgeORM.revision_id,
+                        RelationshipProjectionEdgeORM.source_id,
+                        RelationshipProjectionEdgeORM.target_id,
+                        RelationshipProjectionEdgeORM.edge_type,
+                        RelationshipProjectionEdgeORM.strength,
+                        RelationshipProjectionEdgeORM.direction,
+                        RelationshipProjectionEdgeORM.assertion_id,
+                        RelationshipProjectionEdgeORM.id,
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for edge_row in edge_rows:
+                edges_by_revision[edge_row.revision_id].append(edge_row)
+
+        entries: list[_LineagePublicationEntry] = []
+        for pub, rev_row, job in rows:
+            effective_at = _as_utc(rev_row.effective_at)
+            known_at = _as_utc(rev_row.known_at)
+            created_at = _as_utc(rev_row.created_at)
+            if effective_at is None or known_at is None or created_at is None:
+                if fail_on_corrupt_metadata:
+                    raise ValidationError("projection revision timestamps missing")
+                return None
+            try:
+                governed_scopes = _deserialize_governed_scopes(rev_row.governed_scopes, rev_row.purpose)
+            except ValidationError:
+                if fail_on_corrupt_metadata:
+                    raise
+                return None
+            rev_edge_rows = tuple(edges_by_revision.get(rev_row.id, ()))
+            edges = tuple(self._edge_from_orm(erow) for erow in rev_edge_rows)
+            entries.append(
+                _LineagePublicationEntry(
+                    publication=pub,
+                    revision_row=rev_row,
+                    job=job,
+                    edge_rows=rev_edge_rows,
+                    edges=edges,
+                    governed_scopes=governed_scopes,
+                    effective_at=effective_at,
+                    known_at=known_at,
+                    created_at=created_at,
+                )
+            )
+        return entries
+
+    def _latest_qualified_shared_scopes(
+        self,
+        purpose: str,
+        authority: ResourceAuthorityScope,
+    ) -> tuple[GovernedScope, ...]:
+        """Compute established prior scopes with strict fail-closed lineage continuity (C6-5A)."""
+        self._require_shared_publication_authority(authority)
+        self._ensure_coherent_read_snapshot()
+
+        entries = self._load_chronological_lineage_entries(purpose, fail_on_corrupt_metadata=True)
+        if not entries:
+            return ()
+
+        _contract, predicates, _transitions = load_contract_bundle()
+        snapshot_index = self._load_shared_snapshot_index()
+
+        prior_scopes: set[GovernedScope] = set()
+        provable_scopes: set[GovernedScope] = set()
+        for entry in entries:
+            prior_scopes.update(entry.governed_scopes)
+            for edge in entry.edges:
+                witness_predicate = self._canonical_shared_witness_predicate(entry, edge, snapshot_index, predicates)
+                if witness_predicate is not None:
+                    provable_scopes.add(GovernedScope(purpose=purpose, predicate_id=witness_predicate))
+
+        unproven_scopes = prior_scopes - provable_scopes
+        if unproven_scopes:
+            raise UnprovableGovernedScopeContinuityError(
+                "Historical governed-scope continuity cannot be proven from authorized shared lineage"
+            )
+        return canonicalize_governed_scopes(tuple(prior_scopes), purpose)
+
+    @staticmethod
+    def _verify_persisted_graph_agrees_with_revision(
+        persisted_graph: AssetRelationshipGraph,
+        revision: ProjectionRevision,
+        predicates: PredicatesDocument,
+    ) -> bool:
+        """Verify actual persisted graph relationships match ``revision`` on every governed edge type."""
+        predicates_by_id: dict[str, PredicateSpec] = {spec.id: spec for spec in predicates.predicates}
+        governed_edge_types: set[str] = set()
+        for scope in revision.governed_scopes:
+            spec = predicates_by_id.get(scope.predicate_id)
+            if spec is None or scope.purpose != revision.purpose or spec.projection.purpose != revision.purpose:
+                return False
+            governed_edge_types.add(spec.projection.edge_type)
+
+        asset_ids = frozenset(persisted_graph.assets)
+        expected_governed: list[tuple[str, str, str, float]] = []
+        for edge in revision.edges:
+            if edge.source_id not in asset_ids or edge.target_id not in asset_ids:
+                return False
+            if edge.edge_type not in governed_edge_types:
+                return False
+            try:
+                strength = float(Decimal(edge.strength))
+            except (InvalidOperation, ValueError):
+                return False
+            expected_governed.append((edge.source_id, edge.target_id, edge.edge_type, strength))
+            if edge.direction == "bidirectional":
+                expected_governed.append((edge.target_id, edge.source_id, edge.edge_type, strength))
+
+        actual_governed: list[tuple[str, str, str, float]] = [
+            (source_id, target_id, rel_type, float(strength))
+            for source_id, rels in persisted_graph.relationships.items()
+            for target_id, rel_type, strength in rels
+            if rel_type in governed_edge_types
+        ]
+        expected_governed.sort()
+        actual_governed.sort()
+        return actual_governed == expected_governed
+
+    def _resolve_replay_asset_universe(
+        self,
+        entry: _LineagePublicationEntry,
+        *,
+        persisted_graph: AssetRelationshipGraph | None,
+        is_latest_publication: bool,
+    ) -> tuple[bool, frozenset[str] | None]:
+        """Resolve asset universe for canonical replay; return ``(valid, asset_ids_or_none)``."""
+        edge_endpoints = {edge.source_id for edge in entry.edges} | {edge.target_id for edge in entry.edges}
+        if persisted_graph is not None:
+            asset_ids = frozenset(persisted_graph.assets)
+            return edge_endpoints.issubset(asset_ids), asset_ids
+        db_asset_ids = frozenset(self._session.execute(select(AssetORM.id)).scalars().all())
+        if not db_asset_ids:
+            return True, None
+        if is_latest_publication:
+            return edge_endpoints.issubset(db_asset_ids), db_asset_ids
+        return True, db_asset_ids | edge_endpoints
+
+    def _verify_canonical_revision_replay(
+        self,
+        entry: _LineagePublicationEntry,
+        *,
+        prior_scopes: frozenset[GovernedScope],
+        snapshot_index: _SharedSnapshotIndex,
+        predicates: PredicatesDocument,
+        persisted_graph: AssetRelationshipGraph | None,
+        is_latest_publication: bool,
+    ) -> bool:
+        """Rerun the frozen projector at exact recorded bounds and compare the complete canonical revision."""
+        purpose = entry.revision_row.purpose
+        registered_purposes = {spec.projection.purpose for spec in predicates.predicates}
+        if purpose not in registered_purposes:
+            return not entry.edges and not entry.governed_scopes and not prior_scopes
+
+        if (
+            entry.revision_row.contract_version != CONTRACT_VERSION
+            or entry.revision_row.projector_version != PROJECTOR_VERSION
+        ):
+            return False
+
+        universe_valid, asset_ids = self._resolve_replay_asset_universe(
+            entry,
+            persisted_graph=persisted_graph,
+            is_latest_publication=is_latest_publication,
+        )
+        if not universe_valid:
+            return False
+
+        eligible_assertions: list[Assertion] = []
+        eligible_events: list[AssertionEvent] = []
+        eligible_links: list[EvidenceLink] = []
+        eligible_evidence_ids: set[str] = set()
+        for aid, assertion in sorted(snapshot_index.assertions_by_id.items()):
+            if asset_ids is not None and (
+                assertion.subject_id not in asset_ids or assertion.object_id not in asset_ids
+            ):
+                continue
+            as_of_events = [
+                ev for ev in snapshot_index.events_by_assertion.get(aid, ()) if ev.recorded_at <= entry.known_at
+            ]
+            if as_of_events and not self._assertion_dependencies_valid_as_of(aid, entry.known_at, snapshot_index):
+                return False
+            eligible_assertions.append(assertion)
+            eligible_events.extend(as_of_events)
+            for link in snapshot_index.links_by_assertion.get(aid, ()):
+                if link.recorded_at <= entry.known_at:
+                    eligible_links.append(link)
+                    eligible_evidence_ids.add(link.evidence_id)
+
+        eligible_evidence = tuple(snapshot_index.evidence_by_id[eid] for eid in sorted(eligible_evidence_ids))
+        ordered_prior_scopes = tuple(sorted(prior_scopes, key=lambda scope: (scope.purpose, scope.predicate_id)))
+        try:
+            canonical = project(
+                ProjectRequest(
+                    assertions=tuple(eligible_assertions),
+                    events=tuple(eligible_events),
+                    evidence=eligible_evidence,
+                    evidence_links=tuple(eligible_links),
+                    predicate_registry=predicates,
+                    purpose=purpose,
+                    effective_at=entry.effective_at,
+                    known_at=entry.known_at,
+                    contract_version=CONTRACT_VERSION,
+                    previously_published_scopes=ordered_prior_scopes,
+                    projector_version=PROJECTOR_VERSION,
+                )
+            )
+        except (ProjectionError, ValidationError):
+            return False
+
+        return (
+            canonical.edges == entry.edges
+            and canonical.governed_scopes == entry.governed_scopes
+            and canonical.edge_set_hash == entry.revision_row.edge_set_hash
+            and canonical.projection_hash == entry.revision_row.projection_hash
+        )
+
+    def _evaluate_target_in_lineage(
+        self,
+        entries: Sequence[_LineagePublicationEntry],
+        publication_id: str,
+        purpose: str,
+        snapshot_index: _SharedSnapshotIndex,
+        predicates: PredicatesDocument,
+    ) -> tuple[_LineagePublicationEntry, frozenset[GovernedScope], frozenset[GovernedScope], dict[str, str]] | None:
+        """Walk chronological lineage through ``publication_id`` and verify every target edge is a canonical witness."""
+        prior_scopes: set[GovernedScope] = set()
+        provable_scopes: set[GovernedScope] = set()
+        for entry in entries:
+            if entry.publication.id == publication_id:
+                edge_predicates: dict[str, str] = {}
+                for edge in entry.edges:
+                    witness_predicate = self._canonical_shared_witness_predicate(
+                        entry,
+                        edge,
+                        snapshot_index,
+                        predicates,
+                    )
+                    if witness_predicate is None:
+                        return None
+                    provable_scopes.add(GovernedScope(purpose=purpose, predicate_id=witness_predicate))
+                    edge_predicates[edge.assertion_id] = witness_predicate
+                return entry, frozenset(prior_scopes), frozenset(provable_scopes), edge_predicates
+
+            for edge in entry.edges:
+                witness_predicate = self._canonical_shared_witness_predicate(
+                    entry,
+                    edge,
+                    snapshot_index,
+                    predicates,
+                )
+                if witness_predicate is not None:
+                    provable_scopes.add(GovernedScope(purpose=purpose, predicate_id=witness_predicate))
+            prior_scopes.update(entry.governed_scopes)
+        return None
+
+    def _qualify_shared_publication(
+        self,
+        publication_id: str,
+        *,
+        persisted_graph: AssetRelationshipGraph | None = None,
+        fail_on_corrupt_metadata: bool = True,
+    ) -> QualifiedSharedPublication | None:
+        """Qualify one succeeded attested publication against full shared lineage and canonical replay."""
+        self._ensure_coherent_read_snapshot()
+
+        target_row = self._session.execute(
+            select(
+                RelationshipProjectionPublicationORM,
+                RelationshipProjectionRevisionORM,
+                RebuildJobORM,
+            )
+            .join(
+                RelationshipProjectionRevisionORM,
+                RelationshipProjectionRevisionORM.id == RelationshipProjectionPublicationORM.revision_id,
+            )
+            .join(
+                RebuildJobORM,
+                RebuildJobORM.job_id == RelationshipProjectionPublicationORM.rebuild_job_id,
+            )
+            .where(RelationshipProjectionPublicationORM.id == publication_id)
+            .where(RebuildJobORM.status == "succeeded")
+        ).first()
+        if target_row is None:
+            return None
+
+        target_pub, target_rev, target_job = target_row
+        if not self._publication_has_valid_attestation(target_pub, target_job):
+            return None
+
+        entries = self._load_chronological_lineage_entries(
+            target_rev.purpose,
+            fail_on_corrupt_metadata=fail_on_corrupt_metadata,
+        )
+        if not entries:
+            return None
+
+        _contract, predicates, _transitions = load_contract_bundle()
+        snapshot_index = self._load_shared_snapshot_index()
+        evaluated = self._evaluate_target_in_lineage(
+            entries,
+            publication_id,
+            target_rev.purpose,
+            snapshot_index,
+            predicates,
+        )
+        if evaluated is None:
+            return None
+        target_entry, target_prior_scopes, target_provable_scopes, target_assertion_predicates = evaluated
+
+        target_scopes_set = set(target_entry.governed_scopes)
+        if not target_prior_scopes.issubset(target_scopes_set) or not target_scopes_set.issubset(
+            target_provable_scopes
+        ):
+            return None
+
+        is_latest = entries[-1].publication.id == publication_id
+        if not self._verify_canonical_revision_replay(
+            target_entry,
+            prior_scopes=target_prior_scopes,
+            snapshot_index=snapshot_index,
+            predicates=predicates,
+            persisted_graph=persisted_graph,
+            is_latest_publication=is_latest,
+        ):
+            return None
+
+        revision = ProjectionRevision(
+            purpose=target_entry.revision_row.purpose,
+            effective_at=target_entry.effective_at,
+            known_at=target_entry.known_at,
+            contract_version=target_entry.revision_row.contract_version,
+            projector_version=target_entry.revision_row.projector_version,
+            edge_set_hash=target_entry.revision_row.edge_set_hash,
+            projection_hash=target_entry.revision_row.projection_hash,
+            edges=target_entry.edges,
+            governed_scopes=target_entry.governed_scopes,
+        )
+        if persisted_graph is not None and not self._verify_persisted_graph_agrees_with_revision(
+            persisted_graph,
+            revision,
+            predicates,
+        ):
+            return None
+
+        published_at = _as_utc(target_entry.publication.published_at)
+        if published_at is None:
+            if fail_on_corrupt_metadata:
+                raise ValidationError("published projection published_at is required")
+            return None
+
+        persisted = PersistedProjectionRevision(
+            revision_id=target_entry.revision_row.id,
+            created_at=target_entry.created_at,
+            revision=revision,
+            edge_ids=tuple(edge_row.id for edge_row in target_entry.edge_rows),
+        )
+        published = PublishedProjectionRevision(
+            persisted=persisted,
+            publication_id=target_entry.publication.id,
+            rebuild_job_id=target_entry.publication.rebuild_job_id,
+            execution_id=self._require_publication_execution_id(target_entry.publication.execution_id),
+            published_at=published_at,
+            snapshot_sha256=target_entry.publication.snapshot_sha256,
+            snapshot_attestation_version=target_entry.publication.snapshot_attestation_version,
+        )
+        return QualifiedSharedPublication(
+            published=published,
+            assertion_predicates=target_assertion_predicates,
+        )
+
+    def _get_qualified_shared_published_edge_explanation(
+        self,
+        publication_id: str,
+        projection_edge_id: str,
+    ) -> QualifiedPublishedEdgeExplanation | None:
+        """Authorization-first lookup of one qualified shared published edge and its bitemporal explanation.
+
+        Malformed metadata that prevents establishing shared authority or scope lineage fails closed
+        as ``None`` (uniform HTTP 404) so inaccessible publications cannot be distinguished from
+        nonexistent publications via HTTP 503.
+        """
+        self._ensure_coherent_read_snapshot()
+
+        target_row = self._session.execute(
+            select(
+                RelationshipProjectionPublicationORM,
+                RelationshipProjectionRevisionORM,
+                RebuildJobORM,
+            )
+            .join(
+                RelationshipProjectionRevisionORM,
+                RelationshipProjectionRevisionORM.id == RelationshipProjectionPublicationORM.revision_id,
+            )
+            .join(
+                RebuildJobORM,
+                RebuildJobORM.job_id == RelationshipProjectionPublicationORM.rebuild_job_id,
+            )
+            .where(RelationshipProjectionPublicationORM.id == publication_id)
+            .where(RebuildJobORM.status == "succeeded")
+        ).first()
+        if target_row is None:
+            return None
+        publication, revision_row, job = target_row
+        if not self._publication_has_valid_attestation(publication, job):
+            return None
+
+        requested_edge_row = self._session.execute(
+            select(RelationshipProjectionEdgeORM)
+            .where(RelationshipProjectionEdgeORM.revision_id == revision_row.id)
+            .where(RelationshipProjectionEdgeORM.id == projection_edge_id)
+        ).scalar_one_or_none()
+        if requested_edge_row is None:
+            return None
+
+        # Pre-check shared authority for ALL referenced assertions before parsing governed_scopes
+        # or performing integrity checks that could otherwise distinguish hidden resources via 503.
+        all_assertion_ids = sorted(
+            set(
+                self._session.execute(
+                    select(RelationshipProjectionEdgeORM.assertion_id).where(
+                        RelationshipProjectionEdgeORM.revision_id == revision_row.id
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        )
+        if not all_assertion_ids:
+            return None
+        authorized_shared_count = 0
+        for chunk in _chunked_ids(all_assertion_ids):
+            authorized_shared_count += self._session.execute(
+                select(func.count())
+                .select_from(AssertionResourceAuthorityORM)
+                .where(AssertionResourceAuthorityORM.assertion_id.in_(chunk))
+                .where(AssertionResourceAuthorityORM.resource_class == RESOURCE_CLASS_SHARED)
+                .where(AssertionResourceAuthorityORM.owner_tenant_id.is_(None))
+            ).scalar_one()
+        if authorized_shared_count != len(all_assertion_ids):
+            return None
+
+        # Fail closed as None (404) if malformed lineage/scope metadata prevents proving authorization.
+        qualified = self._qualify_shared_publication(publication_id, fail_on_corrupt_metadata=False)
+        if qualified is None:
+            return None
+
+        published = qualified.published
+        if len(published.persisted.edge_ids) != len(published.persisted.revision.edges):
+            raise ValidationError("edge_ids length must match revision.edges")
+
+        edge_match = next(
+            (
+                edge
+                for eid, edge in zip(published.persisted.edge_ids, published.persisted.revision.edges, strict=True)
+                if eid == projection_edge_id
+            ),
+            None,
+        )
+        if edge_match is None:
+            return None
+
+        shared_read_scope = ResourceAuthorityScope.for_platform_shared(
+            principal_id="system:shared_publication_disclosure",
+            classification_source=f"publication:{publication_id}:edge:{projection_edge_id}",
+        )
+        authorized_assertion = self._get_as_of_with_authority(
+            edge_match.assertion_id,
+            known_at=published.persisted.revision.known_at,
+            effective_at=published.persisted.revision.effective_at,
+            authority_scopes=(shared_read_scope,),
+            include_evidence_payloads=True,
+        )
+        if authorized_assertion is None:
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+
+        return QualifiedPublishedEdgeExplanation(
+            published=published,
+            edge=edge_match,
+            projection_edge_id=projection_edge_id,
+            authorized_assertion=authorized_assertion,
+        )
+
+    def _latest_qualified_shared_publication_record(
+        self,
+        purpose: str,
+    ) -> QualifiedSharedPublication | None:
+        """Load and qualify the latest succeeded publication for ``purpose``, failing closed if unqualified."""
+        self._ensure_coherent_read_snapshot()
+        binding = self.latest_published_projection_binding(purpose)
+        if binding is None:
+            return None
+        _rebuild_job_id, _revision_id, publication_id = binding
+        qualified = self._qualify_shared_publication(publication_id, fail_on_corrupt_metadata=True)
+        if qualified is None:
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+        return qualified
+
+    def _qualified_shared_publication_binding_for_rebuild_job(
+        self,
+        rebuild_job_id: str,
+    ) -> tuple[str, str] | None:
+        """Return ``(revision_id, publication_id)`` for ``rebuild_job_id`` only if it qualifies as shared."""
+        self._ensure_coherent_read_snapshot()
+        binding = self.published_projection_binding_for_rebuild_job(rebuild_job_id)
+        if binding is None:
+            return None
+        revision_id, publication_id = binding
+        qualified = self._qualify_shared_publication(publication_id, fail_on_corrupt_metadata=True)
+        if qualified is None:
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+        return revision_id, publication_id
+
+    def _latest_qualified_shared_publication_binding(
+        self,
+        purpose: str,
+    ) -> tuple[str, str, str] | None:
+        """Return ``(rebuild_job_id, revision_id, publication_id)`` only if latest publication qualifies."""
+        self._ensure_coherent_read_snapshot()
+        binding = self.latest_published_projection_binding(purpose)
+        if binding is None:
+            return None
+        rebuild_job_id, revision_id, publication_id = binding
+        qualified = self._qualify_shared_publication(publication_id, fail_on_corrupt_metadata=True)
+        if qualified is None:
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+        return rebuild_job_id, revision_id, publication_id
+
+    def _assertion_predicates_for_qualified_shared_edges(
+        self,
+        persisted: PersistedProjectionRevision,
+    ) -> dict[str, str]:
+        """Load verified shared ``assertion_id -> predicate_id`` owners for ``persisted`` edges."""
+        assertion_ids = sorted({edge.assertion_id for edge in persisted.revision.edges})
+        if not assertion_ids:
+            return {}
+        assertion_predicates: dict[str, str] = {}
+        for chunk in _chunked_ids(assertion_ids):
+            rows = (
+                self._session.execute(
+                    select(RelationshipAssertionORM.id, RelationshipAssertionORM.predicate_id)
+                    .join(
+                        AssertionResourceAuthorityORM,
+                        AssertionResourceAuthorityORM.assertion_id == RelationshipAssertionORM.id,
+                    )
+                    .where(RelationshipAssertionORM.id.in_(chunk))
+                    .where(AssertionResourceAuthorityORM.resource_class == RESOURCE_CLASS_SHARED)
+                    .where(AssertionResourceAuthorityORM.owner_tenant_id.is_(None))
+                    .order_by(RelationshipAssertionORM.id)
+                )
+                .tuples()
+                .all()
+            )
+            for assertion_id, predicate_id in rows:
+                assertion_predicates[assertion_id] = predicate_id
+        if len(assertion_predicates) != len(assertion_ids):
+            raise ResourceAuthorityIntegrityError(_AUTHORITY_INTEGRITY_ERROR_DETAIL)
+        return assertion_predicates
 
     def _propose_with_authority(
         self,

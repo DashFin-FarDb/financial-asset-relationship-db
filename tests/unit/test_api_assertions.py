@@ -480,34 +480,42 @@ def test_get_published_edge_explanation_success(
         effective_at=now,
     )
 
-    def mock_get_published_edge(
-        _self: object, pub_id: str, edge_id: str
-    ) -> tuple[PublishedProjectionRevision, ProjectionEdge] | None:
-        """Return the published projection revision and edge for a given publication and edge ID.
+    from src.data.relationship_assertion_repository import (
+        AuthorizedAssertionRead,
+        QualifiedPublishedEdgeExplanation,
+    )
+    from src.data.scoped_assertion_repository import ScopedSharedPublicationRepository
 
-        Returns a tuple of PublishedProjectionRevision and ProjectionEdge if the publication ID
-        and edge ID match the test values, otherwise returns None.
-        """
+    def mock_get_qualified_explanation(
+        _cls: object,
+        _session: object,
+        pub_id: str,
+        edge_id: str,
+    ) -> QualifiedPublishedEdgeExplanation | None:
+        """Return a qualified shared published edge explanation for the test publication and edge ID."""
+        nonlocal get_as_of_calls
         if pub_id == "pub-test" and edge_id == "projection-edge-test":
-            return published, edge
+            get_as_of_calls += 1
+            assert as_of.known_at == now
+            assert as_of.effective_at == now
+            return QualifiedPublishedEdgeExplanation(
+                published=published,
+                edge=edge,
+                projection_edge_id=edge_id,
+                authorized_assertion=AuthorizedAssertionRead(
+                    as_of=as_of,
+                    evidence_by_id={},
+                    resource_class="shared",
+                    owner_tenant_id=None,
+                ),
+            )
         return None
 
-    def mock_get_as_of(
-        _self: object, assertion_id: str, known_at: datetime, effective_at: datetime | None
-    ) -> AssertionAsOf | None:
-        """Retrieve the assertion state as of the specified known and effective timestamps.
-
-        Increments the get_as_of_calls counter, validates parameters against the expected
-        'now' timestamp, and returns the predefined AssertionAsOf object.
-        """
-        nonlocal get_as_of_calls
-        get_as_of_calls += 1
-        assert known_at == now
-        assert effective_at == now
-        return as_of
-
-    monkeypatch.setattr(RelationshipAssertionRepository, "get_published_edge", mock_get_published_edge)
-    monkeypatch.setattr(RelationshipAssertionRepository, "get_as_of", mock_get_as_of)
+    monkeypatch.setattr(
+        ScopedSharedPublicationRepository,
+        "get_qualified_shared_published_edge_explanation",
+        classmethod(mock_get_qualified_explanation),
+    )
     response = client.get("/api/publications/pub-test/edges/projection-edge-test/explanation")
     assert response.status_code == 200
     data = response.json()
@@ -523,7 +531,13 @@ def test_get_published_edge_explanation_unknown_publication_returns_404(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Unknown publication returns bounded 404."""
-    monkeypatch.setattr(RelationshipAssertionRepository, "get_published_edge", lambda _self, pub_id, edge_id: None)
+    from src.data.scoped_assertion_repository import ScopedSharedPublicationRepository
+
+    monkeypatch.setattr(
+        ScopedSharedPublicationRepository,
+        "get_qualified_shared_published_edge_explanation",
+        classmethod(lambda _cls, _session, pub_id, edge_id: None),
+    )
     response = client.get("/api/publications/unknown-pub/edges/edge-1/explanation")
     assert response.status_code == 404
     assert response.json()["detail"] == "unknown publication_id or projection_edge_id"
@@ -535,10 +549,12 @@ def test_get_published_edge_explanation_wrong_edge_returns_404(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Edge belonging to another publication returns indistinguishable 404."""
+    from src.data.scoped_assertion_repository import ScopedSharedPublicationRepository
+
     monkeypatch.setattr(
-        RelationshipAssertionRepository,
-        "get_published_edge",
-        lambda _self, pub_id, edge_id: None,
+        ScopedSharedPublicationRepository,
+        "get_qualified_shared_published_edge_explanation",
+        classmethod(lambda _cls, _session, pub_id, edge_id: None),
     )
 
     response = client.get("/api/publications/pub-test/edges/wrong-edge-id/explanation")
@@ -551,10 +567,17 @@ def test_get_published_edge_explanation_strict_zip_mismatch_returns_503(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Strict-zip mismatch (edge_ids and revision.edges mismatch) returns 503."""
+    """Strict-zip mismatch (edge_ids and revision.edges mismatch) on an authorized publication returns 503."""
     from datetime import datetime, timezone
 
-    from src.data.relationship_assertion_repository import PersistedProjectionRevision, PublishedProjectionRevision
+    from src.data.relationship_assertion_repository import (
+        AuthorizedAssertionRead,
+        PersistedProjectionRevision,
+        PublishedProjectionRevision,
+        QualifiedPublishedEdgeExplanation,
+    )
+    from src.data.scoped_assertion_repository import ScopedSharedPublicationRepository
+    from src.governance.relationship_assertion import Assertion, AssertionAsOf, AssertionEvent
     from src.logic.relationship_projection import ProjectionEdge, ProjectionRevision
 
     now = datetime.now(tz=timezone.utc)
@@ -591,8 +614,56 @@ def test_get_published_edge_explanation_strict_zip_mismatch_returns_503(
         execution_id="exec-test",
         published_at=now,
     )
+    as_of = AssertionAsOf(
+        assertion=Assertion(
+            assertion_id="assertion-test",
+            predicate_id="financial.bond.issuer_reference@1",
+            subject_id="BOND",
+            object_id="ISSUER",
+            method_id="bond.issuer_id.resolution@1",
+            proposition="test",
+            confidence_status="assessed",
+            confidence_bp=100,
+            confidence_type="type",
+            confidence_method="method",
+            effective_from=now,
+            effective_to=None,
+            recorded_at=now,
+        ),
+        state="Accepted",
+        events=(
+            AssertionEvent(
+                event_id="event-test",
+                assertion_id="assertion-test",
+                sequence=1,
+                from_state=None,
+                to_state="Accepted",
+                authority="acceptor",
+                actor_id="admin",
+                rationale="test",
+                policy_version="contract.v1",
+                recorded_at=now,
+            ),
+        ),
+        evidence_links=(),
+        known_at=now,
+        effective_at=now,
+    )
+    authorized_result = QualifiedPublishedEdgeExplanation(
+        published=published,
+        edge=edge,
+        projection_edge_id="projection-edge-test",
+        authorized_assertion=AuthorizedAssertionRead(
+            as_of=as_of,
+            evidence_by_id={},
+            resource_class="shared",
+            owner_tenant_id=None,
+        ),
+    )
     monkeypatch.setattr(
-        RelationshipAssertionRepository, "get_published_edge", lambda _self, pub_id, edge_id: (published, edge)
+        ScopedSharedPublicationRepository,
+        "get_qualified_shared_published_edge_explanation",
+        classmethod(lambda _cls, _session, pub_id, edge_id: authorized_result),
     )
 
     response = client.get("/api/publications/pub-test/edges/projection-edge-test/explanation")
