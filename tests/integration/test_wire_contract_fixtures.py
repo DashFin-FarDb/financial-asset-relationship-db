@@ -14,10 +14,7 @@ from fastapi.testclient import TestClient
 
 import api.graph_lifecycle_providers as providers
 import api.routers.graph_admin as graph_admin
-from api.graph_lifecycle import (
-    reset_graph,
-    synchronize_runtime_graph,
-)
+from api.graph_lifecycle import get_graph_with_startup_source, reset_graph
 from api.main import app
 from api.routers import assertions as assertions_router
 from api.services import relationship_index as relationship_index_service
@@ -198,10 +195,11 @@ def test_backend_contract_matches_frontend_fixtures(
     )
     assert rebuild_response.status == "persisted"
 
-    with session_scope(factory) as session:
-        persisted_graph = AssetGraphRepository(session).load_graph()
-
-    synchronize_runtime_graph(persisted_graph, job_id=job_id)
+    reset_graph()
+    persisted_graph, startup = get_graph_with_startup_source()
+    assert startup is not None and startup.persistence_loaded
+    binding = providers.get_verified_binding_for_loaded_graph(persisted_graph)
+    assert binding is not None and binding.rebuild_job_id == job_id
 
     # 5. Verify GET /api/visualization (200)
     response_vis_200 = client.get("/api/visualization")
@@ -213,6 +211,7 @@ def test_backend_contract_matches_frontend_fixtures(
     revision_id = payload_vis_200["publication"]["revision_id"]
     assert publication_id
     assert revision_id
+    assert (publication_id, revision_id) == (binding.publication_id, binding.revision_id)
 
     governed_edges = [
         edge
