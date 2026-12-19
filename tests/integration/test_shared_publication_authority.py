@@ -1647,6 +1647,10 @@ class TestDisclosureAtomicBindingAndFallbackClosure:
         # 3. Unbound managed graph (rebuild_job_id is None) fails closed with 503 in relationship_index.
         graph_lifecycle.set_graph(unmanaged)
         try:
+            with pytest.raises(graph_lifecycle.AuthoritativeGraphUnavailableError):
+                graph_lifecycle.get_graph()
+            with pytest.raises(graph_lifecycle.AuthoritativeGraphUnavailableError):
+                graph_lifecycle.get_graph_with_startup_source()
             with pytest.raises(HTTPException) as exc_unbound:
                 relationship_index_service.load_governed_relationship_snapshot(unmanaged)
             assert exc_unbound.value.status_code == 503
@@ -2007,3 +2011,45 @@ class TestSharedPublicationAuthorityPostgreSQL:
             vis3 = client.get("/api/visualization")
             assert vis3.status_code == 200
             assert vis3.json()["publication"]["publication_id"] == pub3_id
+
+
+def test_lifecycle_serving_requires_verified_publication(
+    c6_sqlite_store: tuple[str, sessionmaker[Session]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real successful job cannot qualify a replacement graph for any reader."""
+    from unittest.mock import Mock
+
+    from api import router_helpers
+    from api.routers import onboarding, system
+
+    _, factory = c6_sqlite_store
+    job_id, _, _ = _publish_via_c6(factory)
+    verifier = Mock(wraps=onboarding.get_active_agc_verifier())
+    verifier.verifier_id = "test-verifier"
+    monkeypatch.setattr(onboarding, "get_active_agc_verifier", lambda: verifier)
+    graph_lifecycle.set_graph(create_sample_database())
+    with graph_lifecycle.graph_lock:
+        graph_lifecycle.graph_state.last_synced_job_id = job_id
+
+    for read in (graph_lifecycle.get_graph, graph_lifecycle.get_graph_with_startup_source, router_helpers.get_graph):
+        with pytest.raises(graph_lifecycle.AuthoritativeGraphUnavailableError):
+            read()
+    assert not system._get_graph_health().available
+    assert onboarding._evaluate_agc_summary().certificate_status == "failed"
+    verifier.evaluate_graph_readiness.assert_not_called()
+
+    graph_lifecycle.reset_graph()
+    graph, source = graph_lifecycle.get_graph_with_startup_source()
+    assert source is not None and source.persistence_loaded
+    assert graph_lifecycle.get_graph() is graph
+    assert router_helpers.get_graph() is graph
+    assert system._get_graph_health().available
+    onboarding._evaluate_agc_summary()
+    verifier.evaluate_graph_readiness.assert_called_once_with(graph)
+    relationship_index_service.load_governed_relationship_snapshot(graph)
+
+    # A valid binding copied onto a different graph must not authorize it.
+    with graph_lifecycle.graph_lock:
+        graph_lifecycle.graph_state.graph = create_sample_database()
+    with pytest.raises(graph_lifecycle.AuthoritativeGraphUnavailableError):
+        graph_lifecycle.get_graph()

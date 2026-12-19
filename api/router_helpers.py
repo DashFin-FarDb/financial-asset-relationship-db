@@ -19,20 +19,10 @@ _ASSET_CLASS_COLORS: dict[str, str] = {
 
 
 def get_graph():
-    """Return the active graph and retain its publication binding."""
+    """Read through the lifecycle boundary without overwriting publication identity."""
     from . import graph_lifecycle
-    from .services.relationship_index import register_runtime_graph_publication_binding
 
-    with graph_lifecycle.graph_lock:
-        graph = graph_lifecycle.graph_state.graph
-        rebuild_job_id = graph_lifecycle.graph_state.last_synced_job_id
-
-    if graph is None:
-        graph = graph_lifecycle.get_graph()
-        rebuild_job_id = None
-
-    register_runtime_graph_publication_binding(graph, rebuild_job_id)
-    return graph
+    return graph_lifecycle.get_graph()
 
 
 def raise_asset_not_found(

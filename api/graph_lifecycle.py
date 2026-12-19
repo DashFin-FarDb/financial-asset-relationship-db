@@ -246,11 +246,33 @@ def _sync_state_changed(expected_last_synced_job_id: str | None | _UnsetLastSync
 
 def get_graph() -> AssetRelationshipGraph:
     """Get the module-global graph, initializing it when needed."""
-    if graph_state.graph is not None:
-        return graph_state.graph
-
     graph, _startup_source = get_graph_with_startup_source()
     return graph
+
+
+def _require_serving_binding_locked(graph: AssetRelationshipGraph) -> None:
+    """Check the graph and its publication as one snapshot while holding graph_lock."""
+    binding = graph_state.verified_publication_binding
+    if binding is None and graph_state.last_synced_job_id is None:
+        settings = graph_lifecycle_providers.get_graph_lifecycle_settings()
+        # Explicit local injections and dev providers have no publication. A persisted
+        # snapshot must always carry proof, even when loaded by a development process.
+        metadata = graph_state.startup_metadata
+        if graph_lifecycle_providers.is_explicit_dev_or_test_environment(settings) and (
+            metadata is None or metadata.source != GraphStartupSource.PERSISTED
+        ):
+            return
+
+    if (
+        not isinstance(binding, VerifiedPublicationBinding)
+        or not binding.publication_id
+        or not binding.revision_id
+        or not binding.rebuild_job_id
+        or not binding.execution_id
+        or binding.rebuild_job_id != graph_state.last_synced_job_id
+        or graph_lifecycle_providers.get_verified_binding_for_loaded_graph(graph) != binding
+    ):
+        raise AuthoritativeGraphUnavailableError(_NO_AUTHORITATIVE_GRAPH_MESSAGE)
 
 
 def get_graph_with_startup_source() -> tuple[AssetRelationshipGraph, GraphStartupMetadata | None]:
@@ -310,6 +332,7 @@ def get_graph_with_startup_source() -> tuple[AssetRelationshipGraph, GraphStartu
         if graph_state.graph is None:
             raise RuntimeError("Global graph initialization failed; graph is None.")
 
+        _require_serving_binding_locked(graph_state.graph)
         return graph_state.graph, graph_state.startup_metadata
 
 
