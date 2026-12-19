@@ -14,7 +14,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
@@ -28,14 +28,10 @@ from src.data.resource_authority import (
     normalize_canonical_tenant_id,
 )
 
-from .auth import (
-    User,
-    _build_credentials_exception,
-    _build_expired_exception,
-    _decode_token_claims,
-    get_user,
-)
 from .metrics import record_auth_access_denied
+
+if TYPE_CHECKING:
+    from .auth import User, UserInDB
 
 _BEARER_PATTERN = re.compile(r"Bearer (?P<token>\S+)", flags=re.IGNORECASE)
 _HEADER_TENANT_SYNTAX = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$", flags=re.ASCII)
@@ -121,6 +117,13 @@ def _extract_single_bearer_token(request: Request, spec: _BearerAuthSpec) -> str
     return match.group("token")
 
 
+def _lookup_auth_user(username: str) -> UserInDB | None:
+    """Lazily import ``api.auth.get_user`` so unconfigured operator CLI mode never initializes auth DB."""
+    from .auth import get_user
+
+    return get_user(username)
+
+
 def _verify_command_token(
     token: str,
     spec: _BearerAuthSpec,
@@ -128,6 +131,13 @@ def _verify_command_token(
     request: Request | None,
 ) -> AuthenticatedCommandPrincipal:
     """Verify one command JWT once via existing auth machinery and require active revocable claims."""
+    from .auth import (
+        User,
+        _build_credentials_exception,
+        _build_expired_exception,
+        _decode_token_claims,
+    )
+
     credentials_exception = _build_credentials_exception()
     expired_exception = _build_expired_exception()
     username, token_payload = _decode_token_claims(
@@ -148,7 +158,7 @@ def _verify_command_token(
     ):
         raise credentials_exception
 
-    user_in_db = get_user(username)
+    user_in_db = _lookup_auth_user(username)
     if user_in_db is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -202,6 +212,8 @@ def authenticate_bearer_token_string(
     """Verify a raw bearer JWT string (e.g., WebSocket or FastMCP) with full command checks."""
     cleaned = token.strip() if isinstance(token, str) else ""
     if not cleaned:
+        from .auth import _build_credentials_exception
+
         raise _build_credentials_exception()
     return _verify_command_token(cleaned, _PRIMARY_BEARER_SPEC, request=request)
 
@@ -550,10 +562,12 @@ def resolve_operator_cli_tenant_authority(
     auth_store_configured = bool((settings.database_url or "").strip())
     if auth_store_configured:
         try:
-            existing_user = get_user(clean_principal)
+            existing_user = _lookup_auth_user(clean_principal)
         except Exception as exc:
             raise ResourceAccessDeniedError("CLI authentication store lookup failed") from exc
-        if existing_user is not None and existing_user.disabled:
+        if existing_user is None:
+            raise ResourceAccessDeniedError("CLI principal is not registered in authentication store")
+        if existing_user.disabled:
             raise ResourceAccessDeniedError("CLI principal is disabled")
     return ResourceAuthorityScope.for_tenant(
         tenant_id=bound_tenant,

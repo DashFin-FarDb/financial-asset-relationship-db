@@ -706,47 +706,59 @@ class TestOperatorCLI:
         assert missing_tenant_exc.value.code == 2
         capsys.readouterr()
 
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "cli_alpha:tenant-alpha")
-        mismatched_rc = cli_main(
-            [
-                "--file",
-                str(csv_file),
-                "--allowed-root",
-                str(drops),
-                "--database-url",
-                db_url,
-                "--proposer",
-                "cli_alpha",
-                "--tenant-id",
-                "tenant-beta",
-                "--quarantine-spool",
-                str(spool),
-            ]
-        )
-        assert mismatched_rc == 2
-        assert not spool.exists()
-        capsys.readouterr()
+        from api.auth import UserRepository, get_password_hash
+        from api.database import execute
 
-        durable_rc = cli_main(
-            [
-                "--file",
-                str(csv_file),
-                "--allowed-root",
-                str(drops),
-                "--database-url",
-                db_url,
-                "--proposer",
-                "cli_alpha",
-                "--tenant-id",
-                "tenant-alpha",
-                "--quarantine-spool",
-                str(spool),
-            ]
+        user_repo = UserRepository()
+        user_repo.create_or_update_user(
+            username="cli_alpha",
+            hashed_password=get_password_hash("cli-alpha-pw"),
+            user_profile={"is_disabled": False},
         )
-        assert durable_rc == 0
-        durable_out = json.loads(capsys.readouterr().out)
-        assert durable_out["proposed_count"] == 1
-        assert durable_out["quarantined_count"] == 1
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "cli_alpha:tenant-alpha")
+        try:
+            mismatched_rc = cli_main(
+                [
+                    "--file",
+                    str(csv_file),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    db_url,
+                    "--proposer",
+                    "cli_alpha",
+                    "--tenant-id",
+                    "tenant-beta",
+                    "--quarantine-spool",
+                    str(spool),
+                ]
+            )
+            assert mismatched_rc == 2
+            assert not spool.exists()
+            capsys.readouterr()
+
+            durable_rc = cli_main(
+                [
+                    "--file",
+                    str(csv_file),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    db_url,
+                    "--proposer",
+                    "cli_alpha",
+                    "--tenant-id",
+                    "tenant-alpha",
+                    "--quarantine-spool",
+                    str(spool),
+                ]
+            )
+            assert durable_rc == 0
+            durable_out = json.loads(capsys.readouterr().out)
+            assert durable_out["proposed_count"] == 1
+            assert durable_out["quarantined_count"] == 1
+        finally:
+            execute("DELETE FROM user_credentials WHERE username = ?", ("cli_alpha",))
 
         verify_rc = cli_main(["--verify-quarantine", str(spool)])
         assert verify_rc == 0
@@ -1147,7 +1159,11 @@ class TestOperatorCLI:
         capsys: pytest.CaptureFixture[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """CLI fails closed for disabled users or failing configured auth stores; permits intentionally unconfigured mode."""
+        """Verify all 7 CLI authority acceptance cases, including fresh subprocess without auth DB config."""
+        import os
+        import subprocess
+        import sys
+
         from sqlalchemy import select
 
         import api.resource_authority as ra_mod
@@ -1155,11 +1171,15 @@ class TestOperatorCLI:
         from api.database import execute
         from src.config.settings import get_settings
         from src.data.database import create_engine_from_url, create_session_factory, init_db
-        from src.data.relationship_assertion_db_models import RelationshipAssertionORM
+        from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES, RelationshipAssertionORM
         from src.data.repository import AssetGraphRepository, session_scope
-        from src.data.resource_authority_db_models import AssertionResourceAuthorityORM
+        from src.data.resource_authority_db_models import (
+            RESOURCE_AUTHORITY_TABLE_NAMES,
+            AssertionResourceAuthorityORM,
+        )
         from src.data.sample_data import create_sample_database
 
+        repo_root = Path(__file__).resolve().parents[3]
         drops = tmp_path / "cli_auth_drops"
         drops.mkdir()
         packet = drops / "feed.json"
@@ -1185,6 +1205,16 @@ class TestOperatorCLI:
         with session_scope(sf) as session:
             AssetGraphRepository(session).save_graph(create_sample_database())
 
+        def _graph_snapshot() -> dict[str, list[tuple[object, ...]]]:
+            meta = RelationshipAssertionORM.metadata
+            snap: dict[str, list[tuple[object, ...]]] = {}
+            with session_scope(sf) as s:
+                for tbl_name in (*GRAC_TABLE_NAMES, "asset_relationships", *RESOURCE_AUTHORITY_TABLE_NAMES):
+                    tbl = meta.tables[tbl_name]
+                    pk_cols = list(tbl.primary_key.columns)
+                    snap[tbl_name] = [tuple(r) for r in s.execute(select(tbl).order_by(*pk_cols)).all()]
+            return snap
+
         try:
             # 0. Dry-run with nonexistent SQLite DB path fails closed and NEVER creates the file on disk.
             missing_db = tmp_path / "must_not_be_created.db"
@@ -1203,16 +1233,26 @@ class TestOperatorCLI:
             assert not missing_db.exists()
             capsys.readouterr()
 
-            # 1. Disabled user in configured auth store is denied with zero DB or spool writes.
+            # Seed one active user and one disabled user in the configured auth store; leave cli_ghost_op absent.
             user_repo = UserRepository()
+            user_repo.create_or_update_user(
+                username="cli_active_op",
+                hashed_password=get_password_hash("cli-active-pw"),
+                user_profile={"is_disabled": False},
+            )
             user_repo.create_or_update_user(
                 username="cli_disabled_op",
                 hashed_password=get_password_hash("cli-disabled-pw"),
                 user_profile={"is_disabled": True},
             )
-            monkeypatch.setenv("TENANT_USER_BINDINGS", "cli_disabled_op:tenant-alpha,cli_host_op:tenant-alpha")
+            monkeypatch.setenv(
+                "TENANT_USER_BINDINGS",
+                "cli_active_op:tenant-alpha,cli_disabled_op:tenant-alpha,cli_ghost_op:tenant-alpha",
+            )
             get_settings.cache_clear()
+            initial_snap = _graph_snapshot()
 
+            # Case 3: Configured auth store, disabled user -> denied; graph and quarantine unchanged.
             disabled_rc = cli_main(
                 [
                     "--file",
@@ -1232,10 +1272,37 @@ class TestOperatorCLI:
             assert disabled_rc == 2
             assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
             assert not spool.exists()
+            assert _graph_snapshot() == initial_snap
 
-            # 2. Configured auth store throwing an error on get_user() MUST fail closed (never bypass disabled check).
+            # Case 4: Configured auth store, nonexistent user -> denied; graph and quarantine unchanged.
+            ghost_rc = cli_main(
+                [
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    db_url,
+                    "--proposer",
+                    "cli_ghost_op",
+                    "--tenant-id",
+                    "tenant-alpha",
+                    "--quarantine-spool",
+                    str(spool),
+                ]
+            )
+            assert ghost_rc == 2
+            assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+            assert not spool.exists()
+            assert _graph_snapshot() == initial_snap
+
+            # Case 5: Configured auth store, lookup exception (in-process AND fresh subprocess) -> denied; unchanged.
             with monkeypatch.context() as mp:
-                mp.setattr(ra_mod, "get_user", lambda _u: (_ for _ in ()).throw(RuntimeError("auth db unavailable")))
+                mp.setattr(
+                    ra_mod,
+                    "_lookup_auth_user",
+                    lambda _u: (_ for _ in ()).throw(RuntimeError("auth db unavailable")),
+                )
                 broken_rc = cli_main(
                     [
                         "--file",
@@ -1245,7 +1312,7 @@ class TestOperatorCLI:
                         "--database-url",
                         db_url,
                         "--proposer",
-                        "cli_disabled_op",
+                        "cli_active_op",
                         "--tenant-id",
                         "tenant-alpha",
                         "--quarantine-spool",
@@ -1255,22 +1322,50 @@ class TestOperatorCLI:
             assert broken_rc == 2
             assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
             assert not spool.exists()
-            with session_scope(sf) as session:
-                assert session.execute(select(RelationshipAssertionORM)).scalars().all() == []
+            assert _graph_snapshot() == initial_snap
 
-            # 3. Positively unconfigured auth store (neither DATABASE_URL nor POSTGRES_URL set) permits operator mode.
-            with monkeypatch.context() as mp:
-                mp.delenv("DATABASE_URL", raising=False)
-                mp.delenv("POSTGRES_URL", raising=False)
-                mp.setattr(
-                    ra_mod,
-                    "get_user",
-                    lambda _u: (_ for _ in ()).throw(
-                        AssertionError("get_user must not run when auth store unconfigured")
-                    ),
-                )
-                get_settings.cache_clear()
-                ok_rc = cli_main(
+            broken_auth_db = tmp_path / "broken_auth_no_tables.db"
+            broken_auth_db.write_bytes(b"")
+            broken_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"DATABASE_URL", "POSTGRES_URL", "SECRET_KEY", "TENANT_USER_BINDINGS"}
+            }
+            broken_env["PYTHONPATH"] = str(repo_root)
+            broken_env["DATABASE_URL"] = f"sqlite:///{broken_auth_db.as_posix()}"
+            broken_env["SECRET_KEY"] = "subprocess-test-secret-key-at-least-32-chars"
+            broken_env["TENANT_USER_BINDINGS"] = "cli_active_op:tenant-alpha"
+            broken_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_root / "scripts" / "ingest_grac_data.py"),
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    db_url,
+                    "--proposer",
+                    "cli_active_op",
+                    "--tenant-id",
+                    "tenant-alpha",
+                    "--quarantine-spool",
+                    str(spool),
+                ],
+                cwd=str(repo_root),
+                env=broken_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert broken_proc.returncode == 2
+            assert json.loads(broken_proc.stderr)["error"] == "authority_denied"
+            assert not spool.exists()
+            assert _graph_snapshot() == initial_snap
+
+            # Case 6: Missing or mismatched tenant binding -> denied; graph and quarantine unchanged.
+            for bad_proposer, bad_tenant in (("cli_unbound_op", "tenant-alpha"), ("cli_active_op", "tenant-beta")):
+                denied_rc = cli_main(
                     [
                         "--file",
                         str(packet),
@@ -1279,19 +1374,97 @@ class TestOperatorCLI:
                         "--database-url",
                         db_url,
                         "--proposer",
-                        "cli_host_op",
+                        bad_proposer,
                         "--tenant-id",
-                        "tenant-alpha",
+                        bad_tenant,
+                        "--quarantine-spool",
+                        str(spool),
                     ]
                 )
-            assert ok_rc == 0
-            ok_out = json.loads(capsys.readouterr().out)
-            assert ok_out["proposed_count"] == 1
+                assert denied_rc == 2
+                assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+                assert not spool.exists()
+                assert _graph_snapshot() == initial_snap
+
+            # Case 2: Configured auth store, active bound user -> succeeds.
+            active_rc = cli_main(
+                [
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    db_url,
+                    "--proposer",
+                    "cli_active_op",
+                    "--tenant-id",
+                    "tenant-alpha",
+                ]
+            )
+            assert active_rc == 0
+            active_out = json.loads(capsys.readouterr().out)
+            assert active_out["proposed_count"] == 1
             with session_scope(sf) as session:
                 bindings = session.execute(select(AssertionResourceAuthorityORM)).scalars().all()
                 assert len(bindings) == 1
                 assert bindings[0].owner_tenant_id == "tenant-alpha"
+                assert bindings[0].classified_by == "cli_active_op"
+
+            # Case 1: Fresh CLI subprocess, intentionally unconfigured auth store (no DATABASE_URL / POSTGRES_URL /
+            # SECRET_KEY), valid singleton tenant binding, explicit disposable graph DB -> authorized ingestion succeeds.
+            sub_db_path = tmp_path / "cli_unconfigured_subprocess_graph.db"
+            sub_db_url = f"sqlite:///{sub_db_path.as_posix()}"
+            sub_engine = create_engine_from_url(sub_db_url)
+            try:
+                init_db(sub_engine)
+                sub_sf = create_session_factory(sub_engine)
+                with session_scope(sub_sf) as s:
+                    AssetGraphRepository(s).save_graph(create_sample_database())
+            finally:
+                sub_engine.dispose()
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"DATABASE_URL", "POSTGRES_URL", "SECRET_KEY", "TENANT_USER_BINDINGS"}
+            }
+            clean_env["PYTHONPATH"] = str(repo_root)
+            clean_env["TENANT_USER_BINDINGS"] = "cli_host_op:tenant-alpha"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_root / "scripts" / "ingest_grac_data.py"),
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    sub_db_url,
+                    "--proposer",
+                    "cli_host_op",
+                    "--tenant-id",
+                    "tenant-alpha",
+                ],
+                cwd=str(repo_root),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}"
+            proc_out = json.loads(proc.stdout)
+            assert proc_out["proposed_count"] == 1
+            verify_engine = create_engine_from_url(sub_db_url)
+            try:
+                with session_scope(create_session_factory(verify_engine)) as s:
+                    sub_bindings = s.execute(select(AssertionResourceAuthorityORM)).scalars().all()
+                    assert len(sub_bindings) == 1
+                    assert sub_bindings[0].resource_class == "tenant_private"
+                    assert sub_bindings[0].owner_tenant_id == "tenant-alpha"
+                    assert sub_bindings[0].classified_by == "cli_host_op"
+            finally:
+                verify_engine.dispose()
         finally:
             get_settings.cache_clear()
-            execute("DELETE FROM user_credentials WHERE username = ?", ("cli_disabled_op",))
+            execute("DELETE FROM user_credentials WHERE username IN (?, ?)", ("cli_active_op", "cli_disabled_op"))
             engine.dispose()
