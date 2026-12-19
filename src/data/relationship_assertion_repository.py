@@ -11,7 +11,7 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, NoReturn, cast
 from uuid import uuid4
 
-from sqlalchemy import func, select, text, union_all
+from sqlalchemy import func, select, text, tuple_, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -2089,10 +2089,11 @@ class RelationshipAssertionRepository:
         self,
         purpose: str,
         *,
+        through: RelationshipProjectionPublicationORM | None = None,
         fail_on_corrupt_metadata: bool = True,
     ) -> list[_LineagePublicationEntry] | None:
-        """Load all succeeded publications for ``purpose`` in deterministic chronological order."""
-        rows = self._session.execute(
+        """Bound the succeeded lineage in SQL before decoding any successor metadata."""
+        statement = (
             select(
                 RelationshipProjectionPublicationORM,
                 RelationshipProjectionRevisionORM,
@@ -2113,10 +2114,14 @@ class RelationshipAssertionRepository:
                 RelationshipProjectionPublicationORM.rebuild_job_id.asc(),
                 RelationshipProjectionPublicationORM.id.asc(),
             )
-        ).all()
-
-        if not rows:
-            return []
+        )
+        if through is not None:
+            publication = RelationshipProjectionPublicationORM
+            statement = statement.where(
+                tuple_(publication.published_at, publication.rebuild_job_id, publication.id)
+                <= (through.published_at, through.rebuild_job_id, through.id)
+            )
+        rows = self._session.execute(statement).all()
 
         seen_job_ids: set[str] = set()
         revision_ids: list[str] = []
@@ -2215,11 +2220,11 @@ class RelationshipAssertionRepository:
                 if witness_predicate is not None:
                     provable_scopes.add(GovernedScope(purpose=purpose, predicate_id=witness_predicate))
 
-        unproven_scopes = prior_scopes - provable_scopes
-        if unproven_scopes:
-            raise UnprovableGovernedScopeContinuityError(
-                "Historical governed-scope continuity cannot be proven from authorized shared lineage"
-            )
+            # A later publication cannot provide the first witness for this prefix.
+            if not prior_scopes.issubset(provable_scopes):
+                raise UnprovableGovernedScopeContinuityError(
+                    "Historical governed-scope continuity cannot be proven from authorized shared lineage"
+                )
         return canonicalize_governed_scopes(tuple(prior_scopes), purpose)
 
     @staticmethod
@@ -2295,7 +2300,7 @@ class RelationshipAssertionRepository:
         purpose = entry.revision_row.purpose
         registered_purposes = {spec.projection.purpose for spec in predicates.predicates}
         if purpose not in registered_purposes:
-            return not entry.edges and not entry.governed_scopes and not prior_scopes
+            return False
 
         if (
             entry.revision_row.contract_version != CONTRACT_VERSION
@@ -2397,6 +2402,8 @@ class RelationshipAssertionRepository:
                 if witness_predicate is not None:
                     provable_scopes.add(GovernedScope(purpose=purpose, predicate_id=witness_predicate))
             prior_scopes.update(entry.governed_scopes)
+            if not prior_scopes.issubset(provable_scopes):
+                return None
         return None
 
     def _qualify_shared_publication(
@@ -2435,6 +2442,7 @@ class RelationshipAssertionRepository:
 
         entries = self._load_chronological_lineage_entries(
             target_rev.purpose,
+            through=target_pub,
             fail_on_corrupt_metadata=fail_on_corrupt_metadata,
         )
         if not entries:
@@ -2459,7 +2467,9 @@ class RelationshipAssertionRepository:
         ):
             return None
 
-        is_latest = entries[-1].publication.id == publication_id
+        # The bounded lineage always ends at the target, even for historical reads.
+        latest = self.latest_published_projection_binding(target_rev.purpose)
+        is_latest = latest is not None and latest[2] == publication_id
         if not self._verify_canonical_revision_replay(
             target_entry,
             prior_scopes=target_prior_scopes,

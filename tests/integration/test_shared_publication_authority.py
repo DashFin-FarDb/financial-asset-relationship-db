@@ -2053,3 +2053,117 @@ def test_lifecycle_serving_requires_verified_publication(
         graph_lifecycle.graph_state.graph = create_sample_database()
     with pytest.raises(graph_lifecycle.AuthoritativeGraphUnavailableError):
         graph_lifecycle.get_graph()
+
+
+def _raw_replay_revision(factory: sessionmaker[Session], *, declare_prior: bool = False) -> ProjectionRevision:
+    """Build a canonical revision independently of the serving qualification gate."""
+    with session_scope(factory) as session:
+        raw = RelationshipAssertionRepository(session)
+        moment = raw.next_publication_time(_PURPOSE)
+        snap = raw.load_projection_source_snapshot()
+    return project(
+        ProjectRequest(
+            assertions=snap.assertions,
+            events=snap.events,
+            evidence=snap.evidence,
+            evidence_links=snap.evidence_links,
+            predicate_registry=load_contract_bundle()[1],
+            purpose=_PURPOSE,
+            effective_at=moment,
+            known_at=moment,
+            previously_published_scopes=(
+                (GovernedScope(purpose=_PURPOSE, predicate_id=_PREDICATE_ID),) if declare_prior else ()
+            ),
+        )
+    )
+
+
+def test_later_corrupt_metadata_does_not_hide_qualified_history(
+    c6_sqlite_store: tuple[str, sessionmaker[Session]],
+) -> None:
+    """Only the target and its predecessors participate in historical validation."""
+    from sqlalchemy import event
+
+    _, factory = c6_sqlite_store
+    with session_scope(factory) as session:
+        _seed_shared_accepted_assertion(session, assertion_id="historical-edge")
+    _, first, rev = _publish_via_c6(factory)
+    edge = _first_edge_id(factory, rev)
+    url = f"/api/publications/{first}/edges/{edge}/explanation"
+    with TestClient(app) as client:
+        before = client.get(url)
+        assert before.status_code == 200
+
+        def corrupt_insert(_mapper, _connection, row):
+            row.governed_scopes = "{"
+
+        event.listen(RelationshipProjectionRevisionORM, "before_insert", corrupt_insert)
+        try:
+            _, second, _ = _persist_raw_historical_publication(
+                factory, revision=_raw_replay_revision(factory), graph=create_sample_database()
+            )
+        finally:
+            event.remove(RelationshipProjectionRevisionORM, "before_insert", corrupt_insert)
+        after = client.get(url)
+        assert after.status_code == 200
+        assert after.json() == before.json()
+    _, third, _ = _persist_raw_historical_publication(
+        factory, revision=_raw_replay_revision(factory), graph=create_sample_database()
+    )
+    with session_scope(factory) as session:
+        for target in (second, third):
+            assert (
+                ScopedSharedPublicationRepository.qualify_shared_publication(
+                    session, target, fail_on_corrupt_metadata=False
+                )
+                is None
+            )
+
+
+def test_later_witness_cannot_repair_unsupported_prefix(
+    c6_sqlite_store: tuple[str, sessionmaker[Session]],
+) -> None:
+    """An unsupported scope in P1 blocks P2 qualification and P3 recovery despite a real P2 witness."""
+    _, factory = c6_sqlite_store
+    first = _raw_replay_revision(factory, declare_prior=True)
+    assert first.governed_scopes and not first.edges
+    _persist_raw_historical_publication(factory, revision=first, graph=create_sample_database())
+    with session_scope(factory) as session:
+        _seed_shared_accepted_assertion(session, assertion_id="later-witness")
+    second = _raw_replay_revision(factory, declare_prior=True)
+    assert len(second.edges) == 1
+    _, target, _ = _persist_raw_historical_publication(factory, revision=second, graph=create_sample_database())
+    with session_scope(factory) as session:
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, target) is None
+    with pytest.raises(UnprovableGovernedScopeContinuityError):
+        _publish_via_c6(factory)
+    with session_scope(factory) as session:
+        assert len(session.execute(select(RelationshipProjectionPublicationORM)).all()) == 2
+
+
+@pytest.mark.parametrize(
+    "invalid", ["purpose", "projection_hash", "edge_set_hash", "contract_version", "projector_version"]
+)
+def test_empty_publication_requires_registered_canonical_replay(
+    c6_sqlite_store: tuple[str, sessionmaker[Session]], invalid: str
+) -> None:
+    """Even an empty publication must match the frozen financial projector."""
+    _, factory = c6_sqlite_store
+    original = _raw_replay_revision(factory)
+    _, valid, _ = _persist_raw_historical_publication(factory, revision=original, graph=create_sample_database())
+    with session_scope(factory) as session:
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, valid) is not None
+    revision = _raw_replay_revision(factory)
+    if invalid == "purpose":
+        revision = replace(revision, purpose="unregistered")
+    elif invalid == "projection_hash":
+        revision = replace(revision, projection_hash="0" * 64)
+    elif invalid == "edge_set_hash":
+        revision = replace(revision, edge_set_hash="0" * 64)
+    elif invalid == "contract_version":
+        revision = replace(revision, contract_version="unregistered")
+    else:
+        revision = replace(revision, projector_version="unregistered")
+    _, target, _ = _persist_raw_historical_publication(factory, revision=revision, graph=create_sample_database())
+    with session_scope(factory) as session:
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, target) is None

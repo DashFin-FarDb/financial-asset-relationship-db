@@ -17,8 +17,9 @@ from src.data.relationship_assertion_repository import (
 )
 from src.data.relationship_projection_persistence import PersistProjectionRequest
 from src.data.repository import AssetGraphRepository
+from src.governance.relationship_assertion_contract import load_contract_bundle
 from src.logic.asset_graph import AssetRelationshipGraph
-from src.logic.relationship_projection import ProjectionRevision
+from src.logic.relationship_projection import ProjectRequest, project
 from src.logic.snapshot_attestation import compute_repository_snapshot_hash
 from src.models.financial_models import (
     AssetClass,
@@ -98,7 +99,7 @@ def publish_test_graph_snapshot(
     *,
     job_id: str | None = None,
     execution_id: str | None = None,
-    revision_purpose: str = "test-current",
+    revision_purpose: str = "financial_graph_current_view",
     duration_ms: int = 10,
 ) -> str:
     """Save graph and finalize projection publication for test lifecycle.
@@ -147,16 +148,17 @@ def publish_test_graph_snapshot(
     session.add(job)
     session.flush()
 
-    revision = ProjectionRevision(
-        purpose=revision_purpose,
-        effective_at=now,
-        known_at=now,
-        contract_version="grac-v1",
-        projector_version="projector-v1",
-        edge_set_hash="0" * 64,
-        projection_hash="0" * 64,
-        edges=(),
-        governed_scopes=(),
+    revision = project(
+        ProjectRequest(
+            assertions=(),
+            events=(),
+            evidence=(),
+            evidence_links=(),
+            predicate_registry=load_contract_bundle()[1],
+            purpose=revision_purpose,
+            effective_at=now,
+            known_at=now,
+        )
     )
     assertion_repo = RelationshipAssertionRepository(session)
     assertion_repo.finalize_projection_publication(
