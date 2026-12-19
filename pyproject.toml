@@ -23,7 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
-    "boto3==1.44.15",
+    "boto3==1.44.23",
     "bleach>=6.1.0",
     "gradio>=6.13.0",
     "Markdown>=3.4,<4.0",
@@ -71,7 +71,7 @@ dev = [
     "mypy>=1.0.0",
     "black>=23.0.0",
     "isort>=5.13.0",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "types-PyYAML>=6.0.12",
 ]
 
