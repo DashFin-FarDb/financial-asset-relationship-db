@@ -52,7 +52,7 @@ from src.data.resource_authority_db_models import (
     RESOURCE_AUTHORITY_TABLE_NAMES,
     AssertionResourceAuthorityORM,
 )
-from src.data.scoped_assertion_repository import ScopedAssertionRepository
+from src.data.scoped_assertion_repository import ScopedAssertionRepository, ScopedIngestProposalRequest
 from src.governance.relationship_assertion import (
     AssertionProposal,
     AuthorityContext,
@@ -1140,6 +1140,198 @@ class TestCommandRouterArchitectureGuard:
                 _assert_ast_node_free_of_raw_bypass(helper_node, aliased_forbidden)
                 pending.extend(_called_local_helpers(helper_node, local_funcs))
 
+    @staticmethod
+    def test_ingestion_router_pipeline_and_staging_repo_only_use_scoped_repository() -> None:
+        """C5 AST guard: ingestion router, pipeline, and staging repository cannot import or call raw GRAC symbols."""
+        c5_modules = (
+            _REPO_ROOT / "api" / "routers" / "ingestion.py",
+            _REPO_ROOT / "src" / "ingestion" / "pipeline.py",
+            _REPO_ROOT / "src" / "ingestion" / "staging_repository.py",
+        )
+        for module_path in c5_modules:
+            tree = ast.parse(module_path.read_text(encoding="utf-8"))
+            aliased_forbidden = _collect_aliased_forbidden(tree)
+            forbidden_names = _FORBIDDEN_RAW_SYMBOLS | aliased_forbidden
+            used_scoped = False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    imported = {alias.name for alias in node.names}
+                    assert imported.isdisjoint(
+                        _FORBIDDEN_RAW_SYMBOLS
+                    ), f"{module_path.name} must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
+                elif isinstance(node, ast.Name):
+                    assert node.id not in forbidden_names, f"{module_path.name} references raw symbol {node.id!r}"
+                    if node.id == "ScopedAssertionRepository":
+                        used_scoped = True
+                elif isinstance(node, ast.Attribute):
+                    assert node.attr != "_raw", f"{module_path.name} must not escape via ._raw"
+                    assert (
+                        node.attr not in _FORBIDDEN_RAW_SYMBOLS
+                    ), f"{module_path.name} accesses raw symbol {node.attr!r}"
+                    if node.attr == "ScopedAssertionRepository":
+                        used_scoped = True
+            assert used_scoped, f"{module_path.name} must use ScopedAssertionRepository"
+
+
+class TestScopedIngestionAndOutboxSQLite:
+    """Verify C5 propose_with_evidence tenant-private exclusivity, V1 historical reuse/collision, and savepoint rollback."""
+
+    @staticmethod
+    def test_propose_with_evidence_rejects_shared_scope_and_guards_v1_historical_reuse(
+        sqlite_engine: Engine,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """propose_with_evidence enforces tenant-private scope, V1 authority/identity verification, and atomic rollback."""
+        sqlite_sf = create_session_factory(sqlite_engine)
+        alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer", "c5-ingest")
+        beta_scope = _tenant_scope("tenant-beta", "beta-proposer", "c5-ingest")
+        shared_scope = _shared_scope("platform-proposer", "c5-ingest")
+
+        # 1. Shared scope is rejected fail-closed before any DB mutation.
+        with sqlite_sf() as s:
+            before = _ten_table_snapshot(s)
+            with pytest.raises(ResourceAccessDeniedError):
+                ScopedAssertionRepository(s, shared_scope).propose_with_evidence(
+                    ScopedIngestProposalRequest(
+                        proposal=_proposal(str(uuid4()), proposition="Shared attempt"),
+                        ctx=_ctx("platform-proposer", "proposer"),
+                        evidence=_evidence(str(uuid4())),
+                        polarity="supporting",
+                    )
+                )
+            assert _ten_table_snapshot(s) == before
+
+        # 2. Authorized V1 assertion + linked V1 evidence reuse returns actual V1 IDs with zero V2 duplicates.
+        v1_aid = str(uuid4())
+        v1_eid = str(uuid4())
+        v2_aid = str(uuid4())
+        v2_eid = str(uuid4())
+        with sqlite_sf() as s:
+            ScopedAssertionRepository(s, alpha_scope).propose(
+                _proposal(v1_aid, proposition="Historical V1 proposition"),
+                _ctx("alpha-proposer", "proposer"),
+            )
+            ScopedAssertionRepository(s, alpha_scope).register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=v1_aid,
+                    evidence=_evidence(v1_eid, digest=_SHA_A, source_ref="s3://hist/v1.pdf"),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+            s.commit()
+
+        with sqlite_sf() as s:
+            before_reuse = _ten_table_snapshot(s)
+            reused_a, _reused_ev, reused_e, reused_l = ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+                ScopedIngestProposalRequest(
+                    proposal=_proposal(v2_aid, proposition="Historical V1 proposition"),
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                    evidence=_evidence(v2_eid, digest=_SHA_A, source_ref="s3://hist/v1.pdf"),
+                    polarity="supporting",
+                    legacy_assertion_id=v1_aid,
+                    legacy_evidence_id=v1_eid,
+                )
+            )
+            s.commit()
+            assert reused_a.assertion_id == v1_aid
+            assert reused_e is not None and reused_e.evidence_id == v1_eid
+            assert reused_l is not None and reused_l.evidence_id == v1_eid
+            assert _ten_table_snapshot(s) == before_reuse
+
+        # 3. Authorized V1 assertion with mismatched proposition fails closed (zero V2 duplicate).
+        with sqlite_sf() as s:
+            before_bad_prop = _ten_table_snapshot(s)
+            with pytest.raises(ValidationError):
+                ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+                    ScopedIngestProposalRequest(
+                        proposal=_proposal(str(uuid4()), proposition="Different proposition"),
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                        evidence=_evidence(str(uuid4()), digest=_SHA_A, source_ref="s3://hist/v1.pdf"),
+                        polarity="supporting",
+                        legacy_assertion_id=v1_aid,
+                        legacy_evidence_id=v1_eid,
+                    )
+                )
+            assert _ten_table_snapshot(s) == before_bad_prop
+
+        # 4. Authorized V1 assertion with linked UNRESOLVED V1 evidence fails closed (never infers evidence authority).
+        v1_unres_ev_aid = str(uuid4())
+        v1_unres_eid = str(uuid4())
+        with sqlite_sf() as s:
+            ScopedAssertionRepository(s, alpha_scope).propose(
+                _proposal(v1_unres_ev_aid, proposition="V1 assertion with unresolved evidence"),
+                _ctx("alpha-proposer", "proposer"),
+            )
+            RelationshipAssertionRepository(s).register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=v1_unres_ev_aid,
+                    evidence=_evidence(v1_unres_eid, digest=_SHA_B, source_ref="s3://hist/unres-ev.pdf"),
+                    polarity="supporting",
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                )
+            )
+            s.commit()
+
+        with sqlite_sf() as s:
+            before_unres_ev = _ten_table_snapshot(s)
+            with pytest.raises(ResourceAuthorityConflictError):
+                ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+                    ScopedIngestProposalRequest(
+                        proposal=_proposal(str(uuid4()), proposition="V1 assertion with unresolved evidence"),
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                        evidence=_evidence(str(uuid4()), digest=_SHA_B, source_ref="s3://hist/unres-ev.pdf"),
+                        polarity="supporting",
+                        legacy_assertion_id=v1_unres_ev_aid,
+                        legacy_evidence_id=v1_unres_eid,
+                    )
+                )
+            assert _ten_table_snapshot(s) == before_unres_ev
+
+        # 5. Foreign-owned V1 assertion fails closed for beta without creating V2 duplicate.
+        with sqlite_sf() as s:
+            before_foreign = _ten_table_snapshot(s)
+            with pytest.raises(ResourceAuthorityConflictError):
+                ScopedAssertionRepository(s, beta_scope).propose_with_evidence(
+                    ScopedIngestProposalRequest(
+                        proposal=_proposal(str(uuid4()), proposition="Historical V1 proposition"),
+                        ctx=_ctx("beta-proposer", "proposer"),
+                        evidence=_evidence(str(uuid4()), digest=_SHA_A, source_ref="s3://hist/v1.pdf"),
+                        polarity="supporting",
+                        legacy_assertion_id=v1_aid,
+                        legacy_evidence_id=v1_eid,
+                    )
+                )
+            assert _ten_table_snapshot(s) == before_foreign
+
+        # 6. Late evidence-registration failure rolls back ENTIRE savepoint while outer sentinel work commits.
+        with sqlite_sf() as s:
+            before_late = _ten_table_snapshot(s)
+        fail_aid = str(uuid4())
+
+        def _boom_register(self: RelationshipAssertionRepository, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("simulated late evidence persistence failure")
+
+        monkeypatch.setattr(RelationshipAssertionRepository, "_execute_register_evidence", _boom_register)
+        with sqlite_sf() as s:
+            s.add(_make_outer_asset("C5_SQLITE_SENTINEL"))
+            s.flush()
+            with pytest.raises(RuntimeError, match="simulated late evidence"):
+                ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+                    ScopedIngestProposalRequest(
+                        proposal=_proposal(fail_aid, proposition="Must rollback atomically"),
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                        evidence=_evidence(str(uuid4())),
+                        polarity="supporting",
+                    )
+                )
+            s.commit()
+
+        with sqlite_sf() as s:
+            after_late = _ten_table_snapshot(s)
+            assert after_late == before_late
+            assert s.get(AssetORM, "C5_SQLITE_SENTINEL") is not None
+
 
 def _disposable_postgres_url() -> str | None:
     """Return attested disposable PostgreSQL URL when running inside the disposable cluster harness."""
@@ -1899,7 +2091,343 @@ def _verify_pg_scoped_reads_and_repeatable_read_snapshot(
         eng_writer.dispose()
 
 
-def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypatch: pytest.MonkeyPatch) -> None:
+def _verify_pg_c5_ingestion_and_outbox_qualification(
+    pg: _PgClusterContext,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Prove Stage C5 V1/V2 ingestion, concurrency, savepoint rollback, and outbox recovery on real PostgreSQL."""
+    from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
+    from src.ingestion.outbox_emitter import derive_deterministic_assertion_id as derive_outbox_assertion_id
+    from src.ingestion.pipeline import (
+        IngestionAirlockPipeline,
+        build_proposer_authority_context,
+    )
+    from src.ingestion.staging_models import AirlockConflictError, AirlockStagingCreate, AirlockStagingItem
+    from src.ingestion.staging_repository import AirlockStagingRepository
+
+    alpha_scope = _tenant_scope("tenant-alpha", "alpha-proposer", "pg-c5-ingest")
+    beta_scope = _tenant_scope("tenant-beta", "beta-proposer", "pg-c5-ingest")
+    resolver = DeterministicEntityResolver(
+        [
+            CanonicalEntity("AAPL_BOND_2030", "AAPL_BOND_2030", "Apple Bond 2030", "Bond"),
+            CanonicalEntity("AAPL", "AAPL", "Apple Inc.", "Equity"),
+        ]
+    )
+    raw_pkt = (
+        b'{"subject":"AAPL_BOND_2030","object":"AAPL","predicate":"bond_issuer",'
+        b'"effective_from":"2026-12-12T00:00:00Z","proposition":"PG C5 cross-tenant test"}'
+    )
+
+    # 1. Cross-tenant same-payload V2 direct ingestion under restricted PostgreSQL role.
+    with pg.session_factory() as s:
+        out_a = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-alpha").ingest_raw_packet(
+            raw_pkt,
+            source_id="pg_c5_feed",
+            transport="rest_batch",
+            proposer_ctx=build_proposer_authority_context("alpha-proposer"),
+            session=s,
+            authority_scope=alpha_scope,
+        )
+        out_b = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-beta").ingest_raw_packet(
+            raw_pkt,
+            source_id="pg_c5_feed",
+            transport="rest_batch",
+            proposer_ctx=build_proposer_authority_context("beta-proposer"),
+            session=s,
+            authority_scope=beta_scope,
+        )
+        s.commit()
+    assert out_a.outcome == "proposed" and out_b.outcome == "proposed"
+    assert out_a.assertion_id != out_b.assertion_id
+    assert out_a.evidence_id != out_b.evidence_id
+
+    # 2. Historical V1 authorized reuse vs unresolved/foreign collision on real PostgreSQL.
+    v1_aid = str(uuid4())
+    v1_eid = str(uuid4())
+    v1_unres_aid = str(uuid4())
+    with pg.session_factory() as s:
+        ScopedAssertionRepository(s, alpha_scope).propose(
+            _proposal(v1_aid, proposition="PG V1 Authorized"),
+            _ctx("alpha-proposer", "proposer"),
+        )
+        ScopedAssertionRepository(s, alpha_scope).register_evidence(
+            RegisterEvidenceRequest(
+                assertion_id=v1_aid,
+                evidence=_evidence(v1_eid, digest=_SHA_A, source_ref="s3://pg-v1/auth.pdf"),
+                polarity="supporting",
+                ctx=_ctx("alpha-proposer", "proposer"),
+            )
+        )
+        RelationshipAssertionRepository(s).propose(
+            _proposal(v1_unres_aid, proposition="PG V1 Unresolved"),
+            _ctx("alpha-proposer", "proposer"),
+        )
+        s.commit()
+
+    with pg.session_factory() as s:
+        before_v1 = _ten_table_snapshot(s)
+        ra, _rev, re_rec, _rl = ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+            ScopedIngestProposalRequest(
+                proposal=_proposal(str(uuid4()), proposition="PG V1 Authorized"),
+                ctx=_ctx("alpha-proposer", "proposer"),
+                evidence=_evidence(str(uuid4()), digest=_SHA_A, source_ref="s3://pg-v1/auth.pdf"),
+                polarity="supporting",
+                legacy_assertion_id=v1_aid,
+                legacy_evidence_id=v1_eid,
+            )
+        )
+        s.commit()
+        assert ra.assertion_id == v1_aid
+        assert re_rec is not None and re_rec.evidence_id == v1_eid
+        assert _ten_table_snapshot(s) == before_v1
+
+        with pytest.raises(ResourceAuthorityConflictError):
+            ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+                ScopedIngestProposalRequest(
+                    proposal=_proposal(str(uuid4()), proposition="PG V1 Unresolved"),
+                    ctx=_ctx("alpha-proposer", "proposer"),
+                    evidence=_evidence(str(uuid4()), digest=_SHA_B, source_ref="s3://pg-v1/unres.pdf"),
+                    polarity="supporting",
+                    legacy_assertion_id=v1_unres_aid,
+                )
+            )
+        s.rollback()
+        assert _ten_table_snapshot(s) == before_v1
+
+    # 3. Late evidence-registration failure rolls back entire savepoint on real PostgreSQL while outer sentinel commits.
+    with pg.session_factory() as s:
+        before_late = _ten_table_snapshot(s)
+    with monkeypatch.context() as m_ctx:
+        m_ctx.setattr(
+            RelationshipAssertionRepository,
+            "_execute_register_evidence",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("pg simulated late evidence failure")),
+        )
+        with pg.session_factory() as s:
+            s.add(_make_outer_asset("PG_C5_LATE_SENTINEL"))
+            s.flush()
+            with pytest.raises(RuntimeError, match="pg simulated late evidence failure"):
+                ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+                    ScopedIngestProposalRequest(
+                        proposal=_proposal(str(uuid4()), proposition="PG Late Rollback"),
+                        ctx=_ctx("alpha-proposer", "proposer"),
+                        evidence=_evidence(str(uuid4())),
+                        polarity="supporting",
+                    )
+                )
+            s.commit()
+    with pg.session_factory() as s:
+        assert _ten_table_snapshot(s) == before_late
+        assert s.get(AssetORM, "PG_C5_LATE_SENTINEL") is not None
+
+    # 4. Concurrent V2 propose_with_evidence insert race on two real PostgreSQL connections.
+    race_v2_aid = str(uuid4())
+    race_v2_eid = str(uuid4())
+    with pg.session_factory() as s:
+        before_c5_race = _ten_table_snapshot(s)
+    r_hold, r_cont, r_err = _run_pg_synchronized_race(
+        pg,
+        label="c5-v2-ingest",
+        holder_action=lambda s: ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+            ScopedIngestProposalRequest(
+                proposal=_proposal(race_v2_aid, proposition="PG C5 Concurrent V2"),
+                ctx=_ctx("alpha-proposer", "proposer"),
+                evidence=_evidence(race_v2_eid, digest=_SHA_A, source_ref="s3://pg-c5/race.pdf"),
+                polarity="supporting",
+            )
+        ),
+        contender_action=lambda s: ScopedAssertionRepository(s, alpha_scope).propose_with_evidence(
+            ScopedIngestProposalRequest(
+                proposal=_proposal(race_v2_aid, proposition="PG C5 Concurrent V2"),
+                ctx=_ctx("alpha-proposer", "proposer"),
+                evidence=_evidence(race_v2_eid, digest=_SHA_A, source_ref="s3://pg-c5/race.pdf"),
+                polarity="supporting",
+            )
+        ),
+    )
+    assert r_err is None
+    assert r_hold is not None and r_cont is not None
+    with pg.session_factory() as s:
+        _assert_pg_ten_table_delta(
+            before_c5_race,
+            _ten_table_snapshot(s),
+            {
+                "relationship_assertions": 1,
+                "relationship_assertion_events": 1,
+                "relationship_evidence": 1,
+                "relationship_assertion_evidence": 1,
+                "assertion_resource_authority": 1,
+                "evidence_resource_authority": 1,
+            },
+        )
+
+    # 5. Outbox emit, crash recovery (idempotent_ack), unresolved collision, already_emitted preservation,
+    #    and PostgreSQL REPEATABLE READ concurrent-insert conflict rollback & retry without premature ack.
+    staging_engine = create_engine(f"sqlite:///{(tmp_path / 'pg_c5_staging.db').as_posix()}")
+    staging_repo = AirlockStagingRepository(staging_engine)
+    staging_repo.ensure_sqlite_schema()
+    try:
+
+        def _outbox_proposal(item: AirlockStagingItem, aid: str) -> AssertionProposal:
+            return _proposal(aid, proposition=f"PG outbox {item.delivery_key}")
+
+        # 5a. Normal emit + crash-before-ack recovery (idempotent_ack) + already_emitted mismatch preservation.
+        dk_crash = "pg-outbox-crash-1"
+        staged_crash = staging_repo.stage_item(
+            AirlockStagingCreate(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_crash,
+                raw_packet_sha256=_SHA_A,
+                source_id="pg_outbox",
+                actor_id="alpha-proposer",
+                payload_metadata={},
+            )
+        )
+        staging_repo.approve_for_emission(
+            tenant_id="tenant-alpha",
+            staging_id=staged_crash.staging_id,
+            reviewer_ctx=_ctx("alpha-reviewer", "acceptor"),
+            rationale="approved for pg outbox recovery",
+        )
+        with pg.session_factory() as gs, pytest.raises(RuntimeError, match="pg simulated crash before ack"):
+            staging_repo.emit_approved_to_grac_with_outcome(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_crash,
+                proposal_builder=_outbox_proposal,
+                proposer_ctx=_ctx("alpha-proposer", "proposer"),
+                graph_repo=ScopedAssertionRepository(gs, alpha_scope),
+                commit_graph=gs.commit,
+                on_graph_committed=lambda _aid: (_ for _ in ()).throw(RuntimeError("pg simulated crash before ack")),
+            )
+        mid = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_crash)
+        assert mid is not None and mid.state == "APPROVED_PENDING_EMIT"
+
+        with pg.session_factory() as gs:
+            emitted, _a, _e, act = staging_repo.emit_approved_to_grac_with_outcome(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_crash,
+                proposal_builder=_outbox_proposal,
+                proposer_ctx=_ctx("alpha-proposer", "proposer"),
+                graph_repo=ScopedAssertionRepository(gs, alpha_scope),
+                commit_graph=gs.commit,
+            )
+        assert act == "idempotent_ack"
+        assert emitted.state == "EMITTED"
+
+        # already_emitted mismatch must preserve EMITTED unchanged.
+        with pg.session_factory() as gs, pytest.raises(AirlockConflictError):
+            staging_repo.emit_approved_to_grac_with_outcome(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_crash,
+                proposal_builder=lambda _item, aid: _proposal(aid, proposition="tampered replay"),
+                proposer_ctx=_ctx("alpha-proposer", "proposer"),
+                graph_repo=ScopedAssertionRepository(gs, alpha_scope),
+                commit_graph=gs.commit,
+            )
+        still_emitted = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_crash)
+        assert still_emitted == emitted
+
+        # 5b. Unresolved graph collision preserves APPROVED_PENDING_EMIT.
+        dk_unres = "pg-outbox-unres-1"
+        unres_target_id = derive_outbox_assertion_id("tenant-alpha", dk_unres)
+        with pg.session_factory() as gs:
+            RelationshipAssertionRepository(gs).propose(
+                _proposal(unres_target_id, proposition=f"PG outbox {dk_unres}"),
+                _ctx("alpha-proposer", "proposer"),
+            )
+            gs.commit()
+        staged_unres = staging_repo.stage_item(
+            AirlockStagingCreate(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_unres,
+                raw_packet_sha256=_SHA_B,
+                source_id="pg_outbox",
+                actor_id="alpha-proposer",
+                payload_metadata={},
+            )
+        )
+        staging_repo.approve_for_emission(
+            tenant_id="tenant-alpha",
+            staging_id=staged_unres.staging_id,
+            reviewer_ctx=_ctx("alpha-reviewer", "acceptor"),
+            rationale="approved before unresolved check",
+        )
+        with pg.session_factory() as gs, pytest.raises(AirlockConflictError):
+            staging_repo.emit_approved_to_grac_with_outcome(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_unres,
+                proposal_builder=_outbox_proposal,
+                proposer_ctx=_ctx("alpha-proposer", "proposer"),
+                graph_repo=ScopedAssertionRepository(gs, alpha_scope),
+                commit_graph=gs.commit,
+            )
+        unres_item = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_unres)
+        assert unres_item is not None and unres_item.state == "APPROVED_PENDING_EMIT"
+
+        # 5c. Real PostgreSQL REPEATABLE READ concurrent-insert conflict -> rollback, no premature ack, retry recovers!
+        dk_rr = "pg-outbox-rr-race-1"
+        staged_rr = staging_repo.stage_item(
+            AirlockStagingCreate(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_rr,
+                raw_packet_sha256=_SHA_A,
+                source_id="pg_outbox",
+                actor_id="alpha-proposer",
+                payload_metadata={},
+            )
+        )
+        staging_repo.approve_for_emission(
+            tenant_id="tenant-alpha",
+            staging_id=staged_rr.staging_id,
+            reviewer_ctx=_ctx("alpha-reviewer", "acceptor"),
+            rationale="approved for pg repeatable read conflict proof",
+        )
+
+        def _inject_concurrent_commit_before_propose(item: AirlockStagingItem, aid: str) -> AssertionProposal:
+            """Commit the exact authorized assertion on a second connection after REPEATABLE READ snapshot begins."""
+            with pg.session_factory() as other_s:
+                ScopedAssertionRepository(other_s, alpha_scope).propose(
+                    _proposal(aid, proposition=f"PG outbox {item.delivery_key}"),
+                    _ctx("alpha-proposer", "proposer"),
+                )
+                other_s.commit()
+            return _proposal(aid, proposition=f"PG outbox {item.delivery_key}")
+
+        with pg.session_factory() as gs:
+            with pytest.raises((ValidationError, ConcurrencyConflict, AirlockConflictError)):
+                staging_repo.emit_approved_to_grac_with_outcome(
+                    tenant_id="tenant-alpha",
+                    delivery_key=dk_rr,
+                    proposal_builder=_inject_concurrent_commit_before_propose,
+                    proposer_ctx=_ctx("alpha-proposer", "proposer"),
+                    graph_repo=ScopedAssertionRepository(gs, alpha_scope),
+                    commit_graph=gs.commit,
+                )
+            gs.rollback()
+        rr_after_conflict = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_rr)
+        assert rr_after_conflict is not None and rr_after_conflict.state == "APPROVED_PENDING_EMIT"
+
+        # Fresh retry observes the committed authorized assertion and completes idempotent_ack cleanly.
+        with pg.session_factory() as gs:
+            rr_emitted, _a, _e, rr_act = staging_repo.emit_approved_to_grac_with_outcome(
+                tenant_id="tenant-alpha",
+                delivery_key=dk_rr,
+                proposal_builder=_outbox_proposal,
+                proposer_ctx=_ctx("alpha-proposer", "proposer"),
+                graph_repo=ScopedAssertionRepository(gs, alpha_scope),
+                commit_graph=gs.commit,
+            )
+        assert rr_act == "idempotent_ack"
+        assert rr_emitted.state == "EMITTED"
+    finally:
+        staging_engine.dispose()
+
+
+def test_scoped_repository_postgresql_restricted_runtime_qualification(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
     """Qualify ScopedAssertionRepository on attested disposable PG 15/16 via restricted fardb_login_graph login."""
     base_url = _disposable_postgres_url()
     if base_url is None:
@@ -2095,6 +2623,9 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(monkeypat
             unresolved_id=race_unresolved_id,
             expected_alpha_evidence={ev_foreign, ev_same},
         )
+
+        # 10. Stage C5 restricted-runtime direct ingestion, V1/V2 historical safety, savepoint rollback & outbox proofs.
+        _verify_pg_c5_ingestion_and_outbox_qualification(pg, monkeypatch, tmp_path)
     except Exception:
         test_failed = True
         raise

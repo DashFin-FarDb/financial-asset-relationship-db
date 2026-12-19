@@ -408,6 +408,7 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
     """Combined post-#2084 verification: airlock proposal rolls back on incomplete shared scope and publishes when complete."""
     import json
 
+    from src.data.resource_authority import ResourceAuthorityScope
     from src.ingestion.entity_resolver import DeterministicEntityResolver
     from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
     from src.logic.relationship_projection import ProjectionError
@@ -416,7 +417,7 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
     with session_scope(publication_session_factory) as session:
         persisted_graph = AssetGraphRepository(session).load_graph()
         resolver = DeterministicEntityResolver.from_fardb_assets(persisted_graph.assets.values())
-        airlock = IngestionAirlockPipeline(entity_resolver=resolver)
+        airlock = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-slice")
         raw_dirty = json.dumps(
             {
                 "subjekt": "AAPL_BND_2030",
@@ -431,6 +432,11 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
             transport="rest_batch",
             proposer_ctx=build_proposer_authority_context("airlock-proposer"),
             session=session,
+            authority_scope=ResourceAuthorityScope.for_tenant(
+                tenant_id="tenant-slice",
+                principal_id="airlock-proposer",
+                classification_source="test:vertical_slice:airlock_pub_test",
+            ),
         )
         assert ingested.outcome == "proposed"
         assert ingested.assertion_id is not None

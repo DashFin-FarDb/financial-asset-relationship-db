@@ -24,11 +24,14 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from src.data.resource_authority import ResourceAuthorityScope
+from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
 from src.ingestion.pipeline import (
     IngestionAirlockPipeline,
     IngestionItemOutcome,
     build_proposer_authority_context,
 )
+from src.ingestion.quarantine import QuarantineLedger
 from src.ingestion.security import (
     DEFAULT_MAX_PACKET_BYTES,
     DEFAULT_REPLAY_WINDOW_SECONDS,
@@ -131,6 +134,33 @@ class PacketListenerConfig:
     framing_mode: str = "ndjson"  # "ndjson" or "length_prefixed"
 
 
+def _resolve_listener_authority_scope(
+    *,
+    key_id: str,
+    dry_run: bool,
+    authority_resolver: Callable[[str], ResourceAuthorityScope | None] | None,
+) -> tuple[ResourceAuthorityScope | None, str | None]:
+    """Resolve and validate a host-bound tenant-private scope strictly from authenticated ``key_id``."""
+    expected_principal = f"packet:{key_id}"
+    if authority_resolver is None:
+        if dry_run:
+            return None, None
+        return None, "unmapped_packet_source_authority"
+    scope = authority_resolver(key_id)
+    if scope is None:
+        if dry_run:
+            return None, None
+        return None, "unmapped_packet_source_authority"
+    if (
+        not isinstance(scope, ResourceAuthorityScope)
+        or scope.resource_class != RESOURCE_CLASS_TENANT_PRIVATE
+        or scope.tenant_id is None
+        or scope.principal_id != expected_principal
+    ):
+        return None, "invalid_packet_source_authority"
+    return scope, None
+
+
 class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
     """``asyncio.DatagramProtocol`` verifying HMAC-SHA256 envelopes before invoking GRAC Airlock."""
 
@@ -140,6 +170,7 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
         pipeline_factory: Callable[[Session | None], IngestionAirlockPipeline],
         session_provider: Callable[[], AbstractContextManager[Session | None]],
         secrets_by_id: Mapping[str, str],
+        authority_resolver: Callable[[str], ResourceAuthorityScope | None] | None = None,
         replay_cache: NonceReplayCache | None = None,
         config: PacketListenerConfig | None = None,
         dry_run: bool = False,
@@ -148,6 +179,7 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
         self._secrets = _validate_hmac_secrets(secrets_by_id)
         self._pipeline_factory = pipeline_factory
         self._session_provider = session_provider
+        self._authority_resolver = authority_resolver
         self._replay_cache = replay_cache or NonceReplayCache()
         self._config = config or PacketListenerConfig()
         self._dry_run = dry_run
@@ -166,7 +198,8 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
                     replay_window_seconds=self._config.replay_window_seconds,
                 )
             except IngestionSecurityError as exc:
-                receipt = pipeline.quarantine_ledger.record(
+                target_ledger = QuarantineLedger() if self._dry_run else pipeline.quarantine_ledger
+                receipt = target_ledger.record(
                     source_id="udp_unverified",
                     transport="udp_packet",
                     raw_packet_sha256=compute_raw_sha256(data),
@@ -184,6 +217,21 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
                 )
                 return
 
+            authority_scope, authority_error = _resolve_listener_authority_scope(
+                key_id=key_id,
+                dry_run=self._dry_run,
+                authority_resolver=self._authority_resolver,
+            )
+            if authority_error is not None:
+                self.processed_outcomes.append(
+                    IngestionItemOutcome(
+                        outcome="quarantined",
+                        raw_packet_sha256=compute_raw_sha256(data_bytes),
+                        quarantine_reason=authority_error,
+                    )
+                )
+                return
+
             proposer_ctx = build_proposer_authority_context(f"packet:{key_id}")
             outcome = pipeline.ingest_structured_record(
                 data_dict,
@@ -192,6 +240,7 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
                 transport="udp_packet",
                 proposer_ctx=proposer_ctx,
                 session=None if self._dry_run else session,
+                authority_scope=authority_scope,
                 dry_run=self._dry_run,
             )
             self.processed_outcomes.append(outcome)
@@ -208,6 +257,7 @@ class SignedTCPPacketServer:
         pipeline_factory: Callable[[Session | None], IngestionAirlockPipeline],
         session_provider: Callable[[], AbstractContextManager[Session | None]],
         secrets_by_id: Mapping[str, str],
+        authority_resolver: Callable[[str], ResourceAuthorityScope | None] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         allow_plaintext_loopback: bool = False,
         replay_cache: NonceReplayCache | None = None,
@@ -228,6 +278,7 @@ class SignedTCPPacketServer:
         self._ssl_context = ssl_context
         self._pipeline_factory = pipeline_factory
         self._session_provider = session_provider
+        self._authority_resolver = authority_resolver
         self._replay_cache = replay_cache or NonceReplayCache()
         self._config = config or PacketListenerConfig()
         if self._config.framing_mode not in {"ndjson", "length_prefixed"}:
@@ -323,7 +374,8 @@ class SignedTCPPacketServer:
                     replay_window_seconds=self._config.replay_window_seconds,
                 )
             except IngestionSecurityError as exc:
-                receipt = pipeline.quarantine_ledger.record(
+                target_ledger = QuarantineLedger() if self._dry_run else pipeline.quarantine_ledger
+                receipt = target_ledger.record(
                     source_id="tcp_unverified",
                     transport="tcp_packet",
                     raw_packet_sha256=compute_raw_sha256(frame),
@@ -338,6 +390,18 @@ class SignedTCPPacketServer:
                     quarantine_reason=receipt.reason_code,
                 ).to_dict()
 
+            authority_scope, authority_error = _resolve_listener_authority_scope(
+                key_id=key_id,
+                dry_run=self._dry_run,
+                authority_resolver=self._authority_resolver,
+            )
+            if authority_error is not None:
+                return IngestionItemOutcome(
+                    outcome="quarantined",
+                    raw_packet_sha256=compute_raw_sha256(data_bytes),
+                    quarantine_reason=authority_error,
+                ).to_dict()
+
             proposer_ctx = build_proposer_authority_context(f"packet:{key_id}")
             outcome = pipeline.ingest_structured_record(
                 data_dict,
@@ -346,6 +410,7 @@ class SignedTCPPacketServer:
                 transport="tcp_packet",
                 proposer_ctx=proposer_ctx,
                 session=None if self._dry_run else session,
+                authority_scope=authority_scope,
                 dry_run=self._dry_run,
             )
             return outcome.to_dict()

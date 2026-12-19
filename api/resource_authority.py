@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -74,6 +75,7 @@ class CommandAuthorityRequest:
     operation: str
     command_id: str
     check_tenant_header: bool = True
+    provenance_namespace: str = "api:assertions"
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,9 +121,13 @@ def _extract_single_bearer_token(request: Request, spec: _BearerAuthSpec) -> str
     return match.group("token")
 
 
-def _authenticate_command_bearer(request: Request, spec: _BearerAuthSpec) -> AuthenticatedCommandPrincipal:
+def _verify_command_token(
+    token: str,
+    spec: _BearerAuthSpec,
+    *,
+    request: Request | None,
+) -> AuthenticatedCommandPrincipal:
     """Verify one command JWT once via existing auth machinery and require active revocable claims."""
-    token = _extract_single_bearer_token(request, spec)
     credentials_exception = _build_credentials_exception()
     expired_exception = _build_expired_exception()
     username, token_payload = _decode_token_claims(
@@ -180,6 +186,24 @@ def _authenticate_command_bearer(request: Request, spec: _BearerAuthSpec) -> Aut
         jti=raw_jti.strip(),
         exp=raw_exp,
     )
+
+
+def _authenticate_command_bearer(request: Request, spec: _BearerAuthSpec) -> AuthenticatedCommandPrincipal:
+    """Extract and verify one command JWT from an HTTP request header."""
+    token = _extract_single_bearer_token(request, spec)
+    return _verify_command_token(token, spec, request=request)
+
+
+def authenticate_bearer_token_string(
+    token: str,
+    *,
+    request: Request | None = None,
+) -> AuthenticatedCommandPrincipal:
+    """Verify a raw bearer JWT string (e.g., WebSocket or FastMCP) with full command checks."""
+    cleaned = token.strip() if isinstance(token, str) else ""
+    if not cleaned:
+        raise _build_credentials_exception()
+    return _verify_command_token(cleaned, _PRIMARY_BEARER_SPEC, request=request)
 
 
 def get_primary_command_principal(
@@ -286,14 +310,13 @@ def _parse_optional_tenant_header(request: Request) -> str | None:
     return cleaned
 
 
-def _validate_tenant_header(
-    request: Request,
+def _validate_tenant_header_values(
+    headers: Sequence[str],
     *,
     expected_tenant: str | None,
     forbid_header: bool,
 ) -> None:
-    """Validate optional ``X-Tenant-ID`` header(s) for tenant-private or shared commands."""
-    headers = request.headers.getlist("x-tenant-id")
+    """Validate optional ``X-Tenant-ID`` header values for tenant-private or shared commands."""
     if len(headers) > 1:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -307,13 +330,35 @@ def _validate_tenant_header(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="X-Tenant-ID header is not permitted for shared resource commands.",
         )
-    cleaned = _parse_optional_tenant_header(request)
-    if cleaned is None or cleaned in RESERVED_TENANT_IDS or cleaned != expected_tenant:
+    raw_requested = headers[0]
+    if not raw_requested.isascii() or "\x00" in raw_requested:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid X-Tenant-ID header")
+    cleaned = raw_requested.strip().lower()
+    if not cleaned or not _HEADER_TENANT_SYNTAX.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid tenant_id format: must be 1-64 lowercase alphanumeric, hyphen, or underscore characters",
+        )
+    if cleaned in RESERVED_TENANT_IDS or cleaned != expected_tenant:
         record_auth_access_denied("tenant_boundary")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cross-tenant access denied.",
         )
+
+
+def _validate_tenant_header(
+    request: Request,
+    *,
+    expected_tenant: str | None,
+    forbid_header: bool,
+) -> None:
+    """Validate optional ``X-Tenant-ID`` header(s) for tenant-private or shared commands."""
+    _validate_tenant_header_values(
+        request.headers.getlist("x-tenant-id"),
+        expected_tenant=expected_tenant,
+        forbid_header=forbid_header,
+    )
 
 
 def _validate_command_principal_id(username: str) -> str:
@@ -343,7 +388,7 @@ def resolve_command_resource_authority(
     """
     principal_id = _validate_command_principal_id(command.principal.user.username)
     current_tenant = _resolve_current_singleton_tenant(command.principal)
-    provenance = f"api:assertions:{command.operation}:{command.command_id}"
+    provenance = f"{command.provenance_namespace}:{command.operation}:{command.command_id}"
 
     if command.resource_class == "shared":
         if command.check_tenant_header:
@@ -458,13 +503,72 @@ def resolve_read_authority(
     return ReadAuthorityContext(principal=principal, scopes=tuple(scopes))
 
 
+def resolve_tenant_private_authority(
+    principal: AuthenticatedCommandPrincipal,
+    *,
+    classification_source: str,
+    x_tenant_id_headers: Sequence[str] = (),
+) -> ResourceAuthorityScope:
+    """Resolve one strictly tenant-private ``ResourceAuthorityScope`` from current server bindings."""
+    principal_id = _validate_command_principal_id(principal.user.username)
+    current_tenant = _resolve_current_singleton_tenant(principal)
+    _validate_tenant_header_values(
+        x_tenant_id_headers,
+        expected_tenant=current_tenant,
+        forbid_header=False,
+    )
+    return ResourceAuthorityScope.for_tenant(
+        tenant_id=current_tenant,
+        principal_id=principal_id,
+        classification_source=classification_source,
+    )
+
+
+def resolve_operator_cli_tenant_authority(
+    *,
+    principal_id: str,
+    tenant_id: str,
+    classification_source: str,
+) -> ResourceAuthorityScope:
+    """Verify host-operator CLI principal and tenant against current singleton ``TENANT_USER_BINDINGS``."""
+    clean_principal = principal_id.strip() if isinstance(principal_id, str) else ""
+    if (
+        not clean_principal
+        or clean_principal != principal_id
+        or "\x00" in clean_principal
+        or len(clean_principal) > _MAX_PRINCIPAL_LENGTH
+    ):
+        raise ResourceAccessDeniedError("Invalid operator principal identifier")
+    canonical_tenant = normalize_canonical_tenant_id(tenant_id)
+    matches = _lookup_raw_server_tenant_bindings(clean_principal)
+    if len(matches) != 1:
+        raise ResourceAccessDeniedError("Explicit singleton server tenant binding required for CLI principal")
+    bound_tenant = normalize_canonical_tenant_id(matches[0])
+    if bound_tenant != canonical_tenant:
+        raise ResourceAccessDeniedError("CLI tenant_id does not match current server tenant binding")
+    try:
+        existing_user = get_user(clean_principal)
+    except Exception:
+        existing_user = None
+    if existing_user is not None and existing_user.disabled:
+        raise ResourceAccessDeniedError("CLI principal is disabled")
+    return ResourceAuthorityScope.for_tenant(
+        tenant_id=bound_tenant,
+        principal_id=clean_principal,
+        classification_source=classification_source,
+    )
+
+
 __all__ = [
     "AuthenticatedCommandPrincipal",
     "CommandAuthorityRequest",
     "ReadAuthorityContext",
+    "authenticate_bearer_token_string",
     "get_optional_read_principal",
     "get_primary_command_principal",
     "get_proposal_command_principal",
     "resolve_command_resource_authority",
+    "resolve_operator_cli_tenant_authority",
     "resolve_read_authority",
+    "resolve_tenant_private_authority",
 ]

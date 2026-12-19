@@ -20,6 +20,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from src.data.resource_authority import ResourceAuthorityScope
 from src.governance.relationship_assertion import AuthorityContext
 from src.ingestion.pipeline import IngestionAirlockPipeline, IngestionBatchReport
 from src.ingestion.security import (
@@ -155,10 +156,17 @@ class GRACMCPPullConnector:
         *,
         proposer_ctx: AuthorityContext,
         db_session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         default_effective_from: datetime | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Read ``resource_uri`` from an active MCP session and route output through GRAC Airlock."""
+        self.pipeline._validate_authority_scope(  # noqa: SLF001
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=None if dry_run else db_session,
+            dry_run=dry_run,
+        )
         uri_clean = (resource_uri or "").strip()
         if not uri_clean or len(uri_clean) > 1024:
             raise PacketFramingError("invalid_mcp_resource_uri")
@@ -169,6 +177,7 @@ class GRACMCPPullConnector:
             source_ref=f"mcp://{self.source_id}/resource/{uri_clean}",
             proposer_ctx=proposer_ctx,
             db_session=db_session,
+            authority_scope=authority_scope,
             default_effective_from=default_effective_from,
             dry_run=dry_run,
         )
@@ -181,10 +190,17 @@ class GRACMCPPullConnector:
         *,
         proposer_ctx: AuthorityContext,
         db_session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         default_effective_from: datetime | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Invoke ``tool_name`` on an active MCP session and route output through GRAC Airlock."""
+        self.pipeline._validate_authority_scope(  # noqa: SLF001
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=None if dry_run else db_session,
+            dry_run=dry_run,
+        )
         safe_tool = validate_source_identifier(tool_name)
         result = await mcp_session.call_tool(safe_tool, dict(arguments or {}))
         raw_bytes = _extract_mcp_text_payload(result, max_bytes=self.max_batch_bytes)
@@ -193,6 +209,7 @@ class GRACMCPPullConnector:
             source_ref=f"mcp://{self.source_id}/tool/{safe_tool}",
             proposer_ctx=proposer_ctx,
             db_session=db_session,
+            authority_scope=authority_scope,
             default_effective_from=default_effective_from,
             dry_run=dry_run,
         )
@@ -204,6 +221,7 @@ class GRACMCPPullConnector:
         source_ref: str,
         proposer_ctx: AuthorityContext,
         db_session: Session | None,
+        authority_scope: ResourceAuthorityScope | None,
         default_effective_from: datetime | None,
         dry_run: bool,
     ) -> IngestionBatchReport:
@@ -214,6 +232,7 @@ class GRACMCPPullConnector:
                 transport="mcp_pull",
                 proposer_ctx=proposer_ctx,
                 session=None if dry_run else db_session,
+                authority_scope=authority_scope,
                 fallback_source_ref=source_ref,
                 default_effective_from=default_effective_from,
                 dry_run=dry_run,
@@ -227,6 +246,7 @@ class GRACMCPPullConnector:
                 transport="mcp_pull",
                 proposer_ctx=proposer_ctx,
                 session=None if dry_run else db_session,
+                authority_scope=authority_scope,
                 fallback_source_ref=source_ref,
                 default_effective_from=default_effective_from,
                 dry_run=dry_run,
@@ -238,6 +258,7 @@ class GRACMCPPullConnector:
             transport="mcp_pull",
             proposer_ctx=proposer_ctx,
             session=None if dry_run else db_session,
+            authority_scope=authority_scope,
             fallback_source_ref=source_ref,
             default_effective_from=default_effective_from,
             dry_run=dry_run,

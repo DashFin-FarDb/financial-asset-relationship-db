@@ -36,10 +36,12 @@ from src.data.resource_authority import (
     ResourceClass,
 )
 from src.data.resource_authority_db_models import (
+    RESOURCE_CLASS_TENANT_PRIVATE,
     AssertionResourceAuthorityORM,
     EvidenceResourceAuthorityORM,
 )
 from src.governance.relationship_assertion import (
+    EVIDENCE_LINK_STATES,
     Assertion,
     AssertionAsOf,
     AssertionEvent,
@@ -95,6 +97,7 @@ __all__ = [
     "RegisterEvidenceRequest",
     "RelationshipAssertionRepository",
     "RepositoryTransitionRequest",
+    "ScopedIngestProposalRequest",
     "SupersedeAtomicRequest",
 ]
 
@@ -139,6 +142,20 @@ class RegisterEvidenceRequest:
     evidence: EvidenceRecord
     polarity: EvidencePolarity
     ctx: AuthorityContext
+    link_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ScopedIngestProposalRequest:
+    """Inputs for atomic tenant-private ingestion proposal and evidence registration."""
+
+    proposal: AssertionProposal
+    ctx: AuthorityContext
+    evidence: EvidenceRecord
+    polarity: EvidencePolarity
+    legacy_assertion_id: str | None = None
+    legacy_evidence_id: str | None = None
+    event_id: str | None = None
     link_id: str | None = None
 
 
@@ -1631,6 +1648,102 @@ class RelationshipAssertionRepository:
     ) -> tuple[EvidenceRecord, EvidenceLink]:
         """Scoped entrypoint delegating to canonical ``_execute_register_evidence``."""
         return self._execute_register_evidence(request, authority=authority)
+
+    def _reuse_linked_legacy_evidence(
+        self,
+        *,
+        assertion_id: str,
+        legacy_evidence_id: str,
+        incoming_evidence: EvidenceRecord,
+        polarity: EvidencePolarity,
+        authority: ResourceAuthorityScope,
+        assertion_binding: AssertionResourceAuthorityORM,
+    ) -> tuple[EvidenceRecord, EvidenceLink] | None:
+        """Authorize and verify an already-linked historical V1 evidence record under lock."""
+        legacy_link = self._find_evidence_link(assertion_id, legacy_evidence_id)
+        if legacy_link is None:
+            return None
+        # Establish evidence authority BEFORE reading any evidence metadata.
+        self._require_evidence_authority(legacy_evidence_id, authority, assertion_binding)
+        stamp = self._next_assertion_time(assertion_id)
+        legacy_candidate = validate_evidence_record(
+            cast(EvidenceRecord, replace(incoming_evidence, evidence_id=legacy_evidence_id, recorded_at=stamp))
+        )
+        self._validate_existing_evidence(
+            self._session.get(RelationshipEvidenceORM, legacy_evidence_id),
+            legacy_candidate,
+        )
+        return self._reuse_evidence_link(legacy_link, polarity)
+
+    def _propose_with_evidence_and_authority(
+        self,
+        request: ScopedIngestProposalRequest,
+        authority: ResourceAuthorityScope,
+    ) -> tuple[Assertion, AssertionEvent, EvidenceRecord | None, EvidenceLink | None]:
+        """Atomically persist/reuse a tenant-private ingestion proposal and compatible evidence."""
+        if authority.resource_class != RESOURCE_CLASS_TENANT_PRIVATE:
+            raise ResourceAccessDeniedError("Resource access denied")
+        authority.require_principal(request.ctx.actor_id)
+        validate_authority(request.ctx, "proposer")
+        validate_proposal(request.proposal)
+        self._ensure_sqlite_enclosing_transaction()
+
+        with self._session.begin_nested():
+            legacy_assertion_id = (
+                request.legacy_assertion_id
+                if request.legacy_assertion_id and request.legacy_assertion_id != request.proposal.assertion_id
+                else None
+            )
+            reused_legacy_assertion = False
+            if legacy_assertion_id is not None and self._assertion_exists_id_only(legacy_assertion_id):
+                self._require_assertion_authority(legacy_assertion_id, authority, conflict=True)
+                existing_row = self._session.get(RelationshipAssertionORM, legacy_assertion_id)
+                if existing_row is None:  # pragma: no cover - defensive guard
+                    raise ResourceAuthorityConflictError("Resource access denied")
+                legacy_proposal = replace(request.proposal, assertion_id=legacy_assertion_id)
+                assertion, propose_event = self._existing_proposal(existing_row, legacy_proposal, request.ctx)
+                reused_legacy_assertion = True
+            else:
+                assertion, propose_event = self._execute_propose(
+                    request.proposal,
+                    request.ctx,
+                    event_id=request.event_id,
+                    authority=authority,
+                )
+
+            self._lock_assertions(assertion.assertion_id)
+            assertion_binding = self._require_assertion_authority(assertion.assertion_id, authority)
+            if self._current_state(assertion.assertion_id) not in EVIDENCE_LINK_STATES:
+                return assertion, propose_event, None, None
+
+            if (
+                reused_legacy_assertion
+                and request.legacy_evidence_id
+                and request.legacy_evidence_id != request.evidence.evidence_id
+            ):
+                reused_legacy = self._reuse_linked_legacy_evidence(
+                    assertion_id=assertion.assertion_id,
+                    legacy_evidence_id=request.legacy_evidence_id,
+                    incoming_evidence=request.evidence,
+                    polarity=request.polarity,
+                    authority=authority,
+                    assertion_binding=assertion_binding,
+                )
+                if reused_legacy is not None:
+                    existing_evidence, existing_link = reused_legacy
+                    return assertion, propose_event, existing_evidence, existing_link
+
+            ev_rec, ev_link = self._execute_register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=assertion.assertion_id,
+                    evidence=request.evidence,
+                    polarity=request.polarity,
+                    ctx=request.ctx,
+                    link_id=request.link_id,
+                ),
+                authority=authority,
+            )
+            return assertion, propose_event, ev_rec, ev_link
 
     def _supersede_atomic_with_authority(
         self,

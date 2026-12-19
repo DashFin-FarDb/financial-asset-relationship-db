@@ -21,12 +21,17 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from sqlalchemy.orm import Session
 
 from src.data.ingestion_resilience import FreshnessSLA
-from src.data.relationship_assertion_repository import (
-    RegisterEvidenceRequest,
-    RelationshipAssertionRepository,
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    ResourceAuthorityConflictError,
+    ResourceAuthorityScope,
+)
+from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
+from src.data.scoped_assertion_repository import (
+    ScopedAssertionRepository,
+    ScopedIngestProposalRequest,
 )
 from src.governance.relationship_assertion import (
-    EVIDENCE_LINK_STATES,
     AssertionProposal,
     AuthorityContext,
     EvidenceRecord,
@@ -65,6 +70,8 @@ from src.ingestion.security import (
 UTC = timezone.utc
 GRAC_INGEST_ASSERTION_NAMESPACE: UUID = uuid5(NAMESPACE_URL, "https://dashfin.fardb/grac/v1/ingestion/assertion")
 GRAC_INGEST_EVIDENCE_NAMESPACE: UUID = uuid5(NAMESPACE_URL, "https://dashfin.fardb/grac/v1/ingestion/evidence")
+GRAC_INGEST_ASSERTION_NAMESPACE_V2: UUID = uuid5(NAMESPACE_URL, "https://dashfin.fardb/grac/v2/ingestion/assertion")
+GRAC_INGEST_EVIDENCE_NAMESPACE_V2: UUID = uuid5(NAMESPACE_URL, "https://dashfin.fardb/grac/v2/ingestion/evidence")
 
 ItemOutcomeKind = Literal["proposed", "idempotent_reuse", "dry_run_valid", "quarantined"]
 
@@ -167,6 +174,57 @@ def derive_deterministic_evidence_id(evidence_fields: Mapping[str, Any]) -> str:
     return str(uuid5(GRAC_INGEST_EVIDENCE_NAMESPACE, canonical))
 
 
+def _require_tenant_private_scope(authority_scope: ResourceAuthorityScope) -> ResourceAuthorityScope:
+    """Ensure direct ingestion ID derivation and persistence use a verified tenant-private scope."""
+    if not isinstance(authority_scope, ResourceAuthorityScope):
+        raise ResourceAccessDeniedError("Durable ingestion requires a verified tenant-private ResourceAuthorityScope")
+    if authority_scope.resource_class != RESOURCE_CLASS_TENANT_PRIVATE or authority_scope.tenant_id is None:
+        raise ResourceAccessDeniedError("Resource access denied")
+    return authority_scope
+
+
+def derive_scoped_assertion_id(
+    authority_scope: ResourceAuthorityScope,
+    proposer_actor_id: str,
+    proposal_fields: Mapping[str, Any],
+) -> str:
+    """Derive a V2 tenant-namespaced UUIDv5 ``assertion_id`` for private direct ingestion."""
+    scope = _require_tenant_private_scope(authority_scope)
+    canonical = json.dumps(
+        {
+            "actor_id": proposer_actor_id,
+            "proposal": dict(proposal_fields),
+            "resource_class": scope.resource_class,
+            "tenant_id": scope.tenant_id,
+            "version": "v2",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return str(uuid5(GRAC_INGEST_ASSERTION_NAMESPACE_V2, canonical))
+
+
+def derive_scoped_evidence_id(
+    authority_scope: ResourceAuthorityScope,
+    evidence_fields: Mapping[str, Any],
+) -> str:
+    """Derive a V2 tenant-namespaced UUIDv5 ``evidence_id`` for private direct ingestion."""
+    scope = _require_tenant_private_scope(authority_scope)
+    canonical = json.dumps(
+        {
+            "evidence": dict(evidence_fields),
+            "resource_class": scope.resource_class,
+            "tenant_id": scope.tenant_id,
+            "version": "v2",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return str(uuid5(GRAC_INGEST_EVIDENCE_NAMESPACE_V2, canonical))
+
+
 def _default_metrics_recorder(transport: str, outcome: str, reason: str) -> None:
     """Best-effort hook into Prometheus counters when ``api.metrics`` is loaded."""
     try:
@@ -217,6 +275,28 @@ class IngestionAirlockPipeline:
         self._record_metric = metrics_recorder or _default_metrics_recorder
         self._observe_duration = duration_observer or _default_duration_observer
 
+    def _validate_authority_scope(
+        self,
+        *,
+        authority_scope: ResourceAuthorityScope | None,
+        proposer_ctx: AuthorityContext,
+        session: Session | None,
+        dry_run: bool,
+    ) -> ResourceAuthorityScope | None:
+        """Fail closed before parsing or quarantine when durable ingestion lacks valid tenant-private authority."""
+        durable_write = (not dry_run) and (session is not None)
+        if authority_scope is None:
+            if durable_write:
+                raise ResourceAccessDeniedError(
+                    "Durable ingestion requires a verified tenant-private ResourceAuthorityScope"
+                )
+            return None
+        scope = _require_tenant_private_scope(authority_scope)
+        if scope.tenant_id != self.tenant_id:
+            raise ResourceAccessDeniedError("Resource access denied")
+        scope.require_principal(proposer_ctx.actor_id)
+        return scope
+
     def _quarantine(
         self,
         *,
@@ -226,8 +306,10 @@ class IngestionAirlockPipeline:
         reason_code: str,
         diagnostics: Sequence[str] = (),
         candidates: Sequence[EntityCandidateScore] = (),
+        dry_run: bool = False,
     ) -> IngestionItemOutcome:
-        receipt: QuarantineReceipt = self.quarantine_ledger.record(
+        target_ledger = QuarantineLedger() if dry_run else self.quarantine_ledger
+        receipt: QuarantineReceipt = target_ledger.record(
             source_id=source_id,
             transport=transport,
             raw_packet_sha256=raw_packet_sha256,
@@ -252,6 +334,7 @@ class IngestionAirlockPipeline:
         transport: str,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         media_type: str = "application/json",
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
@@ -259,6 +342,12 @@ class IngestionAirlockPipeline:
         dry_run: bool = False,
     ) -> IngestionItemOutcome:
         """Process one raw byte packet end-to-end; never raises on untrusted data errors."""
+        verified_scope = self._validate_authority_scope(
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=session,
+            dry_run=dry_run,
+        )
         raw_sha256 = compute_raw_sha256(raw_bytes)
         try:
             safe_source = validate_source_identifier(source_id)
@@ -269,6 +358,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=raw_sha256,
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
 
         try:
@@ -284,6 +374,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=raw_sha256,
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
 
         return self._process_parsed_record(
@@ -293,6 +384,7 @@ class IngestionAirlockPipeline:
             transport=transport,
             proposer_ctx=proposer_ctx,
             session=session,
+            authority_scope=verified_scope,
             media_type=media_type,
             fallback_source_ref=fallback_source_ref or f"grac-airlock://{transport}/{safe_source}/{raw_sha256[:16]}",
             default_effective_from=default_effective_from,
@@ -309,6 +401,7 @@ class IngestionAirlockPipeline:
         transport: str,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         media_type: str = "application/json",
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
@@ -316,6 +409,12 @@ class IngestionAirlockPipeline:
         dry_run: bool = False,
     ) -> IngestionItemOutcome:
         """Process a pre-parsed dict (e.g. CSV row or validated JSON batch element) fail-closed."""
+        verified_scope = self._validate_authority_scope(
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=session,
+            dry_run=dry_run,
+        )
         try:
             safe_source = validate_source_identifier(source_id)
             if not isinstance(record, Mapping):
@@ -333,6 +432,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=compute_raw_sha256(fallback_bytes),
                 reason_code="invalid_unicode_surrogate",
+                dry_run=dry_run,
             )
         except IngestionSecurityError as exc:
             fallback_bytes = raw_bytes if raw_bytes is not None else b""
@@ -342,6 +442,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=compute_raw_sha256(fallback_bytes),
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
 
         return self._process_parsed_record(
@@ -351,6 +452,7 @@ class IngestionAirlockPipeline:
             transport=transport,
             proposer_ctx=proposer_ctx,
             session=session,
+            authority_scope=verified_scope,
             media_type=media_type,
             fallback_source_ref=fallback_source_ref or f"grac-airlock://{transport}/{safe_source}/{raw_sha256[:16]}",
             default_effective_from=default_effective_from,
@@ -376,44 +478,112 @@ class IngestionAirlockPipeline:
         self,
         *,
         session: Session,
+        authority_scope: ResourceAuthorityScope,
         proposal: AssertionProposal,
         proposer_ctx: AuthorityContext,
         evidence_id: str,
+        legacy_assertion_id: str | None,
+        legacy_evidence_id: str | None,
         raw_sha256: str,
         media_type: str,
         custody_id: str,
         normalized: Any,
-    ) -> tuple[bool, str | None]:
-        """Persist ``proposal`` and link ``evidence_id`` inside a nested transaction."""
-        repo = RelationshipAssertionRepository(session)
-        linked_evidence_id: str | None = None
-        with session.begin_nested():
-            candidate_event_id = str(uuid4())
-            _assertion, propose_event = repo.propose(proposal, proposer_ctx, event_id=candidate_event_id)
-            idempotent_reuse = propose_event.event_id != candidate_event_id
+    ) -> tuple[bool, str, str | None]:
+        """Atomically persist/reuse a tenant-private proposal and evidence via ``ScopedAssertionRepository``."""
+        scoped_repo = ScopedAssertionRepository(session, authority_scope)
+        candidate_event_id = str(uuid4())
+        evidence_rec = EvidenceRecord(
+            evidence_id=evidence_id,
+            source_ref=normalized.source_ref,
+            content_sha256=raw_sha256,
+            media_type=media_type[:128],
+            visibility=normalized.visibility,
+            custody_id=custody_id,
+            recorded_at=datetime.now(tz=UTC),
+            observed_at=normalized.observed_at,
+            issued_at=normalized.issued_at,
+        )
+        persisted_assertion, propose_event, persisted_evidence, _link = scoped_repo.propose_with_evidence(
+            ScopedIngestProposalRequest(
+                proposal=proposal,
+                ctx=proposer_ctx,
+                evidence=evidence_rec,
+                polarity=normalized.polarity,
+                legacy_assertion_id=legacy_assertion_id,
+                legacy_evidence_id=legacy_evidence_id,
+                event_id=candidate_event_id,
+            )
+        )
+        idempotent_reuse = propose_event.event_id != candidate_event_id
+        linked_evidence_id = persisted_evidence.evidence_id if persisted_evidence is not None else None
+        return idempotent_reuse, persisted_assertion.assertion_id, linked_evidence_id
 
-            if repo.current_state(proposal.assertion_id) in EVIDENCE_LINK_STATES:
-                evidence_rec = EvidenceRecord(
-                    evidence_id=evidence_id,
-                    source_ref=normalized.source_ref,
-                    content_sha256=raw_sha256,
-                    media_type=media_type[:128],
-                    visibility=normalized.visibility,
-                    custody_id=custody_id,
-                    recorded_at=datetime.now(tz=UTC),
-                    observed_at=normalized.observed_at,
-                    issued_at=normalized.issued_at,
-                )
-                repo.register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=proposal.assertion_id,
-                        evidence=evidence_rec,
-                        polarity=normalized.polarity,
-                        ctx=proposer_ctx,
-                    )
-                )
-                linked_evidence_id = evidence_id
-        return idempotent_reuse, linked_evidence_id
+    @staticmethod
+    def _derive_candidate_proposal_and_ids(
+        *,
+        authority_scope: ResourceAuthorityScope | None,
+        proposer_actor_id: str,
+        normalized: Any,
+        subject_id: str,
+        object_id: str,
+        combined_bp: int,
+        combined_method: str,
+        raw_sha256: str,
+        media_type: str,
+        custody_id: str,
+    ) -> tuple[AssertionProposal, str, str, str]:
+        """Build the canonical candidate AssertionProposal and deterministic V1/V2 IDs."""
+        spec = normalized.predicate_spec
+        proposition_text = (
+            normalized.proposition or f"Ingested proposition: {subject_id} relates to {object_id} via {spec.id}"
+        )
+        proposal_identity_fields = {
+            "confidence_bp": combined_bp,
+            "confidence_method": combined_method,
+            "confidence_status": "assessed",
+            "confidence_type": CONFIDENCE_TYPE_RESOLUTION,
+            "effective_from": normalized.effective_from.isoformat(),
+            "effective_to": normalized.effective_to.isoformat() if normalized.effective_to else None,
+            "method_id": normalized.method_id,
+            "object_id": object_id,
+            "predicate_id": spec.id,
+            "proposition": proposition_text,
+            "subject_id": subject_id,
+        }
+        evidence_identity_fields = {
+            "content_sha256": raw_sha256,
+            "custody_id": custody_id,
+            "issued_at": normalized.issued_at.isoformat() if normalized.issued_at else None,
+            "licensing": None,
+            "media_type": media_type[:128],
+            "observed_at": normalized.observed_at.isoformat() if normalized.observed_at else None,
+            "reuse_policy": None,
+            "source_ref": normalized.source_ref,
+            "visibility": normalized.visibility,
+        }
+        legacy_assertion_id = derive_deterministic_assertion_id(proposer_actor_id, proposal_identity_fields)
+        legacy_evidence_id = derive_deterministic_evidence_id(evidence_identity_fields)
+        if authority_scope is not None:
+            assertion_id = derive_scoped_assertion_id(authority_scope, proposer_actor_id, proposal_identity_fields)
+            evidence_id = derive_scoped_evidence_id(authority_scope, evidence_identity_fields)
+        else:
+            assertion_id = legacy_assertion_id
+            evidence_id = legacy_evidence_id
+        proposal = AssertionProposal(
+            assertion_id=assertion_id,
+            predicate_id=spec.id,
+            subject_id=subject_id,
+            object_id=object_id,
+            method_id=normalized.method_id,
+            proposition=proposition_text,
+            effective_from=normalized.effective_from,
+            confidence_status="assessed",
+            confidence_bp=combined_bp,
+            confidence_type=CONFIDENCE_TYPE_RESOLUTION,
+            confidence_method=combined_method,
+            effective_to=normalized.effective_to,
+        )
+        return proposal, evidence_id, legacy_assertion_id, legacy_evidence_id
 
     def _process_parsed_record(
         self,
@@ -424,6 +594,7 @@ class IngestionAirlockPipeline:
         transport: str,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None,
         media_type: str,
         fallback_source_ref: str,
         default_effective_from: datetime | None,
@@ -440,13 +611,14 @@ class IngestionAirlockPipeline:
             assert_no_embedded_credentials(
                 [normalized.raw_subject, normalized.raw_object, normalized.proposition, normalized.source_ref]
             )
-        except NormalizationFailure as exc:
+        except (NormalizationFailure, IngestionSecurityError) as exc:
             return self._quarantine(
                 source_id=source_id,
                 transport=transport,
                 raw_packet_sha256=raw_sha256,
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
         except UnicodeEncodeError:
             return self._quarantine(
@@ -454,14 +626,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=raw_sha256,
                 reason_code="invalid_unicode_surrogate",
-            )
-        except IngestionSecurityError as exc:
-            return self._quarantine(
-                source_id=source_id,
-                transport=transport,
-                raw_packet_sha256=raw_sha256,
-                reason_code=exc.reason_code,
-                diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
 
         freshness_reason = self._evaluate_freshness_sla(normalized.observed_at, freshness_sla)
@@ -471,6 +636,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=raw_sha256,
                 reason_code=freshness_reason,
+                dry_run=dry_run,
             )
 
         spec = normalized.predicate_spec
@@ -495,6 +661,7 @@ class IngestionAirlockPipeline:
                 reason_code=exc.reason_code,
                 diagnostics=(f"slot:{exc.slot}",),
                 candidates=exc.candidates,
+                dry_run=dry_run,
             )
 
         subject_id = subj_match.entity.entity_id
@@ -505,6 +672,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=raw_sha256,
                 reason_code="self_referential_subject_object",
+                dry_run=dry_run,
             )
 
         combined_bp = min(subj_match.confidence_bp, obj_match.confidence_bp)
@@ -513,67 +681,35 @@ class IngestionAirlockPipeline:
             if subj_match.confidence_bp <= obj_match.confidence_bp
             else obj_match.confidence_method
         )
-        proposition_text = (
-            normalized.proposition or f"Ingested proposition: {subject_id} relates to {object_id} via {spec.id}"
-        )
-
-        proposal_identity_fields = {
-            "confidence_bp": combined_bp,
-            "confidence_method": combined_method,
-            "confidence_status": "assessed",
-            "confidence_type": CONFIDENCE_TYPE_RESOLUTION,
-            "effective_from": normalized.effective_from.isoformat(),
-            "effective_to": normalized.effective_to.isoformat() if normalized.effective_to else None,
-            "method_id": normalized.method_id,
-            "object_id": object_id,
-            "predicate_id": spec.id,
-            "proposition": proposition_text,
-            "subject_id": subject_id,
-        }
         custody_id = f"airlock:{source_id}"[:128]
-        evidence_identity_fields = {
-            "content_sha256": raw_sha256,
-            "custody_id": custody_id,
-            "issued_at": normalized.issued_at.isoformat() if normalized.issued_at else None,
-            "licensing": None,
-            "media_type": media_type[:128],
-            "observed_at": normalized.observed_at.isoformat() if normalized.observed_at else None,
-            "reuse_policy": None,
-            "source_ref": normalized.source_ref,
-            "visibility": normalized.visibility,
-        }
         try:
-            assertion_id = derive_deterministic_assertion_id(proposer_ctx.actor_id, proposal_identity_fields)
-            evidence_id = derive_deterministic_evidence_id(evidence_identity_fields)
+            proposal, evidence_id, legacy_assertion_id, legacy_evidence_id = self._derive_candidate_proposal_and_ids(
+                authority_scope=authority_scope,
+                proposer_actor_id=proposer_ctx.actor_id,
+                normalized=normalized,
+                subject_id=subject_id,
+                object_id=object_id,
+                combined_bp=combined_bp,
+                combined_method=combined_method,
+                raw_sha256=raw_sha256,
+                media_type=media_type,
+                custody_id=custody_id,
+            )
         except UnicodeEncodeError:
             return self._quarantine(
                 source_id=source_id,
                 transport=transport,
                 raw_packet_sha256=raw_sha256,
                 reason_code="invalid_unicode_surrogate",
+                dry_run=dry_run,
             )
-
-        proposal = AssertionProposal(
-            assertion_id=assertion_id,
-            predicate_id=spec.id,
-            subject_id=subject_id,
-            object_id=object_id,
-            method_id=normalized.method_id,
-            proposition=proposition_text,
-            effective_from=normalized.effective_from,
-            confidence_status="assessed",
-            confidence_bp=combined_bp,
-            confidence_type=CONFIDENCE_TYPE_RESOLUTION,
-            confidence_method=combined_method,
-            effective_to=normalized.effective_to,
-        )
 
         if dry_run or session is None:
             self._record_metric(transport, "dry_run_valid", "ok")
             return IngestionItemOutcome(
                 outcome="dry_run_valid",
                 raw_packet_sha256=raw_sha256,
-                assertion_id=assertion_id,
+                assertion_id=proposal.assertion_id,
                 evidence_id=evidence_id,
                 subject_id=subject_id,
                 object_id=object_id,
@@ -583,16 +719,33 @@ class IngestionAirlockPipeline:
                 header_repairs=normalized.header_repairs,
             )
 
+        if authority_scope is None:
+            raise ResourceAccessDeniedError(
+                "Durable ingestion requires a verified tenant-private ResourceAuthorityScope"
+            )
+
         try:
-            idempotent_reuse, linked_evidence_id = self._persist_proposal_and_evidence(
+            idempotent_reuse, persisted_assertion_id, linked_evidence_id = self._persist_proposal_and_evidence(
                 session=session,
+                authority_scope=authority_scope,
                 proposal=proposal,
                 proposer_ctx=proposer_ctx,
                 evidence_id=evidence_id,
+                legacy_assertion_id=legacy_assertion_id,
+                legacy_evidence_id=legacy_evidence_id,
                 raw_sha256=raw_sha256,
                 media_type=media_type,
                 custody_id=custody_id,
                 normalized=normalized,
+            )
+        except ResourceAuthorityConflictError:
+            return self._quarantine(
+                source_id=source_id,
+                transport=transport,
+                raw_packet_sha256=raw_sha256,
+                reason_code="resource_authority_conflict",
+                diagnostics=(),
+                dry_run=dry_run,
             )
         except RelationshipAssertionError as exc:
             return self._quarantine(
@@ -601,6 +754,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=raw_sha256,
                 reason_code="grac_domain_rejection",
                 diagnostics=(f"error:{type(exc).__name__}",),
+                dry_run=dry_run,
             )
 
         outcome_kind: ItemOutcomeKind = "idempotent_reuse" if idempotent_reuse else "proposed"
@@ -608,7 +762,7 @@ class IngestionAirlockPipeline:
         return IngestionItemOutcome(
             outcome=outcome_kind,
             raw_packet_sha256=raw_sha256,
-            assertion_id=assertion_id,
+            assertion_id=persisted_assertion_id,
             evidence_id=linked_evidence_id,
             subject_id=subject_id,
             object_id=object_id,
@@ -626,12 +780,19 @@ class IngestionAirlockPipeline:
         transport: str,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
         freshness_sla: FreshnessSLA | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Parse and process a JSON batch body (array or ``{"records": [...]}``) into a report."""
+        verified_scope = self._validate_authority_scope(
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=session,
+            dry_run=dry_run,
+        )
         started = time.monotonic()
         try:
             safe_source = validate_source_identifier(source_id)
@@ -649,6 +810,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=compute_raw_sha256(raw_bytes),
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
@@ -664,6 +826,7 @@ class IngestionAirlockPipeline:
                     transport=transport,
                     proposer_ctx=proposer_ctx,
                     session=session,
+                    authority_scope=verified_scope,
                     media_type="application/json",
                     fallback_source_ref=ref,
                     default_effective_from=default_effective_from,
@@ -683,12 +846,19 @@ class IngestionAirlockPipeline:
         transport: str,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
         freshness_sla: FreshnessSLA | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Process bounded NDJSON byte lines (each line hashed before parsing/normalization)."""
+        verified_scope = self._validate_authority_scope(
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=session,
+            dry_run=dry_run,
+        )
         started = time.monotonic()
         non_empty = [line for line in raw_lines if line.strip()]
         if not non_empty:
@@ -697,6 +867,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=compute_raw_sha256(b""),
                 reason_code="empty_ndjson_stream",
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
@@ -708,6 +879,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=compute_raw_sha256(b"\n".join(non_empty[:8])),
                 reason_code="batch_exceeds_max_records",
                 diagnostics=(f"max_records:{self.max_batch_records}",),
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
@@ -724,6 +896,7 @@ class IngestionAirlockPipeline:
                     transport=transport,
                     proposer_ctx=proposer_ctx,
                     session=session,
+                    authority_scope=verified_scope,
                     media_type="application/x-ndjson",
                     fallback_source_ref=ref,
                     default_effective_from=default_effective_from,
@@ -777,11 +950,18 @@ class IngestionAirlockPipeline:
         transport: str,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         fallback_source_ref: str | None = None,
         default_effective_from: datetime | None = None,
         dry_run: bool = False,
     ) -> IngestionBatchReport:
         """Parse and ingest a messy CSV payload (hashing each raw CSV row line before normalization)."""
+        verified_scope = self._validate_authority_scope(
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=session,
+            dry_run=dry_run,
+        )
         started = time.monotonic()
         if not raw_csv_bytes or len(raw_csv_bytes) > self.max_batch_bytes:
             reason = "empty_batch" if not raw_csv_bytes else "batch_exceeds_max_bytes"
@@ -790,6 +970,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=compute_raw_sha256(raw_csv_bytes or b""),
                 reason_code=reason,
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
@@ -804,6 +985,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
                 reason_code=exc.reason_code,
                 diagnostics=exc.diagnostics,
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(source_id or "invalid_source", transport, (outcome,))
@@ -815,6 +997,7 @@ class IngestionAirlockPipeline:
                 transport=transport,
                 raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
                 reason_code=csv_err,
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(safe_source, transport, (outcome,))
@@ -825,6 +1008,7 @@ class IngestionAirlockPipeline:
                 raw_packet_sha256=compute_raw_sha256(raw_csv_bytes),
                 reason_code="batch_exceeds_max_records",
                 diagnostics=(f"max_records:{self.max_batch_records}",),
+                dry_run=dry_run,
             )
             self._observe_duration(transport, time.monotonic() - started)
             return self._summarize_outcomes(safe_source, transport, (outcome,))
@@ -840,6 +1024,7 @@ class IngestionAirlockPipeline:
                     transport=transport,
                     proposer_ctx=proposer_ctx,
                     session=session,
+                    authority_scope=verified_scope,
                     media_type="text/csv",
                     fallback_source_ref=ref,
                     default_effective_from=default_effective_from,

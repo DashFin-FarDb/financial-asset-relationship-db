@@ -20,6 +20,7 @@ from src.data.relationship_assertion_repository import (
     RegisterEvidenceRequest,
     RelationshipAssertionRepository,
     RepositoryTransitionRequest,
+    ScopedIngestProposalRequest,
     SupersedeAtomicRequest,
 )
 from src.data.resource_authority import ResourceAuthorityScope
@@ -77,6 +78,15 @@ class ScopedAssertionRepository:
     def register_evidence(self, request: RegisterEvidenceRequest) -> tuple[EvidenceRecord, EvidenceLink]:
         """Atomically authorize assertion, persist/reuse evidence + registry binding, and link."""
         return self._raw._register_evidence_with_authority(request, self._authority)  # noqa: SLF001
+
+    def propose_with_evidence(
+        self,
+        request: ScopedIngestProposalRequest,
+    ) -> tuple[Assertion, AssertionEvent, EvidenceRecord | None, EvidenceLink | None]:
+        """Atomically persist/reuse a tenant-private ingestion proposal and compatible evidence."""
+        if not isinstance(request, ScopedIngestProposalRequest):
+            raise TypeError("propose_with_evidence requires a ScopedIngestProposalRequest")
+        return self._raw._propose_with_evidence_and_authority(request, self._authority)  # noqa: SLF001
 
     def supersede_atomic(
         self,
@@ -140,4 +150,4 @@ class ScopedAssertionRepository:
         )
 
 
-__all__ = ["AuthorizedAssertionRead", "ScopedAssertionRepository"]
+__all__ = ["AuthorizedAssertionRead", "ScopedAssertionRepository", "ScopedIngestProposalRequest"]

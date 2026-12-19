@@ -28,6 +28,7 @@ from src.data.ingestion_resilience import (
     ProviderCircuitBreaker,
     RetryPolicy,
 )
+from src.data.resource_authority import ResourceAuthorityScope
 from src.governance.relationship_assertion import AuthorityContext
 from src.ingestion.pipeline import IngestionAirlockPipeline, IngestionBatchReport
 from src.ingestion.security import (
@@ -222,12 +223,19 @@ class ResilientGRACAPIConnector:
         *,
         proposer_ctx: AuthorityContext,
         session: Session | None,
+        authority_scope: ResourceAuthorityScope | None = None,
         headers: Mapping[str, str] | None = None,
         default_effective_from: datetime | None = None,
         dry_run: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> IngestionBatchReport:
         """Validate ``url`` against SSRF, fetch with circuit breaker & retries, and run GRAC Airlock."""
+        self.pipeline._validate_authority_scope(  # noqa: SLF001
+            authority_scope=authority_scope,
+            proposer_ctx=proposer_ctx,
+            session=None if dry_run else session,
+            dry_run=dry_run,
+        )
         validated_url = validate_outbound_url(
             url,
             allowed_hosts=self.allowed_hosts,
@@ -252,6 +260,7 @@ class ResilientGRACAPIConnector:
                 transport="api_pull",
                 proposer_ctx=proposer_ctx,
                 session=None if dry_run else session,
+                authority_scope=authority_scope,
                 fallback_source_ref=validated_url,
                 default_effective_from=default_effective_from,
                 freshness_sla=self.freshness_sla,
@@ -265,6 +274,7 @@ class ResilientGRACAPIConnector:
                 transport="api_pull",
                 proposer_ctx=proposer_ctx,
                 session=None if dry_run else session,
+                authority_scope=authority_scope,
                 fallback_source_ref=validated_url,
                 default_effective_from=default_effective_from,
                 freshness_sla=self.freshness_sla,
@@ -277,6 +287,7 @@ class ResilientGRACAPIConnector:
             transport="api_pull",
             proposer_ctx=proposer_ctx,
             session=None if dry_run else session,
+            authority_scope=authority_scope,
             fallback_source_ref=validated_url,
             default_effective_from=default_effective_from,
             freshness_sla=self.freshness_sla,

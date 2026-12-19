@@ -8,7 +8,7 @@ Strictly upstream of ``grac.v1``:
   SQLite, while rejecting PostgreSQL runtime DDL fail-closed (PostgreSQL DDL is
   owned by the profile-scoped ``coordination`` Supabase ledger).
 - Promotes ``APPROVED_PENDING_EMIT`` items to ``EMITTED`` via the idempotent
-  two-step outbox handoff into ``RelationshipAssertionRepository.propose``.
+  two-step outbox handoff into ``ScopedAssertionRepository.propose``.
 """
 
 from __future__ import annotations
@@ -24,10 +24,15 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from src.data.resource_authority import (
+    RESERVED_TENANT_IDS,
+    ResourceAccessDeniedError,
+    ResourceAuthorityConflictError,
+)
+from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
+from src.data.scoped_assertion_repository import AuthorizedAssertionRead, ScopedAssertionRepository
 from src.governance.relationship_assertion import (
     Assertion,
-    AssertionAsOf,
     AssertionEvent,
     AssertionProposal,
     AuthorityContext,
@@ -95,6 +100,14 @@ def _require_utc(value: datetime | None, field_name: str) -> datetime:
     if normalized is None:
         raise AirlockValidationError(f"{field_name} timestamp is missing")
     return normalized
+
+
+def _validate_staging_tenant_id(tenant_id: str) -> str:
+    """Validate bounded non-reserved ``tenant_id`` for ADR 0014 staging isolation."""
+    clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+    if clean_tenant.lower() in RESERVED_TENANT_IDS:
+        raise AirlockValidationError("reserved tenant_id is not permitted")
+    return clean_tenant
 
 
 def _orm_to_item(row: AirlockStagingItemORM) -> AirlockStagingItem:
@@ -232,7 +245,7 @@ class AirlockStagingRepository:
         Raises ``AirlockConflictError`` if ``(tenant_id, delivery_key)`` already exists with a
         different ``envelope_digest_sha256``, ``raw_packet_sha256``, or ``actor_id``.
         """
-        tenant_id = validate_bounded_str(payload.tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        tenant_id = _validate_staging_tenant_id(payload.tenant_id)
         delivery_key = validate_bounded_str(payload.delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
         source_id = payload.source_id.strip()
         actor_id = payload.actor_id.strip()
@@ -321,7 +334,7 @@ class AirlockStagingRepository:
         rationale: str,
     ) -> AirlockStagingItem:
         """Transition a tenant-scoped ``PROPOSED`` staging item to ``ESCALATED``."""
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
         clean_rationale = validate_bounded_str(rationale, "rationale", MAX_RATIONALE_LEN)
 
@@ -358,7 +371,7 @@ class AirlockStagingRepository:
             raise AirlockAuthorityError(
                 f"reviewer_ctx lacks required role {sorted(required_roles)} for transition to {target_state}"
             )
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
         clean_reviewer = validate_bounded_str(reviewer_ctx.actor_id, "reviewer_ctx.actor_id", MAX_ACTOR_ID_LEN)
         clean_rationale = validate_bounded_str(rationale, "rationale", MAX_RATIONALE_LEN)
@@ -461,13 +474,17 @@ class AirlockStagingRepository:
         self,
         item: AirlockStagingItem,
         *,
-        graph_repo: RelationshipAssertionRepository,
+        graph_repo: ScopedAssertionRepository,
         expected_digest_sha256: str | None,
-    ) -> tuple[OutboxEmissionPlan, AssertionAsOf | None]:
-        """Compute the two-step emission plan together with any existing graph assertion snapshot."""
+    ) -> tuple[OutboxEmissionPlan, AuthorizedAssertionRead | None]:
+        """Compute the two-step emission plan together with any authorized existing graph assertion."""
         deterministic_id = derive_deterministic_assertion_id(item.tenant_id, item.delivery_key)
-        existing_graph = graph_repo.get_as_of(deterministic_id, known_at=_MAX_KNOWN_AT)
-        existing_graph_id = existing_graph.assertion.assertion_id if existing_graph is not None else None
+        existing_read = graph_repo.get_as_of(
+            deterministic_id,
+            known_at=_MAX_KNOWN_AT,
+            include_evidence_payloads=False,
+        )
+        existing_graph_id = existing_read.as_of.assertion.assertion_id if existing_read is not None else None
         try:
             plan = plan_two_step_emission(
                 item.to_outbox_envelope(),
@@ -482,7 +499,7 @@ class AirlockStagingRepository:
             raise AirlockStateTransitionError(str(exc)) from exc
         except OutboxValidationError as exc:
             raise AirlockValidationError(str(exc)) from exc
-        return plan, existing_graph
+        return plan, existing_read
 
     @staticmethod
     def _verify_proposition_match(existing: Assertion, expected: AssertionProposal) -> None:
@@ -513,27 +530,86 @@ class AirlockStagingRepository:
 
     @staticmethod
     def _existing_graph_effect(
-        existing_graph: AssertionAsOf | None,
+        existing_read: AuthorizedAssertionRead | None,
         *,
         item: AirlockStagingItem,
         target_assertion_id: str,
         expected_proposal: AssertionProposal | None = None,
+        require_emitted_event_id: bool = False,
     ) -> tuple[Assertion, AssertionEvent]:
-        """Extract and verify the existing graph assertion + initial Proposed event for idempotent replay."""
-        if existing_graph is None or not existing_graph.events:
+        """Verify ownership, initial event identity, actor, delivery identity, and proposition."""
+        if existing_read is None or not existing_read.as_of.events:
             raise AirlockConflictError(
-                f"staging item for delivery_key={item.delivery_key!r} expected existing assertion "
-                f"({target_assertion_id!r}) in grac.v1"
+                f"unable to verify authorized existing graph assertion for delivery_key={item.delivery_key!r}"
             )
-        propose_event = existing_graph.events[0]
+        if (
+            existing_read.resource_class != RESOURCE_CLASS_TENANT_PRIVATE
+            or existing_read.owner_tenant_id != item.tenant_id
+        ):
+            raise AirlockAuthorityError("existing graph assertion lacks matching tenant-private authority")
+        if existing_read.as_of.assertion.assertion_id != target_assertion_id:
+            raise AirlockConflictError(
+                f"existing graph assertion identity does not match delivery target for delivery_key={item.delivery_key!r}"
+            )
+        propose_event = existing_read.as_of.events[0]
+        if propose_event.sequence != 1 or propose_event.to_state != "Proposed" or not propose_event.event_id:
+            raise AirlockConflictError(
+                f"existing graph assertion initial event is invalid for delivery_key={item.delivery_key!r}"
+            )
+        if require_emitted_event_id and (not item.emitted_event_id or propose_event.event_id != item.emitted_event_id):
+            raise AirlockConflictError(
+                f"existing graph initial event identity conflicts with acknowledged staging record for "
+                f"delivery_key={item.delivery_key!r}"
+            )
         if propose_event.actor_id != item.actor_id:
             raise AirlockAuthorityError(
                 f"existing graph assertion actor_id ({propose_event.actor_id!r}) does not match "
                 f"staged upstream actor_id ({item.actor_id!r})"
             )
         if expected_proposal is not None:
-            AirlockStagingRepository._verify_proposition_match(existing_graph.assertion, expected_proposal)
-        return existing_graph.assertion, propose_event
+            AirlockStagingRepository._verify_proposition_match(existing_read.as_of.assertion, expected_proposal)
+        return existing_read.as_of.assertion, propose_event
+
+    @staticmethod
+    def _validate_emit_inputs(
+        *,
+        tenant_id: str,
+        delivery_key: str,
+        proposer_ctx: AuthorityContext,
+        graph_repo: ScopedAssertionRepository,
+        commit_graph: Callable[[], None],
+    ) -> tuple[str, str]:
+        """Validate scoped graph repository, commit callable, tenant scope, and principal binding."""
+        if not isinstance(graph_repo, ScopedAssertionRepository):
+            raise TypeError("emit_approved_to_grac_with_outcome requires a verified ScopedAssertionRepository")
+        if not callable(commit_graph):
+            raise AirlockValidationError(
+                "commit_graph callable is required to enforce durable graph commit before outbox acknowledgement"
+            )
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
+        clean_key = validate_bounded_str(delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
+
+        authority = graph_repo.authority
+        if authority.resource_class != RESOURCE_CLASS_TENANT_PRIVATE or authority.tenant_id != clean_tenant:
+            raise AirlockAuthorityError("graph repository authority scope does not match staging tenant")
+        if authority.principal_id != proposer_ctx.actor_id.strip():
+            raise AirlockAuthorityError("graph repository authority principal does not match proposer_ctx")
+        return clean_tenant, clean_key
+
+    @staticmethod
+    def _build_target_proposal(
+        proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
+        item: AirlockStagingItem,
+        target_assertion_id: str,
+    ) -> AssertionProposal:
+        """Build a proposal via ``proposal_builder`` and verify its deterministic target assertion ID."""
+        proposal = proposal_builder(item, target_assertion_id)
+        if proposal.assertion_id != target_assertion_id:
+            raise AirlockValidationError(
+                f"proposal_builder returned assertion_id={proposal.assertion_id!r}, "
+                f"expected deterministic target {target_assertion_id!r}"
+            )
+        return proposal
 
     def emit_approved_to_grac_with_outcome(
         self,
@@ -542,7 +618,7 @@ class AirlockStagingRepository:
         delivery_key: str,
         proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
         proposer_ctx: AuthorityContext,
-        graph_repo: RelationshipAssertionRepository,
+        graph_repo: ScopedAssertionRepository,
         commit_graph: Callable[[], None],
         expected_digest_sha256: str | None = None,
         on_graph_committed: Callable[[str], None] | None = None,
@@ -554,12 +630,13 @@ class AirlockStagingRepository:
         cancellations cannot race with emission and staging is never acknowledged before the
         graph transaction commits durably.
         """
-        if not callable(commit_graph):
-            raise AirlockValidationError(
-                "commit_graph callable is required to enforce durable graph commit before outbox acknowledgement"
-            )
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
-        clean_key = validate_bounded_str(delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
+        clean_tenant, clean_key = self._validate_emit_inputs(
+            tenant_id=tenant_id,
+            delivery_key=delivery_key,
+            proposer_ctx=proposer_ctx,
+            graph_repo=graph_repo,
+            commit_graph=commit_graph,
+        )
 
         with self._write_session() as session:
             row = self._load_for_update(session, tenant_id=clean_tenant, delivery_key=clean_key)
@@ -574,51 +651,43 @@ class AirlockStagingRepository:
                     f"staged upstream actor_id ({item.actor_id!r})"
                 )
 
-            plan, existing_graph = self._build_emission_plan(
+            plan, existing_read = self._build_emission_plan(
                 item,
                 graph_repo=graph_repo,
                 expected_digest_sha256=expected_digest_sha256,
             )
+            proposal = self._build_target_proposal(proposal_builder, item, plan.target_assertion_id)
 
             if plan.action == "already_emitted":
-                expected_proposal = proposal_builder(item, plan.target_assertion_id)
-                if expected_proposal.assertion_id != plan.target_assertion_id:
-                    raise AirlockValidationError(
-                        f"proposal_builder returned assertion_id={expected_proposal.assertion_id!r}, "
-                        f"expected deterministic target {plan.target_assertion_id!r}"
-                    )
                 assertion, event = self._existing_graph_effect(
-                    existing_graph,
+                    existing_read,
                     item=item,
                     target_assertion_id=plan.target_assertion_id,
-                    expected_proposal=expected_proposal,
+                    expected_proposal=proposal,
+                    require_emitted_event_id=True,
                 )
                 return item, assertion, event, plan.action
 
             if plan.action == "idempotent_ack":
-                # Crash recovery: verify proposition & actor binding, and ensure graph transaction is durably committed.
-                expected_proposal = proposal_builder(item, plan.target_assertion_id)
-                if expected_proposal.assertion_id != plan.target_assertion_id:
-                    raise AirlockValidationError(
-                        f"proposal_builder returned assertion_id={expected_proposal.assertion_id!r}, "
-                        f"expected deterministic target {plan.target_assertion_id!r}"
-                    )
+                # Crash recovery: verify ownership, event identity, actor, proposition, and durable commit.
                 assertion, event = self._existing_graph_effect(
-                    existing_graph,
+                    existing_read,
                     item=item,
                     target_assertion_id=plan.target_assertion_id,
-                    expected_proposal=expected_proposal,
+                    expected_proposal=proposal,
+                    require_emitted_event_id=False,
                 )
                 commit_graph()
             else:
-                proposal = proposal_builder(item, plan.target_assertion_id)
-                if proposal.assertion_id != plan.target_assertion_id:
-                    raise AirlockValidationError(
-                        f"proposal_builder returned assertion_id={proposal.assertion_id!r}, "
-                        f"expected deterministic target {plan.target_assertion_id!r}"
-                    )
-                # Step 1: Propose and DURABLY commit in grac.v1.
-                assertion, event = graph_repo.propose(proposal, proposer_ctx)
+                # Step 1: Propose + bind authority and DURABLY commit in grac.v1.
+                try:
+                    assertion, event = graph_repo.propose(proposal, proposer_ctx)
+                except ResourceAuthorityConflictError as exc:
+                    raise AirlockConflictError(
+                        "graph target assertion conflicts with existing resource authority"
+                    ) from exc
+                except ResourceAccessDeniedError as exc:
+                    raise AirlockAuthorityError("resource access denied") from exc
                 commit_graph()
 
             if on_graph_committed is not None:
@@ -641,7 +710,7 @@ class AirlockStagingRepository:
         delivery_key: str,
         proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
         proposer_ctx: AuthorityContext,
-        graph_repo: RelationshipAssertionRepository,
+        graph_repo: ScopedAssertionRepository,
         commit_graph: Callable[[], None],
         expected_digest_sha256: str | None = None,
         on_graph_committed: Callable[[str], None] | None = None,
@@ -661,7 +730,7 @@ class AirlockStagingRepository:
 
     def get_item(self, *, tenant_id: str, staging_id: str) -> AirlockStagingItem | None:
         """Fetch a single staging item by ID, strictly scoped to ``tenant_id``."""
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
         with self._read_session() as session:
             row = session.execute(
@@ -674,7 +743,7 @@ class AirlockStagingRepository:
 
     def get_by_delivery_key(self, *, tenant_id: str, delivery_key: str) -> AirlockStagingItem | None:
         """Fetch a single staging item by ``delivery_key``, strictly scoped to ``tenant_id``."""
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_key = validate_bounded_str(delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
         with self._read_session() as session:
             row = session.execute(
@@ -694,7 +763,7 @@ class AirlockStagingRepository:
         offset: int = 0,
     ) -> tuple[list[AirlockStagingItem], int]:
         """List tenant-scoped staging items with optional state filter and total count."""
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clamped_limit = max(1, min(limit, 200))
         clamped_offset = max(0, offset)
 
@@ -723,7 +792,7 @@ class AirlockStagingRepository:
 
     def list_pending_emissions(self, *, tenant_id: str, limit: int = 50) -> list[AirlockStagingItem]:
         """Return ``APPROVED_PENDING_EMIT`` items for ``tenant_id`` ordered oldest-first."""
-        clean_tenant = validate_bounded_str(tenant_id, "tenant_id", MAX_TENANT_ID_LEN)
+        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clamped_limit = max(1, min(limit, 200))
         with self._read_session() as session:
             rows = (

@@ -163,3 +163,102 @@ class TestPacketListeners:
             await writer.wait_closed()
         finally:
             await server.stop()
+
+    @staticmethod
+    def test_durable_udp_listener_fails_closed_when_unmapped_and_persists_when_bound(tmp_path) -> None:
+        """Durable packet listener fails closed without trusted authority_resolver and binds authority when mapped."""
+        from sqlalchemy import select
+
+        from src.data.database import create_engine_from_url, create_session_factory, init_db
+        from src.data.relationship_assertion_db_models import RelationshipAssertionORM
+        from src.data.repository import AssetGraphRepository, session_scope
+        from src.data.resource_authority import ResourceAuthorityScope
+        from src.data.resource_authority_db_models import AssertionResourceAuthorityORM
+        from src.data.sample_data import create_sample_database
+
+        db_path = tmp_path / "udp_listener.db"
+        engine = create_engine_from_url(f"sqlite:///{db_path.as_posix()}")
+        init_db(engine)
+        sf = create_session_factory(engine)
+        with session_scope(sf) as session:
+            AssetGraphRepository(session).save_graph(create_sample_database())
+
+        try:
+            ledger = QuarantineLedger()
+            secret = "test-" + "z" * 32
+            resolver = DeterministicEntityResolver(
+                [
+                    CanonicalEntity("AAPL_BOND_2030", "AAPL30", "Apple 2030 Senior Note", "Bond"),
+                    CanonicalEntity("AAPL", "AAPL", "Apple Inc.", "Equity"),
+                ]
+            )
+            now_ts = int(time.time())
+            packet_data = {
+                "subject": "AAPL_BOND_2030",
+                "object": "AAPL",
+                "predicate": "bond_issuer",
+                "effective_from": "2026-12-09T12:00:00Z",
+            }
+
+            # 1. Durable UDP without authority_resolver fails closed with zero DB and zero quarantine writes.
+            unmapped_proto = SignedUDPDatagramProtocol(
+                pipeline_factory=lambda _s: IngestionAirlockPipeline(
+                    entity_resolver=resolver,
+                    quarantine_ledger=ledger,
+                    tenant_id="tenant-alpha",
+                ),
+                session_provider=lambda: session_scope(sf),
+                secrets_by_id={"desk_1": secret},
+                dry_run=False,
+            )
+            dgram_1 = build_signed_packet_datagram(
+                key_id="desk_1",
+                secret=secret,
+                timestamp=now_ts,
+                nonce="udp-durable-unmapped-1",
+                data=packet_data,
+            )
+            unmapped_proto.datagram_received(dgram_1, ("127.0.0.1", 55001))
+            assert unmapped_proto.processed_outcomes[-1].outcome == "quarantined"
+            assert unmapped_proto.processed_outcomes[-1].quarantine_reason == "unmapped_packet_source_authority"
+            assert ledger.total_sequence == 0
+            with session_scope(sf) as session:
+                assert session.execute(select(RelationshipAssertionORM)).scalars().all() == []
+
+            # 2. Durable UDP with trusted key_id -> tenant-private authority_resolver persists bound assertion.
+            bound_proto = SignedUDPDatagramProtocol(
+                pipeline_factory=lambda _s: IngestionAirlockPipeline(
+                    entity_resolver=resolver,
+                    quarantine_ledger=ledger,
+                    tenant_id="tenant-alpha",
+                ),
+                session_provider=lambda: session_scope(sf),
+                secrets_by_id={"desk_1": secret},
+                authority_resolver=lambda kid: (
+                    ResourceAuthorityScope.for_tenant(
+                        tenant_id="tenant-alpha",
+                        principal_id=f"packet:{kid}",
+                        classification_source=f"listener:udp:{kid}",
+                    )
+                    if kid == "desk_1"
+                    else None
+                ),
+                dry_run=False,
+            )
+            dgram_2 = build_signed_packet_datagram(
+                key_id="desk_1",
+                secret=secret,
+                timestamp=now_ts,
+                nonce="udp-durable-bound-1",
+                data=packet_data,
+            )
+            bound_proto.datagram_received(dgram_2, ("127.0.0.1", 55002))
+            outcome = bound_proto.processed_outcomes[-1]
+            assert outcome.outcome == "proposed"
+            assert outcome.assertion_id is not None
+            with session_scope(sf) as session:
+                binding = session.get(AssertionResourceAuthorityORM, outcome.assertion_id)
+                assert binding is not None
+                assert (binding.resource_class, binding.owner_tenant_id) == ("tenant_private", "tenant-alpha")
+        finally:
+            engine.dispose()

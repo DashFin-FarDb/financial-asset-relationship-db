@@ -468,13 +468,23 @@ class TestQuarantineLedgerTenantOwnership:
 
         monkeypatch.setattr(ingestion, "get_shared_quarantine_ledger", lambda _settings: shared_ledger)
 
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "admin:tenant-alpha")
         alpha_resp = client.get(
             "/api/ingestion/quarantine",
             headers=_tenant_headers("admin", "tenant-alpha"),
         )
         assert alpha_resp.status_code == 200
+        assert alpha_resp.headers.get("cache-control") == "no-store"
         assert [r["receipt_id"] for r in alpha_resp.json()["receipts"]] == [alpha_outcome.quarantine_receipt_id]
 
+        # Stale/mismatched server binding must fail closed (403) on quarantine inspection.
+        stale_resp = client.get(
+            "/api/ingestion/quarantine",
+            headers=_tenant_headers("admin", "tenant-beta"),
+        )
+        assert stale_resp.status_code == 403
+
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "admin:tenant-beta")
         beta_resp = client.get(
             "/api/ingestion/quarantine",
             headers=_tenant_headers("admin", "tenant-beta"),

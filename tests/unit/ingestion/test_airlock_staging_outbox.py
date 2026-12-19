@@ -23,6 +23,9 @@ from src.data.database import configure_sqlite_engine
 from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES
 from src.data.relationship_assertion_repository import RelationshipAssertionRepository
 from src.data.relationship_assertion_schema import ensure_relationship_assertion_schema
+from src.data.resource_authority import ResourceAuthorityScope
+from src.data.resource_authority_schema import ensure_resource_authority_schema
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext
 from src.ingestion.outbox_emitter import (
     AIRLOCK_STAGING_STATES,
@@ -70,14 +73,25 @@ class _SteppingClock:
         return value
 
 
-def _build_graph_repo(tmp_path: Path) -> tuple[Session, RelationshipAssertionRepository]:
-    """Create an isolated SQLite ``grac.v1`` graph database and repository."""
+def _build_graph_repo(
+    tmp_path: Path,
+    *,
+    tenant_id: str = "tenant-alpha",
+    principal_id: str = "ingest-svc-alpha",
+) -> tuple[Session, ScopedAssertionRepository]:
+    """Create an isolated SQLite ``grac.v1`` graph database and scoped repository."""
     graph_db = tmp_path / "graph_grac_v1.db"
     graph_engine = configure_sqlite_engine(create_engine(f"sqlite:///{graph_db}"))
     Base.metadata.create_all(graph_engine)
     ensure_relationship_assertion_schema(graph_engine)
+    ensure_resource_authority_schema(graph_engine)
     session = Session(graph_engine)
-    return session, RelationshipAssertionRepository(session, clock=_SteppingClock())
+    scope = ResourceAuthorityScope.for_tenant(
+        tenant_id=tenant_id,
+        principal_id=principal_id,
+        classification_source="test:airlock_outbox:emit",
+    )
+    return session, ScopedAssertionRepository(session, scope, clock=_SteppingClock())
 
 
 def _build_staging_repo(tmp_path: Path) -> AirlockStagingRepository:
@@ -556,12 +570,17 @@ class TestAirlockStagingRepositorySQLite:
         def emit() -> tuple[str, str, str]:
             """Use a separate graph transaction for each simultaneous request."""
             with Session(engine) as session:
+                scope = ResourceAuthorityScope.for_tenant(
+                    tenant_id=staged.tenant_id,
+                    principal_id="ingest-svc-alpha",
+                    classification_source="test:airlock_outbox:concurrent",
+                )
                 item, assertion, event, action = staging.emit_approved_to_grac_with_outcome(
                     tenant_id=staged.tenant_id,
                     delivery_key=staged.delivery_key,
                     proposal_builder=_sample_proposal,
                     proposer_ctx=_proposer_ctx(),
-                    graph_repo=RelationshipAssertionRepository(session, clock=_SteppingClock()),
+                    graph_repo=ScopedAssertionRepository(session, scope, clock=_SteppingClock()),
                     commit_graph=session.commit,
                     expected_digest_sha256=staged.envelope_digest_sha256,
                 )
@@ -635,7 +654,7 @@ class TestAirlockStagingRepositorySQLite:
                 )
 
             # Wrong proposer actor must fail before touching graph_repo.
-            with pytest.raises(AirlockAuthorityError, match="does not match staged upstream actor_id"):
+            with pytest.raises(AirlockAuthorityError, match="does not match"):
                 staging_repo.emit_approved_to_grac(
                     tenant_id="tenant-alpha",
                     delivery_key="dk-outbox-42",
@@ -795,5 +814,148 @@ class TestAirlockStagingRepositorySQLite:
 
             with staging_repo._read_session() as session, pytest.raises(AirlockValidationError):
                 staging_repo._load_for_update(session, tenant_id="tenant-alpha")
+        finally:
+            graph_session.close()
+
+    @staticmethod
+    def test_outbox_rejects_raw_repo_shared_or_foreign_scope_and_preserves_states_on_conflict(tmp_path: Path) -> None:
+        """Verify C5-4 outbox authority guards and immutable failure state preservation."""
+        staging_repo = _build_staging_repo(tmp_path)
+        graph_session, scoped_alpha = _build_graph_repo(
+            tmp_path, tenant_id="tenant-alpha", principal_id="ingest-svc-alpha"
+        )
+        try:
+            # Reserved "default" tenant is rejected at staging boundary.
+            with pytest.raises(AirlockValidationError, match="reserved tenant_id"):
+                staging_repo.stage_item(
+                    AirlockStagingCreate(
+                        tenant_id="default",
+                        delivery_key="dk-default-forbidden",
+                        raw_packet_sha256=_sha256(b"default"),
+                        source_id="sec-13d",
+                        actor_id="ingest-svc-alpha",
+                        payload_metadata={},
+                    )
+                )
+
+            staged = staging_repo.stage_item(
+                AirlockStagingCreate(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-auth-guard-1",
+                    raw_packet_sha256=_sha256(b"auth-guard-1"),
+                    source_id="sec-13d",
+                    actor_id="ingest-svc-alpha",
+                    payload_metadata={"predicate_id": "owns_stake", "subject_id": "EQ_1", "object_id": "EQ_2"},
+                )
+            )
+            staging_repo.approve_for_emission(
+                tenant_id="tenant-alpha",
+                staging_id=staged.staging_id,
+                reviewer_ctx=_reviewer_ctx("reviewer-carol"),
+                rationale="approved for authority tests",
+            )
+
+            # 1. Raw RelationshipAssertionRepository is rejected fail-closed.
+            with pytest.raises(TypeError, match="ScopedAssertionRepository"):
+                staging_repo.emit_approved_to_grac(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-auth-guard-1",
+                    proposal_builder=_sample_proposal,
+                    proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                    graph_repo=RelationshipAssertionRepository(graph_session),  # type: ignore[arg-type]
+                    commit_graph=graph_session.commit,
+                )
+
+            # 2. Shared scope or wrong-tenant scope is rejected fail-closed.
+            shared_repo = ScopedAssertionRepository(
+                graph_session,
+                ResourceAuthorityScope.for_platform_shared(
+                    principal_id="ingest-svc-alpha",
+                    classification_source="test:shared",
+                ),
+            )
+            with pytest.raises(AirlockAuthorityError, match="does not match staging tenant"):
+                staging_repo.emit_approved_to_grac(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-auth-guard-1",
+                    proposal_builder=_sample_proposal,
+                    proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                    graph_repo=shared_repo,
+                    commit_graph=graph_session.commit,
+                )
+
+            # 3. Unresolved graph collision preserves APPROVED_PENDING_EMIT without acknowledgement.
+            target_id = derive_deterministic_assertion_id("tenant-alpha", "dk-auth-guard-1")
+            RelationshipAssertionRepository(graph_session).propose(
+                _sample_proposal(staged, target_id),
+                _proposer_ctx("ingest-svc-alpha"),
+            )
+            graph_session.commit()
+            with pytest.raises(AirlockConflictError, match="conflicts with existing resource authority"):
+                staging_repo.emit_approved_to_grac(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-auth-guard-1",
+                    proposal_builder=_sample_proposal,
+                    proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                    graph_repo=scoped_alpha,
+                    commit_graph=graph_session.commit,
+                )
+            still_pending = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key="dk-auth-guard-1")
+            assert still_pending is not None
+            assert still_pending.state == "APPROVED_PENDING_EMIT"
+            assert still_pending.emitted_assertion_id is None
+
+            # 4. Already-emitted replay failure preserves EMITTED unchanged (never resets to APPROVED_PENDING_EMIT).
+            staged_ok = staging_repo.stage_item(
+                AirlockStagingCreate(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-emitted-preserve-1",
+                    raw_packet_sha256=_sha256(b"emitted-preserve-1"),
+                    source_id="sec-13d",
+                    actor_id="ingest-svc-alpha",
+                    payload_metadata={"predicate_id": "owns_stake", "subject_id": "EQ_1", "object_id": "EQ_2"},
+                )
+            )
+            staging_repo.approve_for_emission(
+                tenant_id="tenant-alpha",
+                staging_id=staged_ok.staging_id,
+                reviewer_ctx=_reviewer_ctx("reviewer-carol"),
+                rationale="approved for emit preservation",
+            )
+            emitted, _a, _e = staging_repo.emit_approved_to_grac(
+                tenant_id="tenant-alpha",
+                delivery_key="dk-emitted-preserve-1",
+                proposal_builder=_sample_proposal,
+                proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                graph_repo=scoped_alpha,
+                commit_graph=graph_session.commit,
+            )
+            assert emitted.state == "EMITTED"
+
+            def _wrong_prop(item: AirlockStagingItem, aid: str) -> AssertionProposal:
+                base = _sample_proposal(item, aid)
+                return AssertionProposal(
+                    assertion_id=base.assertion_id,
+                    predicate_id=base.predicate_id,
+                    subject_id=base.subject_id,
+                    object_id=base.object_id,
+                    method_id=base.method_id,
+                    proposition="mutated proposition on replay",
+                    effective_from=base.effective_from,
+                )
+
+            with pytest.raises(AirlockConflictError, match="proposition mismatch"):
+                staging_repo.emit_approved_to_grac(
+                    tenant_id="tenant-alpha",
+                    delivery_key="dk-emitted-preserve-1",
+                    proposal_builder=_wrong_prop,
+                    proposer_ctx=_proposer_ctx("ingest-svc-alpha"),
+                    graph_repo=scoped_alpha,
+                    commit_graph=graph_session.commit,
+                )
+            preserved = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key="dk-emitted-preserve-1")
+            assert preserved == emitted
+            assert preserved is not None
+            assert preserved.state == "EMITTED"
         finally:
             graph_session.close()
