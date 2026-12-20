@@ -877,3 +877,34 @@ def test_historical_staging_binding_propagates_through_production_routes(client,
     assert replay["idempotent_replay"] is True
     monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:Tenant-Alpha,proposer_b:tenant-alpha")
     assert client.get(detail, headers=proposer).status_code == 403
+
+
+def test_mixed_case_server_binding_denies_canonical_only_history(client, staging_repo, monkeypatch):
+    """Production routes never disclose or retry a row solely on folded spelling."""
+    from src.ingestion.staging_models import AirlockStagingCreate
+    from tests.unit.ingestion.test_airlock_staging_outbox import seed_historical_staging_item
+
+    payload = _stage_payload(delivery_key="canonical-only-delivery")
+    digest = seed_historical_staging_item(
+        staging_repo,
+        AirlockStagingCreate(
+            **payload, tenant_id="tenant-alpha", actor_id="proposer_a", staging_id="canonical-only-id"
+        ),
+        "tenant-alpha",
+    )
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:Tenant-Alpha")
+    headers = _tenant_headers("proposer_a", "tenant-alpha")
+    base = "/api/ingestion/staging"
+    responses = (
+        client.get(base, headers=headers),
+        client.get(f"{base}/canonical-only-id", headers=headers),
+        client.post(base, json={**payload, "envelope_digest_sha256": digest}, headers=headers),
+    )
+    for response in responses:
+        assert response.status_code == 403
+        assert "canonical-only-id" not in response.text
+        assert digest not in response.text
+    rows, total = staging_repo.list_items(tenant_id="tenant-alpha")
+    assert total == 1
+    assert rows[0].delivery_key == "canonical-only-delivery"
+    assert rows[0].envelope_digest_sha256 == digest

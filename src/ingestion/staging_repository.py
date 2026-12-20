@@ -145,9 +145,9 @@ def _storage_tenant(session: Session, tenant: str | StagingTenantBinding) -> str
             .distinct()
         )
     )
-    if len(stored_keys) > 1 or stored_keys - {canonical, configured_key}:
+    if stored_keys - {configured_key}:
         raise AirlockAuthorityError("Ambiguous historical staging tenant binding")
-    return configured_key if configured_key in stored_keys else canonical
+    return configured_key
 
 
 def _orm_to_item(row: AirlockStagingItemORM) -> AirlockStagingItem:

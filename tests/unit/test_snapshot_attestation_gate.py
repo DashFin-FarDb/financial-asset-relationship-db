@@ -25,14 +25,16 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from api.graph_lifecycle_providers import (
     SnapshotProvenanceClassification,
     _load_persisted_graph_from_configured_store,
+    get_verified_binding_for_loaded_graph,
     load_persisted_graph_if_available,
     stage_graph_snapshot,
 )
+from src.data.database import init_db
 from src.data.db_models import AssetORM, AssetRelationshipORM, RebuildJobORM, RegulatoryEventORM
 from src.data.relationship_assertion_db_models import (
     RelationshipProjectionPublicationORM,
@@ -244,6 +246,48 @@ def test_v2_valuation_attestation_survives_startup_validation(tmp_path: Path) ->
     assert loaded.assets["AAPL"].price_to_book_ratio == pytest.approx(10.2)
     assert loaded.assets["AAPL"].eps_growth_next_year == pytest.approx(0.13)
     assert loaded.assets["AAPL"].eps_growth_next_5_years == pytest.approx(0.09)
+
+
+def test_authenticated_v1_legacy_publication_reloads(tmp_path: Path) -> None:
+    """Upgrade a v1-attested publication and serve its verified original graph."""
+    db_url, factory = _setup_disposable_db(tmp_path)
+    with factory.begin() as session:
+        engine = session.get_bind()
+        session.execute(text("DROP TABLE publication_asset_membership"))
+    digest = _publish_sample_graph(
+        factory, _create_sample_test_graph(), publication_execution_id="exec-001", attestation_version="v1"
+    )
+    with factory() as session:
+        publication = session.scalars(select(RelationshipProjectionPublicationORM)).one()
+        original_binding = (
+            publication.id,
+            publication.revision_id,
+            publication.rebuild_job_id,
+            publication.execution_id,
+        )
+        assert publication.snapshot_attestation_version == "v1"
+        assert publication.snapshot_sha256 == digest
+
+    assert init_db(engine, upgrade_membership=True) == 1
+
+    loaded = load_persisted_graph_if_available(db_url)
+    assert loaded is not None
+    assert compute_graph_snapshot_hash(loaded, attestation_version="v1") == digest
+    binding = get_verified_binding_for_loaded_graph(loaded)
+    assert binding is not None
+    assert (
+        binding.publication_id,
+        binding.revision_id,
+        binding.rebuild_job_id,
+        binding.execution_id,
+    ) == original_binding
+    with factory() as session:
+        assert session.execute(
+            text(
+                "SELECT record_kind, snapshot_attestation_version, snapshot_sha256, asset_ids_json "
+                "FROM publication_asset_membership"
+            )
+        ).one() == ("legacy_marker", "v1", digest, None)
 
 
 def test_mismatched_publication_attestation_version_fails_closed(tmp_path: Path) -> None:

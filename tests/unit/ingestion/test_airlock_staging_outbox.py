@@ -1038,3 +1038,36 @@ def test_historical_staging_retry_requires_exact_binding(tmp_path):
             repo.list_items(tenant_id=binding)
     finally:
         engine.dispose()
+
+
+def test_mixed_case_binding_cannot_claim_canonical_only_historical_row(tmp_path):
+    """Matching folded spelling and staged actor do not establish historical ownership."""
+    from dataclasses import replace
+
+    from src.ingestion.staging_repository import StagingTenantBinding
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'canonical-history.db'}")
+    repo = AirlockStagingRepository(engine)
+    try:
+        repo.ensure_sqlite_schema()
+        payload = AirlockStagingCreate(
+            tenant_id="tenant-alpha",
+            staging_id="canonical-history",
+            delivery_key="historic-delivery",
+            raw_packet_sha256="a" * 64,
+            source_id="feed",
+            actor_id="same-actor",
+            payload_metadata={},
+        )
+        digest = seed_historical_staging_item(repo, payload, "tenant-alpha")
+        binding = StagingTenantBinding("tenant-alpha", "Tenant-Alpha")
+        with pytest.raises(AirlockAuthorityError):
+            repo.get_item(tenant_id=binding, staging_id="canonical-history")
+        with pytest.raises(AirlockAuthorityError):
+            repo.stage_item(replace(payload, envelope_digest_sha256=digest), tenant_binding=binding)
+        rows, total = repo.list_items(tenant_id="tenant-alpha")
+        assert total == 1
+        assert rows[0].envelope_digest_sha256 == digest
+        assert rows[0].tenant_id == "tenant-alpha"
+    finally:
+        engine.dispose()
