@@ -1562,8 +1562,62 @@ def _verify_resource_authority_negative_probes(
                 verify_database_schema(runtime_engine, required_capabilities=capabilities)
         finally:
             _execute_operator_sql(target_url, restore)
+    _verify_membership_table_drift(runtime_engine, target_url, capabilities)
     _verify_unrelated_column_acl_probe(runtime_engine, target_url, capabilities)
     verify_database_schema(runtime_engine, required_capabilities=capabilities)
+
+
+def _verify_membership_table_drift(runtime_engine, target_url: str, capabilities: set[str]) -> None:
+    """Check fail-closed startup and complete restoration on a disposable target."""
+    from scripts.postgresql_drift import catalog_digest, normalized_managed_catalog
+
+    profile = "combined" if "coordination" in capabilities else "graph"
+    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+    with attested_connection(target_url) as conn, conn.cursor() as cursor:
+        original_digest = catalog_digest(normalized_managed_catalog(cursor, profile))
+        cursor.execute("""
+            SELECT conname, pg_catalog.pg_get_constraintdef(oid, false)
+            FROM pg_catalog.pg_constraint
+            WHERE conrelid='public.publication_asset_membership'::regclass AND contype='c'
+        """)
+        definitions = dict(cursor.fetchall())
+    original_history = _migration_history(target_url)
+    table = sql.SQL("ALTER TABLE public.publication_asset_membership")
+    for name in ("ck_pam_identity", "ck_pam_inventory", "ck_pam_shape"):
+        drop = table + sql.SQL(" DROP CONSTRAINT {}").format(sql.Identifier(name))
+        add = table + sql.SQL(" ADD CONSTRAINT {} ").format(sql.Identifier(name))
+        original = add + sql.SQL(definitions[name])
+        # Restore from the independent, attested clean catalog, not verifier constants.
+        for replacement in (None, add + sql.SQL("CHECK (true)"), original + sql.SQL(" NOT VALID")):
+            _execute_operator_sql(target_url, drop)
+            replaced = False
+            try:
+                if replacement is not None:
+                    _execute_operator_sql(target_url, replacement)
+                    replaced = True
+                with pytest.raises(SchemaCompatibilityError, match=f"^invalid publication membership CHECK: {name}$"):
+                    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+            finally:
+                if replaced:
+                    _execute_operator_sql(target_url, drop)
+                _execute_operator_sql(target_url, original)
+            verify_database_schema(runtime_engine, required_capabilities=capabilities)
+
+    for change, restore in (
+        ("ALTER COLUMN purpose DROP NOT NULL", "ALTER COLUMN purpose SET NOT NULL"),
+        ("ALTER COLUMN purpose SET DEFAULT 'fixture'", "ALTER COLUMN purpose DROP DEFAULT"),
+        ("ALTER COLUMN purpose TYPE VARCHAR(129)", "ALTER COLUMN purpose TYPE VARCHAR(128)"),
+    ):
+        _execute_operator_sql(target_url, table + sql.SQL(" " + change))
+        try:
+            with pytest.raises(SchemaCompatibilityError, match="^invalid publication membership column catalog$"):
+                verify_database_schema(runtime_engine, required_capabilities=capabilities)
+        finally:
+            _execute_operator_sql(target_url, table + sql.SQL(" " + restore))
+    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+    with attested_connection(target_url) as conn, conn.cursor() as cursor:
+        assert catalog_digest(normalized_managed_catalog(cursor, profile)) == original_digest
+    assert _migration_history(target_url) == original_history
 
 
 def _snapshot_pg_legacy_grac_rows(target_url: str) -> tuple[list[tuple], list[tuple]]:

@@ -127,12 +127,86 @@ _TRIGGERS = [
 _BODY_DIGEST = "2676bd630ffc81cd160616899d1b295cc5714b907cc68a0f4d884bfe4a116f07"
 
 
+# Definitions from the frozen migration, verified against the attested PG15/16
+# graph and combined catalogs. Keep SQL literals and operator spelling exact.
+_POSTGRES_CHECKS = {
+    "ck_pam_identity": (
+        "CHECK (((length(TRIM(BOTH FROM publication_id)) > 0) AND (length(TRIM(BOTH FROM revision_id)) > "
+        "0) AND (length(TRIM(BOTH FROM rebuild_job_id)) > 0) AND (length(TRIM(BOTH FROM purpose)) > 0) "
+        "AND (length(TRIM(BOTH FROM snapshot_attestation_version)) > 0)))"
+    ),
+    "ck_pam_inventory": (
+        "CHECK ((((record_kind)::text = 'legacy_marker'::text) OR (\n"
+        "CASE\n"
+        "    WHEN (json_typeof((asset_ids_json)::json) = 'array'::text) THEN "
+        "(json_array_length((asset_ids_json)::json) = asset_count)\n"
+        "    ELSE false\n"
+        "END AND ((asset_count = 0) = (asset_ids_json = '[]'::text)))))"
+    ),
+    "ck_pam_shape": (
+        "CHECK (((((record_kind)::text = 'legacy_marker'::text) AND (manifest_version IS NULL) AND "
+        "(asset_count IS NULL) AND (asset_ids_json IS NULL) AND (manifest_sha256 IS NULL)) OR "
+        "(((record_kind)::text = 'sealed_v1'::text) AND (manifest_version IS NOT NULL) AND "
+        "(manifest_version = 1) AND (execution_id IS NOT NULL) AND (length(TRIM(BOTH FROM execution_id)) "
+        "> 0) AND ((snapshot_attestation_version)::text = 'v2'::text) AND ((purpose)::text = "
+        "'financial_graph_current_view'::text) AND (asset_count IS NOT NULL) AND (asset_count >= 0) AND "
+        "(asset_ids_json IS NOT NULL) AND (snapshot_sha256 IS NOT NULL) AND ((snapshot_sha256)::text ~ "
+        "'^[0-9a-f]{64}$'::text) AND (manifest_sha256 IS NOT NULL) AND ((manifest_sha256)::text ~ "
+        "'^[0-9a-f]{64}$'::text))))"
+    ),
+}
+_POSTGRES_COLUMNS = (
+    ("asset_count", "bigint", False),
+    ("asset_ids_json", "text", False),
+    ("execution_id", "character varying(64)", False),
+    ("manifest_sha256", "character varying(64)", False),
+    ("manifest_version", "smallint", False),
+    ("publication_id", "character varying(36)", True),
+    ("purpose", "character varying(128)", True),
+    ("rebuild_job_id", "character varying", True),
+    ("record_kind", "character varying(16)", True),
+    ("revision_id", "character varying(36)", True),
+    ("snapshot_attestation_version", "character varying(16)", True),
+    ("snapshot_sha256", "character varying(64)", False),
+)
+
+
+def _verify_postgres_table_shape(conn):
+    """Check protected table columns and validated CHECK definitions."""
+    columns = conn.execute(text("""
+        SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod),
+               a.attnotnull, a.atthasdef, a.attidentity, a.attgenerated
+        FROM pg_catalog.pg_attribute a
+        WHERE a.attrelid='public.publication_asset_membership'::regclass
+          AND a.attnum > 0 AND NOT a.attisdropped
+        ORDER BY a.attname COLLATE "C"
+    """)).all()
+    if columns != [(name, kind, not_null, False, "", "") for name, kind, not_null in _POSTGRES_COLUMNS]:
+        raise RuntimeError("invalid publication membership column catalog")
+
+    checks = {
+        name: (definition, validated, no_inherit, is_local, parent_count)
+        for name, definition, validated, no_inherit, is_local, parent_count in conn.execute(text("""
+            SELECT c.conname, pg_catalog.pg_get_constraintdef(c.oid, false),
+                   c.convalidated, c.connoinherit, c.conislocal, c.coninhcount
+            FROM pg_catalog.pg_constraint c
+            WHERE c.conrelid='public.publication_asset_membership'::regclass AND c.contype='c'
+        """))
+    }
+    for name, definition in _POSTGRES_CHECKS.items():
+        if checks.get(name) != (definition, True, False, True, 0):
+            raise RuntimeError(f"invalid publication membership CHECK: {name}")
+    if checks.keys() != _POSTGRES_CHECKS.keys():
+        raise RuntimeError("unexpected publication membership CHECK constraints")
+
+
 def verify_membership(engine):
     """Reject missing, disabled, redefined or elevated membership guards."""
     with engine.connect() as conn:
         if conn.dialect.name == "sqlite":
             _verify_sqlite(conn)
             return
+        _verify_postgres_table_shape(conn)
         fk = conn.execute(text("""
             SELECT pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint
             WHERE conrelid='public.publication_asset_membership'::regclass AND contype='f'
