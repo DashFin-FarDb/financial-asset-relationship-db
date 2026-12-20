@@ -7,6 +7,7 @@ import os
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event, Lock, Thread
@@ -1646,19 +1647,20 @@ def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
             assert _migration_history(target_url) == tuple(
                 (m.timestamp, m.filename[15:-4]) for m in pre_f2.migrations_for_profile(profile)
             )
-            _execute_operator_sql(
-                target_url,
-                """
-                INSERT INTO rebuild_jobs (job_id,requested_by,status,created_at,updated_at,execution_id,snapshot_sha256)
-                VALUES ('original-job','operator','succeeded',now(),now(),'original-exec',repeat('a',64));
-                INSERT INTO relationship_projection_revisions
+            # Retain the owned cursor's single-statement guard and commit the seed as one unit.
+            with closing(connect_owned_attested(target_url)) as seed, seed, seed.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO rebuild_jobs (job_id,requested_by,status,created_at,updated_at,execution_id,snapshot_sha256)
+                VALUES ('original-job','operator','succeeded',now(),now(),'original-exec',repeat('a',64))"""
+                )
+                cursor.execute(
+                    """INSERT INTO relationship_projection_revisions
                     (id,purpose,effective_at,known_at,contract_version,projector_version,edge_set_hash,projection_hash,created_at)
-                VALUES ('original-rev','financial_graph_current_view',now(),now(),'v1','v1',repeat('b',64),repeat('c',64),now());
-                INSERT INTO relationship_projection_publications
+                VALUES ('original-rev','financial_graph_current_view',now(),now(),'v1','v1',repeat('b',64),repeat('c',64),now())"""
+                )
+                cursor.execute("""INSERT INTO relationship_projection_publications
                     (id,revision_id,rebuild_job_id,published_at,execution_id,snapshot_sha256)
-                VALUES ('original-pub','original-rev','original-job',now(),'original-exec',repeat('a',64));
-            """,
-            )
+                VALUES ('original-pub','original-rev','original-job',now(),'original-exec',repeat('a',64))""")
             with attested_connection(target_url) as connection, connection.cursor() as cursor:
                 cursor.execute("SELECT * FROM relationship_projection_publications")
                 publications_before = cursor.fetchall()
