@@ -32,8 +32,8 @@ CREATE TABLE public.publication_asset_membership (
             AND snapshot_sha256 IS NOT NULL AND snapshot_sha256 ~ '^[0-9a-f]{64}$'
             AND manifest_sha256 IS NOT NULL AND manifest_sha256 ~ '^[0-9a-f]{64}$')),
     CONSTRAINT ck_pam_inventory CHECK (record_kind = 'legacy_marker' OR
-        (CASE WHEN json_typeof(asset_ids_json::JSON) = 'array'
-              THEN json_array_length(asset_ids_json::JSON) = asset_count ELSE FALSE END
+        (CASE WHEN json_typeof(asset_ids_json::json) = 'array'
+              THEN json_array_length(asset_ids_json::json) = asset_count ELSE FALSE END
          AND ((asset_count = 0) = (asset_ids_json = '[]'))))
 );
 
@@ -56,7 +56,7 @@ BEGIN
 END;
 $verify$;
 
-CREATE FUNCTION public.fardb_verify_membership_v1() RETURNS TRIGGER
+CREATE FUNCTION public.fardb_verify_membership_v1() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $guard$
 BEGIN
     IF pg_catalog.current_setting('transaction_isolation') NOT IN ('repeatable read', 'serializable') THEN
