@@ -93,6 +93,7 @@ def test_corrupt_seal_withheld(tmp_path, mutation):
     with factory.begin() as session:
         publish_test_graph_snapshot(session, create_sample_test_graph())
         pid = session.scalar(text("SELECT publication_id FROM publication_asset_membership"))
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, pid) is not None
     with factory.begin() as session:
         session.execute(text("DROP TRIGGER fardb_membership_update"))
         session.execute(text("UPDATE publication_asset_membership SET " + mutation))  # noqa: S608

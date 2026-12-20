@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, call
 
@@ -522,3 +523,81 @@ def test_unknown_migration_argument_never_starts_migration(monkeypatch, capsys) 
     assert error.value.code == 2
     assert "unrecognized arguments" in capsys.readouterr().err
     migrate.assert_not_called()
+
+
+def test_membership_upgrade_from_pre_attestation_schema(tmp_path) -> None:
+    """Run the real SQLite prerequisites over a nonempty pre-007/008 schema."""
+    from sqlalchemy import create_engine, inspect, text
+
+    from src.data.database import configure_sqlite_engine, init_db
+    from src.data.relationship_assertion_db_models import RelationshipProjectionRevisionORM
+
+    engine = configure_sqlite_engine(create_engine(f"sqlite:///{tmp_path / 'pre-attestation.db'}"))
+    try:
+        with engine.begin() as conn:
+            initial = Path(__file__).resolve().parents[2] / "migrations" / "001_initial.sql"
+            conn.connection.driver_connection.executescript(initial.read_text(encoding="utf-8"))
+            RelationshipProjectionRevisionORM.__table__.create(conn)
+            # Publication table shape at 588666500^, before migration 007 added the digest.
+            conn.exec_driver_sql("""
+                CREATE TABLE relationship_projection_publications (
+                    id VARCHAR(36) PRIMARY KEY,
+                    revision_id VARCHAR(36) NOT NULL REFERENCES relationship_projection_revisions(id) ON DELETE RESTRICT,
+                    rebuild_job_id VARCHAR NOT NULL REFERENCES rebuild_jobs(job_id) ON DELETE RESTRICT,
+                    published_at DATETIME NOT NULL,
+                    execution_id VARCHAR(64),
+                    CONSTRAINT uq_relationship_projection_publications_rev_job UNIQUE(revision_id,rebuild_job_id)
+                )
+            """)
+            conn.exec_driver_sql("""
+                INSERT INTO rebuild_jobs(job_id,requested_by,status,created_at,updated_at,execution_id)
+                VALUES ('old-job','operator','succeeded','2026-01-01','2026-01-01','old-execution')
+            """)
+            conn.exec_driver_sql(
+                """
+                INSERT INTO relationship_projection_revisions
+                (id,purpose,effective_at,known_at,contract_version,projector_version,edge_set_hash,projection_hash,created_at)
+                VALUES ('old-revision','financial_graph_current_view','2026-01-01','2026-01-01',
+                        'v1','v1',:digest,:digest,'2026-01-01')
+            """,
+                {"digest": "a" * 64},
+            )
+            conn.exec_driver_sql("""
+                INSERT INTO relationship_projection_publications VALUES
+                ('old-publication','old-revision','old-job','2026-01-01','old-execution')
+            """)
+        for table in ("rebuild_jobs", "relationship_projection_publications"):
+            columns = {column["name"] for column in inspect(engine).get_columns(table)}
+            assert not {"snapshot_sha256", "snapshot_attestation_version"} & columns
+        assert not inspect(engine).has_table("publication_asset_membership")
+
+        assert init_db(engine, upgrade_membership=True) == 1
+
+        with engine.connect() as conn:
+            for table in ("rebuild_jobs", "relationship_projection_publications"):
+                columns = {column["name"] for column in inspect(conn).get_columns(table)}
+                assert {"snapshot_sha256", "snapshot_attestation_version"} <= columns
+            assert (
+                conn.execute(text("""
+                SELECT publication_id, revision_id, rebuild_job_id, execution_id, record_kind,
+                       snapshot_sha256, snapshot_attestation_version, asset_ids_json, manifest_sha256
+                  FROM publication_asset_membership
+            """)).one()
+                == (
+                    "old-publication",
+                    "old-revision",
+                    "old-job",
+                    "old-execution",
+                    "legacy_marker",
+                    None,
+                    "v1",
+                    None,
+                    None,
+                )
+            )
+            assert conn.execute(text("""
+                SELECT id, revision_id, rebuild_job_id, execution_id, snapshot_sha256
+                  FROM relationship_projection_publications
+            """)).one() == ("old-publication", "old-revision", "old-job", "old-execution", None)
+    finally:
+        engine.dispose()

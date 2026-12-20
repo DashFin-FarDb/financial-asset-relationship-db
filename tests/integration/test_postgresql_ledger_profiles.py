@@ -1529,31 +1529,36 @@ def _verify_resource_authority_negative_probes(
                 verify_database_schema(runtime_engine, required_capabilities=capabilities)
         finally:
             _execute_operator_sequence(target_url, restore_sqls)
-    for change, restore in (
+    for change, restore, expected_match in (
         (
             "ALTER TABLE publication_asset_membership DISABLE TRIGGER fardb_membership_seal_v1",
             "ALTER TABLE publication_asset_membership ENABLE TRIGGER fardb_membership_seal_v1",
+            "^invalid publication membership trigger catalog$",
         ),
         (
             "ALTER FUNCTION public.fardb_verify_membership_v1() SECURITY DEFINER",
             "ALTER FUNCTION public.fardb_verify_membership_v1() SECURITY INVOKER",
+            "^invalid publication membership verifier$",
         ),
         (
             "ALTER FUNCTION public.fardb_verify_membership_v1() SET search_path TO public",
             "ALTER FUNCTION public.fardb_verify_membership_v1() SET search_path TO pg_catalog",
+            "^invalid publication membership verifier$",
         ),
         (
             "GRANT EXECUTE ON FUNCTION public.fardb_verify_membership_v1() TO PUBLIC",
             "REVOKE EXECUTE ON FUNCTION public.fardb_verify_membership_v1() FROM PUBLIC",
+            "^invalid publication membership verifier$",
         ),
         (
             "GRANT TRUNCATE ON publication_asset_membership TO fardb_runtime_graph",
             "REVOKE TRUNCATE ON publication_asset_membership FROM fardb_runtime_graph",
+            "^runtime grants do not match graph capability on publication_asset_membership$",
         ),
     ):
         _execute_operator_sql(target_url, change)
         try:
-            with pytest.raises(SchemaCompatibilityError):
+            with pytest.raises(SchemaCompatibilityError, match=expected_match):
                 verify_database_schema(runtime_engine, required_capabilities=capabilities)
         finally:
             _execute_operator_sql(target_url, restore)

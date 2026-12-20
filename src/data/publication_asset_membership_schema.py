@@ -160,6 +160,6 @@ def verify_membership(engine):
             AND p.proconfig=ARRAY['search_path=pg_catalog']
             AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
                             WHERE a.grantee<>p.proowner)
-        """)).scalar_one()
-        if hashlib.sha256(source.encode()).hexdigest() != _BODY_DIGEST:
+        """)).scalar_one_or_none()
+        if source is None or hashlib.sha256(source.encode()).hexdigest() != _BODY_DIGEST:
             raise RuntimeError("invalid publication membership verifier")
