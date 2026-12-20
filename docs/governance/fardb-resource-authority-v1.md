@@ -41,7 +41,7 @@ not evidence of remediation.
 | C1-D08 | New registry permissions are limited to necessary SELECT and INSERT.                         |
 | C1-D09 | Qualify existing publications before continued shared serving; preserve attestation history. |
 | C1-D10 | Scope new ingestion identities and verify resource authority on replay.                      |
-| C1-D11 | Seal exact publication-time asset eligibility atomically in an immutable FarDb registry. |
+| C1-D11 | Seal exact publication-time asset eligibility atomically in an immutable FarDb registry.     |
 
 ## 3. Resource classification and principal authority
 
