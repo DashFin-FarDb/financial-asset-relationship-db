@@ -64,6 +64,7 @@ EXPECTED_MANAGED_TABLES: dict[str, tuple[str, ...]] = {
         "relationship_projection_publications",
         "assertion_resource_authority",
         "evidence_resource_authority",
+        "publication_asset_membership",
     ),
     "coordination": ("distributed_locks",),
 }

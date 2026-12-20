@@ -10,7 +10,7 @@ from time import perf_counter
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 import api.routers.graph_admin as graph_admin
@@ -102,7 +102,11 @@ def _finalize(
 
 def _publication_count(session: Session) -> int:
     """Count durable projection publications."""
-    return session.execute(select(func.count()).select_from(RelationshipProjectionPublicationORM)).scalar_one()
+    count = session.execute(select(func.count()).select_from(RelationshipProjectionPublicationORM)).scalar_one()
+    assert (
+        session.scalar(text("SELECT count(*) FROM publication_asset_membership WHERE record_kind='sealed_v1'")) == count
+    )
+    return count
 
 
 def _revision_count(session: Session) -> int:

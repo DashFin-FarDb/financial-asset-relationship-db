@@ -312,10 +312,13 @@ def _persist_raw_historical_publication(
     graph: AssetRelationshipGraph,
     published_at: datetime | None = None,
     attest: bool = True,
+    direct: bool = False,
 ) -> tuple[str, str, str]:
     """Persist an arbitrary historical publication via raw repository to simulate pre-C6/corrupted states."""
     job_id, exec_id = _create_running_job(factory)
     with session_scope(factory) as session:
+        if session.get_bind().dialect.name == "postgresql":
+            session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
         raw_repo = RelationshipAssertionRepository(session)
         pub_time = published_at or raw_repo.next_publication_time(_PURPOSE)
         providers.stage_graph_snapshot(session, graph)
@@ -324,13 +327,14 @@ def _persist_raw_historical_publication(
             AssetGraphRepository(session),
             attestation_version=ATTESTATION_VERSION_V2,
         )
-        if attest:
+        if attest and not direct:
             published = raw_repo.finalize_projection_publication(
                 FinalizeProjectionPublicationRequest(
                     projection=PersistProjectionRequest(revision=revision, created_at=pub_time),
                     rebuild_job_id=job_id,
                     execution_id=exec_id,
                     node_count=len(graph.assets),
+                    asset_ids=tuple(sorted(graph.assets)),
                     edge_count=sum(len(v) for v in graph.relationships.values()),
                     duration_ms=25,
                     published_at=pub_time,
@@ -342,7 +346,7 @@ def _persist_raw_historical_publication(
             )
             return job_id, published.publication_id, published.persisted.revision_id
 
-        # Unattested pre-attestation legacy publication (snapshot_sha256=None).
+        # Simulate a direct publication with or without attestation, never with membership.
         persisted = raw_repo.persist_projection_revision(
             PersistProjectionRequest(revision=revision, created_at=pub_time)
         )
@@ -356,7 +360,8 @@ def _persist_raw_historical_publication(
                 node_count=len(graph.assets),
                 edge_count=sum(len(v) for v in graph.relationships.values()),
                 duration_ms=25,
-                snapshot_sha256=None,
+                snapshot_sha256=digest if attest else None,
+                snapshot_attestation_version="v2" if attest else "v1",
             )
         )
         pub_id = str(uuid4())
@@ -367,7 +372,8 @@ def _persist_raw_historical_publication(
                 rebuild_job_id=job_id,
                 execution_id=exec_id,
                 published_at=pub_time,
-                snapshot_sha256=None,
+                snapshot_sha256=digest if attest else None,
+                snapshot_attestation_version="v2" if attest else "v1",
             )
         )
         session.flush()
@@ -2164,6 +2170,231 @@ def test_empty_publication_requires_registered_canonical_replay(
         revision = replace(revision, contract_version="unregistered")
     else:
         revision = replace(revision, projector_version="unregistered")
-    _, target, _ = _persist_raw_historical_publication(factory, revision=revision, graph=create_sample_database())
+    _, target, _ = _persist_raw_historical_publication(
+        factory, revision=revision, graph=create_sample_database(), direct=invalid == "purpose"
+    )
     with session_scope(factory) as session:
         assert ScopedSharedPublicationRepository.qualify_shared_publication(session, target) is None
+    if invalid == "purpose":
+        with pytest.raises(ValueError, match="publication membership"):
+            _persist_raw_historical_publication(factory, revision=revision, graph=create_sample_database())
+
+
+def test_pg_membership_transaction_boundary(pg_c6_restricted_store):
+    """Race independent restricted writers against snapshots, savepoints and deferred checks."""
+    from sqlalchemy.exc import DBAPIError
+
+    from src.data.publication_asset_membership import manifest_digest
+
+    url, _, factory, _ = pg_c6_restricted_store
+    original_job, original, revision = _publish_via_c6(factory)
+    with factory() as session:
+        row = (
+            session.execute(text("SELECT * FROM publication_asset_membership WHERE publication_id=:p"), {"p": original})
+            .mappings()
+            .one()
+        )
+    import json
+
+    ids = json.loads(row.asset_ids_json)
+    parent = text("""INSERT INTO relationship_projection_publications
+        (id,revision_id,rebuild_job_id,published_at,execution_id,snapshot_sha256,snapshot_attestation_version)
+        VALUES (:p,:r,:j,clock_timestamp(),:e,:d,'v2')""")
+    member = text("""INSERT INTO publication_asset_membership
+        VALUES (:p,'sealed_v1',:r,:j,:e,'v2',:d,:purpose,1,:n,:ids,:digest)""")
+
+    def candidate():
+        pid, job = str(uuid4()), str(uuid4())
+        ident = (pid, revision, job, row.execution_id, "v2", row.snapshot_sha256, _PURPOSE)
+        with session_scope(factory) as session:
+            session.execute(
+                text("""INSERT INTO rebuild_jobs
+                (job_id,status,requested_by,created_at,updated_at,execution_id,node_count,edge_count,
+                 snapshot_sha256,snapshot_attestation_version,completed_at)
+                SELECT :j,status,requested_by,created_at,updated_at,execution_id,node_count,edge_count,
+                 snapshot_sha256,snapshot_attestation_version,completed_at FROM rebuild_jobs WHERE job_id=:src"""),
+                {"j": job, "src": original_job},
+            )
+        return dict(
+            p=pid,
+            r=revision,
+            j=job,
+            e=row.execution_id,
+            d=row.snapshot_sha256,
+            purpose=_PURPOSE,
+            n=len(ids),
+            ids=row.asset_ids_json,
+            digest=manifest_digest(ident, ids),
+        )
+
+    def fixed(session, level="REPEATABLE READ"):
+        session.connection(execution_options={"isolation_level": level})
+        assert session.scalar(text("SHOW transaction_isolation")) == level.lower()
+
+    def denied(operation, *codes):
+        with pytest.raises(DBAPIError) as error:
+            operation()
+        assert error.value.orig.pgcode in codes
+
+    for level in ("READ COMMITTED", "READ UNCOMMITTED"):
+        values = candidate()
+        with factory() as a:
+            fixed(a, level)
+            denied(lambda values=values: a.execute(member, values), "23514")
+    for level in ("REPEATABLE READ", "SERIALIZABLE"):
+        for order in ("member-first", "parent-first", "stale", "imported"):
+            values = candidate()
+            with factory() as a, factory() as b:
+                fixed(a, level)
+                fixed(b, level)
+                if order == "imported":
+                    snapshot = b.scalar(text("SELECT pg_export_snapshot()"))
+                    a.execute(text("SET TRANSACTION SNAPSHOT :snapshot"), {"snapshot": snapshot})
+                assert a.scalar(text("SELECT pg_backend_pid()")) != b.scalar(text("SELECT pg_backend_pid()"))
+                if order == "member-first":
+                    a.execute(member, values)
+                b.execute(parent, values)
+                if order == "parent-first":
+                    a.execute(member, values)
+                b.commit()
+                assert (
+                    a.scalar(text("SELECT count(*) FROM relationship_projection_publications WHERE id=:p"), values) == 0
+                )
+                if order in ("stale", "imported"):
+                    a.execute(member, values)
+                denied(a.commit, "23503", "23514", "40001")
+            with factory() as fresh:
+                fixed(fresh)
+                assert (
+                    fresh.scalar(
+                        text("SELECT count(*) FROM publication_asset_membership WHERE publication_id=:p"), values
+                    )
+                    == 0
+                )
+                assert ScopedSharedPublicationRepository.qualify_shared_publication(fresh, values["p"]) is None
+                denied(lambda values=values: fresh.execute(member, values), "23514", "42501")
+    with pytest.raises(providers.UnqualifiedPublicationNeedsRebuild):
+        providers.load_persisted_graph_if_available(url)
+    values = candidate()
+    with factory() as a:
+        fixed(a)
+        a.execute(member, values)
+        denied(lambda: a.execute(text("SET CONSTRAINTS ALL IMMEDIATE")), "23503", "23514")
+    with factory() as a:
+        fixed(a)
+        a.execute(member, values)
+        denied(lambda: a.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")), "25001")
+    with factory() as a, factory() as b:
+        fixed(a)
+        fixed(b)
+        a.execute(member, values)
+        b.execute(text("SET LOCAL lock_timeout='250ms'"))
+        denied(lambda: b.execute(member, values), "55P03")
+        a.rollback()
+    with factory() as a:
+        fixed(a)
+        savepoint = a.begin_nested()
+        a.execute(member, values)
+        a.execute(parent, values)
+        savepoint.rollback()
+        a.commit()
+    with factory() as a:
+        fixed(a)
+        a.execute(member, values)
+        a.execute(parent, values)
+        a.execute(text("SET LOCAL statement_timeout='100ms'"))
+        denied(lambda: a.execute(text("SELECT pg_sleep(1)")), "57014")
+        a.rollback()
+    with factory() as a:
+        fixed(a)
+        a.execute(member, values)
+        a.execute(parent, values)
+        a.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+        a.commit()
+    with factory() as a:
+        fixed(a)
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(a, values["p"]) is not None
+        denied(lambda: a.execute(member, values), "23514", "42501", "23505")
+
+
+def test_nonempty_legacy_membership_recovery(c6_sqlite_store):
+    """Keep P1 scope proof after losing payload evidence, then rebuild without inferred membership."""
+    from src.data.publication_asset_membership_schema import install_sqlite
+
+    url, factory = c6_sqlite_store
+    with session_scope(factory) as session:
+        _seed_shared_accepted_assertion(session, assertion_id="legacy-authority")
+    _, first, _ = _publish_via_c6(factory)
+    with session_scope(factory) as session:
+        ScopedAssertionRepository(session, _shared_scope("platform-retractor", "retract")).transition(
+            RepositoryTransitionRequest(
+                assertion_id="legacy-authority",
+                to_state="Retracted",
+                ctx=_ctx("platform-retractor", "retractor"),
+                expected_sequence=2,
+                rationale="Retract before upgrade",
+            )
+        )
+    _, second, _ = _publish_via_c6(factory)
+    with factory() as session:
+        engine = session.get_bind()
+        before = session.execute(text("SELECT * FROM relationship_projection_publications ORDER BY id")).all()
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE publication_asset_membership")
+    with pytest.raises(RuntimeError, match="explicit legacy"):
+        init_db(engine)
+    assert install_sqlite(engine, upgrade=True) == 2
+    with pytest.raises(RuntimeError, match="already installed"):
+        install_sqlite(engine, upgrade=True)
+    with factory() as session:
+        assert session.execute(text("SELECT * FROM relationship_projection_publications ORDER BY id")).all() == before
+        assert (
+            session.scalar(
+                text(
+                    "SELECT count(*) FROM publication_asset_membership WHERE record_kind='legacy_marker' AND asset_ids_json IS NULL"
+                )
+            )
+            == 2
+        )
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, first) is None
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, second) is not None
+    assert providers.load_persisted_graph_if_available(url) is not None
+    _, third, _ = _publish_via_c6(factory)
+    with factory() as session:
+        result = ScopedSharedPublicationRepository.qualify_shared_publication(session, third)
+        assert (
+            result is not None
+            and result.published.persisted.revision.governed_scopes
+            and not result.published.persisted.revision.edges
+        )
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, first) is None
+        assert (
+            session.scalar(
+                text("SELECT record_kind FROM publication_asset_membership WHERE publication_id=:p"), dict(p=third)
+            )
+            == "sealed_v1"
+        )
+
+
+def test_history_keeps_isolated_eligibility_after_removal(c6_sqlite_store):
+    """A sealed target survives legitimate asset deletion and later introduction of an endpoint."""
+    from tests.helpers.snapshot_attestation_fixtures import create_sample_equity_pair
+
+    _, factory = c6_sqlite_store
+    graph = AssetRelationshipGraph()
+    first_asset, second_asset = create_sample_equity_pair()
+    graph.add_asset(first_asset)
+    _, first, _ = _publish_via_c6(factory, graph=graph)
+    successor = AssetRelationshipGraph()
+    successor.add_asset(second_asset)
+    _, second, _ = _publish_via_c6(factory, graph=successor)
+    with factory() as session:
+        for pid, expected in ((first, '["AAPL"]'), (second, '["MSFT"]')):
+            assert ScopedSharedPublicationRepository.qualify_shared_publication(session, pid) is not None
+            assert (
+                session.scalar(
+                    text("SELECT asset_ids_json FROM publication_asset_membership WHERE publication_id=:p"), dict(p=pid)
+                )
+                == expected
+            )
+        assert set(AssetGraphRepository(session).load_graph().assets) == {"MSFT"}

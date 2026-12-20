@@ -318,6 +318,7 @@ def test_cache_primed_read_is_refreshed_after_admin_publication(
             SimpleNamespace(),
             publication_graph,
             SimpleNamespace(asset_count=1, relationship_count=1),
+            tuple(sorted(publication_graph.assets)),
         ),
     )
 

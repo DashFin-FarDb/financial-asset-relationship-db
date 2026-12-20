@@ -23,6 +23,7 @@ from sqlalchemy.pool import StaticPool
 
 from src.config.settings import get_settings
 
+from . import publication_asset_membership_schema as membership
 from .base import Base
 from .check_constraint_normalization import normalize_check_definition as _normalize_check_definition
 from .relationship_assertion_schema import SchemaCompatibilityError
@@ -56,6 +57,7 @@ GRAPH_RUNTIME_TABLES = (
     "relationship_projection_publications",
     "assertion_resource_authority",
     "evidence_resource_authority",
+    membership.NAME,
 )
 COORDINATION_RUNTIME_TABLES = ("distributed_locks",)
 POSTGRESQL_MANAGED_TABLES = (
@@ -307,7 +309,7 @@ def _initialize_sqlite_tables(engine: Engine) -> None:
     if backend == "sqlite":
         configure_sqlite_engine(engine)
 
-    Base.metadata.create_all(engine)
+    Base.metadata.create_all(engine, tables=[t for t in Base.metadata.sorted_tables if t.name != membership.NAME])
 
     if backend == "sqlite" and url.database and not is_sqlite_memory:
         apply_migrations(url.database)
@@ -337,6 +339,7 @@ def init_db(engine: Engine) -> None:
     _initialize_sqlite_tables(engine)
     ensure_relationship_assertion_schema(engine)
     ensure_resource_authority_schema(engine)
+    membership.install_sqlite(engine)
 
 
 def _verify_table_constraints(inspector, table_name: str, expected_table) -> None:
@@ -485,7 +488,7 @@ def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, 
         privileges[(GRAPH_RUNTIME_CAPABILITY, _GRAPH_JOB_TABLE)] = frozenset({"SELECT", "INSERT", "UPDATE"})
         for table_name in GRAC_TABLE_NAMES:
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
-        for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
+        for table_name in (*RESOURCE_AUTHORITY_TABLE_NAMES, membership.NAME):
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
     if COORDINATION_RUNTIME_CAPABILITY in capabilities:
         privileges[(COORDINATION_RUNTIME_CAPABILITY, _COORDINATION_TABLE)] = frozenset(_RLS_COMMANDS)
@@ -507,7 +510,11 @@ def _runtime_policy_specs(
             if command == "SELECT":
                 specs[(table_name, policy_name)] = (_RLS_COMMANDS[command], "true", None)
             elif command == "INSERT":
-                specs[(table_name, policy_name)] = (_RLS_COMMANDS[command], None, "true")
+                specs[(table_name, policy_name)] = (
+                    _RLS_COMMANDS[command],
+                    None,
+                    membership.INSERT_CHECK if table_name == membership.NAME else "true",
+                )
             elif command == "UPDATE":
                 specs[(table_name, policy_name)] = (_RLS_COMMANDS[command], "true", "true")
             else:
@@ -657,7 +664,9 @@ def _count_rls_enabled_tables(connection: Connection, managed_tables: list[str])
     """Count managed tables satisfying ENABLE RLS (and FORCE RLS on authority registries)."""
     from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
-    forced_rls_tables = [table for table in managed_tables if table in RESOURCE_AUTHORITY_TABLE_NAMES]
+    forced_rls_tables = [
+        table for table in managed_tables if table in (*RESOURCE_AUTHORITY_TABLE_NAMES, membership.NAME)
+    ]
     if forced_rls_tables:
         return int(
             connection.execute(
@@ -1089,6 +1098,7 @@ def _verify_profile_specific_schema(
     if graph_selected or (backend == "sqlite" and not capabilities):
         verify_relationship_assertion_schema(engine)
         verify_resource_authority_schema(engine)
+        membership.verify_membership(engine)
     if backend == "postgresql":
         with engine.connect() as connection:
             _verify_runtime_capability_catalog(

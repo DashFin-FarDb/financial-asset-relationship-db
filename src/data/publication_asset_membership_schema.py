@@ -1,0 +1,165 @@
+"""FarDb publication membership installation and verify-only catalog checks."""
+
+import hashlib
+
+from sqlalchemy import Column, Table, Text, text
+
+from .base import Base
+
+NAME = "publication_asset_membership"
+COLUMNS = [
+    "publication_id",
+    "record_kind",
+    "revision_id",
+    "rebuild_job_id",
+    "execution_id",
+    "snapshot_attestation_version",
+    "snapshot_sha256",
+    "purpose",
+    "manifest_version",
+    "asset_count",
+    "asset_ids_json",
+    "manifest_sha256",
+]
+# Explicit dialect DDL owns the constraints. Register column identities for the privilege matrix.
+MEMBERSHIP = Table(NAME, Base.metadata, *(Column(key, Text, primary_key=key == "publication_id") for key in COLUMNS))
+INSERT_CHECK = """(((record_kind)::text = 'sealed_v1'::text) AND (NOT (EXISTS ( SELECT 1
+   FROM relationship_projection_publications p
+  WHERE ((p.id)::text = (publication_asset_membership.publication_id)::text)))))"""
+SQLITE_DDL = """CREATE TABLE publication_asset_membership (
+    publication_id TEXT NOT NULL PRIMARY KEY,
+    record_kind TEXT NOT NULL,
+    revision_id TEXT NOT NULL,
+    rebuild_job_id TEXT NOT NULL,
+    execution_id TEXT,
+    snapshot_attestation_version TEXT NOT NULL,
+    snapshot_sha256 TEXT,
+    purpose TEXT NOT NULL,
+    manifest_version INTEGER,
+    asset_count INTEGER,
+    asset_ids_json TEXT,
+    manifest_sha256 TEXT,
+    CONSTRAINT fk_pam_publication FOREIGN KEY (publication_id)
+        REFERENCES relationship_projection_publications(id)
+        ON DELETE RESTRICT ON UPDATE RESTRICT DEFERRABLE INITIALLY DEFERRED,
+    CONSTRAINT ck_pam_identity CHECK (
+        length(publication_id)<=36 AND length(revision_id)<=36 AND length(purpose)<=128
+        AND length(record_kind)<=16 AND length(execution_id)<=64 AND length(snapshot_sha256)<=64
+        AND length(snapshot_attestation_version)<=16 AND length(trim(publication_id)) > 0 AND length(trim(revision_id)) > 0
+        AND length(trim(rebuild_job_id)) > 0 AND length(trim(purpose)) > 0
+        AND length(trim(snapshot_attestation_version)) > 0),
+    CONSTRAINT ck_pam_shape CHECK (
+        (record_kind = 'legacy_marker' AND manifest_version IS NULL AND asset_count IS NULL
+            AND asset_ids_json IS NULL AND manifest_sha256 IS NULL)
+        OR (record_kind = 'sealed_v1' AND manifest_version IS NOT NULL AND manifest_version = 1
+            AND execution_id IS NOT NULL AND length(trim(execution_id)) > 0
+            AND snapshot_attestation_version = 'v2' AND purpose = 'financial_graph_current_view'
+            AND asset_count IS NOT NULL AND typeof(asset_count)='integer' AND asset_count >= 0 AND asset_ids_json IS NOT NULL
+            AND snapshot_sha256 IS NOT NULL AND length(snapshot_sha256)=64 AND snapshot_sha256 NOT GLOB '*[^0-9a-f]*'
+            AND manifest_sha256 IS NOT NULL AND length(manifest_sha256)=64 AND manifest_sha256 NOT GLOB '*[^0-9a-f]*')),
+    CONSTRAINT ck_pam_inventory CHECK (record_kind = 'legacy_marker' OR
+        (CASE WHEN json_valid(asset_ids_json) AND json_type(asset_ids_json) = 'array'
+              THEN json_array_length(asset_ids_json) = asset_count ELSE FALSE END
+         AND ((asset_count = 0) = (asset_ids_json = '[]'))))
+)"""
+_MARK = """INSERT INTO publication_asset_membership
+SELECT p.id, 'legacy_marker', p.revision_id, p.rebuild_job_id, p.execution_id,
+       p.snapshot_attestation_version, p.snapshot_sha256, r.purpose, NULL, NULL, NULL, NULL
+FROM relationship_projection_publications p
+LEFT JOIN relationship_projection_revisions r ON r.id = p.revision_id"""
+_GUARDS = tuple(
+    f"CREATE TRIGGER fardb_membership_{op.lower()} BEFORE {op} ON {NAME} {condition}"
+    "BEGIN SELECT RAISE(ABORT,'immutable publication membership'); END"
+    for op, condition in (
+        ("UPDATE", ""),
+        ("DELETE", ""),
+        (
+            "INSERT",
+            "WHEN NEW.record_kind <> 'sealed_v1' OR EXISTS (SELECT 1 FROM relationship_projection_publications WHERE id=NEW.publication_id) OR EXISTS (SELECT 1 FROM publication_asset_membership WHERE publication_id=NEW.publication_id) ",
+        ),
+    )
+)
+
+
+def install_sqlite(engine, *, upgrade=False):
+    """Install once under an exclusive lock. Never repair a partial registry."""
+    with engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN EXCLUSIVE")
+        existing = conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publication_asset_membership'"
+        ).scalar()
+        count = conn.exec_driver_sql("SELECT count(*) FROM relationship_projection_publications").scalar_one()
+        if existing:
+            if upgrade:
+                raise RuntimeError("publication membership already installed")
+        else:
+            if count and not upgrade:
+                raise RuntimeError("explicit legacy publication membership upgrade required")
+            conn.exec_driver_sql(SQLITE_DDL)
+            if count:
+                conn.exec_driver_sql(_MARK)
+                if conn.exec_driver_sql("SELECT count(*) FROM publication_asset_membership").scalar_one() != count:
+                    raise RuntimeError("legacy publication count mismatch")
+            for statement in _GUARDS:
+                conn.exec_driver_sql(statement)
+        _verify_sqlite(conn)
+        conn.commit()
+        return count
+
+
+def _verify_sqlite(conn):
+    actual = set(
+        conn.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE tbl_name='publication_asset_membership' AND sql IS NOT NULL"
+        ).scalars()
+    )
+    if actual != {SQLITE_DDL, *_GUARDS} or conn.exec_driver_sql("PRAGMA foreign_keys").scalar() != 1:
+        raise RuntimeError("invalid publication membership SQLite guards")
+
+
+_TRIGGERS = [
+    "CREATE TRIGGER fardb_membership_insert_v1 BEFORE INSERT ON public.publication_asset_membership FOR EACH ROW EXECUTE FUNCTION fardb_verify_membership_v1()",
+    "CREATE CONSTRAINT TRIGGER fardb_membership_seal_v1 AFTER INSERT ON public.publication_asset_membership DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fardb_verify_membership_v1()",
+    "CREATE TRIGGER fardb_imm_publication_asset_membership_u BEFORE UPDATE ON public.publication_asset_membership FOR EACH ROW EXECUTE FUNCTION grac_v1_reject_mutation()",
+    "CREATE TRIGGER fardb_imm_publication_asset_membership_d BEFORE DELETE ON public.publication_asset_membership FOR EACH ROW EXECUTE FUNCTION grac_v1_reject_mutation()",
+    "CREATE TRIGGER fardb_imm_publication_asset_membership_t BEFORE TRUNCATE ON public.publication_asset_membership FOR EACH STATEMENT EXECUTE FUNCTION grac_v1_reject_mutation()",
+]
+_BODY_DIGEST = "2676bd630ffc81cd160616899d1b295cc5714b907cc68a0f4d884bfe4a116f07"
+
+
+def verify_membership(engine):
+    """Reject missing, disabled, redefined or elevated membership guards."""
+    with engine.connect() as conn:
+        if conn.dialect.name == "sqlite":
+            _verify_sqlite(conn)
+            return
+        fk = conn.execute(text("""
+            SELECT pg_catalog.pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint
+            WHERE conrelid='public.publication_asset_membership'::regclass AND contype='f'
+              AND convalidated AND condeferrable AND condeferred
+              AND confrelid='public.relationship_projection_publications'::regclass
+        """)).scalars().all()
+        if fk != [
+            "FOREIGN KEY (publication_id) REFERENCES relationship_projection_publications(id) "
+            "ON UPDATE RESTRICT ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED"
+        ]:
+            raise RuntimeError("invalid publication membership foreign key")
+        triggers = conn.execute(text("""
+            SELECT pg_catalog.pg_get_triggerdef(t.oid), t.tgenabled, n.nspname
+            FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+            JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace
+            WHERE t.tgrelid='public.publication_asset_membership'::regclass AND NOT t.tgisinternal
+        """)).all()
+        if set(triggers) != {(definition, "O", "public") for definition in _TRIGGERS}:
+            raise RuntimeError("invalid publication membership trigger catalog")
+        source = conn.execute(text("""
+            SELECT p.prosrc FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON p.prolang=l.oid
+            WHERE p.oid='public.fardb_verify_membership_v1()'::regprocedure
+            AND p.proowner=(SELECT relowner FROM pg_catalog.pg_class WHERE oid='public.publication_asset_membership'::regclass)
+            AND NOT p.prosecdef AND p.provolatile='v' AND l.lanname='plpgsql'
+            AND p.proconfig=ARRAY['search_path=pg_catalog']
+            AND NOT EXISTS (SELECT FROM pg_catalog.aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                            WHERE a.grantee<>p.proowner)
+        """)).scalar_one()
+        if hashlib.sha256(source.encode()).hexdigest() != _BODY_DIGEST:
+            raise RuntimeError("invalid publication membership verifier")

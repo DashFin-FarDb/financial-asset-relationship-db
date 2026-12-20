@@ -42,7 +42,8 @@
         "relationship_projection_edges",
         "relationship_projection_publications",
         "assertion_resource_authority",
-        "evidence_resource_authority"
+        "evidence_resource_authority",
+        "publication_asset_membership"
       ],
       "migrations": [
         {
@@ -79,6 +80,11 @@
           "timestamp": "20261215235900",
           "filename": "20261215235900_add_resource_authority_registries.sql",
           "sha256": "51d7bac90bd73ec15df30d13ec9857ea2cacc694ba4af34fa63da28b12898a43"
+        },
+        {
+          "timestamp": "20261220000100",
+          "filename": "20261220000100_add_publication_asset_membership.sql",
+          "sha256": "0f48ab8fa470c5e465145129de3c0d201a30cc20492cec039fda2d5351548388"
         }
       ]
     },
@@ -107,7 +113,7 @@
       "components": [
         "graph"
       ],
-      "catalog_sha256": "a2646e3ae14017101510eb9ef0e870e783763e4be39b9ddde73dd53a43d44f8c"
+      "catalog_sha256": "0973bcc3430419f941e1a475e3d413156d839739fc88248d2ea566130bc3a02d"
     },
     "coordination": {
       "components": [
@@ -121,7 +127,7 @@
         "graph",
         "coordination"
       ],
-      "catalog_sha256": "9539818399d81951b9a8f932d12c39e8f4308d7e8ee0ba48d448063429b6557c"
+      "catalog_sha256": "0163033b83ccbbc36a93317b720538bab64201da237091fdd14a4d1f6b214f20"
     }
   },
   "lineages": {

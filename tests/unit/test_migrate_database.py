@@ -502,3 +502,12 @@ def test_main_reports_safe_capability_bootstrap_diagnostic(monkeypatch, capsys) 
     captured = capsys.readouterr()
     assert "required PostgreSQL capability role fardb_runtime_graph is missing" in captured.err
     assert "bootstrap_database_capability_roles.sql as a PostgreSQL superuser" in captured.err
+
+
+def test_membership_upgrade_rejects_postgres_before_preflight(monkeypatch):
+    """The explicit local upgrade never routes to a hosted migration."""
+    monkeypatch.setattr(migrate_database, "_resolve_postgresql_plan", lambda *_: pytest.fail("preflight reached"))
+    with pytest.raises(ValueError, match="local SQLite only"):
+        migrate_database.migrate_configured_databases(
+            _settings(asset_graph_database_url="postgresql://localhost/example"), upgrade_membership=True
+        )

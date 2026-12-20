@@ -218,6 +218,8 @@ class ScopedSharedPublicationRepository:
         pre_commit_check: Callable[[], None],
     ) -> PublishedProjectionRevision:
         """Atomically persist one shared candidate revision, succeed its job, and publish it."""
+        if request.asset_ids is None:
+            raise ValueError("shared publication requires the projection inventory")
         return self._raw._finalize_shared_projection_publication(  # noqa: SLF001
             request,
             self._authority,

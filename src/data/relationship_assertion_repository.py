@@ -15,7 +15,8 @@ from sqlalchemy import func, select, text, tuple_, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from src.data.db_models import AssetORM, RebuildJobORM
+from src.data.db_models import RebuildJobORM
+from src.data.publication_asset_membership import seal, verified_ids, verify_final_binding
 from src.data.relationship_assertion_db_models import (
     RelationshipAssertionEventORM,
     RelationshipAssertionEvidenceORM,
@@ -271,6 +272,7 @@ class FinalizeProjectionPublicationRequest:
     publication_id: str | None = None
     published_at: datetime | None = None
     snapshot_attestation_version: str = "v1"
+    asset_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -1671,6 +1673,7 @@ class RelationshipAssertionRepository:
         published_at = self._server_time() if request.published_at is None else _server_utc(request.published_at)
         try:
             with self._session.begin_nested():
+                seal(self._session, request, publication_id, persisted.revision_id)
                 self._session.add(
                     RelationshipProjectionPublicationORM(
                         id=publication_id,
@@ -1683,6 +1686,7 @@ class RelationshipAssertionRepository:
                     )
                 )
                 self._session.flush()
+                verify_final_binding(self._session, publication_id)
         except IntegrityError as exc:
             raise ConcurrencyConflict(f"publication insert conflicted for rebuild {request.rebuild_job_id}") from exc
 
@@ -2267,25 +2271,6 @@ class RelationshipAssertionRepository:
         actual_governed.sort()
         return actual_governed == expected_governed
 
-    def _resolve_replay_asset_universe(
-        self,
-        entry: _LineagePublicationEntry,
-        *,
-        persisted_graph: AssetRelationshipGraph | None,
-        is_latest_publication: bool,
-    ) -> tuple[bool, frozenset[str] | None]:
-        """Resolve asset universe for canonical replay; return ``(valid, asset_ids_or_none)``."""
-        edge_endpoints = {edge.source_id for edge in entry.edges} | {edge.target_id for edge in entry.edges}
-        if persisted_graph is not None:
-            asset_ids = frozenset(persisted_graph.assets)
-            return edge_endpoints.issubset(asset_ids), asset_ids
-        db_asset_ids = frozenset(self._session.execute(select(AssetORM.id)).scalars().all())
-        if not db_asset_ids:
-            return True, None
-        if is_latest_publication:
-            return edge_endpoints.issubset(db_asset_ids), db_asset_ids
-        return True, db_asset_ids | edge_endpoints
-
     def _verify_canonical_revision_replay(
         self,
         entry: _LineagePublicationEntry,
@@ -2294,7 +2279,6 @@ class RelationshipAssertionRepository:
         snapshot_index: _SharedSnapshotIndex,
         predicates: PredicatesDocument,
         persisted_graph: AssetRelationshipGraph | None,
-        is_latest_publication: bool,
     ) -> bool:
         """Rerun the frozen projector at exact recorded bounds and compare the complete canonical revision."""
         purpose = entry.revision_row.purpose
@@ -2308,12 +2292,8 @@ class RelationshipAssertionRepository:
         ):
             return False
 
-        universe_valid, asset_ids = self._resolve_replay_asset_universe(
-            entry,
-            persisted_graph=persisted_graph,
-            is_latest_publication=is_latest_publication,
-        )
-        if not universe_valid:
+        asset_ids = verified_ids(self._session, entry, persisted_graph)
+        if asset_ids is None:
             return False
 
         eligible_assertions: list[Assertion] = []
@@ -2467,16 +2447,12 @@ class RelationshipAssertionRepository:
         ):
             return None
 
-        # The bounded lineage always ends at the target, even for historical reads.
-        latest = self.latest_published_projection_binding(target_rev.purpose)
-        is_latest = latest is not None and latest[2] == publication_id
         if not self._verify_canonical_revision_replay(
             target_entry,
             prior_scopes=target_prior_scopes,
             snapshot_index=snapshot_index,
             predicates=predicates,
             persisted_graph=persisted_graph,
-            is_latest_publication=is_latest,
         ):
             return None
 

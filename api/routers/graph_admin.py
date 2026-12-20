@@ -1738,11 +1738,14 @@ def _prepare_projection_publication(
     source: GraphRebuildSource,
     publication_time: datetime,
     cancel_event: threading.Event,
-) -> tuple[ProjectionRevision, AssetRelationshipGraph, GraphRebuildResponse]:
+) -> tuple[ProjectionRevision, AssetRelationshipGraph, GraphRebuildResponse, tuple[str, ...]]:
     """Construct the governed shared projection, staged graph copy, and response."""
     _contract, predicates, _transitions = load_contract_bundle()
     snapshot = assertion_repo.load_shared_projection_source_snapshot(cancel_check=cancel_event.is_set)
-    asset_ids = frozenset(graph.assets)
+    from src.data.publication_asset_membership import inventory
+
+    captured = inventory(graph)
+    asset_ids = frozenset(captured)
     eligible_assertions = tuple(
         assertion
         for assertion in snapshot.assertions
@@ -1771,7 +1774,7 @@ def _prepare_projection_publication(
         relationship_count=sum(len(items) for items in publication_graph.relationships.values()),
         regulatory_event_count=len(regulatory_events),
     )
-    return revision, publication_graph, response
+    return revision, publication_graph, response, captured
 
 
 @contextmanager
@@ -1948,7 +1951,7 @@ def _finalize_rebuild_success(
         )
         assertion_repo = ScopedSharedPublicationRepository(session, publication_scope)
         publication_time = assertion_repo.next_publication_time(_GRAC_CURRENT_PURPOSE)
-        revision, publication_graph, response = _prepare_projection_publication(
+        revision, publication_graph, response, captured = _prepare_projection_publication(
             assertion_repo,
             graph,
             source,
@@ -2002,6 +2005,7 @@ def _finalize_rebuild_success(
                 published_at=publication_time,
                 snapshot_sha256=snapshot_sha256,
                 snapshot_attestation_version=snapshot_attestation_version,
+                asset_ids=captured,
             ),
             pre_success_check=pre_success_check,
             pre_commit_check=pre_commit_check,

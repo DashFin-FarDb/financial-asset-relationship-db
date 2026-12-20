@@ -44,9 +44,9 @@ _CATEGORY_ORDER = (
 )
 _PUBLIC_FUNCTIONS: Mapping[str, tuple[tuple[str, str], ...]] = {
     "auth": (),
-    "graph": (("grac_v1_reject_mutation", ""),),
+    "graph": (("grac_v1_reject_mutation", ""), ("fardb_verify_membership_v1", "")),
     "coordination": (),
-    "combined": (("grac_v1_reject_mutation", ""),),
+    "combined": (("grac_v1_reject_mutation", ""), ("fardb_verify_membership_v1", "")),
 }
 _PROVIDER_SCHEMAS = frozenset(
     {

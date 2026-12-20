@@ -751,6 +751,8 @@ def test_clean_profile_build_and_history(profile: str) -> None:
     try:
         with ContainerCliRunner(target_url) as runner:
             apply_profile_to_database(target, manifest, runner=runner)
+            if profile in ("graph", "combined"):
+                _capture_membership_catalog(target_url, profile)
             verify_applied_profile(target_url, manifest, profile)
             # A second projection must be an exact no-op, not a second history identity.
             apply_profile_to_database(target, manifest, runner=runner)
@@ -1526,6 +1528,34 @@ def _verify_resource_authority_negative_probes(
                 verify_database_schema(runtime_engine, required_capabilities=capabilities)
         finally:
             _execute_operator_sequence(target_url, restore_sqls)
+    for change, restore in (
+        (
+            "ALTER TABLE publication_asset_membership DISABLE TRIGGER fardb_membership_seal_v1",
+            "ALTER TABLE publication_asset_membership ENABLE TRIGGER fardb_membership_seal_v1",
+        ),
+        (
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SECURITY DEFINER",
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SECURITY INVOKER",
+        ),
+        (
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SET search_path TO public",
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SET search_path TO pg_catalog",
+        ),
+        (
+            "GRANT EXECUTE ON FUNCTION public.fardb_verify_membership_v1() TO PUBLIC",
+            "REVOKE EXECUTE ON FUNCTION public.fardb_verify_membership_v1() FROM PUBLIC",
+        ),
+        (
+            "GRANT TRUNCATE ON publication_asset_membership TO fardb_runtime_graph",
+            "REVOKE TRUNCATE ON publication_asset_membership FROM fardb_runtime_graph",
+        ),
+    ):
+        _execute_operator_sql(target_url, change)
+        try:
+            with pytest.raises(SchemaCompatibilityError):
+                verify_database_schema(runtime_engine, required_capabilities=capabilities)
+        finally:
+            _execute_operator_sql(target_url, restore)
     _verify_unrelated_column_acl_probe(runtime_engine, target_url, capabilities)
     verify_database_schema(runtime_engine, required_capabilities=capabilities)
 
@@ -1559,12 +1589,8 @@ def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
     database_name = f"c2_upgrade_{profile}_{uuid4().hex[:12]}"
     target_url = _database_url(base_url, database_name)
     full_manifest = load_and_validate_manifest()
-    prefix_migrations = tuple(
-        entry
-        for entry in full_manifest.migrations
-        if entry.filename != "20261215235900_add_resource_authority_registries.sql"
-    )
-    assert len(prefix_migrations) == len(full_manifest.migrations) - 1
+    prefix_migrations = tuple(entry for entry in full_manifest.migrations if entry.timestamp < "20261215235900")
+    assert len(prefix_migrations) == len(full_manifest.migrations) - 2
     prefix_manifest = replace(full_manifest, migrations=prefix_migrations)
 
     logical_targets = LOGICAL_TARGET_ORDER if profile == "combined" else (profile,)
@@ -1612,7 +1638,40 @@ def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
             assert evidence_before[0][0] == "legacy-e1"
             assert evidence_before[0][2] == "b" * 64
 
-            # Now upgrade to full C2 manifest and verify exact catalog digest parity with fresh build.
+            # Stop at the exact pre-membership prefix before seeding nonempty historical evidence.
+            pre_f2 = replace(
+                full_manifest, migrations=tuple(m for m in full_manifest.migrations if m.timestamp < "20261220000100")
+            )
+            apply_profile_to_database(target, pre_f2, runner=runner)
+            assert _migration_history(target_url) == tuple(
+                (m.timestamp, m.filename[15:-4]) for m in pre_f2.migrations_for_profile(profile)
+            )
+            _execute_operator_sql(
+                target_url,
+                """
+                INSERT INTO rebuild_jobs (job_id,requested_by,status,created_at,updated_at,execution_id,snapshot_sha256)
+                VALUES ('original-job','operator','succeeded',now(),now(),'original-exec',repeat('a',64));
+                INSERT INTO relationship_projection_revisions
+                    (id,purpose,effective_at,known_at,contract_version,projector_version,edge_set_hash,projection_hash,created_at)
+                VALUES ('original-rev','financial_graph_current_view',now(),now(),'v1','v1',repeat('b',64),repeat('c',64),now());
+                INSERT INTO relationship_projection_publications
+                    (id,revision_id,rebuild_job_id,published_at,execution_id,snapshot_sha256)
+                VALUES ('original-pub','original-rev','original-job',now(),'original-exec',repeat('a',64));
+            """,
+            )
+            with attested_connection(target_url) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM relationship_projection_publications")
+                publications_before = cursor.fetchall()
+
+            apply_profile_to_database(target, full_manifest, runner=runner)
+            verify_applied_profile(target_url, full_manifest, profile)
+            with attested_connection(target_url) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM relationship_projection_publications")
+                assert cursor.fetchall() == publications_before
+                cursor.execute(
+                    "SELECT publication_id,record_kind,snapshot_sha256,asset_ids_json,asset_count,manifest_sha256 FROM publication_asset_membership"
+                )
+                assert cursor.fetchall() == [("original-pub", "legacy_marker", "a" * 64, None, None, None)]
             apply_profile_to_database(target, full_manifest, runner=runner)
             verify_applied_profile(target_url, full_manifest, profile)
 
@@ -1629,3 +1688,26 @@ def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
         if operator_engine is not None:
             operator_engine.dispose()
         _drop_database(base_url, database_name)
+
+
+def _capture_membership_catalog(target_url, profile):
+    from scripts.postgresql_drift import catalog_digest, normalized_managed_catalog
+
+    with attested_connection(target_url) as connection, connection.cursor() as cursor:
+        doc = normalized_managed_catalog(cursor, profile)
+        evidence = os.environ.get("FARDB_POSTGRES_EVIDENCE_DIR")
+        if evidence:
+            Path(evidence, f"membership-{profile}.json").write_text(
+                json.dumps({"catalog": doc, "sha256": catalog_digest(doc)}, sort_keys=True)
+            )
+        functions = [r for r in doc["functions"] if r["function_name"] == "fardb_verify_membership_v1"]
+        assert len(functions) == 1
+        function = functions[0]
+        assert function["owner_role"] == "managed-owner"
+        assert function["identity_arguments"] == ""
+        assert "SET search_path TO 'pg_catalog'" in function["definition"]
+        cursor.execute(
+            "SELECT proowner,prosecdef,proconfig,proacl FROM pg_catalog.pg_proc WHERE oid='public.fardb_verify_membership_v1()'::regprocedure"
+        )
+        owner, elevated, settings, acl = cursor.fetchone()
+        assert owner and not elevated and settings == ["search_path=pg_catalog"] and acl

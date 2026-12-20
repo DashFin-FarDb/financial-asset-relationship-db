@@ -184,6 +184,7 @@ def _assert_rls_table_count_query(sql: str, parameters: dict, managed_tables: se
     assert set(parameters["forced_rls_tables"]) == {
         "assertion_resource_authority",
         "evidence_resource_authority",
+        "publication_asset_membership",
     }
     return _CatalogResult(scalar=len(managed_tables))
 

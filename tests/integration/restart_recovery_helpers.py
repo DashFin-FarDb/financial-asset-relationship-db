@@ -16,8 +16,9 @@ from src.data.relationship_assertion_repository import (
     RelationshipAssertionRepository,
 )
 from src.data.relationship_projection_persistence import PersistProjectionRequest
+from src.governance.relationship_assertion_contract import load_contract_bundle
 from src.logic.asset_graph import AssetRelationshipGraph
-from src.logic.relationship_projection import ProjectionRevision
+from src.logic.relationship_projection import ProjectRequest, project
 from src.logic.snapshot_attestation import compute_repository_snapshot_hash
 from src.models.financial_models import AssetClass, Equity
 from tests.integration.facade import (
@@ -109,22 +110,24 @@ def publish_attested_graph(
     with session_scope(session_factory) as session:
         stage_graph_snapshot(session, asset_graph)
         session.flush()
-        snapshot_sha256 = compute_repository_snapshot_hash(AssetGraphRepository(session))
+        snapshot_sha256 = compute_repository_snapshot_hash(AssetGraphRepository(session), attestation_version="v2")
 
-        revision = ProjectionRevision(
-            purpose="test-current",
-            effective_at=now,
-            known_at=now,
-            contract_version="grac-v1",
-            projector_version="projector-v1",
-            edge_set_hash="0" * 64,
-            projection_hash="0" * 64,
-            edges=(),
-            governed_scopes=(),
+        revision = project(
+            ProjectRequest(
+                assertions=(),
+                events=(),
+                evidence=(),
+                evidence_links=(),
+                predicate_registry=load_contract_bundle()[1],
+                purpose="financial_graph_current_view",
+                effective_at=now,
+                known_at=now,
+            )
         )
         assertion_repo = RelationshipAssertionRepository(session)
         assertion_repo.finalize_projection_publication(
             FinalizeProjectionPublicationRequest(
+                asset_ids=tuple(sorted(asset_graph.assets)),
                 projection=PersistProjectionRequest(
                     revision=revision,
                     revision_id=f"rev-{uuid4().hex[:8]}",
@@ -137,6 +140,7 @@ def publish_attested_graph(
                 duration_ms=100,
                 published_at=now,
                 snapshot_sha256=snapshot_sha256,
+                snapshot_attestation_version="v2",
             ),
             pre_success_check=lambda: None,
             pre_commit_check=lambda: None,

@@ -28,6 +28,7 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261127030000_enforce_single_running_rebuild_job.sql"),
         ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
         ("graph", "20261215235900_add_resource_authority_registries.sql"),
+        ("graph", "20261220000100_add_publication_asset_membership.sql"),
     ),
     "coordination": (("coordination", "20260817153557_cq_03b_r2_coordination_forward_baseline.sql"),),
     "combined": (
@@ -40,6 +41,7 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261127030000_enforce_single_running_rebuild_job.sql"),
         ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
         ("graph", "20261215235900_add_resource_authority_registries.sql"),
+        ("graph", "20261220000100_add_publication_asset_membership.sql"),
     ),
 }
 
@@ -143,11 +145,12 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
     """The committed manifest must resolve exact, timestamp-ordered component unions."""
     manifest = ledger.load_and_validate_manifest()
 
-    assert manifest.sha256 == "4044724dae6092044de728ef652c8caba88394e9d487480125c4ed4585e0f791"
-    assert len(ledger.EXPECTED_MANAGED_TABLES["graph"]) == 14
-    assert ledger.EXPECTED_MANAGED_TABLES["graph"][-2:] == (
+    assert manifest.sha256 == "682521475228bf1a10e1015c6d2f8300eb38721d1d6632e245f092fcef4db408"
+    assert len(ledger.EXPECTED_MANAGED_TABLES["graph"]) == 15
+    assert ledger.EXPECTED_MANAGED_TABLES["graph"][-3:] == (
         "assertion_resource_authority",
         "evidence_resource_authority",
+        "publication_asset_membership",
     )
     assert ledger.EXPECTED_MANAGED_TABLES["auth"] == ("user_credentials",)
     assert ledger.EXPECTED_MANAGED_TABLES["coordination"] == ("distributed_locks",)

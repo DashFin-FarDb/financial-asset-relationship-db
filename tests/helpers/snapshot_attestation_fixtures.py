@@ -130,7 +130,7 @@ def publish_test_graph_snapshot(
         edge_count = len(repo.list_relationships())
 
     session.flush()
-    digest = compute_repository_snapshot_hash(repo)
+    digest = compute_repository_snapshot_hash(repo, attestation_version="v2")
     now = datetime.now(timezone.utc)
     jid = job_id or f"job-{uuid4().hex[:8]}"
     eid = execution_id or f"exec-{uuid4().hex[:8]}"
@@ -175,6 +175,8 @@ def publish_test_graph_snapshot(
             duration_ms=duration_ms,
             published_at=now,
             snapshot_sha256=digest,
+            snapshot_attestation_version="v2",
+            asset_ids=tuple(sorted(asset.id for asset in repo.list_assets())),
         ),
         pre_success_check=lambda: None,
         pre_commit_check=lambda: None,
