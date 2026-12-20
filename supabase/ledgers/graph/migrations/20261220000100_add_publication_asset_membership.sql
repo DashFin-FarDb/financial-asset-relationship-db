@@ -43,6 +43,10 @@ SELECT p.id, 'legacy_marker', p.revision_id, p.rebuild_job_id, p.execution_id,
 FROM public.relationship_projection_publications p
 LEFT JOIN public.relationship_projection_revisions r ON r.id = p.revision_id;
 
+-- Validate legacy parents before ALTER TABLE. Pending FK events would block DDL.
+-- This transaction-local mode ends at COMMIT. Runtime inserts remain initially deferred.
+SET CONSTRAINTS public.fk_pam_publication IMMEDIATE;
+
 DO $verify$
 BEGIN
     IF (SELECT count(*) FROM public.publication_asset_membership)
