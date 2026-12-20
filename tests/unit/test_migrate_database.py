@@ -441,7 +441,7 @@ def test_main_sanitizes_dependency_errors(monkeypatch, capsys) -> None:
         MagicMock(side_effect=RuntimeError(f"connection failed for {secret_dsn}")),
     )
 
-    assert migrate_database.main() == 1
+    assert migrate_database.main([]) == 1
     captured = capsys.readouterr()
     assert "Database migration failed (RuntimeError)" in captured.err
     assert secret_dsn not in captured.err
@@ -455,7 +455,7 @@ def test_main_emits_fixed_target_identity_reason(monkeypatch, capsys) -> None:
         MagicMock(side_effect=TargetIdentityError()),
     )
 
-    assert migrate_database.main() == 1
+    assert migrate_database.main([]) == 1
     captured = capsys.readouterr()
     assert captured.err.strip() == f"Database migration failed: {TARGET_IDENTITY_INDETERMINATE}"
 
@@ -468,7 +468,7 @@ def test_main_emits_bounded_hosted_barrier_reason(monkeypatch, capsys) -> None:
         MagicMock(side_effect=HostedWriteBarrierError("secret target detail")),
     )
 
-    assert migrate_database.main() == 1
+    assert migrate_database.main([]) == 1
     captured = capsys.readouterr()
     assert captured.err.strip() == "Database migration failed: PostgreSQL hosted write barrier blocked execution"
     assert "secret target detail" not in captured.err
@@ -483,7 +483,7 @@ def test_main_emits_bounded_partial_apply_progress(monkeypatch, capsys) -> None:
         MagicMock(side_effect=error),
     )
 
-    assert migrate_database.main() == 1
+    assert migrate_database.main([]) == 1
     captured = capsys.readouterr()
     assert captured.err.strip() == (
         "Database migration failed: PostgreSQL profile application incomplete " "(completed=auth; failed=graph)"
@@ -498,7 +498,7 @@ def test_main_reports_safe_capability_bootstrap_diagnostic(monkeypatch, capsys) 
         MagicMock(side_effect=CapabilityRoleBootstrapRequiredError("fardb_runtime_graph")),
     )
 
-    assert migrate_database.main() == 1
+    assert migrate_database.main([]) == 1
     captured = capsys.readouterr()
     assert "required PostgreSQL capability role fardb_runtime_graph is missing" in captured.err
     assert "bootstrap_database_capability_roles.sql as a PostgreSQL superuser" in captured.err
@@ -511,3 +511,14 @@ def test_membership_upgrade_rejects_postgres_before_preflight(monkeypatch):
         migrate_database.migrate_configured_databases(
             _settings(asset_graph_database_url="postgresql://localhost/example"), upgrade_membership=True
         )
+
+
+def test_unknown_migration_argument_never_starts_migration(monkeypatch, capsys) -> None:
+    """Unknown CLI arguments fail before migration preflight."""
+    migrate = MagicMock()
+    monkeypatch.setattr(migrate_database, "migrate_configured_databases", migrate)
+    with pytest.raises(SystemExit) as error:
+        migrate_database.main(["--unknown"])
+    assert error.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
+    migrate.assert_not_called()

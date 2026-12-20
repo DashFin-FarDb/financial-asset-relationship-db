@@ -315,7 +315,7 @@ def _initialize_sqlite_tables(engine: Engine) -> None:
         apply_migrations(url.database)
 
 
-def init_db(engine: Engine) -> None:
+def init_db(engine: Engine, *, upgrade_membership: bool = False) -> int:
     """
     Create database tables for all ORM models declared on Base.metadata.
 
@@ -325,6 +325,10 @@ def init_db(engine: Engine) -> None:
 
     Parameters:
         engine (Engine): SQLAlchemy Engine connected to the target database where tables will be created.
+        upgrade_membership: Authorize marking preexisting SQLite publications after schema preparation.
+
+    Returns:
+        The number of publications present during membership installation.
     """
     backend = make_url(engine.url).get_backend_name()
     if backend == "postgresql":
@@ -339,7 +343,7 @@ def init_db(engine: Engine) -> None:
     _initialize_sqlite_tables(engine)
     ensure_relationship_assertion_schema(engine)
     ensure_resource_authority_schema(engine)
-    membership.install_sqlite(engine)
+    return membership.install_sqlite(engine, upgrade=upgrade_membership)
 
 
 def _verify_table_constraints(inspector, table_name: str, expected_table) -> None:

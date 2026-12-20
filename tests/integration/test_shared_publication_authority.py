@@ -2189,6 +2189,7 @@ def test_pg_membership_transaction_boundary(pg_c6_restricted_store):
     url, _, factory, _ = pg_c6_restricted_store
     original_job, original, revision = _publish_via_c6(factory)
     with factory() as session:
+        assert ScopedSharedPublicationRepository.qualify_shared_publication(session, original) is not None
         row = (
             session.execute(text("SELECT * FROM publication_asset_membership WHERE publication_id=:p"), {"p": original})
             .mappings()
@@ -2231,16 +2232,23 @@ def test_pg_membership_transaction_boundary(pg_c6_restricted_store):
         session.connection(execution_options={"isolation_level": level})
         assert session.scalar(text("SHOW transaction_isolation")) == level.lower()
 
-    def denied(operation, *codes):
+    def denied(operation, *codes, message=None, constraint=None):
         with pytest.raises(DBAPIError) as error:
             operation()
+        diagnostic = error.value.orig.diag
         assert error.value.orig.pgcode in codes
+        if message is not None:
+            assert diagnostic.message_primary == message
+        if constraint is not None:
+            assert diagnostic.constraint_name == constraint
 
     for level in ("READ COMMITTED", "READ UNCOMMITTED"):
         values = candidate()
         with factory() as a:
             fixed(a, level)
-            denied(lambda values=values: a.execute(member, values), "23514")
+            denied(
+                lambda values=values: a.execute(member, values), "23514", message="fixed publication snapshot required"
+            )
     for level in ("REPEATABLE READ", "SERIALIZABLE"):
         for order in ("member-first", "parent-first", "stale", "imported"):
             values = candidate()
@@ -2262,7 +2270,11 @@ def test_pg_membership_transaction_boundary(pg_c6_restricted_store):
                 )
                 if order in ("stale", "imported"):
                     a.execute(member, values)
-                denied(a.commit, "23503", "23514", "40001")
+                denied(
+                    lambda: a.execute(text("SET CONSTRAINTS fardb_membership_seal_v1 IMMEDIATE")),
+                    "23514",
+                    message="unsealed publication",
+                )
             with factory() as fresh:
                 fixed(fresh)
                 assert (
@@ -2272,14 +2284,20 @@ def test_pg_membership_transaction_boundary(pg_c6_restricted_store):
                     == 0
                 )
                 assert ScopedSharedPublicationRepository.qualify_shared_publication(fresh, values["p"]) is None
-                denied(lambda values=values: fresh.execute(member, values), "23514", "42501")
+                denied(
+                    lambda values=values: fresh.execute(member, values), "23514", message="publication already exists"
+                )
     with pytest.raises(providers.UnqualifiedPublicationNeedsRebuild):
         providers.load_persisted_graph_if_available(url)
     values = candidate()
     with factory() as a:
         fixed(a)
         a.execute(member, values)
-        denied(lambda: a.execute(text("SET CONSTRAINTS ALL IMMEDIATE")), "23503", "23514")
+        denied(
+            lambda: a.execute(text("SET CONSTRAINTS fk_pam_publication IMMEDIATE")),
+            "23503",
+            constraint="fk_pam_publication",
+        )
     with factory() as a:
         fixed(a)
         a.execute(member, values)
@@ -2314,7 +2332,7 @@ def test_pg_membership_transaction_boundary(pg_c6_restricted_store):
     with factory() as a:
         fixed(a)
         assert ScopedSharedPublicationRepository.qualify_shared_publication(a, values["p"]) is not None
-        denied(lambda: a.execute(member, values), "23514", "42501", "23505")
+        denied(lambda: a.execute(member, values), "23514", message="publication already exists")
 
 
 def test_nonempty_legacy_membership_recovery(c6_sqlite_store):
@@ -2343,7 +2361,7 @@ def test_nonempty_legacy_membership_recovery(c6_sqlite_store):
         conn.exec_driver_sql("DROP TABLE publication_asset_membership")
     with pytest.raises(RuntimeError, match="explicit legacy"):
         init_db(engine)
-    assert install_sqlite(engine, upgrade=True) == 2
+    assert init_db(engine, upgrade_membership=True) == 2
     with pytest.raises(RuntimeError, match="already installed"):
         install_sqlite(engine, upgrade=True)
     with factory() as session:

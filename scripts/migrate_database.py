@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from collections.abc import Callable
@@ -204,11 +205,10 @@ def migrate_configured_databases(
         for _url, (engine, capabilities) in engines.items():
             if not _is_postgresql_url(str(engine.url)):
                 if upgrade_membership and _url == _graph_url:
-                    from src.data.publication_asset_membership_schema import install_sqlite
-
-                    count = install_sqlite(engine, upgrade=True)
+                    count = init_db(engine, upgrade_membership=True)
                     print(f"publication_asset_membership/v1 legacy_markers={count}")
-                init_db(engine)
+                else:
+                    init_db(engine)
             verify_database_schema(engine, required_capabilities=capabilities)
 
         with bind_database_url(_auth_binding_url(auth_url)):
@@ -235,10 +235,13 @@ def migrate_configured_databases(
             engine.dispose()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run configured migrations and emit only non-sensitive component names."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upgrade-sqlite-publication-membership", action="store_true")
+    options = parser.parse_args(argv)
     try:
-        if sys.argv[1:] == ["--upgrade-sqlite-publication-membership"]:
+        if options.upgrade_sqlite_publication_membership:
             migrated = migrate_configured_databases(upgrade_membership=True)
         else:
             migrated = migrate_configured_databases()
