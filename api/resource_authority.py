@@ -257,7 +257,7 @@ def _lookup_raw_server_tenant_bindings(actor_name: str) -> list[str]:
     return matches
 
 
-def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) -> str:
+def _resolve_current_tenant_binding(principal: AuthenticatedCommandPrincipal) -> tuple[str, str]:
     """Require an explicit verified tenant claim matching an exact singleton server binding."""
     claim_tenant = principal.verified_tenant_claim
     if claim_tenant is None:
@@ -297,7 +297,11 @@ def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) 
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Stale or mismatched tenant binding.",
         )
-    return current_server_tenant
+    return current_server_tenant, matches[0]
+
+
+def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) -> str:
+    return _resolve_current_tenant_binding(principal)[0]
 
 
 def _parse_optional_tenant_header(request: Request) -> str | None:
@@ -533,6 +537,32 @@ def resolve_tenant_private_authority(
         tenant_id=current_tenant,
         principal_id=principal_id,
         classification_source=classification_source,
+    )
+
+
+def resolve_staging_tenant_authority(
+    principal: AuthenticatedCommandPrincipal,
+    *,
+    classification_source: str,
+    x_tenant_id_headers: Sequence[str] = (),
+) -> tuple[ResourceAuthorityScope, str]:
+    """Resolve graph authority and preserve the exact independently configured storage key."""
+    principal_id = _validate_command_principal_id(principal.user.username)
+    tenant, configured_key = _resolve_current_tenant_binding(principal)
+    _validate_tenant_header_values(x_tenant_id_headers, expected_tenant=tenant, forbid_header=False)
+    for entry in os.getenv("TENANT_USER_BINDINGS", "").split(","):
+        actor, separator, key = entry.partition(":")
+        if not separator or not actor.strip():
+            continue
+        key = key.strip()
+        if key != configured_key and key.isascii() and key.lower() == tenant:
+            record_auth_access_denied("tenant_boundary")
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Ambiguous tenant binding.")
+    return (
+        ResourceAuthorityScope.for_tenant(
+            tenant_id=tenant, principal_id=principal_id, classification_source=classification_source
+        ),
+        configured_key,
     )
 
 

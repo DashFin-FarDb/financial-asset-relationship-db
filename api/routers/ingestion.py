@@ -75,7 +75,7 @@ from src.ingestion.staging_models import (
     AirlockStateTransitionError,
     AirlockValidationError,
 )
-from src.ingestion.staging_repository import AirlockStagingRepository
+from src.ingestion.staging_repository import AirlockStagingRepository, StagingTenantBinding
 
 from ..auth import (
     _SECURITY_AUDIT_ACCESS_DENIED,
@@ -118,6 +118,7 @@ from ..resource_authority import (
     AuthenticatedCommandPrincipal,
     authenticate_bearer_token_string,
     get_primary_command_principal,
+    resolve_staging_tenant_authority,
     resolve_tenant_private_authority,
 )
 from .assertions import _assertion_repository_session, _authority_context
@@ -1025,12 +1026,13 @@ def stage_airlock_item(
     """Stage a metadata-only item in the tenant-isolated ADR 0014 airlock staging store."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope, configured_key = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:create",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
     try:
         create_req = AirlockStagingCreate(
             tenant_id=verified_tenant,
@@ -1043,7 +1045,7 @@ def stage_airlock_item(
             staging_id=payload.staging_id,
             initial_state=payload.initial_state,
         )
-        item = staging_repo.stage_item(create_req)
+        item = staging_repo.stage_item(create_req, tenant_binding=staging_tenant)
         return _staging_item_to_response(item)
     except Exception as exc:
         _raise_airlock_error(exc)
@@ -1104,15 +1106,16 @@ def list_airlock_staging_items(
     """List ADR 0014 airlock staging items strictly scoped to the caller's verified tenant."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope, configured_key = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:list",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
     try:
         items, total = staging_repo.list_items(
-            tenant_id=verified_tenant,
+            tenant_id=staging_tenant,
             state=state,
             limit=limit,
             offset=offset,
@@ -1138,14 +1141,15 @@ def get_airlock_staging_item(
     """Fetch one ADR 0014 airlock staging item strictly scoped to the caller's verified tenant."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope, configured_key = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:get",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
     try:
-        item = staging_repo.get_item(tenant_id=verified_tenant, staging_id=staging_id)
+        item = staging_repo.get_item(tenant_id=staging_tenant, staging_id=staging_id)
     except Exception as exc:
         _raise_airlock_error(exc)
     if item is None:
@@ -1173,12 +1177,13 @@ def decide_airlock_staging_item(
         settings=get_settings(),
         request=request,
     )
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope, configured_key = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:decision",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
     reviewer_role: AuthorityRole = "retractor" if payload.decision == "revoke" else "acceptor"
     reviewer_ctx = _authority_context(reviewer.username, reviewer_role, request)
     decision_handlers = {
@@ -1190,7 +1195,7 @@ def decide_airlock_staging_item(
     handler = decision_handlers[payload.decision]
     try:
         updated = handler(
-            tenant_id=verified_tenant,
+            tenant_id=staging_tenant,
             staging_id=staging_id,
             reviewer_ctx=reviewer_ctx,
             rationale=payload.rationale,
@@ -1212,12 +1217,13 @@ def emit_airlock_staging_item(
     """Execute the idempotent two-step outbox handoff from ADR 0014 staging into GRAC ``Proposed``."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope, configured_key = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:emit",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
     proposer_ctx = _authority_context(authority_scope.principal_id, "proposer", request)
 
     def _build_proposal(item: AirlockStagingItem, target_assertion_id: str) -> AssertionProposal:
@@ -1242,7 +1248,7 @@ def emit_airlock_staging_item(
         graph_repo = ScopedAssertionRepository(graph_session, authority_scope)
         try:
             emitted_item, assertion, event, action = staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id=verified_tenant,
+                tenant_id=staging_tenant,
                 delivery_key=delivery_key,
                 proposal_builder=_build_proposal,
                 proposer_ctx=proposer_ctx,

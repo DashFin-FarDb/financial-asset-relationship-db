@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import cast
 from uuid import uuid4
@@ -112,6 +113,41 @@ def _validate_staging_tenant_id(tenant_id: str) -> str:
         return normalize_canonical_tenant_id(clean_tenant)
     except ResourceAccessDeniedError as exc:
         raise AirlockValidationError("tenant_id must be a valid canonical tenant identifier") from exc
+
+
+@dataclass(frozen=True, slots=True)
+class StagingTenantBinding:
+    """Canonical current authority and the exact server-verified historical key."""
+
+    canonical_tenant_id: str
+    configured_key: str
+
+    def __post_init__(self) -> None:
+        """Reject invalid, mismatched or altered keys at the repository boundary."""
+        if (
+            _validate_staging_tenant_id(self.canonical_tenant_id) != self.canonical_tenant_id
+            or self.configured_key != self.configured_key.strip()
+            or _validate_staging_tenant_id(self.configured_key) != self.canonical_tenant_id
+        ):
+            raise AirlockAuthorityError("Invalid historical staging tenant binding")
+
+
+def _storage_tenant(session: Session, tenant: str | StagingTenantBinding) -> str:
+    """Use exact authorized keys only. Case folding discovers conflicts, never ownership."""
+    canonical = (
+        tenant.canonical_tenant_id if isinstance(tenant, StagingTenantBinding) else _validate_staging_tenant_id(tenant)
+    )
+    configured_key = tenant.configured_key if isinstance(tenant, StagingTenantBinding) else canonical
+    stored_keys = set(
+        session.scalars(
+            select(AirlockStagingItemORM.tenant_id)
+            .where(func.lower(AirlockStagingItemORM.tenant_id) == canonical)
+            .distinct()
+        )
+    )
+    if len(stored_keys) > 1 or stored_keys - {canonical, configured_key}:
+        raise AirlockAuthorityError("Ambiguous historical staging tenant binding")
+    return configured_key if configured_key in stored_keys else canonical
 
 
 def _orm_to_item(row: AirlockStagingItemORM) -> AirlockStagingItem:
@@ -243,7 +279,9 @@ class AirlockStagingRepository:
             stmt = stmt.with_for_update()
         return session.execute(stmt).scalar_one_or_none()
 
-    def stage_item(self, payload: AirlockStagingCreate) -> AirlockStagingItem:
+    def stage_item(
+        self, payload: AirlockStagingCreate, *, tenant_binding: StagingTenantBinding | None = None
+    ) -> AirlockStagingItem:
         """Persist a new staged item or return an existing item on idempotent ``delivery_key`` retry.
 
         Raises ``AirlockConflictError`` if ``(tenant_id, delivery_key)`` already exists with a
@@ -255,23 +293,26 @@ class AirlockStagingRepository:
         actor_id = payload.actor_id.strip()
         metadata_json = serialize_payload_metadata(payload.payload_metadata)
 
-        computed_digest = compute_envelope_digest(
-            tenant_id=tenant_id,
-            delivery_key=delivery_key,
-            raw_packet_sha256=payload.raw_packet_sha256,
-            source_id=source_id,
-            actor_id=actor_id,
-            payload_metadata_json=metadata_json,
-        )
-        if payload.envelope_digest_sha256 is not None and payload.envelope_digest_sha256 != computed_digest:
-            raise AirlockConflictError(
-                f"supplied envelope_digest_sha256 ({payload.envelope_digest_sha256}) does not match "
-                f"canonical envelope digest ({computed_digest})"
-            )
-        digest = payload.envelope_digest_sha256 or computed_digest
-
+        if tenant_binding is not None and tenant_binding.canonical_tenant_id != tenant_id:
+            raise AirlockAuthorityError("Staging payload tenant does not match authority")
         try:
             with self._write_session() as session:
+                tenant_id = _storage_tenant(session, tenant_binding or tenant_id)
+                computed_digest = compute_envelope_digest(
+                    tenant_id=tenant_id,
+                    delivery_key=delivery_key,
+                    raw_packet_sha256=payload.raw_packet_sha256,
+                    source_id=source_id,
+                    actor_id=actor_id,
+                    payload_metadata_json=metadata_json,
+                )
+                if payload.envelope_digest_sha256 is not None and payload.envelope_digest_sha256 != computed_digest:
+                    raise AirlockConflictError(
+                        f"supplied envelope_digest_sha256 ({payload.envelope_digest_sha256}) does not match "
+                        f"canonical envelope digest ({computed_digest})"
+                    )
+                digest = payload.envelope_digest_sha256 or computed_digest
+
                 existing = self._load_for_update(session, tenant_id=tenant_id, delivery_key=delivery_key)
                 if existing is not None:
                     existing_item = _orm_to_item(existing)
@@ -312,7 +353,7 @@ class AirlockStagingRepository:
                 return _orm_to_item(row)
         except IntegrityError as exc:
             # Handle concurrent first-delivery insert races (e.g., PostgreSQL) and same-tenant staging_id collisions.
-            raced_item = self.get_by_delivery_key(tenant_id=tenant_id, delivery_key=delivery_key)
+            raced_item = self.get_by_delivery_key(tenant_id=tenant_binding or tenant_id, delivery_key=delivery_key)
             if raced_item is not None:
                 try:
                     verify_idempotent_delivery(
@@ -333,16 +374,16 @@ class AirlockStagingRepository:
     def escalate_item(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         staging_id: str,
         rationale: str,
     ) -> AirlockStagingItem:
         """Transition a tenant-scoped ``PROPOSED`` staging item to ``ESCALATED``."""
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
         clean_rationale = validate_bounded_str(rationale, "rationale", MAX_RATIONALE_LEN)
 
         with self._write_session() as session:
+            clean_tenant = _storage_tenant(session, tenant_id)
             row = self._load_for_update(session, tenant_id=clean_tenant, staging_id=clean_staging_id)
             if row is None:
                 raise AirlockNotFoundError(
@@ -361,7 +402,7 @@ class AirlockStagingRepository:
     def _apply_reviewer_decision(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         required_roles: frozenset[AuthorityRole],
@@ -375,12 +416,12 @@ class AirlockStagingRepository:
             raise AirlockAuthorityError(
                 f"reviewer_ctx lacks required role {sorted(required_roles)} for transition to {target_state}"
             )
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
         clean_reviewer = validate_bounded_str(reviewer_ctx.actor_id, "reviewer_ctx.actor_id", MAX_ACTOR_ID_LEN)
         clean_rationale = validate_bounded_str(rationale, "rationale", MAX_RATIONALE_LEN)
 
         with self._write_session() as session:
+            clean_tenant = _storage_tenant(session, tenant_id)
             row = self._load_for_update(session, tenant_id=clean_tenant, staging_id=clean_staging_id)
             if row is None:
                 raise AirlockNotFoundError(
@@ -405,7 +446,7 @@ class AirlockStagingRepository:
     def approve_for_emission(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -423,7 +464,7 @@ class AirlockStagingRepository:
     def reject_item(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -441,7 +482,7 @@ class AirlockStagingRepository:
     def revoke_item(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -459,7 +500,7 @@ class AirlockStagingRepository:
     def supersede_item(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -538,6 +579,7 @@ class AirlockStagingRepository:
         *,
         item: AirlockStagingItem,
         target_assertion_id: str,
+        expected_owner_tenant_id: str,
         expected_proposal: AssertionProposal | None = None,
         require_emitted_event_id: bool = False,
     ) -> tuple[Assertion, AssertionEvent]:
@@ -548,7 +590,7 @@ class AirlockStagingRepository:
             )
         if (
             existing_read.resource_class != RESOURCE_CLASS_TENANT_PRIVATE
-            or existing_read.owner_tenant_id != item.tenant_id
+            or existing_read.owner_tenant_id != expected_owner_tenant_id
         ):
             raise AirlockAuthorityError("existing graph assertion lacks matching tenant-private authority")
         if existing_read.as_of.assertion.assertion_id != target_assertion_id:
@@ -578,7 +620,7 @@ class AirlockStagingRepository:
     @staticmethod
     def _validate_emit_inputs(
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         delivery_key: str,
         proposer_ctx: AuthorityContext,
         graph_repo: ScopedAssertionRepository,
@@ -591,7 +633,11 @@ class AirlockStagingRepository:
             raise AirlockValidationError(
                 "commit_graph callable is required to enforce durable graph commit before outbox acknowledgement"
             )
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
+        clean_tenant = (
+            tenant_id.canonical_tenant_id
+            if isinstance(tenant_id, StagingTenantBinding)
+            else _validate_staging_tenant_id(tenant_id)
+        )
         clean_key = validate_bounded_str(delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
 
         authority = graph_repo.authority
@@ -619,7 +665,7 @@ class AirlockStagingRepository:
     def emit_approved_to_grac_with_outcome(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         delivery_key: str,
         proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
         proposer_ctx: AuthorityContext,
@@ -644,7 +690,8 @@ class AirlockStagingRepository:
         )
 
         with self._write_session() as session:
-            row = self._load_for_update(session, tenant_id=clean_tenant, delivery_key=clean_key)
+            storage_tenant = _storage_tenant(session, tenant_id)
+            row = self._load_for_update(session, tenant_id=storage_tenant, delivery_key=clean_key)
             if row is None:
                 raise AirlockNotFoundError(
                     f"airlock staging item for delivery_key={clean_key!r} not found for tenant {clean_tenant!r}"
@@ -668,6 +715,7 @@ class AirlockStagingRepository:
                     existing_read,
                     item=item,
                     target_assertion_id=plan.target_assertion_id,
+                    expected_owner_tenant_id=clean_tenant,
                     expected_proposal=proposal,
                     require_emitted_event_id=True,
                 )
@@ -679,6 +727,7 @@ class AirlockStagingRepository:
                     existing_read,
                     item=item,
                     target_assertion_id=plan.target_assertion_id,
+                    expected_owner_tenant_id=clean_tenant,
                     expected_proposal=proposal,
                     require_emitted_event_id=False,
                 )
@@ -711,7 +760,7 @@ class AirlockStagingRepository:
     def emit_approved_to_grac(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         delivery_key: str,
         proposal_builder: Callable[[AirlockStagingItem, str], AssertionProposal],
         proposer_ctx: AuthorityContext,
@@ -733,11 +782,11 @@ class AirlockStagingRepository:
         )
         return item, assertion, event
 
-    def get_item(self, *, tenant_id: str, staging_id: str) -> AirlockStagingItem | None:
+    def get_item(self, *, tenant_id: str | StagingTenantBinding, staging_id: str) -> AirlockStagingItem | None:
         """Fetch a single staging item by ID, strictly scoped to ``tenant_id``."""
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_staging_id = validate_bounded_str(staging_id, "staging_id", MAX_STAGING_ID_LEN)
         with self._read_session() as session:
+            clean_tenant = _storage_tenant(session, tenant_id)
             row = session.execute(
                 select(AirlockStagingItemORM).where(
                     AirlockStagingItemORM.tenant_id == clean_tenant,
@@ -746,11 +795,13 @@ class AirlockStagingRepository:
             ).scalar_one_or_none()
         return _orm_to_item(row) if row is not None else None
 
-    def get_by_delivery_key(self, *, tenant_id: str, delivery_key: str) -> AirlockStagingItem | None:
+    def get_by_delivery_key(
+        self, *, tenant_id: str | StagingTenantBinding, delivery_key: str
+    ) -> AirlockStagingItem | None:
         """Fetch a single staging item by ``delivery_key``, strictly scoped to ``tenant_id``."""
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clean_key = validate_bounded_str(delivery_key, "delivery_key", MAX_DELIVERY_KEY_LEN)
         with self._read_session() as session:
+            clean_tenant = _storage_tenant(session, tenant_id)
             row = session.execute(
                 select(AirlockStagingItemORM).where(
                     AirlockStagingItemORM.tenant_id == clean_tenant,
@@ -762,17 +813,17 @@ class AirlockStagingRepository:
     def list_items(
         self,
         *,
-        tenant_id: str,
+        tenant_id: str | StagingTenantBinding,
         state: AirlockStagingState | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[AirlockStagingItem], int]:
         """List tenant-scoped staging items with optional state filter and total count."""
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clamped_limit = max(1, min(limit, 200))
         clamped_offset = max(0, offset)
 
         with self._read_session() as session:
+            clean_tenant = _storage_tenant(session, tenant_id)
             base_filters = [AirlockStagingItemORM.tenant_id == clean_tenant]
             if state is not None:
                 base_filters.append(AirlockStagingItemORM.state == state)
@@ -795,11 +846,13 @@ class AirlockStagingRepository:
             )
         return [_orm_to_item(row) for row in rows], total
 
-    def list_pending_emissions(self, *, tenant_id: str, limit: int = 50) -> list[AirlockStagingItem]:
+    def list_pending_emissions(
+        self, *, tenant_id: str | StagingTenantBinding, limit: int = 50
+    ) -> list[AirlockStagingItem]:
         """Return ``APPROVED_PENDING_EMIT`` items for ``tenant_id`` ordered oldest-first."""
-        clean_tenant = _validate_staging_tenant_id(tenant_id)
         clamped_limit = max(1, min(limit, 200))
         with self._read_session() as session:
+            clean_tenant = _storage_tenant(session, tenant_id)
             rows = (
                 session.execute(
                     select(AirlockStagingItemORM)

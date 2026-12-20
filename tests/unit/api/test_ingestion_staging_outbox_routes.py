@@ -821,3 +821,59 @@ class TestAirlockStagingDialectWiring:
         )
         resolved_with_auth_fallback = ingestion_router._resolve_airlock_staging_persistence_url()
         assert resolved_with_auth_fallback.endswith("shared_graph_airlock_staging.db")
+
+
+def test_historical_staging_binding_propagates_through_production_routes(client, staging_repo, monkeypatch):
+    """Use a verified server key for read, authorized retry, review and idempotent drain."""
+    from src.ingestion.staging_models import AirlockStagingCreate
+    from tests.unit.ingestion.test_airlock_staging_outbox import seed_historical_staging_item
+
+    payload = _stage_payload(delivery_key="historic-route-key")
+    digest = seed_historical_staging_item(
+        staging_repo,
+        AirlockStagingCreate(
+            **payload, tenant_id="tenant-alpha", actor_id="proposer_a", staging_id="historic-route-id"
+        ),
+        "Tenant-Alpha",
+    )
+    monkeypatch.setenv(
+        "TENANT_USER_BINDINGS",
+        "proposer_a:Tenant-Alpha,admin:Tenant-Alpha,proposer_b:tenant-beta,beta_admin:tenant-beta",
+    )
+    proposer = _tenant_headers("proposer_a", "tenant-alpha")
+    reviewer = _tenant_headers("admin", "tenant-alpha")
+    foreign = _tenant_headers("proposer_b", "tenant-beta")
+    base = "/api/ingestion/staging"
+    detail = f"{base}/historic-route-id"
+    assert client.get(detail, headers=foreign).status_code == 404
+    fetched = client.get(detail, headers=proposer)
+    assert fetched.status_code == 200
+    assert fetched.json()["tenant_id"] == "Tenant-Alpha"
+    retry = client.post(base, json={**payload, "envelope_digest_sha256": digest}, headers=proposer)
+    assert retry.status_code == 200
+    assert retry.json()["staging_id"] == "historic-route-id"
+    assert retry.json()["envelope_digest_sha256"] == digest
+    assert client.get(base, headers=proposer).json()["total"] == 1
+    approved = client.post(
+        f"{detail}/decision",
+        json={"decision": "approve", "rationale": "verified historical input"},
+        headers=reviewer,
+    )
+    assert approved.status_code == 200
+    emitted_results = []
+    for _ in range(2):
+        emitted = client.post(
+            f"{base}/historic-route-key/emit",
+            json=_emit_payload(expected_digest_sha256=digest),
+            headers=proposer,
+        )
+        assert emitted.status_code == 200
+        emitted_results.append(emitted.json())
+    first, replay = emitted_results
+    assert first["assertion_id"] == derive_deterministic_assertion_id("Tenant-Alpha", "historic-route-key")
+    assert replay["assertion_id"] == first["assertion_id"]
+    assert replay["event_id"] == first["event_id"]
+    assert first["idempotent_replay"] is False
+    assert replay["idempotent_replay"] is True
+    monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:Tenant-Alpha,proposer_b:tenant-alpha")
+    assert client.get(detail, headers=proposer).status_code == 403

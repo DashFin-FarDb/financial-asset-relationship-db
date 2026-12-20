@@ -15,7 +15,8 @@ import re
 import socket
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -425,6 +426,7 @@ class NonceReplayCache:
         self._clock = monotonic_clock or time.monotonic
         self._lock = threading.RLock()
         self._seen: dict[tuple[str, str], float] = {}
+        self._pending: dict[tuple[str, str], object] = {}
 
     def check_and_record(self, source_id: str, nonce: str, *, ttl_seconds: float | None = None) -> bool:
         """Return True and record ``(source_id, nonce)`` if unseen within TTL; False on replay.
@@ -432,24 +434,52 @@ class NonceReplayCache:
         Refuses to evict unexpired live nonces when at capacity (raises ``SignatureVerificationError``
         fail-closed to prevent CWE-294 cache-flood replay attacks).
         """
-        now = self._clock()
-        effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
-        key = (source_id, nonce)
-        with self._lock:
-            expired = [k for k, exp in self._seen.items() if exp <= now]
-            for k in expired:
-                del self._seen[k]
-            if key in self._seen:
+        with self.reserve(source_id, nonce, ttl_seconds=ttl_seconds) as commit:
+            if commit is None:
                 return False
-            if len(self._seen) >= self._max_entries:
-                raise SignatureVerificationError("replay_cache_capacity_exhausted")
-            self._seen[key] = now + effective_ttl
+            commit()
             return True
+
+    @contextmanager
+    def reserve(
+        self, source_id: str, nonce: str, *, ttl_seconds: float | None = None
+    ) -> Iterator[Callable[[], None] | None]:
+        """Exclude concurrent replays until the caller commits or exits before ingestion."""
+        key = (source_id, nonce)
+        token = object()
+        effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
+        with self._lock:
+            now = self._clock()
+            for expired in [item for item, expiry in self._seen.items() if expiry <= now]:
+                del self._seen[expired]
+            replayed = key in self._seen or key in self._pending
+            if not replayed:
+                if len(self._seen) + len(self._pending) >= self._max_entries:
+                    raise SignatureVerificationError("replay_cache_capacity_exhausted")
+                self._pending[key] = token
+        if replayed:
+            yield None
+            return
+
+        def commit() -> None:
+            with self._lock:
+                if self._pending.get(key) is not token:
+                    raise SignatureVerificationError("packet_nonce_reservation_lost")
+                self._seen[key] = self._clock() + effective_ttl
+                del self._pending[key]
+
+        try:
+            yield commit
+        finally:
+            with self._lock:
+                if self._pending.get(key) is token:
+                    del self._pending[key]
 
     def clear(self) -> None:
         """Clear replay entries (for isolated test runs)."""
         with self._lock:
             self._seen.clear()
+            self._pending.clear()
 
 
 @dataclass(frozen=True, slots=True)
@@ -476,12 +506,8 @@ def compute_packet_hmac_sha256(secret: str, *, timestamp: int, nonce: str, paylo
     return mac.hexdigest()
 
 
-def verify_hmac_envelope(req: SignedPacketVerificationRequest) -> None:
-    """Verify HMAC-SHA256 authenticity, freshness window, and single-use nonce fail-closed.
-
-    Signature comparison occurs before recording the nonce so unauthenticated traffic
-    cannot pollute or evict legitimate nonces in the replay cache.
-    """
+def _authenticate_hmac_envelope(req: SignedPacketVerificationRequest) -> tuple[str, str, int]:
+    """Validate signature and timestamp before making a nonce reservation."""
     source_id = validate_source_identifier(req.source_id)
     secret = req.secrets_by_id.get(source_id)
     if not secret or len(secret) < 32:
@@ -513,13 +539,38 @@ def verify_hmac_envelope(req: SignedPacketVerificationRequest) -> None:
     if not hmac.compare_digest(raw_sig, expected_sig):
         raise SignatureVerificationError("hmac_signature_mismatch")
 
+    _verify_packet_timestamp(req, timestamp)
+    return source_id, nonce, timestamp
+
+
+def _verify_packet_timestamp(req: SignedPacketVerificationRequest, timestamp: int) -> None:
     now_epoch = time.time() if req.now_epoch_seconds is None else float(req.now_epoch_seconds)
     if abs(now_epoch - float(timestamp)) > float(req.replay_window_seconds):
         raise SignatureVerificationError("packet_timestamp_outside_replay_window")
 
-    required_nonce_ttl = float(req.replay_window_seconds) * 2.0 + 60.0
-    if not req.replay_cache.check_and_record(source_id, nonce, ttl_seconds=required_nonce_ttl):
+
+def verify_hmac_envelope(req: SignedPacketVerificationRequest) -> None:
+    """Authenticate and immediately consume the nonce for existing callers."""
+    source_id, nonce, _ = _authenticate_hmac_envelope(req)
+    ttl = float(req.replay_window_seconds) * 2.0 + 60.0
+    if not req.replay_cache.check_and_record(source_id, nonce, ttl_seconds=ttl):
         raise SignatureVerificationError("packet_nonce_replayed")
+
+
+@contextmanager
+def reserve_hmac_envelope(req: SignedPacketVerificationRequest) -> Iterator[Callable[[], None]]:
+    """Authenticate now and consume immediately before ingestion if still fresh."""
+    source_id, nonce, timestamp = _authenticate_hmac_envelope(req)
+    ttl = float(req.replay_window_seconds) * 2.0 + 60.0
+    with req.replay_cache.reserve(source_id, nonce, ttl_seconds=ttl) as commit:
+        if commit is None:
+            raise SignatureVerificationError("packet_nonce_replayed")
+
+        def consume() -> None:
+            _verify_packet_timestamp(req, timestamp)
+            commit()
+
+        yield consume
 
 
 def _is_disallowed_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool) -> bool:

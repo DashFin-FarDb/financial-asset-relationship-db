@@ -967,3 +967,74 @@ class TestAirlockStagingRepositorySQLite:
             assert preserved.state == "EMITTED"
         finally:
             graph_session.close()
+
+
+def seed_historical_staging_item(repo, payload, stored_key):
+    """Insert a pre-normalization fixture without going through the current writer."""
+    from src.ingestion.staging_models import serialize_payload_metadata
+
+    metadata = serialize_payload_metadata(payload.payload_metadata)
+    digest = compute_envelope_digest(
+        tenant_id=stored_key,
+        delivery_key=payload.delivery_key,
+        raw_packet_sha256=payload.raw_packet_sha256,
+        source_id=payload.source_id,
+        actor_id=payload.actor_id,
+        payload_metadata_json=metadata,
+    )
+    now = datetime.now(UTC)
+    with repo._write_session() as session:  # pylint: disable=protected-access
+        session.add(
+            AirlockStagingItemORM(
+                staging_id=payload.staging_id,
+                tenant_id=stored_key,
+                delivery_key=payload.delivery_key,
+                state="PROPOSED",
+                envelope_digest_sha256=digest,
+                raw_packet_sha256=payload.raw_packet_sha256,
+                source_id=payload.source_id,
+                actor_id=payload.actor_id,
+                payload_metadata_json=metadata,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    return digest
+
+
+def test_historical_staging_retry_requires_exact_binding(tmp_path):
+    """Only verified exact storage keys can reach legacy rows or their delivery identity."""
+    from dataclasses import replace
+
+    from src.ingestion.staging_repository import StagingTenantBinding
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'historical.db'}")
+    repo = AirlockStagingRepository(engine)
+    try:
+        repo.ensure_sqlite_schema()
+        payload = AirlockStagingCreate(
+            tenant_id="tenant-alpha",
+            staging_id="historical-id",
+            delivery_key="historic-key",
+            raw_packet_sha256="a" * 64,
+            source_id="feed",
+            actor_id="actor",
+            payload_metadata={},
+        )
+        digest = seed_historical_staging_item(repo, payload, "Tenant-Alpha")
+        binding = StagingTenantBinding("tenant-alpha", "Tenant-Alpha")
+        retry = repo.stage_item(replace(payload, envelope_digest_sha256=digest), tenant_binding=binding)
+        assert retry.staging_id == "historical-id"
+        assert retry.tenant_id == "Tenant-Alpha"
+        assert retry.envelope_digest_sha256 == digest
+        assert repo.list_items(tenant_id=binding)[1] == 1
+        assert repo.get_item(tenant_id="tenant-beta", staging_id=retry.staging_id) is None
+        with pytest.raises(AirlockAuthorityError, match="Ambiguous historical staging"):
+            repo.stage_item(payload)
+        seed_historical_staging_item(
+            repo, replace(payload, staging_id="conflicting-id", delivery_key="another-key"), "tenant-alpha"
+        )
+        with pytest.raises(AirlockAuthorityError, match="Ambiguous historical staging"):
+            repo.list_items(tenant_id=binding)
+    finally:
+        engine.dispose()

@@ -474,3 +474,112 @@ class TestPacketListeners:
                 await tcp_server.stop()
         finally:
             engine.dispose()
+
+
+@pytest.mark.parametrize("transport", ["tcp", "udp"])
+@pytest.mark.parametrize("failure", ["provider", "enter"])
+def test_session_failure_allows_same_packet_retry(transport, failure):
+    """TCP and UDP release only the pre-ingestion reservation and exclude parallel duplicates."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    acquired = Event()
+    resume = Event()
+    calls = 0
+    secret = "test-" + "x" * 32
+    frame = build_signed_packet_datagram(
+        key_id="desk_1",
+        secret=secret,
+        timestamp=int(time.time()),
+        nonce="recoverable-nonce-001",
+        data={
+            "subj": "AAPL_BND_2030",
+            "issr": "Apple Incorporated",
+            "pred": "bond_issuer",
+            "as_of": "2026-12-09T12:00:00Z",
+        },
+    )
+
+    @contextmanager
+    def session(*, fail_entry=False):
+        if fail_entry:
+            raise RuntimeError("session entry failed")
+        yield None
+
+    def provider():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            acquired.set()
+            assert resume.wait(5)
+            if failure == "provider":
+                raise RuntimeError("session acquisition failed")
+            return session(fail_entry=True)
+        return session()
+
+    options = dict(
+        pipeline_factory=lambda _session: _make_dry_pipeline(QuarantineLedger()),
+        session_provider=provider,
+        secrets_by_id={"desk_1": secret},
+        dry_run=True,
+    )
+    if transport == "tcp":
+        listener = SignedTCPPacketServer(host="127.0.0.1", port=0, allow_plaintext_loopback=True, **options)
+
+        def deliver(packet):
+            return listener._process_frame_sync(packet)  # pylint: disable=protected-access
+
+    else:
+        listener = SignedUDPDatagramProtocol(**options)
+
+        def deliver(packet):
+            listener.datagram_received(packet, ("127.0.0.1", 55000))
+            return listener.processed_outcomes[-1].to_dict()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(deliver, frame)
+        try:
+            assert acquired.wait(5)
+            assert deliver(frame)["quarantine_reason"] == "packet_nonce_replayed"
+            assert calls == 1
+        finally:
+            resume.set()
+        assert first.result(timeout=5)["quarantine_reason"] == "packet_session_unavailable"
+    assert deliver(frame)["outcome"] == "dry_run_valid"
+    assert deliver(frame)["quarantine_reason"] == "packet_nonce_replayed"
+    expired = build_signed_packet_datagram(
+        key_id="desk_1",
+        secret=secret,
+        timestamp=int(time.time()) - 1000,
+        nonce="expired-session-nonce",
+        data={},
+    )
+    assert deliver(expired)["quarantine_reason"] == "packet_timestamp_outside_replay_window"
+    assert calls == 2
+
+
+def test_udp_retains_nonce_after_ambiguous_ingestion_result():
+    """A failure after entering ingestion must not reopen the replay window."""
+    from unittest.mock import Mock
+
+    pipeline = Mock(spec=IngestionAirlockPipeline)
+    pipeline.ingest_structured_record.side_effect = RuntimeError("ingestion result unknown")
+    secret = "test-" + "x" * 32
+    listener = SignedUDPDatagramProtocol(
+        pipeline_factory=lambda _session: pipeline,
+        session_provider=_null_session,
+        secrets_by_id={"desk_1": secret},
+        dry_run=True,
+    )
+    frame = build_signed_packet_datagram(
+        key_id="desk_1",
+        secret=secret,
+        timestamp=int(time.time()),
+        nonce="ambiguous-result-nonce",
+        data={},
+    )
+    with pytest.raises(RuntimeError, match="ingestion result unknown"):
+        listener.datagram_received(frame, ("127.0.0.1", 55000))
+    listener.datagram_received(frame, ("127.0.0.1", 55000))
+    assert listener.processed_outcomes[-1].quarantine_reason == "packet_nonce_replayed"
+    pipeline.ingest_structured_record.assert_called_once()
