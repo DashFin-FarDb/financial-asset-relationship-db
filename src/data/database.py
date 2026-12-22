@@ -32,6 +32,7 @@ from .relationship_assertion_schema import SchemaCompatibilityError
 # Re-export here for backward compatibility with older imports.
 from .repository import session_scope  # noqa: F401, E402
 from .runtime_role_membership import get_approved_login_principals, login_membership_sql
+from .tenant_identity_db_models import TENANT_IDENTITY_TABLES
 
 DEFAULT_DATABASE_URL = "sqlite:///./asset_graph.db"
 ASSET_GRAPH_DATABASE_URL_ENV_VAR = "ASSET_GRAPH_DATABASE_URL"
@@ -62,6 +63,7 @@ GRAPH_RUNTIME_TABLES = (
 COORDINATION_RUNTIME_TABLES = ("distributed_locks",)
 POSTGRESQL_MANAGED_TABLES = (
     AUTH_RUNTIME_TABLE,
+    *TENANT_IDENTITY_TABLES,
     *GRAPH_RUNTIME_TABLES,
     *COORDINATION_RUNTIME_TABLES,
 )
@@ -578,7 +580,7 @@ def _verify_runtime_capability_roles(
                         "JOIN pg_namespace AS auth_namespace ON auth_namespace.oid = auth_rel.relnamespace "
                         "WHERE auth_namespace.nspname = current_schema() "
                         "AND auth_rel.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                        "AND auth_rel.relname = :auth_table AND (auth_rel.relowner = role.oid "
+                        "AND auth_rel.relname = ANY(:auth_tables) AND (auth_rel.relowner = role.oid "
                         "OR has_table_privilege(role.oid, auth_rel.oid, 'SELECT') "
                         "OR has_table_privilege(role.oid, auth_rel.oid, 'INSERT') "
                         "OR has_table_privilege(role.oid, auth_rel.oid, 'UPDATE') "
@@ -603,7 +605,7 @@ def _verify_runtime_capability_roles(
                         "WHERE auth_sequence.relkind = 'S' "
                         "AND auth_sequence_namespace.nspname = current_schema() "
                         "AND auth_table_namespace.nspname = current_schema() "
-                        "AND auth_table.relname = :auth_table AND (auth_sequence.relowner = role.oid "
+                        "AND auth_table.relname = ANY(:auth_tables) AND (auth_sequence.relowner = role.oid "
                         "OR has_sequence_privilege(role.oid, auth_sequence.oid, 'USAGE') "
                         "OR has_sequence_privilege(role.oid, auth_sequence.oid, 'SELECT') "
                         "OR has_sequence_privilege(role.oid, auth_sequence.oid, 'UPDATE'))) "
@@ -645,6 +647,7 @@ def _verify_runtime_capability_roles(
             {
                 "role_name": role_name,
                 "auth_table": AUTH_RUNTIME_TABLE,
+                "auth_tables": [AUTH_RUNTIME_TABLE, *TENANT_IDENTITY_TABLES],
                 "tables": managed_tables,
                 "sequence_tables": managed_tables,
                 "approved_logins": list(get_approved_login_principals(role_name, combined_topology=is_combined)),
@@ -1239,7 +1242,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "JOIN pg_namespace AS auth_namespace ON auth_namespace.oid = auth_rel.relnamespace "
                     "WHERE auth_namespace.nspname = current_schema() "
                     "AND auth_rel.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                    "AND auth_rel.relname = :auth_table AND (auth_rel.relowner = assumable.oid "
+                    "AND auth_rel.relname = ANY(:auth_tables) AND (auth_rel.relowner = assumable.oid "
                     "OR has_table_privilege(assumable.oid, auth_rel.oid, 'SELECT') "
                     "OR has_table_privilege(assumable.oid, auth_rel.oid, 'INSERT') "
                     "OR has_table_privilege(assumable.oid, auth_rel.oid, 'UPDATE') "
@@ -1264,7 +1267,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "WHERE auth_sequence.relkind = 'S' "
                     "AND auth_sequence_namespace.nspname = current_schema() "
                     "AND auth_table_namespace.nspname = current_schema() "
-                    "AND auth_table.relname = :auth_table "
+                    "AND auth_table.relname = ANY(:auth_tables) "
                     "AND (auth_sequence.relowner = assumable.oid "
                     "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'USAGE') "
                     "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'SELECT') "
@@ -1302,6 +1305,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                 ),
                 {
                     "auth_table": AUTH_RUNTIME_TABLE,
+                    "auth_tables": [AUTH_RUNTIME_TABLE, *TENANT_IDENTITY_TABLES],
                     "tables": managed_tables,
                     "sequence_tables": managed_tables,
                 },

@@ -43,10 +43,15 @@ _CATEGORY_ORDER = (
     RUNTIME_COMPATIBILITY_MISMATCH,
 )
 _PUBLIC_FUNCTIONS: Mapping[str, tuple[tuple[str, str], ...]] = {
-    "auth": (),
+    "auth": (("fardb_tenant_identity_guard", ""), ("fardb_bound_account_guard", "")),
     "graph": (("grac_v1_reject_mutation", ""), ("fardb_verify_membership_v1", "")),
     "coordination": (),
-    "combined": (("grac_v1_reject_mutation", ""), ("fardb_verify_membership_v1", "")),
+    "combined": (
+        ("grac_v1_reject_mutation", ""),
+        ("fardb_verify_membership_v1", ""),
+        ("fardb_tenant_identity_guard", ""),
+        ("fardb_bound_account_guard", ""),
+    ),
 }
 _PROVIDER_SCHEMAS = frozenset(
     {

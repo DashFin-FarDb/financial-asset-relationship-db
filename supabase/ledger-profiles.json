@@ -16,13 +16,23 @@
     "auth": {
       "dependencies": [],
       "managed_tables": [
-        "user_credentials"
+        "user_credentials",
+        "tenant_identity_registry",
+        "tenant_identity_retirements",
+        "tenant_identity_principals",
+        "tenant_membership_grants",
+        "tenant_membership_revocations"
       ],
       "migrations": [
         {
           "timestamp": "20260817153547",
           "filename": "20260817153547_cq_03b_r2_auth_forward_baseline.sql",
           "sha256": "2d79b176720be34e2bd432c5378446ab062e68a2b7ce7eb84661270da119f940"
+        },
+        {
+          "timestamp": "20261222000100",
+          "filename": "20261222000100_add_tenant_identity_registry.sql",
+          "sha256": "0fd00fcbf45bec7009396d1b0a69e0cfe70b414c88a76c198b7a057c9f7aae0a"
         }
       ]
     },
@@ -107,7 +117,7 @@
       "components": [
         "auth"
       ],
-      "catalog_sha256": "3401ef419a805efb51b79ddbca6f73f21e11d95f2c718306b6aabac8a87ab931"
+      "catalog_sha256": "8b4289ea14630975d74977029e5dce280d99a28df4acea66238f4d8e07683277"
     },
     "graph": {
       "components": [
@@ -127,7 +137,7 @@
         "graph",
         "coordination"
       ],
-      "catalog_sha256": "0163033b83ccbbc36a93317b720538bab64201da237091fdd14a4d1f6b214f20"
+      "catalog_sha256": "4fe00aa56476cd099dc7498bed48501079fe137e71e84db0628f515dba73b0d0"
     }
   },
   "lineages": {

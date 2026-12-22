@@ -19,7 +19,10 @@ from src.data.database import POSTGRESQL_MANAGED_TABLES
 pytestmark = pytest.mark.unit
 
 EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
-    "auth": (("auth", "20260817153547_cq_03b_r2_auth_forward_baseline.sql"),),
+    "auth": (
+        ("auth", "20260817153547_cq_03b_r2_auth_forward_baseline.sql"),
+        ("auth", "20261222000100_add_tenant_identity_registry.sql"),
+    ),
     "graph": (
         ("graph", "20260817153555_cq_03b_r2_graph_forward_baseline.sql"),
         ("graph", "20260822164127_add_graph_foreign_key_indexes.sql"),
@@ -42,6 +45,7 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
         ("graph", "20261215235900_add_resource_authority_registries.sql"),
         ("graph", "20261220000100_add_publication_asset_membership.sql"),
+        ("auth", "20261222000100_add_tenant_identity_registry.sql"),
     ),
 }
 
@@ -145,14 +149,21 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
     """The committed manifest must resolve exact, timestamp-ordered component unions."""
     manifest = ledger.load_and_validate_manifest()
 
-    assert manifest.sha256 == "d7636a8f7374b6512f73a0c04dad843d372c33b09325d5f6b01ea38e4724184c"
+    assert manifest.sha256 == "a20d1bae46c834fb192b14990f9cbf32b3c972b7c8fa90a5ef30439292c84e34"
     assert len(ledger.EXPECTED_MANAGED_TABLES["graph"]) == 15
     assert ledger.EXPECTED_MANAGED_TABLES["graph"][-3:] == (
         "assertion_resource_authority",
         "evidence_resource_authority",
         "publication_asset_membership",
     )
-    assert ledger.EXPECTED_MANAGED_TABLES["auth"] == ("user_credentials",)
+    assert ledger.EXPECTED_MANAGED_TABLES["auth"] == (
+        "user_credentials",
+        "tenant_identity_registry",
+        "tenant_identity_retirements",
+        "tenant_identity_principals",
+        "tenant_membership_grants",
+        "tenant_membership_revocations",
+    )
     assert ledger.EXPECTED_MANAGED_TABLES["coordination"] == ("distributed_locks",)
     assert (
         tuple(

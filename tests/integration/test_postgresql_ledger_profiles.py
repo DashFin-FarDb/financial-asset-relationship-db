@@ -1650,7 +1650,7 @@ def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
     target_url = _database_url(base_url, database_name)
     full_manifest = load_and_validate_manifest()
     prefix_migrations = tuple(entry for entry in full_manifest.migrations if entry.timestamp < "20261215235900")
-    assert len(prefix_migrations) == len(full_manifest.migrations) - 2
+    assert len(prefix_migrations) == len(full_manifest.migrations) - 3
     prefix_manifest = replace(full_manifest, migrations=prefix_migrations)
 
     logical_targets = LOGICAL_TARGET_ORDER if profile == "combined" else (profile,)

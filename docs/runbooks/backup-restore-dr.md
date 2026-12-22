@@ -575,3 +575,36 @@ Observed RTO:
 Decision: Passed / Failed / Blocked
 Follow-up issues:
 ```
+
+## T1 tenant identity custody and restoration
+
+Tenant identity checkpoint freshness is independent of database backup
+integrity. Retain the signed append-only checkpoint journal under a separate
+custodian and storage authority. Protect the public-key pin and the journal
+endpoint independently of the application configuration and database backup.
+The latest retained head must not be rolled back with either.
+
+The checkpoint covers registrations, principals, grants, revocations,
+retirements and the security state of bound accounts. A valid signature on an
+older checkpoint is insufficient. Every future protected admission must
+verify the current independent head and matching database state. Missing or
+unavailable custody denies admission. Do not cache a successful check across
+admissions, replicas, workers or non-HTTP consumers.
+
+For the initial maintenance-window model, stop protected admission and drain
+all workers before changing identity state. Record a pending transition in
+independent custody before the database transaction. Verify the resulting
+state, sign and retain the next chained checkpoint, then resume only after
+all replicas verify the current head. An interrupted update keeps admission
+blocked until the custodian reconciles the exact transition. Do not roll back
+the custody sequence.
+
+Restore into an isolated target and verify the latest independently retained
+head before permitting protected access. An older but internally consistent
+database and configuration pair must remain blocked. Never infer ownership
+from restored configuration or rewrite historical resource identities.
+
+This procedure has an availability cost during maintenance. Emergency
+revocation and production provisioning authority remain outstanding approval
+gates. Synthetic custody rehearsals do not establish deployed custody,
+replica coordination or hosted recovery readiness.

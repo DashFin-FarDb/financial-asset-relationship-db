@@ -561,3 +561,56 @@ raw SQL, provider output, and restricted diagnostics.
   rollback/restore plan. Restoring the old startup mutation path is not an operational recovery procedure.
 - Stop for human review when a new migration tool, dependency, credential channel, destructive provider action, or
   schema-history decision is required.
+
+## T1 inactive tenant identity foundation
+
+The forward auth-ledger migration adds the tenant registry, immutable principals,
+membership grants, retirement records and revocations. It does not classify
+existing accounts or resources. The graph and coordination ledgers remain
+unchanged. Auth and combined catalog identities must be qualified together
+against PostgreSQL 15 and 16.
+
+### Non-rolling cutover and recovery contract
+
+T1 is **not** rolling-upgrade compatible with pre-T1 application binaries because
+runtime authority verification is bidirectionally incompatible across the
+`20261222000100_add_tenant_identity_registry.sql` boundary:
+
+- **Pre-T1 code against T1 schema:** pre-T1 `verify_runtime_access_catalog()`
+  rejects any non-internal trigger on `public.user_credentials`, so the new
+  `tenant_bound_account_immutable` trigger causes startup authority verification
+  to fail closed with `SchemaCompatibilityError`.
+- **T1 code against pre-T1 schema:** T1 `verify_runtime_access_catalog()`
+  requires `tenant_bound_account_immutable` and all five `TENANT_IDENTITY_TABLES`
+  with exact RLS, grants, policy, and triggers, so an unmigrated database fails
+  closed with `SchemaCompatibilityError`.
+
+Execute T1 deployment only within a **maintenance window**:
+
+1. Take and verify a pre-migration database backup/snapshot.
+2. Stop and drain all application replicas and workers running pre-T1 code.
+3. Apply `20261222000100_add_tenant_identity_registry.sql` under the isolated
+   migration owner and verify the applied profile and catalog digest.
+4. Deploy and start T1 application code, confirming `verify_runtime_authority()`
+   passes before restoring traffic.
+
+**Recovery:** An ordinary application-code rollback after applying the T1
+migration is **not safe** and will fail startup authority verification. If
+recovery is required after migration, either:
+
+- forward-fix on T1 application code, or
+- stop all application processes and restore the verified pre-migration database
+  backup into a clean target before starting pre-T1 application code. Do not
+  drop triggers or registry tables in place on a live database to force a code
+  rollback.
+
+Use the existing isolated migration owner only for authorized disposable
+rehearsals. Runtime auth receives SELECT on the new tables and no write
+privileges. Production provisioning privileges require a separate
+least-privilege review and approval. Do not supply migration-owner credentials
+to application processes.
+
+The disposable SQLite rehearsal is available through
+`python -m scripts.provision_tenant_identity --disposable-rehearsal`.
+SQLite installation requires an explicit transaction and enabled foreign keys.
+No automatic installation or identity activation occurs at startup.

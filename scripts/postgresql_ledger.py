@@ -48,7 +48,14 @@ EXPECTED_PROFILES: dict[str, tuple[str, ...]] = {
     "combined": COMPONENT_ORDER,
 }
 EXPECTED_MANAGED_TABLES: dict[str, tuple[str, ...]] = {
-    "auth": ("user_credentials",),
+    "auth": (
+        "user_credentials",
+        "tenant_identity_registry",
+        "tenant_identity_retirements",
+        "tenant_identity_principals",
+        "tenant_membership_grants",
+        "tenant_membership_revocations",
+    ),
     "graph": (
         "assets",
         "asset_relationships",
