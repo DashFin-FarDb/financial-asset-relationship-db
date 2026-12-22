@@ -706,59 +706,75 @@ class TestOperatorCLI:
         assert missing_tenant_exc.value.code == 2
         capsys.readouterr()
 
-        from api.auth import UserRepository, get_password_hash
-        from api.database import execute
+        from api import auth as api_auth
+        from api.models import UserInDB
+        from src.data.resource_authority import bind_tenant_identity_authority
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
-        user_repo = UserRepository()
-        user_repo.create_or_update_user(
-            username="cli_alpha",
-            hashed_password=get_password_hash("cli-alpha-pw"),
-            user_profile={"is_disabled": False},
+        harness = T1CustodyHarness(tmp_path / "t1_cli_csv")
+        tenant_alpha = harness.register_tenant("tenant-alpha")
+        tenant_beta = harness.register_tenant("tenant-beta")
+        _, p_cli = harness.register_human("cli_alpha")
+        harness.grant(tenant_alpha, p_cli, ref="g-cli-alpha")
+        harness.publish_checkpoint()
+        monkeypatch.setattr(
+            api_auth,
+            "get_user",
+            lambda username: (
+                UserInDB(username=username, hashed_password="h", disabled=False) if username == "cli_alpha" else None
+            ),
         )
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "cli_alpha:tenant-alpha")
+        monkeypatch.setenv(
+            "CLI_ALPHA_TOKEN", api_auth.create_access_token({"sub": "cli_alpha", "tenant_id": tenant_alpha})
+        )
         try:
-            mismatched_rc = cli_main(
-                [
-                    "--file",
-                    str(csv_file),
-                    "--allowed-root",
-                    str(drops),
-                    "--database-url",
-                    db_url,
-                    "--proposer",
-                    "cli_alpha",
-                    "--tenant-id",
-                    "tenant-beta",
-                    "--quarantine-spool",
-                    str(spool),
-                ]
-            )
-            assert mismatched_rc == 2
-            assert not spool.exists()
-            capsys.readouterr()
+            with bind_tenant_identity_authority(harness.config()):
+                mismatched_rc = cli_main(
+                    [
+                        "--file",
+                        str(csv_file),
+                        "--allowed-root",
+                        str(drops),
+                        "--database-url",
+                        db_url,
+                        "--proposer",
+                        "cli_alpha",
+                        "--tenant-id",
+                        tenant_beta,
+                        "--auth-token-env",
+                        "CLI_ALPHA_TOKEN",
+                        "--quarantine-spool",
+                        str(spool),
+                    ]
+                )
+                assert mismatched_rc == 2
+                assert not spool.exists()
+                capsys.readouterr()
 
-            durable_rc = cli_main(
-                [
-                    "--file",
-                    str(csv_file),
-                    "--allowed-root",
-                    str(drops),
-                    "--database-url",
-                    db_url,
-                    "--proposer",
-                    "cli_alpha",
-                    "--tenant-id",
-                    "tenant-alpha",
-                    "--quarantine-spool",
-                    str(spool),
-                ]
-            )
-            assert durable_rc == 0
-            durable_out = json.loads(capsys.readouterr().out)
-            assert durable_out["proposed_count"] == 1
-            assert durable_out["quarantined_count"] == 1
+                durable_rc = cli_main(
+                    [
+                        "--file",
+                        str(csv_file),
+                        "--allowed-root",
+                        str(drops),
+                        "--database-url",
+                        db_url,
+                        "--proposer",
+                        "cli_alpha",
+                        "--tenant-id",
+                        tenant_alpha,
+                        "--auth-token-env",
+                        "CLI_ALPHA_TOKEN",
+                        "--quarantine-spool",
+                        str(spool),
+                    ]
+                )
+                assert durable_rc == 0
+                durable_out = json.loads(capsys.readouterr().out)
+                assert durable_out["proposed_count"] == 1
+                assert durable_out["quarantined_count"] == 1
         finally:
-            execute("DELETE FROM user_credentials WHERE username = ?", ("cli_alpha",))
+            harness.close()
 
         verify_rc = cli_main(["--verify-quarantine", str(spool)])
         assert verify_rc == 0
@@ -793,9 +809,27 @@ class TestOperatorCLI:
         from src.config.settings import get_settings
         from src.data.database import create_engine_from_url, create_session_factory, init_db
         from src.data.repository import AssetGraphRepository, session_scope
-        from src.data.resource_authority import ResourceAccessDeniedError, ResourceAuthorityScope
+        from src.data.resource_authority import (
+            ResourceAccessDeniedError,
+            authorize_service_principal,
+            bind_tenant_identity_authority,
+            mint_tenant_authority_scope,
+        )
         from src.data.resource_authority_db_models import AssertionResourceAuthorityORM
         from src.data.sample_data import create_sample_database
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
+        harness = T1CustodyHarness(tmp_path / "t1_conn_mcp")
+        tenant_alpha = harness.register_tenant("tenant-alpha")
+        tenant_beta = harness.register_tenant("tenant-beta")
+        api_secret = "api-bot-secret-" + "a" * 32
+        p_api_bot, _ = harness.register_service(api_secret, ref="api_bot")
+        _, p_mcp_proposer = harness.register_human("mcp_proposer")
+        _, p_mcp_operator = harness.register_human("mcp_operator")
+        harness.grant(tenant_alpha, p_api_bot, ref="g-api-bot")
+        harness.grant(tenant_alpha, p_mcp_proposer, ref="g-mcp-proposer")
+        harness.grant(tenant_alpha, p_mcp_operator, ref="g-mcp-operator")
+        harness.publish_checkpoint()
 
         db_path = tmp_path / "connector_mcp.db"
         db_url = f"sqlite:///{db_path.as_posix()}"
@@ -807,145 +841,149 @@ class TestOperatorCLI:
 
         try:
             resolver = DeterministicEntityResolver.from_fardb_assets(create_sample_database().assets.values())
-            pipeline = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-alpha")
+            pipeline = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id=tenant_alpha)
             record_bytes = (
                 b'{"subject":"AAPL_BOND_2030","object":"AAPL","predicate":"bond_issuer",'
                 b'"effective_from":"2026-12-10T00:00:00Z"}'
             )
 
-            # 1. API connector fails closed without authority_scope on durable write and succeeds with verified scope.
-            api_conn = ResilientGRACAPIConnector(
-                provider_name="sec_feed",
-                allowed_hosts=frozenset({"feeds.example.com"}),
-                pipeline=pipeline,
-                transport_fn=lambda _u, _h, _t, _m: FetchedHTTPPayload(record_bytes, "application/json", 200),
-                dns_resolver=lambda *_a, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
-            )
-            with session_scope(sf) as session:
-                with pytest.raises(ResourceAccessDeniedError):
-                    api_conn.pull_and_ingest(
+            with bind_tenant_identity_authority(harness.config()):
+                # 1. API connector fails closed without authority_scope on durable write and succeeds with T2 scope.
+                api_conn = ResilientGRACAPIConnector(
+                    provider_name="sec_feed",
+                    allowed_hosts=frozenset({"feeds.example.com"}),
+                    pipeline=pipeline,
+                    transport_fn=lambda _u, _h, _t, _m: FetchedHTTPPayload(record_bytes, "application/json", 200),
+                    dns_resolver=lambda *_a, **_kw: [(2, 1, 6, "", ("93.184.216.34", 443))],
+                )
+                with session_scope(sf) as session:
+                    with pytest.raises(ResourceAccessDeniedError):
+                        api_conn.pull_and_ingest(
+                            "https://feeds.example.com/feed.json",
+                            proposer_ctx=build_proposer_authority_context("api_bot"),
+                            session=session,
+                            dry_run=False,
+                        )
+                    grant = authorize_service_principal(api_secret, expected_tenant_id=tenant_alpha)
+                    scope = mint_tenant_authority_scope(
+                        grant,
+                        principal_id="api_bot",
+                        classification_source="test:api_connector",
+                    )
+                    rep = api_conn.pull_and_ingest(
                         "https://feeds.example.com/feed.json",
                         proposer_ctx=build_proposer_authority_context("api_bot"),
                         session=session,
+                        authority_scope=scope,
                         dry_run=False,
                     )
-                scope = ResourceAuthorityScope.for_tenant(
-                    tenant_id="tenant-alpha",
-                    principal_id="api_bot",
-                    classification_source="test:api_connector",
-                )
-                rep = api_conn.pull_and_ingest(
-                    "https://feeds.example.com/feed.json",
-                    proposer_ctx=build_proposer_authority_context("api_bot"),
-                    session=session,
-                    authority_scope=scope,
-                    dry_run=False,
-                )
-                assert rep.proposed_count == 1
-                binding = session.get(AssertionResourceAuthorityORM, rep.items[0].assertion_id)
-                assert binding is not None
-                assert (binding.resource_class, binding.owner_tenant_id) == ("tenant_private", "tenant-alpha")
+                    assert rep.proposed_count == 1
+                    binding = session.get(AssertionResourceAuthorityORM, rep.items[0].assertion_id)
+                    assert binding is not None
+                    assert (binding.resource_class, binding.owner_tenant_id) == ("tenant_private", tenant_alpha)
 
-            # 2. MCP pull connector fails closed without authority_scope on durable write.
-            class _FakeMCP:
-                async def call_tool(self, _name: str, _args: dict[str, object]) -> object:
-                    return SimpleNamespace(content=[SimpleNamespace(text=record_bytes.decode("utf-8"))])
+                # 2. MCP pull connector fails closed without authority_scope on durable write.
+                class _FakeMCP:
+                    async def call_tool(self, _name: str, _args: dict[str, object]) -> object:
+                        return SimpleNamespace(content=[SimpleNamespace(text=record_bytes.decode("utf-8"))])
 
-            mcp_conn = GRACMCPPullConnector(source_id="mcp_feed", pipeline=pipeline)
-            with session_scope(sf) as session, pytest.raises(ResourceAccessDeniedError):
-                await mcp_conn.call_tool_and_ingest(
-                    _FakeMCP(),
-                    "fetch_bonds",
-                    proposer_ctx=build_proposer_authority_context("mcp_bot"),
-                    db_session=session,
-                    dry_run=False,
-                )
-
-            # 3. FastMCP durable tool & quarantine summary enforce TENANT_USER_BINDINGS and tenant filtering.
-            user_repo = UserRepository()
-            user_repo.create_or_update_user(
-                username="mcp_proposer",
-                hashed_password=get_password_hash("mcp_proposer-pw"),
-                user_profile={"is_disabled": False},
-            )
-            user_repo.create_or_update_user(
-                username="mcp_operator",
-                hashed_password=get_password_hash("mcp_operator-pw"),
-                user_profile={"is_disabled": False},
-            )
-            monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "mcp_operator")
-            monkeypatch.setenv("TENANT_USER_BINDINGS", "mcp_proposer:tenant-alpha,mcp_operator:tenant-alpha")
-            get_settings.cache_clear()
-            monkeypatch.setattr(
-                assertions_router,
-                "get_graph_lifecycle_settings",
-                lambda: SimpleNamespace(asset_graph_database_url=db_url, database_url=None, vercel_env=None),
-            )
-            with assertions_router._assertion_persistence_lock:
-                assertions_router._assertion_persistence_runtime.url = None
-                assertions_router._assertion_persistence_runtime.engine = None
-                assertions_router._assertion_persistence_runtime.session_factory = None
-
-            mcp_app = _build_mcp_app()
-            # Unbound/stale token rejected on durable MCP ingestion.
-            stale_tok = create_access_token({"sub": "mcp_proposer", "tenant_id": "tenant-beta"})
-            rejected = await mcp_app.call_tool(
-                "ingest_grac_assertions",
-                {"records_json": record_bytes.decode("utf-8"), "auth_token": stale_tok, "dry_run": False},
-            )
-            rej_text = rejected[0][0].text if isinstance(rejected, tuple) else rejected[0].text
-            assert json.loads(rej_text)["error"] == "ingestion_rejected"
-
-            # Valid bound token persists tenant-private assertion with registry row.
-            good_tok = create_access_token({"sub": "mcp_proposer", "tenant_id": "tenant-alpha"})
-            ok = await mcp_app.call_tool(
-                "ingest_grac_assertions",
-                {
-                    "records_json": record_bytes.decode("utf-8"),
-                    "source_id": "mcp_bound",
-                    "auth_token": good_tok,
-                    "dry_run": False,
-                },
-            )
-            ok_text = ok[0][0].text if isinstance(ok, tuple) else ok[0].text
-            ok_body = json.loads(ok_text)
-            assert ok_body["outcome"] == "proposed"
-            with session_scope(sf) as session:
-                bindings = (
-                    session.execute(
-                        select(AssertionResourceAuthorityORM).where(
-                            AssertionResourceAuthorityORM.assertion_id == ok_body["assertion_id"]
-                        )
+                mcp_conn = GRACMCPPullConnector(source_id="mcp_feed", pipeline=pipeline)
+                with session_scope(sf) as session, pytest.raises(ResourceAccessDeniedError):
+                    await mcp_conn.call_tool_and_ingest(
+                        _FakeMCP(),
+                        "fetch_bonds",
+                        proposer_ctx=build_proposer_authority_context("mcp_bot"),
+                        db_session=session,
+                        dry_run=False,
                     )
-                    .scalars()
-                    .all()
-                )
-                assert len(bindings) == 1
-                assert bindings[0].owner_tenant_id == "tenant-alpha"
 
-            # FastMCP quarantine summary returns ONLY the authenticated operator's tenant receipts.
-            shared_ledger = QuarantineLedger()
-            r_alpha = shared_ledger.record(
-                source_id="feed_a",
-                transport="mcp_tool",
-                raw_packet_sha256="a" * 64,
-                reason_code="invalid_packet",
-                tenant_id="tenant-alpha",
-            )
-            shared_ledger.record(
-                source_id="feed_b",
-                transport="mcp_tool",
-                raw_packet_sha256="b" * 64,
-                reason_code="invalid_packet",
-                tenant_id="tenant-beta",
-            )
-            monkeypatch.setattr(ingestion_router, "get_shared_quarantine_ledger", lambda _settings=None: shared_ledger)
-            op_tok = create_access_token({"sub": "mcp_operator", "tenant_id": "tenant-alpha"})
-            q_res = await mcp_app.call_tool("get_grac_quarantine_summary", {"auth_token": op_tok, "limit": 20})
-            q_text = q_res[0][0].text if isinstance(q_res, tuple) else q_res[0].text
-            q_body = json.loads(q_text)
-            assert [r["receipt_id"] for r in q_body["receipts"]] == [r_alpha.receipt_id]
+                # 3. FastMCP durable tool & quarantine summary enforce T1 registry + custody and tenant filtering.
+                user_repo = UserRepository()
+                user_repo.create_or_update_user(
+                    username="mcp_proposer",
+                    hashed_password=get_password_hash("mcp_proposer-pw"),
+                    user_profile={"is_disabled": False},
+                )
+                user_repo.create_or_update_user(
+                    username="mcp_operator",
+                    hashed_password=get_password_hash("mcp_operator-pw"),
+                    user_profile={"is_disabled": False},
+                )
+                monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "mcp_operator")
+                get_settings.cache_clear()
+                monkeypatch.setattr(
+                    assertions_router,
+                    "get_graph_lifecycle_settings",
+                    lambda: SimpleNamespace(asset_graph_database_url=db_url, database_url=None, vercel_env=None),
+                )
+                with assertions_router._assertion_persistence_lock:
+                    assertions_router._assertion_persistence_runtime.url = None
+                    assertions_router._assertion_persistence_runtime.engine = None
+                    assertions_router._assertion_persistence_runtime.session_factory = None
+
+                mcp_app = _build_mcp_app()
+                # Unbound/stale token rejected on durable MCP ingestion.
+                stale_tok = create_access_token({"sub": "mcp_proposer", "tenant_id": tenant_beta})
+                rejected = await mcp_app.call_tool(
+                    "ingest_grac_assertions",
+                    {"records_json": record_bytes.decode("utf-8"), "auth_token": stale_tok, "dry_run": False},
+                )
+                rej_text = rejected[0][0].text if isinstance(rejected, tuple) else rejected[0].text
+                assert json.loads(rej_text)["error"] == "ingestion_rejected"
+
+                # Valid bound token persists tenant-private assertion with registry row.
+                good_tok = create_access_token({"sub": "mcp_proposer", "tenant_id": tenant_alpha})
+                ok = await mcp_app.call_tool(
+                    "ingest_grac_assertions",
+                    {
+                        "records_json": record_bytes.decode("utf-8"),
+                        "source_id": "mcp_bound",
+                        "auth_token": good_tok,
+                        "dry_run": False,
+                    },
+                )
+                ok_text = ok[0][0].text if isinstance(ok, tuple) else ok[0].text
+                ok_body = json.loads(ok_text)
+                assert ok_body["outcome"] == "proposed"
+                with session_scope(sf) as session:
+                    bindings = (
+                        session.execute(
+                            select(AssertionResourceAuthorityORM).where(
+                                AssertionResourceAuthorityORM.assertion_id == ok_body["assertion_id"]
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                    assert len(bindings) == 1
+                    assert bindings[0].owner_tenant_id == tenant_alpha
+
+                # FastMCP quarantine summary returns ONLY the authenticated operator's tenant receipts.
+                shared_ledger = QuarantineLedger()
+                r_alpha = shared_ledger.record(
+                    source_id="feed_a",
+                    transport="mcp_tool",
+                    raw_packet_sha256="a" * 64,
+                    reason_code="invalid_packet",
+                    tenant_id=tenant_alpha,
+                )
+                shared_ledger.record(
+                    source_id="feed_b",
+                    transport="mcp_tool",
+                    raw_packet_sha256="b" * 64,
+                    reason_code="invalid_packet",
+                    tenant_id=tenant_beta,
+                )
+                monkeypatch.setattr(
+                    ingestion_router, "get_shared_quarantine_ledger", lambda _settings=None: shared_ledger
+                )
+                op_tok = create_access_token({"sub": "mcp_operator", "tenant_id": tenant_alpha})
+                q_res = await mcp_app.call_tool("get_grac_quarantine_summary", {"auth_token": op_tok, "limit": 20})
+                q_text = q_res[0][0].text if isinstance(q_res, tuple) else q_res[0].text
+                q_body = json.loads(q_text)
+                assert [r["receipt_id"] for r in q_body["receipts"]] == [r_alpha.receipt_id]
         finally:
+            harness.close()
             with assertions_router._assertion_persistence_lock:
                 prev = assertions_router._assertion_persistence_runtime.engine
                 assertions_router._assertion_persistence_runtime.url = None
@@ -1166,9 +1204,6 @@ class TestOperatorCLI:
 
         from sqlalchemy import select
 
-        import api.resource_authority as ra_mod
-        from api.auth import UserRepository, get_password_hash
-        from api.database import execute
         from src.config.settings import get_settings
         from src.data.database import create_engine_from_url, create_session_factory, init_db
         from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES, RelationshipAssertionORM
@@ -1233,77 +1268,145 @@ class TestOperatorCLI:
             assert not missing_db.exists()
             capsys.readouterr()
 
-            # Seed one active user and one disabled user in the configured auth store; leave cli_ghost_op absent.
-            user_repo = UserRepository()
-            user_repo.create_or_update_user(
-                username="cli_active_op",
-                hashed_password=get_password_hash("cli-active-pw"),
-                user_profile={"is_disabled": False},
-            )
-            user_repo.create_or_update_user(
-                username="cli_disabled_op",
-                hashed_password=get_password_hash("cli-disabled-pw"),
-                user_profile={"is_disabled": True},
+            from api import auth as api_auth
+            from api.models import UserInDB
+            from src.data.resource_authority import bind_tenant_identity_authority
+            from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
+            harness = T1CustodyHarness(tmp_path / "t1_cli_auth")
+            tenant_alpha = harness.register_tenant("tenant-alpha")
+            tenant_beta = harness.register_tenant("tenant-beta")
+            _, p_active = harness.register_human("cli_active_op", disabled=False)
+            _, p_disabled = harness.register_human("cli_disabled_op", disabled=True)
+            cli_svc_secret = "cli-subproc-svc-" + "s" * 32
+            p_svc, _ = harness.register_service(cli_svc_secret, ref="cli-svc-op")
+            harness.grant(tenant_alpha, p_active, ref="g-cli-active")
+            harness.grant(tenant_alpha, p_disabled, ref="g-cli-disabled")
+            harness.grant(tenant_alpha, p_svc, ref="g-cli-svc")
+            harness.publish_checkpoint()
+            monkeypatch.setattr(
+                api_auth,
+                "get_user",
+                lambda username: (
+                    UserInDB(username=username, hashed_password="h", disabled=(username == "cli_disabled_op"))
+                    if username in {"cli_active_op", "cli_disabled_op"}
+                    else None
+                ),
             )
             monkeypatch.setenv(
-                "TENANT_USER_BINDINGS",
-                "cli_active_op:tenant-alpha,cli_disabled_op:tenant-alpha,cli_ghost_op:tenant-alpha",
+                "CLI_ACTIVE_JWT", api_auth.create_access_token({"sub": "cli_active_op", "tenant_id": tenant_alpha})
+            )
+            monkeypatch.setenv(
+                "CLI_DISABLED_JWT", api_auth.create_access_token({"sub": "cli_disabled_op", "tenant_id": tenant_alpha})
+            )
+            monkeypatch.setenv(
+                "CLI_GHOST_JWT", api_auth.create_access_token({"sub": "cli_ghost_op", "tenant_id": tenant_alpha})
             )
             get_settings.cache_clear()
             initial_snap = _graph_snapshot()
 
-            # Case 3: Configured auth store, disabled user -> denied; graph and quarantine unchanged.
-            disabled_rc = cli_main(
-                [
-                    "--file",
-                    str(packet),
-                    "--allowed-root",
-                    str(drops),
-                    "--database-url",
-                    db_url,
-                    "--proposer",
-                    "cli_disabled_op",
-                    "--tenant-id",
-                    "tenant-alpha",
-                    "--quarantine-spool",
-                    str(spool),
-                ]
-            )
-            assert disabled_rc == 2
-            assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
-            assert not spool.exists()
-            assert _graph_snapshot() == initial_snap
-
-            # Case 4: Configured auth store, nonexistent user -> denied; graph and quarantine unchanged.
-            ghost_rc = cli_main(
-                [
-                    "--file",
-                    str(packet),
-                    "--allowed-root",
-                    str(drops),
-                    "--database-url",
-                    db_url,
-                    "--proposer",
-                    "cli_ghost_op",
-                    "--tenant-id",
-                    "tenant-alpha",
-                    "--quarantine-spool",
-                    str(spool),
-                ]
-            )
-            assert ghost_rc == 2
-            assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
-            assert not spool.exists()
-            assert _graph_snapshot() == initial_snap
-
-            # Case 5: Configured auth store, lookup exception (in-process AND fresh subprocess) -> denied; unchanged.
-            with monkeypatch.context() as mp:
-                mp.setattr(
-                    ra_mod,
-                    "_lookup_auth_user",
-                    lambda _u: (_ for _ in ()).throw(RuntimeError("auth db unavailable")),
+            with bind_tenant_identity_authority(harness.config()):
+                # Case 3: Configured auth store, disabled user -> denied; graph and quarantine unchanged.
+                disabled_rc = cli_main(
+                    [
+                        "--file",
+                        str(packet),
+                        "--allowed-root",
+                        str(drops),
+                        "--database-url",
+                        db_url,
+                        "--proposer",
+                        "cli_disabled_op",
+                        "--tenant-id",
+                        tenant_alpha,
+                        "--auth-token-env",
+                        "CLI_DISABLED_JWT",
+                        "--quarantine-spool",
+                        str(spool),
+                    ]
                 )
-                broken_rc = cli_main(
+                assert disabled_rc == 2
+                assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+                assert not spool.exists()
+                assert _graph_snapshot() == initial_snap
+
+                # Case 4: Configured auth store, nonexistent user -> denied; graph and quarantine unchanged.
+                ghost_rc = cli_main(
+                    [
+                        "--file",
+                        str(packet),
+                        "--allowed-root",
+                        str(drops),
+                        "--database-url",
+                        db_url,
+                        "--proposer",
+                        "cli_ghost_op",
+                        "--tenant-id",
+                        tenant_alpha,
+                        "--auth-token-env",
+                        "CLI_GHOST_JWT",
+                        "--quarantine-spool",
+                        str(spool),
+                    ]
+                )
+                assert ghost_rc == 2
+                assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+                assert not spool.exists()
+                assert _graph_snapshot() == initial_snap
+
+                # Case 5: Custody outage -> denied; graph and quarantine unchanged.
+                outage_cfg = harness.config(read_latest=lambda: (_ for _ in ()).throw(RuntimeError("custody offline")))
+                with bind_tenant_identity_authority(outage_cfg):
+                    broken_rc = cli_main(
+                        [
+                            "--file",
+                            str(packet),
+                            "--allowed-root",
+                            str(drops),
+                            "--database-url",
+                            db_url,
+                            "--proposer",
+                            "cli_active_op",
+                            "--tenant-id",
+                            tenant_alpha,
+                            "--auth-token-env",
+                            "CLI_ACTIVE_JWT",
+                            "--quarantine-spool",
+                            str(spool),
+                        ]
+                    )
+                assert broken_rc == 2
+                assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+                assert not spool.exists()
+                assert _graph_snapshot() == initial_snap
+
+                # Case 6: Missing or mismatched tenant binding -> denied; graph and quarantine unchanged.
+                for bad_proposer, bad_tenant in (("cli_unbound_op", tenant_alpha), ("cli_active_op", tenant_beta)):
+                    denied_rc = cli_main(
+                        [
+                            "--file",
+                            str(packet),
+                            "--allowed-root",
+                            str(drops),
+                            "--database-url",
+                            db_url,
+                            "--proposer",
+                            bad_proposer,
+                            "--tenant-id",
+                            bad_tenant,
+                            "--auth-token-env",
+                            "CLI_ACTIVE_JWT",
+                            "--quarantine-spool",
+                            str(spool),
+                        ]
+                    )
+                    assert denied_rc == 2
+                    assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
+                    assert not spool.exists()
+                    assert _graph_snapshot() == initial_snap
+
+                # Case 2: Configured T1 auth store + custody, active authenticated user -> succeeds.
+                active_rc = cli_main(
                     [
                         "--file",
                         str(packet),
@@ -1314,104 +1417,21 @@ class TestOperatorCLI:
                         "--proposer",
                         "cli_active_op",
                         "--tenant-id",
-                        "tenant-alpha",
-                        "--quarantine-spool",
-                        str(spool),
+                        tenant_alpha,
+                        "--auth-token-env",
+                        "CLI_ACTIVE_JWT",
                     ]
                 )
-            assert broken_rc == 2
-            assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
-            assert not spool.exists()
-            assert _graph_snapshot() == initial_snap
+                assert active_rc == 0
+                active_out = json.loads(capsys.readouterr().out)
+                assert active_out["proposed_count"] == 1
+                with session_scope(sf) as session:
+                    bindings = session.execute(select(AssertionResourceAuthorityORM)).scalars().all()
+                    assert len(bindings) == 1
+                    assert bindings[0].owner_tenant_id == tenant_alpha
+                    assert bindings[0].classified_by == "cli_active_op"
 
-            broken_auth_db = tmp_path / "broken_auth_no_tables.db"
-            broken_auth_db.write_bytes(b"")
-            broken_env = {
-                k: v
-                for k, v in os.environ.items()
-                if k not in {"DATABASE_URL", "POSTGRES_URL", "SECRET_KEY", "TENANT_USER_BINDINGS"}
-            }
-            broken_env["PYTHONPATH"] = str(repo_root)
-            broken_env["DATABASE_URL"] = f"sqlite:///{broken_auth_db.as_posix()}"
-            broken_env["SECRET_KEY"] = "subprocess-test-secret-key-at-least-32-chars"
-            broken_env["TENANT_USER_BINDINGS"] = "cli_active_op:tenant-alpha"
-            broken_proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(repo_root / "scripts" / "ingest_grac_data.py"),
-                    "--file",
-                    str(packet),
-                    "--allowed-root",
-                    str(drops),
-                    "--database-url",
-                    db_url,
-                    "--proposer",
-                    "cli_active_op",
-                    "--tenant-id",
-                    "tenant-alpha",
-                    "--quarantine-spool",
-                    str(spool),
-                ],
-                cwd=str(repo_root),
-                env=broken_env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert broken_proc.returncode == 2
-            assert json.loads(broken_proc.stderr)["error"] == "authority_denied"
-            assert not spool.exists()
-            assert _graph_snapshot() == initial_snap
-
-            # Case 6: Missing or mismatched tenant binding -> denied; graph and quarantine unchanged.
-            for bad_proposer, bad_tenant in (("cli_unbound_op", "tenant-alpha"), ("cli_active_op", "tenant-beta")):
-                denied_rc = cli_main(
-                    [
-                        "--file",
-                        str(packet),
-                        "--allowed-root",
-                        str(drops),
-                        "--database-url",
-                        db_url,
-                        "--proposer",
-                        bad_proposer,
-                        "--tenant-id",
-                        bad_tenant,
-                        "--quarantine-spool",
-                        str(spool),
-                    ]
-                )
-                assert denied_rc == 2
-                assert json.loads(capsys.readouterr().err)["error"] == "authority_denied"
-                assert not spool.exists()
-                assert _graph_snapshot() == initial_snap
-
-            # Case 2: Configured auth store, active bound user -> succeeds.
-            active_rc = cli_main(
-                [
-                    "--file",
-                    str(packet),
-                    "--allowed-root",
-                    str(drops),
-                    "--database-url",
-                    db_url,
-                    "--proposer",
-                    "cli_active_op",
-                    "--tenant-id",
-                    "tenant-alpha",
-                ]
-            )
-            assert active_rc == 0
-            active_out = json.loads(capsys.readouterr().out)
-            assert active_out["proposed_count"] == 1
-            with session_scope(sf) as session:
-                bindings = session.execute(select(AssertionResourceAuthorityORM)).scalars().all()
-                assert len(bindings) == 1
-                assert bindings[0].owner_tenant_id == "tenant-alpha"
-                assert bindings[0].classified_by == "cli_active_op"
-
-            # Case 1: Fresh CLI subprocess, intentionally unconfigured auth store (no DATABASE_URL / POSTGRES_URL /
-            # SECRET_KEY), valid singleton tenant binding, explicit disposable graph DB -> authorized ingestion succeeds.
+            # Case 1: Fresh CLI subprocess without T1 custody fails closed; with T1 auth DB + custody + service cred succeeds.
             sub_db_path = tmp_path / "cli_unconfigured_subprocess_graph.db"
             sub_db_url = f"sqlite:///{sub_db_path.as_posix()}"
             sub_engine = create_engine_from_url(sub_db_url)
@@ -1426,10 +1446,49 @@ class TestOperatorCLI:
             clean_env = {
                 k: v
                 for k, v in os.environ.items()
-                if k not in {"DATABASE_URL", "POSTGRES_URL", "SECRET_KEY", "TENANT_USER_BINDINGS"}
+                if k
+                not in {
+                    "DATABASE_URL",
+                    "POSTGRES_URL",
+                    "SECRET_KEY",
+                    "TENANT_USER_BINDINGS",
+                    "FARDB_TENANT_AUTH_DATABASE_URL",
+                    "FARDB_TENANT_CUSTODY_JOURNAL_DIR",
+                    "FARDB_TENANT_CUSTODY_PUBLIC_KEY",
+                }
             }
             clean_env["PYTHONPATH"] = str(repo_root)
-            clean_env["TENANT_USER_BINDINGS"] = "cli_host_op:tenant-alpha"
+            clean_env["TENANT_USER_BINDINGS"] = f"cli_active_op:{tenant_alpha}"
+            # Legacy TENANT_USER_BINDINGS alone without T1 custody or verified credential must fail closed.
+            denied_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo_root / "scripts" / "ingest_grac_data.py"),
+                    "--file",
+                    str(packet),
+                    "--allowed-root",
+                    str(drops),
+                    "--database-url",
+                    sub_db_url,
+                    "--proposer",
+                    "cli_active_op",
+                    "--tenant-id",
+                    tenant_alpha,
+                ],
+                cwd=str(repo_root),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert denied_proc.returncode == 2
+            assert json.loads(denied_proc.stderr)["error"] == "authority_denied"
+
+            # With T1 auth DB + custody journal + bound service credential env, fresh subprocess succeeds cleanly.
+            clean_env["FARDB_TENANT_AUTH_DATABASE_URL"] = harness.auth_database_url
+            clean_env["FARDB_TENANT_CUSTODY_JOURNAL_DIR"] = str(harness.journal)
+            clean_env["FARDB_TENANT_CUSTODY_PUBLIC_KEY"] = str(harness.public_key)
+            clean_env["CLI_SUBPROC_SVC_SECRET"] = cli_svc_secret
             proc = subprocess.run(
                 [
                     sys.executable,
@@ -1441,9 +1500,11 @@ class TestOperatorCLI:
                     "--database-url",
                     sub_db_url,
                     "--proposer",
-                    "cli_host_op",
+                    "cli_active_op",
                     "--tenant-id",
-                    "tenant-alpha",
+                    tenant_alpha,
+                    "--service-credential-env",
+                    "CLI_SUBPROC_SVC_SECRET",
                 ],
                 cwd=str(repo_root),
                 env=clean_env,
@@ -1460,11 +1521,11 @@ class TestOperatorCLI:
                     sub_bindings = s.execute(select(AssertionResourceAuthorityORM)).scalars().all()
                     assert len(sub_bindings) == 1
                     assert sub_bindings[0].resource_class == "tenant_private"
-                    assert sub_bindings[0].owner_tenant_id == "tenant-alpha"
-                    assert sub_bindings[0].classified_by == "cli_host_op"
+                    assert sub_bindings[0].owner_tenant_id == tenant_alpha
+                    assert sub_bindings[0].classified_by == "cli_active_op"
             finally:
                 verify_engine.dispose()
+                harness.close()
         finally:
             get_settings.cache_clear()
-            execute("DELETE FROM user_credentials WHERE username IN (?, ?)", ("cli_active_op", "cli_disabled_op"))
             engine.dispose()

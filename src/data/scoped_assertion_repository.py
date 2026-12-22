@@ -31,7 +31,12 @@ from src.data.relationship_assertion_repository import (
     SupersedeAtomicRequest,
     UnprovableGovernedScopeContinuityError,
 )
-from src.data.resource_authority import ResourceAccessDeniedError, ResourceAuthorityScope
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    ResourceAuthorityScope,
+    admitted_operation_boundary,
+    require_verified_authority_scope,
+)
 from src.data.resource_authority_db_models import RESOURCE_CLASS_SHARED
 from src.governance.relationship_assertion import (
     Assertion,
@@ -58,9 +63,10 @@ class ScopedAssertionRepository:
         *,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        """Bind a SQLAlchemy session and a mandatory verified ``ResourceAuthorityScope``."""
+        """Bind a SQLAlchemy session and a mandatory T2-verified ``ResourceAuthorityScope``."""
         if not isinstance(authority, ResourceAuthorityScope):
             raise TypeError("ScopedAssertionRepository requires a verified ResourceAuthorityScope")
+        require_verified_authority_scope(authority, reverify=False)
         self._authority = authority
         self._raw = RelationshipAssertionRepository(session, clock=clock)
 
@@ -77,20 +83,23 @@ class ScopedAssertionRepository:
         event_id: str | None = None,
     ) -> tuple[Assertion, AssertionEvent]:
         """Atomically create an assertion + Proposed event + registry binding, or reuse same-scope proposal."""
-        return self._raw._propose_with_authority(  # noqa: SLF001
-            proposal,
-            ctx,
-            self._authority,
-            event_id=event_id,
-        )
+        with admitted_operation_boundary(self._authority, operation="propose"):
+            return self._raw._propose_with_authority(  # noqa: SLF001
+                proposal,
+                ctx,
+                self._authority,
+                event_id=event_id,
+            )
 
     def transition(self, request: RepositoryTransitionRequest) -> AssertionEvent:
         """Authorize target resource under lock before lifecycle inspection and event append."""
-        return self._raw._transition_with_authority(request, self._authority)  # noqa: SLF001
+        with admitted_operation_boundary(self._authority, operation="transition"):
+            return self._raw._transition_with_authority(request, self._authority)  # noqa: SLF001
 
     def register_evidence(self, request: RegisterEvidenceRequest) -> tuple[EvidenceRecord, EvidenceLink]:
         """Atomically authorize assertion, persist/reuse evidence + registry binding, and link."""
-        return self._raw._register_evidence_with_authority(request, self._authority)  # noqa: SLF001
+        with admitted_operation_boundary(self._authority, operation="register_evidence"):
+            return self._raw._register_evidence_with_authority(request, self._authority)  # noqa: SLF001
 
     def propose_with_evidence(
         self,
@@ -99,7 +108,8 @@ class ScopedAssertionRepository:
         """Atomically persist/reuse a tenant-private ingestion proposal and compatible evidence."""
         if not isinstance(request, ScopedIngestProposalRequest):
             raise TypeError("propose_with_evidence requires a ScopedIngestProposalRequest")
-        return self._raw._propose_with_evidence_and_authority(request, self._authority)  # noqa: SLF001
+        with admitted_operation_boundary(self._authority, operation="propose_with_evidence"):
+            return self._raw._propose_with_evidence_and_authority(request, self._authority)  # noqa: SLF001
 
     def supersede_atomic(
         self,
@@ -110,19 +120,23 @@ class ScopedAssertionRepository:
         """Authorize both principals independently, inherit predecessor ownership, and supersede atomically."""
         if not isinstance(proposal_authority, ResourceAuthorityScope):
             raise TypeError("supersede_atomic requires a verified proposal_authority ResourceAuthorityScope")
-        return self._raw._supersede_atomic_with_authority(  # noqa: SLF001
-            request,
-            determination_authority=self._authority,
-            proposal_authority=proposal_authority,
-        )
+        require_verified_authority_scope(proposal_authority, reverify=True, expected_operation="supersede")
+        with admitted_operation_boundary(self._authority, operation="supersede"):
+            return self._raw._supersede_atomic_with_authority(  # noqa: SLF001
+                request,
+                determination_authority=self._authority,
+                proposal_authority=proposal_authority,
+            )
 
     def current_state(self, assertion_id: str) -> LifecycleState:
         """Return latest lifecycle state for an assertion authorized under this scope."""
-        return self._raw._current_state_with_authority(assertion_id, self._authority)  # noqa: SLF001
+        with admitted_operation_boundary(self._authority, operation="read"):
+            return self._raw._current_state_with_authority(assertion_id, self._authority)  # noqa: SLF001
 
     def max_sequence(self, assertion_id: str) -> int:
         """Return highest event sequence for an assertion authorized under this scope."""
-        return self._raw._max_sequence_with_authority(assertion_id, self._authority)  # noqa: SLF001
+        with admitted_operation_boundary(self._authority, operation="read"):
+            return self._raw._max_sequence_with_authority(assertion_id, self._authority)  # noqa: SLF001
 
     def get_as_of(
         self,
@@ -133,13 +147,14 @@ class ScopedAssertionRepository:
         include_evidence_payloads: bool = True,
     ) -> AuthorizedAssertionRead | None:
         """Authorize assertion ownership before canonical bitemporal reconstruction and evidence verification."""
-        return self._raw._get_as_of_with_authority(  # noqa: SLF001
-            assertion_id,
-            known_at=known_at,
-            effective_at=effective_at,
-            authority_scopes=(self._authority,),
-            include_evidence_payloads=include_evidence_payloads,
-        )
+        with admitted_operation_boundary(self._authority, operation="read"):
+            return self._raw._get_as_of_with_authority(  # noqa: SLF001
+                assertion_id,
+                known_at=known_at,
+                effective_at=effective_at,
+                authority_scopes=(self._authority,),
+                include_evidence_payloads=include_evidence_payloads,
+            )
 
     @classmethod
     def get_as_of_for_scopes(
@@ -154,6 +169,8 @@ class ScopedAssertionRepository:
         clock: Callable[[], datetime] | None = None,
     ) -> AuthorizedAssertionRead | None:
         """Authorize against one or more verified read scopes before canonical bitemporal reconstruction."""
+        for scope in authority_scopes:
+            require_verified_authority_scope(scope, reverify=True)
         return RelationshipAssertionRepository(session, clock=clock)._get_as_of_with_authority(  # noqa: SLF001
             assertion_id,
             known_at=known_at,

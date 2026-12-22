@@ -25,6 +25,7 @@ from src.data.resource_authority import (
     ResourceAccessDeniedError,
     ResourceAuthorityConflictError,
     ResourceAuthorityScope,
+    require_verified_authority_scope,
 )
 from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
 from src.data.scoped_assertion_repository import (
@@ -174,13 +175,17 @@ def derive_deterministic_evidence_id(evidence_fields: Mapping[str, Any]) -> str:
     return str(uuid5(GRAC_INGEST_EVIDENCE_NAMESPACE, canonical))
 
 
-def _require_tenant_private_scope(authority_scope: ResourceAuthorityScope) -> ResourceAuthorityScope:
-    """Ensure direct ingestion ID derivation and persistence use a verified tenant-private scope."""
+def _require_tenant_private_scope(
+    authority_scope: ResourceAuthorityScope,
+    *,
+    reverify: bool = True,
+) -> ResourceAuthorityScope:
+    """Ensure direct ingestion ID derivation and persistence use a T2-verified tenant-private scope."""
     if not isinstance(authority_scope, ResourceAuthorityScope):
         raise ResourceAccessDeniedError("Durable ingestion requires a verified tenant-private ResourceAuthorityScope")
     if authority_scope.resource_class != RESOURCE_CLASS_TENANT_PRIVATE or authority_scope.tenant_id is None:
         raise ResourceAccessDeniedError("Resource access denied")
-    return authority_scope
+    return require_verified_authority_scope(authority_scope, reverify=reverify)
 
 
 def derive_scoped_assertion_id(
@@ -189,7 +194,7 @@ def derive_scoped_assertion_id(
     proposal_fields: Mapping[str, Any],
 ) -> str:
     """Derive a V2 tenant-namespaced UUIDv5 ``assertion_id`` for private direct ingestion."""
-    scope = _require_tenant_private_scope(authority_scope)
+    scope = _require_tenant_private_scope(authority_scope, reverify=False)
     canonical = json.dumps(
         {
             "actor_id": proposer_actor_id,
@@ -210,7 +215,7 @@ def derive_scoped_evidence_id(
     evidence_fields: Mapping[str, Any],
 ) -> str:
     """Derive a V2 tenant-namespaced UUIDv5 ``evidence_id`` for private direct ingestion."""
-    scope = _require_tenant_private_scope(authority_scope)
+    scope = _require_tenant_private_scope(authority_scope, reverify=False)
     canonical = json.dumps(
         {
             "evidence": dict(evidence_fields),

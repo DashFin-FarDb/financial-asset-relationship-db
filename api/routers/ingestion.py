@@ -37,6 +37,7 @@ from src.data.resource_authority import (
     ResourceAuthorityConflictError,
     ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
+    TenantAuthorityUnavailableError,
 )
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import (
@@ -365,7 +366,7 @@ def _raise_airlock_error(exc: Exception) -> NoReturn:
             detail="Resource authority conflict",
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
-    if isinstance(exc, ResourceAuthorityIntegrityError):
+    if isinstance(exc, (ResourceAuthorityIntegrityError, TenantAuthorityUnavailableError)):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Resource authority verification unavailable",
@@ -884,7 +885,7 @@ def _authenticate_websocket_proposer(
             classification_source=f"api:ingestion:websocket:{source_id}",
             x_tenant_id_headers=websocket.headers.getlist("x-tenant-id"),
         )
-    except (HTTPException, ResourceAccessDeniedError):
+    except (HTTPException, ResourceAccessDeniedError, TenantAuthorityUnavailableError):
         return None
 
 

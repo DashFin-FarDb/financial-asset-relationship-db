@@ -849,18 +849,27 @@ def _resolve_rebuild_operator_usernames(settings: Settings) -> frozenset[str]:
 
 
 def resolve_user_tenant(username: str, settings: Settings) -> str:
-    """Resolve the canonical tenant_id bound to username from TENANT_USER_BINDINGS."""
-    cleaned = username.strip()
-    raw_bindings = os.getenv("TENANT_USER_BINDINGS", "")
-    for entry in raw_bindings.split(","):
-        item = entry.strip()
-        if not item or ":" not in item:
-            continue
-        bound_user, bound_tenant = item.split(":", 1)
-        if bound_user.strip() == cleaned and bound_tenant.strip():
-            return bound_tenant.strip().lower()
-    default_tenant = (getattr(settings, "default_tenant_id", None) or "default").strip().lower()
-    return default_tenant or "default"
+    """Resolve the active canonical tenant_id from the T1 registry and independent custody."""
+    del settings
+    from src.data.resource_authority import (
+        ResourceAccessDeniedError,
+        TenantAuthorityUnavailableError,
+        authorize_human_principal,
+    )
+
+    try:
+        grant = authorize_human_principal(username.strip())
+    except TenantAuthorityUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant authority custody unavailable",
+        ) from exc
+    except ResourceAccessDeniedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active tenant membership grant required",
+        ) from exc
+    return grant.tenant_id
 
 
 def resolve_user_roles(username: str, settings: Settings) -> frozenset[str]:

@@ -24,7 +24,14 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from src.data.resource_authority import ResourceAuthorityScope
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    ResourceAuthorityScope,
+    TenantAuthorityUnavailableError,
+    authorize_service_principal,
+    mint_tenant_authority_scope,
+    require_verified_authority_scope,
+)
 from src.data.resource_authority_db_models import RESOURCE_CLASS_TENANT_PRIVATE
 from src.ingestion.pipeline import (
     IngestionAirlockPipeline,
@@ -160,16 +167,35 @@ class PacketListenerConfig:
 def _resolve_listener_authority_scope(
     *,
     key_id: str,
+    secret: str,
     dry_run: bool,
     authority_resolver: Callable[[str], ResourceAuthorityScope | None] | None,
 ) -> tuple[ResourceAuthorityScope | None, str | None]:
-    """Resolve and validate a host-bound tenant-private scope strictly from authenticated ``key_id``."""
+    """Resolve and validate a T2-verified tenant-private scope from authenticated ``key_id`` + ``secret``."""
     expected_principal = f"packet:{key_id}"
     if authority_resolver is None:
         if dry_run:
             return None, None
+        try:
+            grant = authorize_service_principal(secret)
+        except TenantAuthorityUnavailableError:
+            return None, "custody_authority_unavailable"
+        except ResourceAccessDeniedError:
+            return None, "unmapped_packet_source_authority"
+        return (
+            mint_tenant_authority_scope(
+                grant,
+                principal_id=expected_principal,
+                classification_source=f"packet:{key_id}",
+            ),
+            None,
+        )
+    try:
+        scope = authority_resolver(key_id)
+    except TenantAuthorityUnavailableError:
+        return None, "custody_authority_unavailable"
+    except ResourceAccessDeniedError:
         return None, "unmapped_packet_source_authority"
-    scope = authority_resolver(key_id)
     if scope is None:
         if dry_run:
             return None, None
@@ -180,6 +206,12 @@ def _resolve_listener_authority_scope(
         or scope.tenant_id is None
         or scope.principal_id != expected_principal
     ):
+        return None, "invalid_packet_source_authority"
+    try:
+        require_verified_authority_scope(scope, reverify=True)
+    except TenantAuthorityUnavailableError:
+        return None, "custody_authority_unavailable"
+    except ResourceAccessDeniedError:
         return None, "invalid_packet_source_authority"
     return scope, None
 
@@ -234,6 +266,7 @@ class SignedUDPDatagramProtocol(asyncio.DatagramProtocol):
 
             authority_scope, authority_error = _resolve_listener_authority_scope(
                 key_id=key_id,
+                secret=self._secrets[key_id],
                 dry_run=self._dry_run,
                 authority_resolver=self._authority_resolver,
             )
@@ -445,6 +478,7 @@ class SignedTCPPacketServer:
 
             authority_scope, authority_error = _resolve_listener_authority_scope(
                 key_id=key_id,
+                secret=self._secrets[key_id],
                 dry_run=self._dry_run,
                 authority_resolver=self._authority_resolver,
             )

@@ -25,7 +25,11 @@ from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, create_session_factory
 from src.data.db_models import AssetORM
 from src.data.repository import session_scope
-from src.data.resource_authority import ResourceAccessDeniedError, ResourceAuthorityScope
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    ResourceAuthorityScope,
+    TenantAuthorityUnavailableError,
+)
 from src.data.sample_data import create_sample_database
 from src.ingestion.connectors.api_connector import ResilientGRACAPIConnector
 from src.ingestion.entity_resolver import CanonicalEntity, DeterministicEntityResolver
@@ -212,7 +216,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tenant-id",
         default=None,
-        help="Canonical non-reserved tenant ID matching TENANT_USER_BINDINGS for --proposer (required unless --dry-run).",
+        help="Canonical non-reserved tenant ID matching an active T1 registry grant (required unless --dry-run).",
+    )
+    parser.add_argument(
+        "--auth-token-env",
+        default=None,
+        help="Environment variable holding an authenticated bearer JWT matching --proposer (never pass raw tokens).",
+    )
+    parser.add_argument(
+        "--service-credential-env",
+        default=None,
+        help="Environment variable holding a service credential bound to an immutable T1 service principal.",
     )
     parser.add_argument("--default-effective-from", help="Fallback UTC ISO-8601 effective_from timestamp.")
     parser.add_argument(
@@ -238,12 +252,30 @@ def _resolve_cli_authority(args: argparse.Namespace) -> ResourceAuthorityScope |
     """Resolve verified tenant-private operator authority for durable CLI runs."""
     if args.dry_run:
         return None
+    import os
+
     from api.resource_authority import resolve_operator_cli_tenant_authority
+
+    auth_token: str | None = None
+    if getattr(args, "auth_token_env", None):
+        env_name = str(args.auth_token_env).strip()
+        auth_token = os.getenv(env_name, "")
+        if not auth_token:
+            raise ResourceAccessDeniedError("Configured CLI bearer token environment variable is empty or unset")
+
+    service_credential: str | None = None
+    if getattr(args, "service_credential_env", None):
+        env_name = str(args.service_credential_env).strip()
+        service_credential = os.getenv(env_name, "")
+        if not service_credential:
+            raise ResourceAccessDeniedError("Configured CLI service credential environment variable is empty or unset")
 
     return resolve_operator_cli_tenant_authority(
         principal_id=args.proposer,
         tenant_id=args.tenant_id,
         classification_source=f"cli:ingest_grac_data:{args.source_id}",
+        auth_token=auth_token,
+        service_credential=service_credential,
     )
 
 
@@ -332,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     try:
         authority_scope = _resolve_cli_authority(args)
-    except (ResourceAccessDeniedError, ValueError) as exc:
+    except (ResourceAccessDeniedError, TenantAuthorityUnavailableError, ValueError) as exc:
         print(json.dumps({"error": "authority_denied", "detail": str(exc)}, sort_keys=True), file=sys.stderr)
         return 2
 

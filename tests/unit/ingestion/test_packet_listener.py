@@ -172,10 +172,13 @@ class TestPacketListeners:
         from src.data.database import create_engine_from_url, create_session_factory, init_db
         from src.data.relationship_assertion_db_models import RelationshipAssertionORM
         from src.data.repository import AssetGraphRepository, session_scope
-        from src.data.resource_authority import ResourceAuthorityScope
+        from src.data.resource_authority import bind_tenant_identity_authority
         from src.data.resource_authority_db_models import AssertionResourceAuthorityORM
         from src.data.sample_data import create_sample_database
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
+        harness = T1CustodyHarness(tmp_path / "t1_udp")
+        tenant_alpha = harness.register_tenant("tenant-alpha")
         db_path = tmp_path / "udp_listener.db"
         engine = create_engine_from_url(f"sqlite:///{db_path.as_posix()}")
         init_db(engine)
@@ -186,6 +189,10 @@ class TestPacketListeners:
         try:
             ledger = QuarantineLedger()
             secret = "test-" + "z" * 32
+            unbound_secret = "test-" + "u" * 32
+            p_desk, _ = harness.register_service(secret, ref="desk_1")
+            harness.grant(tenant_alpha, p_desk, ref="g-desk-1")
+            harness.publish_checkpoint()
             resolver = DeterministicEntityResolver(
                 [
                     CanonicalEntity("AAPL_BOND_2030", "AAPL30", "Apple 2030 Senior Note", "Bond"),
@@ -200,67 +207,60 @@ class TestPacketListeners:
                 "effective_from": "2026-12-09T12:00:00Z",
             }
 
-            # 1. Durable UDP without authority_resolver fails closed with zero DB and zero quarantine writes.
-            unmapped_proto = SignedUDPDatagramProtocol(
-                pipeline_factory=lambda _s: IngestionAirlockPipeline(
-                    entity_resolver=resolver,
-                    quarantine_ledger=ledger,
-                    tenant_id="tenant-alpha",
-                ),
-                session_provider=lambda: session_scope(sf),
-                secrets_by_id={"desk_1": secret},
-                dry_run=False,
-            )
-            dgram_1 = build_signed_packet_datagram(
-                key_id="desk_1",
-                secret=secret,
-                timestamp=now_ts,
-                nonce="udp-durable-unmapped-1",
-                data=packet_data,
-            )
-            unmapped_proto.datagram_received(dgram_1, ("127.0.0.1", 55001))
-            assert unmapped_proto.processed_outcomes[-1].outcome == "quarantined"
-            assert unmapped_proto.processed_outcomes[-1].quarantine_reason == "unmapped_packet_source_authority"
-            assert ledger.total_sequence == 0
-            with session_scope(sf) as session:
-                assert session.execute(select(RelationshipAssertionORM)).scalars().all() == []
+            with bind_tenant_identity_authority(harness.config()):
+                # 1. Durable UDP with unbound secret fails closed with zero DB and zero quarantine writes.
+                unmapped_proto = SignedUDPDatagramProtocol(
+                    pipeline_factory=lambda _s: IngestionAirlockPipeline(
+                        entity_resolver=resolver,
+                        quarantine_ledger=ledger,
+                        tenant_id=tenant_alpha,
+                    ),
+                    session_provider=lambda: session_scope(sf),
+                    secrets_by_id={"desk_1": unbound_secret},
+                    dry_run=False,
+                )
+                dgram_1 = build_signed_packet_datagram(
+                    key_id="desk_1",
+                    secret=unbound_secret,
+                    timestamp=now_ts,
+                    nonce="udp-durable-unmapped-1",
+                    data=packet_data,
+                )
+                unmapped_proto.datagram_received(dgram_1, ("127.0.0.1", 55001))
+                assert unmapped_proto.processed_outcomes[-1].outcome == "quarantined"
+                assert unmapped_proto.processed_outcomes[-1].quarantine_reason == "unmapped_packet_source_authority"
+                assert ledger.total_sequence == 0
+                with session_scope(sf) as session:
+                    assert session.execute(select(RelationshipAssertionORM)).scalars().all() == []
 
-            # 2. Durable UDP with trusted key_id -> tenant-private authority_resolver persists bound assertion.
-            bound_proto = SignedUDPDatagramProtocol(
-                pipeline_factory=lambda _s: IngestionAirlockPipeline(
-                    entity_resolver=resolver,
-                    quarantine_ledger=ledger,
-                    tenant_id="tenant-alpha",
-                ),
-                session_provider=lambda: session_scope(sf),
-                secrets_by_id={"desk_1": secret},
-                authority_resolver=lambda kid: (
-                    ResourceAuthorityScope.for_tenant(
-                        tenant_id="tenant-alpha",
-                        principal_id=f"packet:{kid}",
-                        classification_source=f"listener:udp:{kid}",
-                    )
-                    if kid == "desk_1"
-                    else None
-                ),
-                dry_run=False,
-            )
-            dgram_2 = build_signed_packet_datagram(
-                key_id="desk_1",
-                secret=secret,
-                timestamp=now_ts,
-                nonce="udp-durable-bound-1",
-                data=packet_data,
-            )
-            bound_proto.datagram_received(dgram_2, ("127.0.0.1", 55002))
-            outcome = bound_proto.processed_outcomes[-1]
-            assert outcome.outcome == "proposed"
-            assert outcome.assertion_id is not None
-            with session_scope(sf) as session:
-                binding = session.get(AssertionResourceAuthorityORM, outcome.assertion_id)
-                assert binding is not None
-                assert (binding.resource_class, binding.owner_tenant_id) == ("tenant_private", "tenant-alpha")
+                # 2. Durable UDP with T1-bound service credential persists bound assertion.
+                bound_proto = SignedUDPDatagramProtocol(
+                    pipeline_factory=lambda _s: IngestionAirlockPipeline(
+                        entity_resolver=resolver,
+                        quarantine_ledger=ledger,
+                        tenant_id=tenant_alpha,
+                    ),
+                    session_provider=lambda: session_scope(sf),
+                    secrets_by_id={"desk_1": secret},
+                    dry_run=False,
+                )
+                dgram_2 = build_signed_packet_datagram(
+                    key_id="desk_1",
+                    secret=secret,
+                    timestamp=now_ts,
+                    nonce="udp-durable-bound-1",
+                    data=packet_data,
+                )
+                bound_proto.datagram_received(dgram_2, ("127.0.0.1", 55002))
+                outcome = bound_proto.processed_outcomes[-1]
+                assert outcome.outcome == "proposed"
+                assert outcome.assertion_id is not None
+                with session_scope(sf) as session:
+                    binding = session.get(AssertionResourceAuthorityORM, outcome.assertion_id)
+                    assert binding is not None
+                    assert (binding.resource_class, binding.owner_tenant_id) == ("tenant_private", tenant_alpha)
         finally:
+            harness.close()
             engine.dispose()
 
     @staticmethod
@@ -274,10 +274,19 @@ class TestPacketListeners:
         from src.data.database import create_engine_from_url, create_session_factory, init_db
         from src.data.relationship_assertion_db_models import RelationshipAssertionORM
         from src.data.repository import AssetGraphRepository, session_scope
-        from src.data.resource_authority import ResourceAuthorityScope
+        from src.data.resource_authority import (
+            ResourceAuthorityScope,
+            authorize_service_principal,
+            bind_tenant_identity_authority,
+            mint_tenant_authority_scope,
+        )
         from src.data.resource_authority_db_models import AssertionResourceAuthorityORM
         from src.data.sample_data import create_sample_database
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
+        harness = T1CustodyHarness(tmp_path / "t1_udp_tcp")
+        tenant_alpha = harness.register_tenant("tenant-alpha")
+        tenant_beta = harness.register_tenant("tenant-beta")
         db_path = tmp_path / "udp_tcp_zero_mutation.db"
         spool_path = tmp_path / "durable_quarantine.ndjson"
         engine = create_engine_from_url(f"sqlite:///{db_path.as_posix()}")
@@ -289,6 +298,12 @@ class TestPacketListeners:
         try:
             durable_ledger = QuarantineLedger(spool_path=spool_path)
             secret = "test-" + "q" * 32
+            beta_secret = "test-" + "b" * 32
+            p_alpha, _ = harness.register_service(secret, ref="desk_alpha")
+            p_beta, _ = harness.register_service(beta_secret, ref="desk_beta")
+            harness.grant(tenant_alpha, p_alpha, ref="g-alpha")
+            harness.grant(tenant_beta, p_beta, ref="g-beta")
+            harness.publish_checkpoint()
             resolver = DeterministicEntityResolver(
                 [
                     CanonicalEntity("AAPL_BOND_2030", "AAPL30", "Apple 2030 Senior Note", "Bond"),
@@ -308,19 +323,21 @@ class TestPacketListeners:
                 return IngestionAirlockPipeline(
                     entity_resolver=resolver,
                     quarantine_ledger=durable_ledger,
-                    tenant_id="tenant-alpha",
+                    tenant_id=tenant_alpha,
                 )
 
             def _resolver(kid: str) -> ResourceAuthorityScope | None:
                 if kid == "desk_alpha":
-                    return ResourceAuthorityScope.for_tenant(
-                        tenant_id="tenant-alpha",
+                    grant = authorize_service_principal(secret, expected_tenant_id=tenant_alpha)
+                    return mint_tenant_authority_scope(
+                        grant,
                         principal_id=f"packet:{kid}",
                         classification_source=f"listener:test:{kid}",
                     )
                 if kid == "desk_beta":
-                    return ResourceAuthorityScope.for_tenant(
-                        tenant_id="tenant-beta",
+                    grant = authorize_service_principal(beta_secret, expected_tenant_id=tenant_beta)
+                    return mint_tenant_authority_scope(
+                        grant,
                         principal_id=f"packet:{kid}",
                         classification_source=f"listener:test:{kid}",
                     )
@@ -333,7 +350,9 @@ class TestPacketListeners:
                 "predicate": "bond_issuer",
                 "effective_from": "2026-12-10T12:00:00Z",
             }
-            secrets = {"desk_alpha": secret, "desk_unmapped": secret, "desk_beta": secret}
+            secrets = {"desk_alpha": secret, "desk_unmapped": secret, "desk_beta": beta_secret}
+            ctx_mgr = bind_tenant_identity_authority(harness.config())
+            ctx_mgr.__enter__()
 
             # --- 1. Durable UDP negative cases ---
             udp = SignedUDPDatagramProtocol(
@@ -384,7 +403,7 @@ class TestPacketListeners:
             # Tenant-mismatched mapped key fails closed without unhandled exception or durable mutation
             mismatch_udp = build_signed_packet_datagram(
                 key_id="desk_beta",
-                secret=secret,
+                secret=beta_secret,
                 timestamp=now_ts,
                 nonce="udp-neg-mismatch-1",
                 data=packet_data,
@@ -465,7 +484,7 @@ class TestPacketListeners:
                     assert len(assertions) == 2
                     assert len(bindings) == 2
                     assert all(
-                        b.resource_class == "tenant_private" and b.owner_tenant_id == "tenant-alpha" for b in bindings
+                        b.resource_class == "tenant_private" and b.owner_tenant_id == tenant_alpha for b in bindings
                     )
 
                 writer.close()
@@ -473,6 +492,8 @@ class TestPacketListeners:
             finally:
                 await tcp_server.stop()
         finally:
+            ctx_mgr.__exit__(None, None, None)
+            harness.close()
             engine.dispose()
 
 

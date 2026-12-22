@@ -1,11 +1,16 @@
-"""Resolve institutional entitlement from verified claims and current operator bindings."""
+"""Resolve institutional entitlement from T1 registry and independent custody verification."""
 
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
 from jwt.exceptions import InvalidTokenError
+
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    TenantAuthorityUnavailableError,
+    authorize_human_principal,
+)
 
 from .auth import _decode_jwt_payload, is_token_revoked
 from .tenant_context import normalize_tenant_id
@@ -49,18 +54,22 @@ def _verified_identity(token: str) -> InstitutionalIdentity | None:
 
 
 def _enforce_current_binding(request: Request, identity: InstitutionalIdentity) -> None:
-    """Reject stale bindings and tenant-header overrides of an enrolled identity."""
-    bindings = [entry.split(":", 1) for entry in os.getenv("TENANT_USER_BINDINGS", "").split(",") if ":" in entry]
-    current = [value.strip().lower() for user, value in bindings if user.strip() == identity.actor.strip()]
+    """Require an active T1 registry grant + fresh custody checkpoint and reject header overrides."""
     tenant_headers = request.headers.getlist("x-tenant-id")
-    if current != [identity.tenant] or len(tenant_headers) > 1:
+    if len(tenant_headers) > 1:
         raise HTTPException(403, "Current institutional tenant binding required")
+    try:
+        grant = authorize_human_principal(identity.actor.strip(), expected_tenant_id=identity.tenant)
+    except TenantAuthorityUnavailableError as exc:
+        raise HTTPException(503, "Tenant authority custody unavailable") from exc
+    except ResourceAccessDeniedError as exc:
+        raise HTTPException(403, "Current institutional tenant binding required") from exc
     if tenant_headers:
         try:
             requested = normalize_tenant_id(tenant_headers[0])
         except ValueError:
             raise HTTPException(400, "Invalid tenant header") from None
-        if requested != identity.tenant:
+        if requested != grant.tenant_id:
             raise HTTPException(403, "Cross-tenant access denied")
 
 

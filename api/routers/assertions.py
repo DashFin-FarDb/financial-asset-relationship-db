@@ -33,6 +33,8 @@ from src.data.resource_authority import (
     ResourceAuthorityConflictError,
     ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
+    TenantAuthorityUnavailableError,
+    admitted_operation_boundary,
 )
 from src.data.scoped_assertion_repository import (
     ScopedAssertionRepository,
@@ -290,7 +292,7 @@ def _raise_domain_error(exc: Exception) -> NoReturn:
             status_code=status.HTTP_403_FORBIDDEN,
             detail=_ACCESS_DENIED_DETAIL,
         ) from exc
-    if isinstance(exc, ResourceAuthorityIntegrityError):
+    if isinstance(exc, (ResourceAuthorityIntegrityError, TenantAuthorityUnavailableError)):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
@@ -608,12 +610,15 @@ def decide_assertion(
     with _assertion_repository_session() as session:
         repo = ScopedAssertionRepository(session, authority_scope)
         try:
-            event = repo.transition(transition)
-            return AssertionCommandResponse(
-                assertion_id=assertion_id,
-                event=_event_response(event),
-                state=repo.current_state(assertion_id),
-            )
+            with admitted_operation_boundary(
+                authority_scope, operation="transition", command_id=authority_scope.command_id
+            ):
+                event = repo.transition(transition)
+                return AssertionCommandResponse(
+                    assertion_id=assertion_id,
+                    event=_event_response(event),
+                    state=repo.current_state(assertion_id),
+                )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)
 

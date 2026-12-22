@@ -256,8 +256,8 @@ def seed_separation_of_duties_principals(
         )
 
     cleaned_tenant = tenant_id.strip().lower()
-    if not cleaned_tenant or not _PRINCIPAL_RE.fullmatch(cleaned_tenant):
-        raise ValueError("tenant_id must be a valid 2-64 character lowercase slug")
+    if not cleaned_tenant or cleaned_tenant == "default" or not _PRINCIPAL_RE.fullmatch(cleaned_tenant):
+        raise ValueError("tenant_id must be a valid 2-64 character lowercase non-reserved slug")
 
     proposer = _validate_principal_username("proposer_username", proposer_username)
     reviewer = _validate_principal_username("reviewer_username", reviewer_username)
@@ -318,6 +318,5 @@ def seed_separation_of_duties_principals(
         recommended_env_exports={
             "ANALYST_USERNAMES": proposer,
             "REBUILD_OPERATOR_USERNAMES": reviewer,
-            "TENANT_USER_BINDINGS": f"{proposer}:{cleaned_tenant},{reviewer}:{cleaned_tenant}",
         },
     )

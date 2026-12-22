@@ -1,16 +1,16 @@
-"""Server-side command/read authentication and FarDb resource authority resolution (Stages C3–C4).
+"""Server-side command/read authentication and FarDb resource authority resolution (Stage T2).
 
 Reuses the existing ``api.auth`` JWT verification, revocation, and user lookup
-machinery without altering global auth defaults (PR 3 / PR 4 boundaries).
-Resolves explicit verified JWT claims against current server-controlled
-``TENANT_USER_BINDINGS`` and ``PLATFORM_GOVERNANCE_USERNAMES`` on every command
-and read, failing closed on missing, stale, duplicate, or reserved bindings
-even when ``TENANT_ISOLATION_ENFORCED`` is disabled.
+machinery without altering global auth defaults. Resolves current tenant and
+principal membership strictly from the authentication primary's T1 registry and
+independently authenticated latest custody checkpoint on every admission,
+failing closed on unregistered, retired, revoked, ambiguous, forged, stale, or
+unavailable authority with zero legacy ``TENANT_USER_BINDINGS`` or default
+tenant fallback.
 """
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,12 +19,18 @@ from typing import TYPE_CHECKING, Annotated
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 
-from src.config.settings import Settings, get_settings
+from src.config.settings import Settings
 from src.data.resource_authority import (
     RESERVED_TENANT_IDS,
     ResourceAccessDeniedError,
     ResourceAuthorityScope,
     ResourceClass,
+    TenantAuthorityUnavailableError,
+    VerifiedTenantGrant,
+    authorize_human_principal,
+    authorize_service_principal,
+    mint_platform_shared_authority_scope,
+    mint_tenant_authority_scope,
     normalize_canonical_tenant_id,
 )
 
@@ -243,65 +249,47 @@ def get_optional_read_principal(
     return _authenticate_command_bearer(request, _PRIMARY_BEARER_SPEC)
 
 
-def _lookup_raw_server_tenant_bindings(actor_name: str) -> list[str]:
-    """Return every raw server-configured ``TENANT_USER_BINDINGS`` target for ``actor_name``."""
-    raw_bindings = os.getenv("TENANT_USER_BINDINGS", "")
-    matches: list[str] = []
-    for entry in raw_bindings.split(","):
-        item = entry.strip()
-        if not item or ":" not in item:
-            continue
-        bound_user, bound_tenant = item.split(":", 1)
-        if bound_user.strip() == actor_name:
-            matches.append(bound_tenant.strip())
-    return matches
-
-
-def _resolve_current_tenant_binding(principal: AuthenticatedCommandPrincipal) -> tuple[str, str]:
-    """Require an explicit verified tenant claim matching an exact singleton server binding."""
+def _resolve_current_tenant_grant(
+    principal: AuthenticatedCommandPrincipal,
+    *,
+    require_explicit_claim: bool = True,
+) -> VerifiedTenantGrant:
+    """Resolve an active T1 registry grant + fresh custody checkpoint for ``principal``."""
     claim_tenant = principal.verified_tenant_claim
-    if claim_tenant is None:
+    canonical_claim: str | None = None
+    if claim_tenant is not None:
+        try:
+            canonical_claim = normalize_canonical_tenant_id(claim_tenant)
+        except ResourceAccessDeniedError as exc:
+            record_auth_access_denied("tenant_boundary")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Explicit current tenant binding required.",
+            ) from exc
+    elif require_explicit_claim:
         record_auth_access_denied("tenant_boundary")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Explicit current tenant binding required.",
         )
+
     try:
-        canonical_claim = normalize_canonical_tenant_id(claim_tenant)
+        return authorize_human_principal(
+            principal.user.username.strip(),
+            expected_tenant_id=canonical_claim,
+        )
+    except TenantAuthorityUnavailableError as exc:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant authority custody unavailable.",
+        ) from exc
     except ResourceAccessDeniedError as exc:
         record_auth_access_denied("tenant_boundary")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Explicit current tenant binding required.",
+            detail="Stale, revoked, or missing tenant membership grant.",
         ) from exc
-
-    matches = _lookup_raw_server_tenant_bindings(principal.user.username.strip())
-    if len(matches) != 1:
-        record_auth_access_denied("tenant_boundary")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Explicit current tenant binding required.",
-        )
-    try:
-        current_server_tenant = normalize_canonical_tenant_id(matches[0])
-    except ResourceAccessDeniedError as exc:
-        record_auth_access_denied("tenant_boundary")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Explicit current tenant binding required.",
-        ) from exc
-
-    if current_server_tenant != canonical_claim:
-        record_auth_access_denied("tenant_boundary")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Stale or mismatched tenant binding.",
-        )
-    return current_server_tenant, matches[0]
-
-
-def _resolve_current_singleton_tenant(principal: AuthenticatedCommandPrincipal) -> str:
-    return _resolve_current_tenant_binding(principal)[0]
 
 
 def _parse_optional_tenant_header(request: Request) -> str | None:
@@ -394,18 +382,19 @@ def resolve_command_resource_authority(
     request: Request,
     settings: Settings,
 ) -> ResourceAuthorityScope:
-    """Resolve and mint a verified ``ResourceAuthorityScope`` for one governed assertion command.
+    """Resolve and mint a T2-verified ``ResourceAuthorityScope`` for one governed assertion command.
 
     Both ``tenant_private`` and ``shared`` commands require an active enrolled
-    identity with a valid current singleton ``TENANT_USER_BINDINGS`` match.
+    identity verified against the T1 registry and fresh independent custody.
     ``shared`` commands additionally require explicit ``resource_class="shared"``
     intent, independent membership in ``PLATFORM_GOVERNANCE_USERNAMES``, and the
     absence of ``X-Tenant-ID``.
     """
     principal_id = _validate_command_principal_id(command.principal.user.username)
-    current_tenant = _resolve_current_singleton_tenant(command.principal)
+    grant = _resolve_current_tenant_grant(command.principal, require_explicit_claim=True)
     provenance = f"{command.provenance_namespace}:{command.operation}:{command.command_id}"
 
+    repo_operation = "transition" if command.operation == "decide" else command.operation
     if command.resource_class == "shared":
         if command.check_tenant_header:
             _validate_tenant_header(request, expected_tenant=None, forbid_header=True)
@@ -415,17 +404,22 @@ def resolve_command_resource_authority(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Platform governance authority required for shared resources.",
             )
-        return ResourceAuthorityScope.for_platform_shared(
+        return mint_platform_shared_authority_scope(
+            grant,
             principal_id=principal_id,
             classification_source=provenance,
+            operation=repo_operation,
+            command_id=command.command_id,
         )
 
     if command.check_tenant_header:
-        _validate_tenant_header(request, expected_tenant=current_tenant, forbid_header=False)
-    return ResourceAuthorityScope.for_tenant(
-        tenant_id=current_tenant,
+        _validate_tenant_header(request, expected_tenant=grant.tenant_id, forbid_header=False)
+    return mint_tenant_authority_scope(
+        grant,
         principal_id=principal_id,
         classification_source=provenance,
+        operation=repo_operation,
+        command_id=command.command_id,
     )
 
 
@@ -435,19 +429,6 @@ def _deny_read_tenant_boundary(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
-def _resolve_read_server_tenant(principal_id: str) -> str | None:
-    """Return the validated singleton server tenant binding, ``None`` if unbound, or raise 403 if invalid."""
-    matches = _lookup_raw_server_tenant_bindings(principal_id)
-    if not matches:
-        return None
-    if len(matches) > 1:
-        raise _deny_read_tenant_boundary("Explicit current tenant binding required.")
-    try:
-        return normalize_canonical_tenant_id(matches[0])
-    except ResourceAccessDeniedError as exc:
-        raise _deny_read_tenant_boundary("Explicit current tenant binding required.") from exc
-
-
 def resolve_read_authority(
     principal: AuthenticatedCommandPrincipal | None,
     *,
@@ -455,15 +436,12 @@ def resolve_read_authority(
     settings: Settings,
     operation: str = "read",
 ) -> ReadAuthorityContext:
-    """Resolve verified read authority scopes for one governed assertion GET request.
+    """Resolve T2-verified read authority scopes for one governed assertion GET request.
 
     Tenant-private and platform-shared read scopes are minted ONLY when an
     authenticated active principal presents a verified JWT carrying an explicit
-    canonical non-reserved ``tenant_id`` claim that matches a unique current
-    valid entry in ``TENANT_USER_BINDINGS``. Missing JWT tenant claims never
-    adopt current bindings or ``User.tenant_id``. Any syntactically valid
-    ``X-Tenant-ID`` without a matching authenticated scope fails closed with
-    HTTP 403; malformed or duplicate ``X-Tenant-ID`` headers fail with HTTP 400.
+    canonical non-reserved ``tenant_id`` claim that matches an active,
+    non-revoked, non-retired T1 registry grant verified under fresh custody.
     """
     requested_tenant = _parse_optional_tenant_header(request)
     if principal is None:
@@ -472,8 +450,6 @@ def resolve_read_authority(
         return ReadAuthorityContext(principal=None, scopes=())
 
     principal_id = _validate_command_principal_id(principal.user.username)
-    current_server_tenant = _resolve_read_server_tenant(principal_id)
-
     canonical_claim: str | None = None
     if principal.verified_tenant_claim is not None:
         try:
@@ -481,37 +457,39 @@ def resolve_read_authority(
         except ResourceAccessDeniedError as exc:
             raise _deny_read_tenant_boundary("Explicit current tenant binding required.") from exc
 
-    if current_server_tenant is None:
-        if canonical_claim is not None:
-            raise _deny_read_tenant_boundary("Stale or mismatched tenant binding.")
-        if requested_tenant is not None:
-            raise _deny_read_tenant_boundary("Cross-tenant access denied.")
-        return ReadAuthorityContext(principal=principal, scopes=())
-
     if canonical_claim is None:
         if requested_tenant is not None:
             raise _deny_read_tenant_boundary("Cross-tenant access denied.")
         return ReadAuthorityContext(principal=principal, scopes=())
 
-    if canonical_claim != current_server_tenant:
-        raise _deny_read_tenant_boundary("Stale or mismatched tenant binding.")
+    try:
+        grant = authorize_human_principal(principal_id, expected_tenant_id=canonical_claim)
+    except TenantAuthorityUnavailableError as exc:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant authority custody unavailable.",
+        ) from exc
+    except ResourceAccessDeniedError as exc:
+        raise _deny_read_tenant_boundary("Stale, revoked, or missing tenant membership grant.") from exc
 
     if requested_tenant is not None and (
-        requested_tenant in RESERVED_TENANT_IDS or requested_tenant != current_server_tenant
+        requested_tenant in RESERVED_TENANT_IDS or requested_tenant != grant.tenant_id
     ):
         raise _deny_read_tenant_boundary("Cross-tenant access denied.")
 
     provenance = f"api:assertions:{operation}"
     scopes: list[ResourceAuthorityScope] = [
-        ResourceAuthorityScope.for_tenant(
-            tenant_id=current_server_tenant,
+        mint_tenant_authority_scope(
+            grant,
             principal_id=principal_id,
             classification_source=provenance,
         )
     ]
     if requested_tenant is None and principal_id in settings.platform_governance_usernames:
         scopes.append(
-            ResourceAuthorityScope.for_platform_shared(
+            mint_platform_shared_authority_scope(
+                grant,
                 principal_id=principal_id,
                 classification_source=provenance,
             )
@@ -525,16 +503,16 @@ def resolve_tenant_private_authority(
     classification_source: str,
     x_tenant_id_headers: Sequence[str] = (),
 ) -> ResourceAuthorityScope:
-    """Resolve one strictly tenant-private ``ResourceAuthorityScope`` from current server bindings."""
+    """Resolve one strictly tenant-private T2-verified ``ResourceAuthorityScope``."""
     principal_id = _validate_command_principal_id(principal.user.username)
-    current_tenant = _resolve_current_singleton_tenant(principal)
+    grant = _resolve_current_tenant_grant(principal, require_explicit_claim=True)
     _validate_tenant_header_values(
         x_tenant_id_headers,
-        expected_tenant=current_tenant,
+        expected_tenant=grant.tenant_id,
         forbid_header=False,
     )
-    return ResourceAuthorityScope.for_tenant(
-        tenant_id=current_tenant,
+    return mint_tenant_authority_scope(
+        grant,
         principal_id=principal_id,
         classification_source=classification_source,
     )
@@ -546,23 +524,39 @@ def resolve_staging_tenant_authority(
     classification_source: str,
     x_tenant_id_headers: Sequence[str] = (),
 ) -> tuple[ResourceAuthorityScope, str]:
-    """Resolve graph authority and preserve the exact independently configured storage key."""
+    """Resolve graph authority from the T1 registry and return the canonical tenant key."""
     principal_id = _validate_command_principal_id(principal.user.username)
-    tenant, configured_key = _resolve_current_tenant_binding(principal)
-    _validate_tenant_header_values(x_tenant_id_headers, expected_tenant=tenant, forbid_header=False)
-    for entry in os.getenv("TENANT_USER_BINDINGS", "").split(","):
-        actor, separator, key = entry.partition(":")
-        if not separator or not actor.strip():
-            continue
-        key = key.strip()
-        if key != configured_key and key.isascii() and key.lower() == tenant:
-            record_auth_access_denied("tenant_boundary")
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Ambiguous tenant binding.")
+    grant = _resolve_current_tenant_grant(principal, require_explicit_claim=True)
+    _validate_tenant_header_values(x_tenant_id_headers, expected_tenant=grant.tenant_id, forbid_header=False)
     return (
-        ResourceAuthorityScope.for_tenant(
-            tenant_id=tenant, principal_id=principal_id, classification_source=classification_source
+        mint_tenant_authority_scope(
+            grant,
+            principal_id=principal_id,
+            classification_source=classification_source,
         ),
-        configured_key,
+        grant.tenant_id,
+    )
+
+
+def resolve_service_credential_authority(
+    secret_or_fingerprint: str,
+    *,
+    principal_id: str,
+    classification_source: str,
+    expected_tenant_id: str | None = None,
+    is_fingerprint: bool = False,
+) -> ResourceAuthorityScope:
+    """Resolve and mint a T2-verified tenant-private scope for an immutable service principal."""
+    clean_principal = _validate_command_principal_id(principal_id)
+    grant = authorize_service_principal(
+        secret_or_fingerprint,
+        is_fingerprint=is_fingerprint,
+        expected_tenant_id=expected_tenant_id,
+    )
+    return mint_tenant_authority_scope(
+        grant,
+        principal_id=clean_principal,
+        classification_source=classification_source,
     )
 
 
@@ -571,8 +565,13 @@ def resolve_operator_cli_tenant_authority(
     principal_id: str,
     tenant_id: str,
     classification_source: str,
+    auth_token: str | None = None,
+    service_credential: str | None = None,
 ) -> ResourceAuthorityScope:
-    """Verify host-operator CLI principal and tenant against current singleton ``TENANT_USER_BINDINGS``."""
+    """Verify host-operator CLI with an independently authenticated human JWT or service credential.
+
+    A bare ``principal_id`` without an authenticated credential always fails closed.
+    """
     clean_principal = principal_id.strip() if isinstance(principal_id, str) else ""
     if (
         not clean_principal
@@ -582,27 +581,38 @@ def resolve_operator_cli_tenant_authority(
     ):
         raise ResourceAccessDeniedError("Invalid operator principal identifier")
     canonical_tenant = normalize_canonical_tenant_id(tenant_id)
-    matches = _lookup_raw_server_tenant_bindings(clean_principal)
-    if len(matches) != 1:
-        raise ResourceAccessDeniedError("Explicit singleton server tenant binding required for CLI principal")
-    bound_tenant = normalize_canonical_tenant_id(matches[0])
-    if bound_tenant != canonical_tenant:
-        raise ResourceAccessDeniedError("CLI tenant_id does not match current server tenant binding")
-    settings = get_settings()
-    auth_store_configured = bool((settings.database_url or "").strip())
-    if auth_store_configured:
-        try:
-            existing_user = _lookup_auth_user(clean_principal)
-        except Exception as exc:
-            raise ResourceAccessDeniedError("CLI authentication store lookup failed") from exc
-        if existing_user is None:
-            raise ResourceAccessDeniedError("CLI principal is not registered in authentication store")
-        if existing_user.disabled:
-            raise ResourceAccessDeniedError("CLI principal is disabled")
-    return ResourceAuthorityScope.for_tenant(
-        tenant_id=bound_tenant,
-        principal_id=clean_principal,
+    has_token = auth_token is not None
+    has_service = service_credential is not None
+    if has_token == has_service:
+        raise ResourceAccessDeniedError(
+            "Durable CLI operations require exactly one authenticated credential (bearer token or service credential)"
+        )
+    if service_credential is not None:
+        grant = authorize_service_principal(service_credential, expected_tenant_id=canonical_tenant)
+        return mint_tenant_authority_scope(
+            grant,
+            principal_id=clean_principal,
+            classification_source=classification_source,
+            operation="propose_with_evidence",
+        )
+    if auth_token is None:
+        raise ResourceAccessDeniedError("CLI bearer token required")
+    try:
+        authenticated = authenticate_bearer_token_string(auth_token, request=None)
+    except HTTPException as exc:
+        raise ResourceAccessDeniedError("CLI bearer authentication failed") from exc
+    if authenticated.user.username != clean_principal:
+        raise ResourceAccessDeniedError("Authenticated CLI principal does not match --proposer")
+    if authenticated.verified_tenant_claim is not None:
+        claimed_tenant = normalize_canonical_tenant_id(authenticated.verified_tenant_claim)
+        if claimed_tenant != canonical_tenant:
+            raise ResourceAccessDeniedError("Authenticated CLI token tenant claim does not match --tenant-id")
+    grant = authorize_human_principal(authenticated.user.username, expected_tenant_id=canonical_tenant)
+    return mint_tenant_authority_scope(
+        grant,
+        principal_id=authenticated.user.username,
         classification_source=classification_source,
+        operation="propose_with_evidence",
     )
 
 
@@ -617,5 +627,7 @@ __all__ = [
     "resolve_command_resource_authority",
     "resolve_operator_cli_tenant_authority",
     "resolve_read_authority",
+    "resolve_service_credential_authority",
+    "resolve_staging_tenant_authority",
     "resolve_tenant_private_authority",
 ]
