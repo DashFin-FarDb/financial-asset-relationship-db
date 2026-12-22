@@ -21,7 +21,11 @@ from api.routers.ingestion import get_airlock_staging_repository, reset_ingestio
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url
 from src.data.relationship_assertion_repository import RelationshipAssertionRepository
-from src.data.resource_authority import bind_tenant_identity_authority
+from src.data.resource_authority import (
+    authorize_human_principal,
+    bind_tenant_identity_authority,
+    mint_tenant_authority_scope,
+)
 from src.data.tenant_identity_authority import insert_transition
 from src.governance.relationship_assertion import AssertionProposal, UnauthorizedTransition
 from src.ingestion.outbox_emitter import derive_deterministic_assertion_id
@@ -732,7 +736,12 @@ class TestAirlockStagingFailClosedValidation:
         assert emit_collision.status_code == 409
         assert "Unresolved legacy assertion" not in emit_collision.text
         # Staging item MUST remain APPROVED_PENDING_EMIT without acknowledgement.
-        after = staging_repo.get_by_delivery_key(tenant_id=TENANT_ALPHA, delivery_key=delivery_key)
+        proposer_scope = mint_tenant_authority_scope(
+            authorize_human_principal("proposer_a", expected_tenant_id=TENANT_ALPHA),
+            principal_id="proposer_a",
+            classification_source="test:staging:check",
+        )
+        after = staging_repo.get_by_delivery_key(tenant_id=proposer_scope, delivery_key=delivery_key)
         assert after is not None
         assert after.state == "APPROVED_PENDING_EMIT"
         assert after.emitted_assertion_id is None
@@ -774,7 +783,12 @@ class TestAirlockStagingDialectWiring:
             ),
         )
         repo = ingestion_router.get_airlock_staging_repository()
-        items, total = repo.list_items(tenant_id=TENANT_ALPHA)
+        admin_scope = mint_tenant_authority_scope(
+            authorize_human_principal("admin", expected_tenant_id=TENANT_ALPHA),
+            principal_id="admin",
+            classification_source="test:staging:bootstrap",
+        )
+        items, total = repo.list_items(tenant_id=admin_scope)
         assert items == []
         assert total == 0
 
@@ -898,7 +912,89 @@ def test_mixed_case_server_binding_denies_canonical_only_history(client, staging
         assert response.status_code == 403
         assert "canonical-only-id" not in response.text
         assert digest not in response.text
-    rows, total = staging_repo.list_items(tenant_id="tenant-alpha")
-    assert total == 1
-    assert rows[0].delivery_key == "canonical-only-delivery"
-    assert rows[0].envelope_digest_sha256 == digest
+    # Verify untouched raw historical row remains in DB without being disclosed or modified.
+    from sqlalchemy import text as sa_text
+
+    with staging_repo._engine.connect() as conn:
+        raw_rows = conn.execute(
+            sa_text("SELECT delivery_key, envelope_digest_sha256 FROM airlock_staging_items WHERE tenant_id = :t"),
+            {"t": "tenant-alpha"},
+        ).fetchall()
+    assert raw_rows == [("canonical-only-delivery", digest)]
+
+
+def test_t3_canonical_looking_historical_row_without_receipt_is_denied_and_revoked_proposer_preserves_tenant_ownership(
+    client, staging_repo
+):
+    """Canonical-looking historical rows without a receipt fail closed; revoked proposer does not break tenant ownership."""
+    from sqlalchemy import text as sa_text
+
+    from src.ingestion.staging_models import AirlockStagingCreate
+    from tests.unit.ingestion.test_airlock_staging_outbox import seed_historical_staging_item
+
+    # 1. Seed a historical row with the EXACT canonical TENANT_ALPHA tid_... string, but NO ownership receipt.
+    hist_payload = _stage_payload(delivery_key="dk-canonical-historic-no-receipt")
+    hist_digest = seed_historical_staging_item(
+        staging_repo,
+        AirlockStagingCreate(
+            **hist_payload,
+            tenant_id=TENANT_ALPHA,
+            actor_id="proposer_a",
+            staging_id="sid-canonical-historic-001",
+        ),
+        TENANT_ALPHA,
+    )
+    proposer_headers = _tenant_headers("proposer_a", TENANT_ALPHA)
+    reviewer_headers = _tenant_headers("admin", TENANT_ALPHA)
+
+    # Historical row without receipt is invisible to list/get and cannot receive retrospective receipt or review!
+    assert client.get("/api/ingestion/staging", headers=proposer_headers).json()["total"] == 0
+    assert client.get("/api/ingestion/staging/sid-canonical-historic-001", headers=proposer_headers).status_code == 404
+    assert (
+        client.post(
+            "/api/ingestion/staging",
+            json={**hist_payload, "envelope_digest_sha256": hist_digest},
+            headers=proposer_headers,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/ingestion/staging/sid-canonical-historic-001/decision",
+            json={"decision": "approve", "rationale": "should fail without receipt"},
+            headers=reviewer_headers,
+        ).status_code
+        == 403
+    )
+    with staging_repo._engine.connect() as conn:
+        receipt_count = conn.execute(
+            sa_text("SELECT COUNT(*) FROM airlock_staging_authority WHERE staging_id = 'sid-canonical-historic-001'")
+        ).scalar_one()
+    assert receipt_count == 0
+
+    # 2. Stage a legitimate new item (creates atomic ownership receipt), then revoke proposer_a.
+    new_resp = client.post(
+        "/api/ingestion/staging",
+        json=_stage_payload(delivery_key="dk-t3-legit-001"),
+        headers=proposer_headers,
+    )
+    assert new_resp.status_code == 200
+    new_sid = new_resp.json()["staging_id"]
+
+    app.state.t1_harness.revoke(app.state.t1_grants["proposer_a"], ref="revoke-orig-proposer-t3")
+    app.state.t1_harness.publish_checkpoint()
+
+    # Revoked original proposer is denied.
+    assert client.get(f"/api/ingestion/staging/{new_sid}", headers=proposer_headers).status_code == 403
+
+    # Another currently authorized member of TENANT_ALPHA (admin) can still read and review the tenant's item!
+    admin_get = client.get(f"/api/ingestion/staging/{new_sid}", headers=reviewer_headers)
+    assert admin_get.status_code == 200
+    assert admin_get.json()["staging_id"] == new_sid
+    admin_approve = client.post(
+        f"/api/ingestion/staging/{new_sid}/decision",
+        json={"decision": "approve", "rationale": "approved after original proposer revoked"},
+        headers=reviewer_headers,
+    )
+    assert admin_approve.status_code == 200
+    assert admin_approve.json()["state"] == "APPROVED_PENDING_EMIT"

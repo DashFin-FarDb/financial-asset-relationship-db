@@ -60,7 +60,11 @@ GRAPH_RUNTIME_TABLES = (
     "evidence_resource_authority",
     membership.NAME,
 )
-COORDINATION_RUNTIME_TABLES = ("distributed_locks",)
+COORDINATION_RUNTIME_TABLES = (
+    "distributed_locks",
+    "airlock_staging_items",
+    "airlock_staging_authority",
+)
 POSTGRESQL_MANAGED_TABLES = (
     AUTH_RUNTIME_TABLE,
     *TENANT_IDENTITY_TABLES,
@@ -80,6 +84,25 @@ _GRAPH_MUTABLE_TABLES = (
 )
 _GRAPH_JOB_TABLE = "rebuild_jobs"
 _COORDINATION_TABLE = "distributed_locks"
+_AIRLOCK_STAGING_TABLE = "airlock_staging_items"
+_AIRLOCK_AUTHORITY_TABLE = "airlock_staging_authority"
+_AIRLOCK_TABLES = (_AIRLOCK_STAGING_TABLE, _AIRLOCK_AUTHORITY_TABLE)
+_AIRLOCK_LIFECYCLE_UPDATE_COLUMNS = frozenset(
+    {
+        "state",
+        "reviewer_id",
+        "decision_rationale",
+        "emitted_assertion_id",
+        "emitted_event_id",
+        "updated_at",
+        "emitted_at",
+    }
+)
+_GUARD_FUNCTION_NAMES = (
+    "grac_v1_reject_mutation",
+    "fardb_airlock_staging_guard",
+    "fardb_airlock_authority_guard",
+)
 _GRAPH_SEQUENCE_TABLE_COLUMNS = (
     ("asset_relationships", "id"),
     ("regulatory_event_assets", "id"),
@@ -449,9 +472,20 @@ def _verify_table_indexes(inspector, table_name: str, expected_table) -> None:
         )
 
 
+def _expected_orm_table(table_name: str):
+    """Resolve one managed ORM table across ``Base`` and isolated ``AirlockBase``."""
+    if table_name in Base.metadata.tables:
+        return Base.metadata.tables[table_name]
+    from src.ingestion.staging_models import AirlockBase
+
+    if table_name in AirlockBase.metadata.tables:
+        return AirlockBase.metadata.tables[table_name]
+    raise SchemaCompatibilityError(f"unknown managed database table: {table_name}")
+
+
 def _verify_table_schema(inspector, table_name: str) -> None:
     """Verify columns and named schema invariants for one ORM table."""
-    expected_table = Base.metadata.tables[table_name]
+    expected_table = _expected_orm_table(table_name)
     actual_columns = {column["name"] for column in inspector.get_columns(table_name)}
     missing_columns = sorted(set(expected_table.columns.keys()) - actual_columns)
     if missing_columns:
@@ -498,6 +532,8 @@ def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, 
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
     if COORDINATION_RUNTIME_CAPABILITY in capabilities:
         privileges[(COORDINATION_RUNTIME_CAPABILITY, _COORDINATION_TABLE)] = frozenset(_RLS_COMMANDS)
+        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_STAGING_TABLE)] = frozenset({"SELECT", "INSERT"})
+        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_AUTHORITY_TABLE)] = frozenset({"SELECT", "INSERT"})
     return privileges
 
 
@@ -530,6 +566,10 @@ def _runtime_policy_specs(
             # SELECT ... FOR UPDATE. Only the immutable primary-key column is
             # granted, while WITH CHECK (false) makes actual writes unusable.
             specs[(table_name, "fardb_graph_lock_v1")] = ("w", "true", "false")
+        if capability == COORDINATION_RUNTIME_CAPABILITY and table_name == _AIRLOCK_STAGING_TABLE:
+            # Lifecycle state updates are restricted to explicit column-level UPDATE
+            # grants; envelope fields remain immutable via column grants + trigger.
+            specs[(table_name, "fardb_coordination_update_v1")] = ("w", "true", "true")
     return specs
 
 
@@ -626,7 +666,7 @@ def _verify_runtime_capability_roles(
                         "AND NOT EXISTS (SELECT 1 FROM pg_proc AS proc "
                         "JOIN pg_namespace AS namespace ON namespace.oid = proc.pronamespace "
                         "WHERE namespace.nspname = current_schema() "
-                        "AND proc.proname = 'grac_v1_reject_mutation' AND proc.pronargs = 0 "
+                        "AND proc.proname = ANY(:guard_functions) AND proc.pronargs = 0 "
                         "AND (proc.proowner = role.oid "
                         "OR has_function_privilege(role.oid, proc.oid, 'EXECUTE'))) "
                         "AND NOT EXISTS (SELECT 1 FROM pg_auth_members AS membership "
@@ -650,6 +690,7 @@ def _verify_runtime_capability_roles(
                 "auth_tables": [AUTH_RUNTIME_TABLE, *TENANT_IDENTITY_TABLES],
                 "tables": managed_tables,
                 "sequence_tables": managed_tables,
+                "guard_functions": list(_GUARD_FUNCTION_NAMES),
                 "approved_logins": list(get_approved_login_principals(role_name, combined_topology=is_combined)),
             },
         ).scalar_one()
@@ -672,7 +713,9 @@ def _count_rls_enabled_tables(connection: Connection, managed_tables: list[str])
     from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
     forced_rls_tables = [
-        table for table in managed_tables if table in (*RESOURCE_AUTHORITY_TABLE_NAMES, membership.NAME)
+        table
+        for table in managed_tables
+        if table in (*RESOURCE_AUTHORITY_TABLE_NAMES, membership.NAME, *_AIRLOCK_TABLES)
     ]
     if forced_rls_tables:
         return int(
@@ -760,7 +803,7 @@ def _column_privilege_rows(connection, role_names: Sequence[str | None], table_n
     column_tables: list[str] = []
     column_names: list[str] = []
     for table_name in table_names:
-        for column_name in Base.metadata.tables[table_name].columns.keys():
+        for column_name in _expected_orm_table(table_name).columns.keys():
             column_tables.append(table_name)
             column_names.append(column_name)
     return connection.execute(
@@ -845,9 +888,15 @@ def _expected_capability_column_grants(
                 and table_name in grac_tables
                 and column_name == "id"
             )
+            or (
+                privilege == "UPDATE"
+                and capability == COORDINATION_RUNTIME_CAPABILITY
+                and table_name == _AIRLOCK_STAGING_TABLE
+                and column_name in _AIRLOCK_LIFECYCLE_UPDATE_COLUMNS
+            )
         )
         for table_name in managed_tables
-        for column_name in Base.metadata.tables[table_name].columns.keys()
+        for column_name in _expected_orm_table(table_name).columns.keys()
         for privilege in _COLUMN_PRIVILEGES
     }
 
@@ -918,6 +967,38 @@ def _verify_runtime_capability_grants(
             )
 
 
+def _verify_coordination_airlock_triggers(connection: Connection) -> None:
+    """Verify exact immutability triggers and guard functions on airlock tables."""
+    expected_triggers = {
+        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_row", "fardb_airlock_staging_guard"),
+        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_truncate", "fardb_airlock_staging_guard"),
+        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_row", "fardb_airlock_authority_guard"),
+        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_truncate", "fardb_airlock_authority_guard"),
+    }
+    rows = connection.execute(
+        text(
+            "SELECT rel.relname, trg.tgname, proc.proname, trg.tgenabled, proc.prosecdef, proc.proconfig "
+            "FROM pg_trigger AS trg "
+            "JOIN pg_class AS rel ON rel.oid = trg.tgrelid "
+            "JOIN pg_namespace AS ns ON ns.oid = rel.relnamespace "
+            "JOIN pg_proc AS proc ON proc.oid = trg.tgfoid "
+            "JOIN pg_namespace AS pns ON pns.oid = proc.pronamespace "
+            "WHERE ns.nspname = current_schema() AND pns.nspname = current_schema() "
+            "AND NOT trg.tgisinternal AND rel.relname = ANY(:airlock_tables)"
+        ),
+        {"airlock_tables": list(_AIRLOCK_TABLES)},
+    ).all()
+    actual_triggers: set[tuple[str, str, str]] = set()
+    for table_name, trigger_name, func_name, enabled, secdef, proconfig in rows:
+        if enabled != "O" or bool(secdef) or list(proconfig or ()) != ["search_path=pg_catalog"]:
+            raise SchemaCompatibilityError(
+                f"coordination airlock trigger posture is incompatible on {table_name}.{trigger_name}"
+            )
+        actual_triggers.add((str(table_name), str(trigger_name), str(func_name)))
+    if actual_triggers != expected_triggers:
+        raise SchemaCompatibilityError("coordination airlock immutability triggers do not match the contract")
+
+
 # The catalog verifier intentionally exposes each privilege edge in one auditable matrix.
 def _verify_runtime_capability_catalog(
     connection,
@@ -948,6 +1029,8 @@ def _verify_runtime_capability_catalog(
         table_privileges,
         frozenset(GRAC_TABLE_NAMES),
     )
+    if COORDINATION_RUNTIME_CAPABILITY in capabilities:
+        _verify_coordination_airlock_triggers(connection)
 
 
 def _zero_capability_privileged_relation(connection) -> str | None:
@@ -1005,6 +1088,11 @@ def _runtime_login_relation_expectations(
         if GRAPH_RUNTIME_CAPABILITY in capabilities
         else frozenset()
     )
+    airlock_update_columns = (
+        frozenset((_AIRLOCK_STAGING_TABLE, column_name) for column_name in _AIRLOCK_LIFECYCLE_UPDATE_COLUMNS)
+        if COORDINATION_RUNTIME_CAPABILITY in capabilities
+        else frozenset()
+    )
     managed_tables = _managed_table_names(capabilities)
     expected_tables: dict[tuple, bool] = {}
     expected_columns: dict[tuple, bool] = {}
@@ -1020,8 +1108,14 @@ def _runtime_login_relation_expectations(
         expected_columns.update(
             {
                 (None, table_name, column_name, privilege): privilege in expected
-                or (privilege == "UPDATE" and (table_name, column_name) in graph_lock_columns)
-                for column_name in Base.metadata.tables[table_name].columns.keys()
+                or (
+                    privilege == "UPDATE"
+                    and (
+                        (table_name, column_name) in graph_lock_columns
+                        or (table_name, column_name) in airlock_update_columns
+                    )
+                )
+                for column_name in _expected_orm_table(table_name).columns.keys()
                 for privilege in _COLUMN_PRIVILEGES
             }
         )
@@ -1295,7 +1389,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "OR EXISTS (SELECT 1 FROM pg_proc AS proc "
                     "JOIN pg_namespace AS namespace ON namespace.oid = proc.pronamespace "
                     "WHERE namespace.nspname = current_schema() "
-                    "AND proc.proname = 'grac_v1_reject_mutation' "
+                    "AND proc.proname = ANY(:guard_functions) "
                     "AND proc.pronargs = 0 AND (proc.proowner = assumable.oid "
                     "OR has_function_privilege(assumable.oid, proc.oid, 'EXECUTE'))))) "
                     "FROM pg_roles AS login WHERE login.rolname = session_user"
@@ -1308,6 +1402,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "auth_tables": [AUTH_RUNTIME_TABLE, *TENANT_IDENTITY_TABLES],
                     "tables": managed_tables,
                     "sequence_tables": managed_tables,
+                    "guard_functions": list(_GUARD_FUNCTION_NAMES),
                 },
             ).scalar_one()
             if not restricted:

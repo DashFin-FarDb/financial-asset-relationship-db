@@ -144,8 +144,7 @@ def _drop_database(base_url: str, database_name: str) -> None:
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE datname = %s AND pid <> pg_backend_pid()",
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
                 (database_name,),
             )
             cursor.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database_name)))
@@ -170,7 +169,7 @@ def _create_runtime_login(base_url: str, login_name: str, capability_roles: tupl
         with connection.cursor() as cursor:
             cursor.execute(
                 sql.SQL(
-                    "CREATE ROLE {} LOGIN PASSWORD %s NOSUPERUSER NOCREATEDB " "NOCREATEROLE NOBYPASSRLS NOREPLICATION"
+                    "CREATE ROLE {} LOGIN PASSWORD %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION"
                 ).format(sql.Identifier(login_name)),
                 (password,),
             )
@@ -1283,9 +1282,9 @@ def _verify_resource_authority_concurrent_insert(
         assert isinstance(contender_pid, int)
 
         # Hold transaction A open until PostgreSQL confirms transaction B is blocked on A's PK lock.
-        assert _wait_for_pg_lock_contention(
-            target_url, holder_pid, contender_pid
-        ), "expected PostgreSQL lock contention between overlapping PK inserts"
+        assert _wait_for_pg_lock_contention(target_url, holder_pid, contender_pid), (
+            "expected PostgreSQL lock contention between overlapping PK inserts"
+        )
 
         conn_a.commit()
         committed = True
@@ -1650,7 +1649,7 @@ def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
     target_url = _database_url(base_url, database_name)
     full_manifest = load_and_validate_manifest()
     prefix_migrations = tuple(entry for entry in full_manifest.migrations if entry.timestamp < "20261215235900")
-    assert len(prefix_migrations) == len(full_manifest.migrations) - 3
+    assert len(prefix_migrations) == len(full_manifest.migrations) - 4
     prefix_manifest = replace(full_manifest, migrations=prefix_migrations)
 
     logical_targets = LOGICAL_TARGET_ORDER if profile == "combined" else (profile,)

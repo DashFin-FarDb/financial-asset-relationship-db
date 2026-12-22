@@ -45,12 +45,14 @@ _CATEGORY_ORDER = (
 _PUBLIC_FUNCTIONS: Mapping[str, tuple[tuple[str, str], ...]] = {
     "auth": (("fardb_tenant_identity_guard", ""), ("fardb_bound_account_guard", "")),
     "graph": (("grac_v1_reject_mutation", ""), ("fardb_verify_membership_v1", "")),
-    "coordination": (),
+    "coordination": (("fardb_airlock_staging_guard", ""), ("fardb_airlock_authority_guard", "")),
     "combined": (
         ("grac_v1_reject_mutation", ""),
         ("fardb_verify_membership_v1", ""),
         ("fardb_tenant_identity_guard", ""),
         ("fardb_bound_account_guard", ""),
+        ("fardb_airlock_staging_guard", ""),
+        ("fardb_airlock_authority_guard", ""),
     ),
 }
 _PROVIDER_SCHEMAS = frozenset(

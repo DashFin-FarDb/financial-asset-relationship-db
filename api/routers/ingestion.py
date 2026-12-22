@@ -1027,13 +1027,13 @@ def stage_airlock_item(
     """Stage a metadata-only item in the tenant-isolated ADR 0014 airlock staging store."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope, configured_key = resolve_staging_tenant_authority(
+    authority_scope, _ = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:create",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
-    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
+    staging_tenant = StagingTenantBinding(authority_scope)
     try:
         create_req = AirlockStagingCreate(
             tenant_id=verified_tenant,
@@ -1107,13 +1107,13 @@ def list_airlock_staging_items(
     """List ADR 0014 airlock staging items strictly scoped to the caller's verified tenant."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope, configured_key = resolve_staging_tenant_authority(
+    authority_scope, _ = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:list",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
-    verified_tenant = _require_scope_tenant_id(authority_scope)
-    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
+    _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(authority_scope)
     try:
         items, total = staging_repo.list_items(
             tenant_id=staging_tenant,
@@ -1142,13 +1142,13 @@ def get_airlock_staging_item(
     """Fetch one ADR 0014 airlock staging item strictly scoped to the caller's verified tenant."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope, configured_key = resolve_staging_tenant_authority(
+    authority_scope, _ = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:get",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
-    verified_tenant = _require_scope_tenant_id(authority_scope)
-    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
+    _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(authority_scope)
     try:
         item = staging_repo.get_item(tenant_id=staging_tenant, staging_id=staging_id)
     except Exception as exc:
@@ -1178,13 +1178,13 @@ def decide_airlock_staging_item(
         settings=get_settings(),
         request=request,
     )
-    authority_scope, configured_key = resolve_staging_tenant_authority(
+    authority_scope, _ = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:decision",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
-    verified_tenant = _require_scope_tenant_id(authority_scope)
-    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
+    _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(authority_scope)
     reviewer_role: AuthorityRole = "retractor" if payload.decision == "revoke" else "acceptor"
     reviewer_ctx = _authority_context(reviewer.username, reviewer_role, request)
     decision_handlers = {
@@ -1218,13 +1218,13 @@ def emit_airlock_staging_item(
     """Execute the idempotent two-step outbox handoff from ADR 0014 staging into GRAC ``Proposed``."""
     _apply_private_cache_headers(response)
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
-    authority_scope, configured_key = resolve_staging_tenant_authority(
+    authority_scope, _ = resolve_staging_tenant_authority(
         principal,
         classification_source="api:ingestion:staging:emit",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
-    verified_tenant = _require_scope_tenant_id(authority_scope)
-    staging_tenant = StagingTenantBinding(verified_tenant, configured_key)
+    _require_scope_tenant_id(authority_scope)
+    staging_tenant = StagingTenantBinding(authority_scope)
     proposer_ctx = _authority_context(authority_scope.principal_id, "proposer", request)
 
     def _build_proposal(item: AirlockStagingItem, target_assertion_id: str) -> AssertionProposal:
