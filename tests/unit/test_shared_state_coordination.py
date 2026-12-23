@@ -24,7 +24,6 @@ from api.idempotency import (
     fingerprint_request,
     rebuild_idempotency_store,
 )
-from api.ingestion_models import IngestionBatchResponse
 from api.routers import ingestion as ingestion_router_module
 from api.shared_state import (
     InMemorySharedKeyValueBackend,
