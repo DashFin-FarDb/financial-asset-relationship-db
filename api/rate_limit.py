@@ -22,9 +22,15 @@ from anyio import to_thread
 from fastapi import Request, Response, WebSocket
 
 # pylint: disable=import-error
+from limits.errors import StorageError  # type: ignore[import-not-found]
+from limits.storage import storage_from_string  # type: ignore[import-not-found]
+from limits.strategies import STRATEGIES  # type: ignore[import-not-found]
 from slowapi import Limiter  # type: ignore[import-not-found]
+from slowapi.errors import RateLimitExceeded  # type: ignore[import-not-found]
 from slowapi.util import get_remote_address  # type: ignore[import-not-found]
 from starlette.requests import HTTPConnection
+
+from .shared_state import SharedStateUnavailableError
 
 # pylint: enable=import-error
 
@@ -189,8 +195,11 @@ def get_client_ip(request: Request) -> str:
 
 def _require_shared_rate_limit_store() -> bool:
     """Return True when in-memory rate-limit storage must fail closed."""
-    raw = os.getenv("REQUIRE_SHARED_RATE_LIMIT_STORE", "false").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    for env_var in ("REQUIRE_SHARED_RATE_LIMIT_STORE", "REQUIRE_SHARED_STATE"):
+        raw = os.getenv(env_var, "false").strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+    return False
 
 
 def validate_rate_limit_storage_uri(uri: str) -> str:
@@ -234,7 +243,7 @@ def resolve_rate_limit_storage_uri() -> str:
     3. ``REDIS_URL``
     4. ``memory://`` fallback
     """
-    for env_name in ("RATE_LIMIT_STORAGE_URI", "UPSTASH_REDIS_URL", "REDIS_URL"):
+    for env_name in ("RATE_LIMIT_STORAGE_URI", "SHARED_STATE_REDIS_URL", "UPSTASH_REDIS_URL", "REDIS_URL"):
         candidate = (os.getenv(env_name) or "").strip()
         if candidate:
             return validate_rate_limit_storage_uri(candidate)
@@ -250,7 +259,39 @@ def resolve_default_rate_limits() -> list[str]:
 
 
 class NonBlockingLimiter(Limiter):
-    """SlowAPI Limiter that offloads storage I/O on async routes to a worker thread."""
+    """SlowAPI Limiter that offloads storage I/O on async routes and fails closed on storage outages."""
+
+    def reconfigure_storage(self, storage_uri: str, *, key_prefix: str | None = None) -> None:
+        """Reconfigure storage backend IN PLACE so all already-decorated routes use the new store."""
+        validated = validate_rate_limit_storage_uri(storage_uri)
+        opts: dict[str, Any] = dict(getattr(self, "_storage_options", {}) or {})
+        if classify_rate_limit_backend(validated) == "redis":
+            opts.setdefault("socket_connect_timeout", 2)
+            opts.setdefault("socket_timeout", 2)
+        else:
+            opts.pop("socket_connect_timeout", None)
+            opts.pop("socket_timeout", None)
+        self._storage_uri = validated
+        self._storage_options = opts
+        self._storage = storage_from_string(validated, **opts)
+        strategy = self._strategy or self.get_app_config("RATELIMIT_STRATEGY", "fixed-window")
+        self._limiter = STRATEGIES[strategy](self._storage)
+        self._storage_dead = False
+        self._swallow_errors = False
+        if key_prefix is not None:
+            self._key_prefix = key_prefix
+
+    def _checked_request_limit_fail_closed(self, request: Any, func: Any, in_middleware: bool) -> None:
+        try:
+            self._check_request_limit(request, func, in_middleware)
+        except RateLimitExceeded:
+            raise
+        except (StorageError, ConnectionError, TimeoutError, OSError) as exc:
+            raise SharedStateUnavailableError(f"Rate limit storage unavailable: {type(exc).__name__}") from exc
+        except Exception as exc:
+            if type(exc).__module__.startswith("redis"):
+                raise SharedStateUnavailableError(f"Rate limit storage unavailable: {type(exc).__name__}") from exc
+            raise
 
     def limit(
         self,
@@ -299,7 +340,7 @@ class NonBlockingLimiter(Limiter):
                             "starlette.requests.Request or starlette.websockets.WebSocket"
                         )
                     if self._auto_check and not getattr(request.state, "_rate_limiting_complete", False):
-                        await to_thread.run_sync(self._check_request_limit, request, func, False)
+                        await to_thread.run_sync(self._checked_request_limit_fail_closed, request, func, False)
                         request.state._rate_limiting_complete = True
                 response = await func(*args, **kwargs)
                 if self.enabled and isinstance(request, Request):
@@ -342,7 +383,9 @@ def build_limiter(
         key_func=get_client_ip,
         default_limits=limits,  # type: ignore[arg-type]
         storage_uri=resolved_storage,
+        storage_options={"socket_connect_timeout": 2, "socket_timeout": 2} if backend == "redis" else {},
         headers_enabled=False,
+        swallow_errors=False,
     )
 
 

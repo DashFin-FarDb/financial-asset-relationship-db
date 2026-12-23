@@ -18,6 +18,7 @@ from functools import partial
 from time import perf_counter
 from typing import Annotated, Any, NoReturn, cast
 
+from anyio import to_thread
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import text
 from sqlalchemy.engine import Engine, make_url
@@ -92,6 +93,7 @@ from ..idempotency import (
     IdempotencyConflictError,
     IdempotencyStoreSaturatedError,
     InvalidIdempotencyKeyError,
+    ReservationLeaseKeeper,
     fingerprint_request,
     normalize_idempotency_key,
     rebuild_idempotency_store,
@@ -627,6 +629,7 @@ async def _execute_rebuild_with_error_handling(
     tracking_state: dict[str, bool],
     on_complete: Callable[[GraphRebuildResponse], None] | None = None,
     on_abort: Callable[[], None] | None = None,
+    lease_keeper_factory: Callable[[], ReservationLeaseKeeper] | None = None,
 ) -> GraphRebuildResponse:
     """Execute rebuild within the worker executor and map expected and unexpected failures."""
     try:
@@ -638,6 +641,7 @@ async def _execute_rebuild_with_error_handling(
             tracking_state=tracking_state,
             on_complete=on_complete,
             on_abort=on_abort,
+            lease_keeper_factory=lease_keeper_factory,
         )
     except asyncio.CancelledError:
         # The background rebuild future is shielded; its done callback owns mark_idle()
@@ -732,6 +736,7 @@ def _begin_rebuild_idempotency_reservation(
             actor=actor,
             key=normalized_key,
             fingerprint=fingerprint,
+            response_model=GraphRebuildResponse,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
@@ -797,10 +802,13 @@ async def rebuild_graph(
     idempotency_actor = f"{tenant_ctx.tenant_id}:{user_ref}"
     reservation_id: str | None = None
     if normalized_key is not None:
-        is_replay, cached_response, reservation_id = _begin_rebuild_idempotency_reservation(
-            normalized_key=normalized_key,
-            actor=idempotency_actor,
-            fingerprint=request_fp,
+        is_replay, cached_response, reservation_id = await to_thread.run_sync(
+            partial(
+                _begin_rebuild_idempotency_reservation,
+                normalized_key=normalized_key,
+                actor=idempotency_actor,
+                fingerprint=request_fp,
+            )
         )
         if is_replay:
             return cast(GraphRebuildResponse, cached_response)
@@ -816,11 +824,14 @@ async def rebuild_graph(
         _log_rebuild_requested(user_ref=user_ref)
         rebuild_lock = _claim_rebuild_or_raise()
     except BaseException as exc:
-        _invoke_idempotency_callback_safe(
-            abort_idempotency,
-            action="abort",
-            user_ref=user_ref,
-            execution_id="pre-launch",
+        await to_thread.run_sync(
+            partial(
+                _invoke_idempotency_callback_safe,
+                abort_idempotency,
+                action="abort",
+                user_ref=user_ref,
+                execution_id="pre-launch",
+            )
         )
         if isinstance(exc, HTTPException) and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
@@ -829,6 +840,16 @@ async def rebuild_graph(
     # A mutable reference container to share execution and logging states across async frames
     tracking_state = {"audit_logged": False, "worker_launched": False}
     lock_acquired = False
+
+    def _make_lease_keeper() -> ReservationLeaseKeeper:
+        return ReservationLeaseKeeper(
+            rebuild_idempotency_store,
+            scope=_REBUILD_PATH,
+            actor=idempotency_actor,
+            key=normalized_key or "",
+            fingerprint=request_fp,
+            reservation_id=reservation_id if normalized_key is not None else None,
+        )
 
     try:
         await rebuild_lock.acquire()
@@ -843,27 +864,34 @@ async def rebuild_graph(
                 tracking_state=tracking_state,
                 on_complete=complete_idempotency,
                 on_abort=abort_idempotency,
+                lease_keeper_factory=_make_lease_keeper,
             )
-        # Once the shielded worker is launched, its done callback is the single
+        # Once the shielded worker is launched, the worker thread itself is the single
         # idempotency finalization owner; only complete inline when no worker ran.
         if not tracking_state["worker_launched"]:
-            _invoke_idempotency_callback_safe(
-                partial(complete_idempotency, response),
-                action="complete",
-                user_ref=user_ref,
-                execution_id="inline",
+            await to_thread.run_sync(
+                partial(
+                    _invoke_idempotency_callback_safe,
+                    partial(complete_idempotency, response),
+                    action="complete",
+                    user_ref=user_ref,
+                    execution_id="inline",
+                )
             )
         return response
     except BaseException:
         # Only abort immediately if the shielded worker was never launched; once in flight,
-        # the worker's done callback owns idempotency completion/abort so retries cannot
+        # the worker thread owns idempotency completion/abort so retries cannot
         # start a duplicate rebuild or lose the eventual result.
         if not tracking_state["worker_launched"]:
-            _invoke_idempotency_callback_safe(
-                abort_idempotency,
-                action="abort",
-                user_ref=user_ref,
-                execution_id="pre-launch",
+            await to_thread.run_sync(
+                partial(
+                    _invoke_idempotency_callback_safe,
+                    abort_idempotency,
+                    action="abort",
+                    user_ref=user_ref,
+                    execution_id="pre-launch",
+                )
             )
         raise
     finally:
@@ -871,6 +899,46 @@ async def rebuild_graph(
             rebuild_lock.release()
         else:
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
+
+
+def _execute_rebuild_worker_with_idempotency(
+    settings: GraphLifecycleSettings,
+    *,
+    user_ref: str,
+    execution_id: str,
+    complete_cb: Callable[[GraphRebuildResponse], None],
+    abort_cb: Callable[[], None],
+    lease_keeper_factory: Callable[[], ReservationLeaseKeeper] | None,
+) -> GraphRebuildResponse:
+    """Run sync rebuild and idempotency finalization inside the worker thread (off the event loop)."""
+    keeper_cm = lease_keeper_factory() if lease_keeper_factory is not None else None
+    try:
+        if keeper_cm is not None:
+            keeper_cm.__enter__()
+        try:
+            result = _perform_rebuild_and_persist_sync(settings, user_ref=user_ref, execution_id=execution_id)
+        except _DistributedLockLostError:
+            # Lock loss leaves commit outcome ambiguous; never auto-release the reservation.
+            raise
+        except BaseException:
+            _invoke_idempotency_callback_safe(
+                abort_cb,
+                action="abort",
+                user_ref=user_ref,
+                execution_id=execution_id,
+            )
+            raise
+    finally:
+        if keeper_cm is not None:
+            keeper_cm.__exit__(None, None, None)
+
+    _invoke_idempotency_callback_safe(
+        partial(complete_cb, result),
+        action="complete",
+        user_ref=user_ref,
+        execution_id=execution_id,
+    )
+    return result
 
 
 async def _run_rebuild_in_executor(
@@ -882,16 +950,25 @@ async def _run_rebuild_in_executor(
     tracking_state: dict[str, bool],
     on_complete: Callable[[GraphRebuildResponse], None] | None = None,
     on_abort: Callable[[], None] | None = None,
+    lease_keeper_factory: Callable[[], ReservationLeaseKeeper] | None = None,
 ) -> GraphRebuildResponse:
-    """Run rebuild work in the dedicated executor."""
+    """Run rebuild work in the dedicated executor with worker-owned lease renewal and off-loop finalization."""
     from uuid import uuid4
 
     execution_id = str(uuid4())
     ctx = contextvars.copy_context()
+    complete_cb = on_complete or _noop_complete
+    abort_cb = on_abort or _noop_abort
 
     def rebuild_with_context() -> GraphRebuildResponse:
-        """Run the sync rebuild function within the captured context."""
-        return _perform_rebuild_and_persist_sync(settings, user_ref=user_ref, execution_id=execution_id)
+        return _execute_rebuild_worker_with_idempotency(
+            settings,
+            user_ref=user_ref,
+            execution_id=execution_id,
+            complete_cb=complete_cb,
+            abort_cb=abort_cb,
+            lease_keeper_factory=lease_keeper_factory,
+        )
 
     try:
         future = cast(
@@ -914,12 +991,10 @@ async def _run_rebuild_in_executor(
         tracking_state["audit_logged"] = True
         raise
 
-    complete_cb = on_complete or _noop_complete
-    abort_cb = on_abort or _noop_abort
     finalized = False
 
     def on_done(done_future: asyncio.Future[GraphRebuildResponse]) -> None:
-        """Finalize rebuild state, idempotency ownership, and outcome audit logs once."""
+        """Finalize rebuild runtime state and outcome audit logs once (no blocking Redis I/O on loop)."""
         nonlocal finalized
         if finalized:
             return
@@ -939,12 +1014,6 @@ async def _run_rebuild_in_executor(
             RebuildCancelledError,
             asyncio.CancelledError,
         ) as exc:
-            _invoke_idempotency_callback_safe(
-                abort_cb,
-                action="abort",
-                user_ref=user_ref,
-                execution_id=execution_id,
-            )
             if isinstance(_unwrap_rebuild_error(exc), _DistributedLockAcquisitionError):
                 _REBUILD_RUNTIME.clear_busy_after_contention()
                 _log_rebuild_rejected(user_ref=user_ref)
@@ -960,12 +1029,6 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except _DistributedLockLostError as exc:
-            _invoke_idempotency_callback_safe(
-                abort_cb,
-                action="abort",
-                user_ref=user_ref,
-                execution_id=execution_id,
-            )
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             _log_rebuild_failed(
                 user_ref=user_ref,
@@ -977,12 +1040,6 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except Exception as exc:
-            _invoke_idempotency_callback_safe(
-                abort_cb,
-                action="abort",
-                user_ref=user_ref,
-                execution_id=execution_id,
-            )
             _log_unexpected_rebuild_exception(user_ref=user_ref, exc=exc)
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             _log_rebuild_failed(
@@ -995,21 +1052,9 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except BaseException:
-            _invoke_idempotency_callback_safe(
-                abort_cb,
-                action="abort",
-                user_ref=user_ref,
-                execution_id=execution_id,
-            )
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             raise
 
-        _invoke_idempotency_callback_safe(
-            partial(complete_cb, response),
-            action="complete",
-            user_ref=user_ref,
-            execution_id=execution_id,
-        )
         _REBUILD_RUNTIME.mark_idle(succeeded=True)
         _log_rebuild_succeeded(
             user_ref=user_ref,
