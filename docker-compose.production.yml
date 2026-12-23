@@ -24,6 +24,11 @@ services:
       # Migrate existing data manually to the docker volume before deployment to avoid data loss.
       - DATABASE_URL=${DATABASE_URL:-sqlite:////data/fardb.db}
       - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:-sqlite:////data/fardb.db}
+      - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:-}
+      - FARDB_TENANT_AUTH_DATABASE_URL=${FARDB_TENANT_AUTH_DATABASE_URL:-}
+      - FARDB_TENANT_CUSTODY_JOURNAL_DIR=${FARDB_TENANT_CUSTODY_JOURNAL_DIR:-}
+      - FARDB_TENANT_CUSTODY_PUBLIC_KEY=${FARDB_TENANT_CUSTODY_PUBLIC_KEY:-}
+      - FARDB_TENANT_CUSTODY_OPENSSL=${FARDB_TENANT_CUSTODY_OPENSSL:-}
       - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required}
       # Runtime operator identity only. Initial credential provisioning is a separate
       # `python -m scripts.migrate_database` operator action; do not expose its password here.
@@ -67,6 +72,10 @@ services:
       - DATABASE_URL=${DATABASE_URL:-sqlite:////data/fardb.db}
       - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:-sqlite:////data/fardb.db}
       - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:-}
+      - FARDB_TENANT_AUTH_DATABASE_URL=${FARDB_TENANT_AUTH_DATABASE_URL:-}
+      - FARDB_TENANT_CUSTODY_JOURNAL_DIR=${FARDB_TENANT_CUSTODY_JOURNAL_DIR:-}
+      - FARDB_TENANT_CUSTODY_PUBLIC_KEY=${FARDB_TENANT_CUSTODY_PUBLIC_KEY:-}
+      - FARDB_TENANT_CUSTODY_OPENSSL=${FARDB_TENANT_CUSTODY_OPENSSL:-}
       - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required}
       - ADMIN_USERNAME=${ADMIN_USERNAME:?ADMIN_USERNAME is required for migration}
       # Operator-only credential. It is intentionally absent from the API service.

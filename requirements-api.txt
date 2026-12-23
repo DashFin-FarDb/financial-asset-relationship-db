@@ -31,6 +31,7 @@ mcp>=1.30.0,<2.0.0  # >=1.9.4 for DoS fix, >=1.23.0 for DNS rebinding protection
 fastmcp>=3.4.7,<4.0.0
 
 # Auth / rate-limiting dependencies
+cryptography>=46.0.0  # Direct Ed25519 custody-journal signature verification
 PyJWT>=2.13.0  # CVE-2026-48526 / GHSA-xgmm-8j9v-c9wx security floor
 passlib[bcrypt]>=1.7.4
 slowapi==0.1.10  # Pin the tested FastAPI included-router rate-limit adapter helpers.
