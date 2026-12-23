@@ -330,6 +330,39 @@ def test_promotion_workflows_activate_required_target_identity_distinctly() -> N
         assert 'if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]' in raw
 
 
+def test_staging_promotion_enforces_secret_free_trust_boundary() -> None:
+    """Staging promotion verifies candidate SHA/lineage secret-free before any privileged step."""
+    import yaml  # type: ignore[import-untyped]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    raw = (repo_root / ".github/workflows/staging-promotion.yml").read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw)
+    assert isinstance(parsed, dict)
+    jobs = parsed["jobs"]
+    assert "validate-candidate" in jobs
+    validate_job = jobs["validate-candidate"]
+    assert "environment" not in validate_job
+    assert "secrets." not in yaml.safe_dump(validate_job)
+
+    promo_job = jobs["promotion-gate"]
+    assert promo_job["needs"] == "validate-candidate"
+    # Privileged job must never check out candidate-controlled ref or install candidate requirements.txt.
+    assert "ref: ${{ inputs.candidate_sha }}" not in raw
+    assert "pip install -r requirements.txt" not in raw
+    # Candidate commit identity is separated from the subsequent evidence record on the trusted controller.
+    assert 'git show "${CANDIDATE_SHA}:${EVIDENCE_FILE}"' not in raw
+    assert 'git cat-file -e "${CANDIDATE_SHA}:${EVIDENCE_FILE}"' not in raw
+    assert 'if [ ! -f "$EVIDENCE_FILE" ]; then' in raw
+    assert "^[1-9][0-9]*$" in raw
+    assert '--expected-base-url "$HOSTED_READINESS_BASE_URL"' in raw
+    assert 'if [ -n "$BASE_URL_INPUT" ] && [ "$BASE_URL_INPUT" != "$HOSTED_READINESS_BASE_URL" ]' in raw
+    # Evidence verification step must not receive DB secrets (credential segregation).
+    evidence_step = next(s for s in promo_job["steps"] if s.get("id") == "evidence_verify")
+    assert "DATABASE_URL" not in evidence_step.get("env", {})
+    assert "ASSET_GRAPH_DATABASE_URL" not in evidence_step.get("env", {})
+    assert "COORDINATION_DATABASE_URL" not in evidence_step.get("env", {})
+
+
 def test_target_identity_rejects_short_sha_mismatches_and_foreign_repo() -> None:
     """Short SHAs, mismatched commit/env/URL, and foreign-repo run URLs fail closed."""
     missing_short: list[str] = []
