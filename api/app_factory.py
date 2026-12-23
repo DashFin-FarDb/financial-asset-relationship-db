@@ -1007,10 +1007,10 @@ async def _slo_evaluation_loop() -> None:
 
 
 def _openapi_urls_for_environment() -> tuple[str | None, str | None, str | None]:
-    """Disable OpenAPI/Swagger/ReDoc endpoints in production unless explicitly enabled."""
+    """Disable OpenAPI/Swagger/ReDoc endpoints in staging and production unless explicitly enabled."""
     env = os.getenv("ENV", "development").strip().lower()
     explicit_enable = os.getenv("ENABLE_OPENAPI_DOCS", "").strip().lower() in {"1", "true", "yes"}
-    if env == "production" and not explicit_enable:
+    if env in {"production", "staging"} and not explicit_enable:
         return None, None, None
     return "/docs", "/redoc", "/openapi.json"
 
