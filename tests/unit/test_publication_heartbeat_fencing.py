@@ -366,7 +366,7 @@ def test_heartbeat_quiesce_timeout_defers_cleanup_and_blocks_post_refresh_db_wor
     refresh_entered = threading.Event()
     release_refresh = threading.Event()
     cleanup_done = threading.Event()
-    cleanup_calls = 0
+    cleanup_order: list[str] = []
     session_calls = 0
 
     class _BlockingLock:
@@ -382,15 +382,24 @@ def test_heartbeat_quiesce_timeout_defers_cleanup_and_blocks_post_refresh_db_wor
         session_calls += 1
         raise AssertionError("session_factory must never be called after stop_event is set")
 
-    def _cleanup() -> None:
-        nonlocal cleanup_calls
-        cleanup_calls += 1
+    def _failing_step() -> None:
+        cleanup_order.append("step1_fail")
+        raise RuntimeError("lock_release_boom")
+
+    def _surviving_step() -> None:
+        cleanup_order.append("step2_ok")
         cleanup_done.set()
 
-    deferred = graph_admin._DeferredResourceCleanup(_cleanup)
+    deferred = graph_admin._DeferredResourceCleanup(
+        (
+            ("step1", _failing_step),
+            ("step2", _surviving_step),
+        )
+    )
     stop_event = threading.Event()
     started_event = threading.Event()
     stopped_event = threading.Event()
+    deadline_ref: list[float | None] = [None]
 
     with graph_admin._orchestrate_heartbeat(
         _counting_session_factory,
@@ -401,25 +410,226 @@ def test_heartbeat_quiesce_timeout_defers_cleanup_and_blocks_post_refresh_db_wor
         stop_event=stop_event,
         started_event=started_event,
         stopped_event=stopped_event,
-        quiesce_timeout_seconds=0.05,
-        on_quiesce_timeout=deferred.mark_quiesce_timeout,
-        on_keeper_exit=deferred.on_keeper_exit,
+        quiesce_timeout_seconds=0.5,
+        quiesce_deadline_ref=deadline_ref,
+        cleanup_coordinator=deferred,
     ) as (lock_lost, _cancel_event):
         assert refresh_entered.wait(timeout=5.0)
+        # First quiesce deadline elapses inside _quiesce_heartbeat (blocking publication).
+        with pytest.raises(graph_admin._DistributedLockLostError):
+            graph_admin._quiesce_heartbeat(
+                stop_event,
+                started_event,
+                stopped_event,
+                timeout_seconds=0.05,
+                deadline_ref=deadline_ref,
+            )
+        exit_start = time.monotonic()
+
+    # Orchestrator finally must NOT sleep a second 0.5s full timeout since first deadline already elapsed.
+    assert (time.monotonic() - exit_start) < 0.35
 
     # Quiesce timed out while keeper is still blocked inside refresh():
     # lock_lost is set, and outer finally must NOT release/dispose while keeper is alive.
     assert lock_lost.is_set()
     assert deferred.run_if_quiesced() is False
-    assert cleanup_calls == 0
+    assert cleanup_order == []
     assert not stopped_event.is_set()
 
-    # Unblock refresh() -> keeper checks stop_event, skips session_factory, and runs deferred cleanup once.
+    # Unblock refresh() -> keeper checks stop_event, skips session_factory, and runs all deferred cleanup steps once.
     release_refresh.set()
     assert stopped_event.wait(timeout=5.0)
     assert cleanup_done.wait(timeout=5.0)
     assert session_calls == 0
-    assert cleanup_calls == 1
+    assert cleanup_order == ["step1_fail", "step2_ok"]
     # Repeated run_if_quiesced is an idempotent no-op.
     assert deferred.run_if_quiesced() is False
-    assert cleanup_calls == 1
+    assert cleanup_order == ["step1_fail", "step2_ok"]
+
+
+def test_deferred_cleanup_both_handoff_race_orderings_execute_exactly_once() -> None:
+    """Verify both orderings of keeper exit vs outer finally execute cleanup steps exactly once."""
+    # Ordering A: outer finally runs first (defers to keeper), then keeper exits and executes cleanup.
+    calls_a: list[str] = []
+    coord_a = graph_admin._DeferredResourceCleanup((("s1", lambda: calls_a.append("s1")),))
+    coord_a.mark_quiesce_timeout()
+    assert coord_a.run_if_quiesced() is False
+    assert calls_a == []
+    coord_a.on_keeper_exit()
+    assert calls_a == ["s1"]
+    assert coord_a.run_if_quiesced() is False
+    coord_a.on_keeper_exit()
+    assert calls_a == ["s1"]
+
+    # Ordering B: keeper exits between join() timeout and outer finally -> outer finally executes synchronously.
+    calls_b: list[str] = []
+    coord_b = graph_admin._DeferredResourceCleanup(
+        (
+            ("s1_boom", lambda: (_ for _ in ()).throw(RuntimeError("boom"))),
+            ("s2_ok", lambda: calls_b.append("s2")),
+        )
+    )
+    coord_b.mark_quiesce_timeout()
+    coord_b.on_keeper_exit()
+    assert calls_b == []
+    assert coord_b.run_if_quiesced() is True
+    assert calls_b == ["s2"]
+    assert coord_b.run_if_quiesced() is False
+    assert calls_b == ["s2"]
+
+
+def test_heartbeat_quiesce_timeout_blocked_postgresql_refresh() -> None:
+    """Qualify quiesce timeout against an actual PostgreSQL FOR UPDATE blocked refresh (PG 15 & 16)."""
+    import os
+    from urllib.parse import urlparse
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from src.data.db_models import Base, RebuildJobORM, RebuildJobStatus
+    from src.data.repository import session_scope
+
+    pg_url = os.getenv("FARDB_OBJ6_DISPOSABLE_PG_URL", "").strip()
+    if not pg_url or os.getenv("FARDB_OBJ6_DISPOSABLE_PG_OPT_IN", "").strip() != "1":
+        pytest.skip("Set FARDB_OBJ6_DISPOSABLE_PG_URL and FARDB_OBJ6_DISPOSABLE_PG_OPT_IN=1 for PG qualification")
+    parsed_host = (urlparse(pg_url).hostname or "").strip().lower()
+    if parsed_host not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError(f"Refusing non-loopback PostgreSQL host: {parsed_host!r}")
+
+    engine = create_engine_from_url(pg_url)
+    Base.metadata.create_all(engine)
+    session_factory = create_session_factory(engine)
+    lock_name = f"obj6_blocked_pg_{uuid4().hex[:10]}"
+    job_id = f"job-pg-{uuid4().hex[:10]}"
+    exec_id = f"exec-pg-{uuid4().hex[:10]}"
+
+    cleanup_events: list[str] = []
+    cleanup_done = threading.Event()
+    blocker_holding = threading.Event()
+    release_blocker = threading.Event()
+
+    dist_lock = DistributedLock(
+        session_factory=session_factory,
+        lock_name=lock_name,
+        ttl_seconds=30,
+        holder_id=f"worker-pg-{uuid4().hex[:8]}",
+    )
+    assert bool(dist_lock.acquire()) is True
+
+    initial_hb = datetime.now(UTC) - timedelta(seconds=10)
+    with session_scope(session_factory) as s:
+        s.add(
+            RebuildJobORM(
+                job_id=job_id,
+                execution_id=exec_id,
+                tenant_id="tenant-pg-qual",
+                requested_by="admin",
+                status=RebuildJobStatus.RUNNING,
+                active_worker_id=dist_lock.holder_id,
+                last_heartbeat_at=initial_hb,
+                created_at=initial_hb,
+                updated_at=initial_hb,
+            )
+        )
+
+    def _row_blocker() -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                text("SELECT lock_name FROM distributed_locks WHERE lock_name = :name FOR UPDATE"),
+                {"name": lock_name},
+            )
+            blocker_holding.set()
+            assert release_blocker.wait(timeout=10.0)
+
+    blocker_thread = threading.Thread(target=_row_blocker, daemon=True)
+    blocker_thread.start()
+    assert blocker_holding.wait(timeout=5.0)
+
+    def _release_lock() -> None:
+        dist_lock.release()
+        cleanup_events.append("lock_released")
+
+    def _dispose_engine() -> None:
+        cleanup_events.append("engine_disposed")
+        cleanup_done.set()
+
+    deferred = graph_admin._DeferredResourceCleanup(
+        (
+            ("release_lock", _release_lock),
+            ("dispose_engine", _dispose_engine),
+        )
+    )
+    stop_event = threading.Event()
+    started_event = threading.Event()
+    stopped_event = threading.Event()
+    deadline_ref: list[float | None] = [None]
+
+    try:
+        with graph_admin._orchestrate_heartbeat(
+            session_factory,
+            dist_lock,
+            job_id,
+            exec_id,
+            lock_ttl=1,
+            stop_event=stop_event,
+            started_event=started_event,
+            stopped_event=stopped_event,
+            quiesce_timeout_seconds=1.0,
+            quiesce_deadline_ref=deadline_ref,
+            cleanup_coordinator=deferred,
+        ) as (lock_lost, _cancel_event):
+            # Wait until heartbeat keeper enters dist_lock.refresh() and blocks on PG FOR UPDATE lock.
+            deadline = time.monotonic() + 5.0
+            blocked_in_pg = False
+            while time.monotonic() < deadline:
+                with engine.connect() as probe:
+                    waiting = probe.execute(
+                        text(
+                            "SELECT COUNT(*) FROM pg_stat_activity "
+                            "WHERE wait_event_type = 'Lock' AND query LIKE '%distributed_locks%'"
+                        )
+                    ).scalar_one()
+                    if int(waiting) >= 1:
+                        blocked_in_pg = True
+                        break
+                time.sleep(0.05)
+            assert blocked_in_pg, "Expected heartbeat keeper refresh to block on PostgreSQL FOR UPDATE row lock"
+
+            with pytest.raises(graph_admin._DistributedLockLostError):
+                graph_admin._quiesce_heartbeat(
+                    stop_event,
+                    started_event,
+                    stopped_event,
+                    timeout_seconds=0.15,
+                    deadline_ref=deadline_ref,
+                )
+            exit_started = time.monotonic()
+
+        # No second full quiesce wait after first deadline elapsed.
+        assert (time.monotonic() - exit_started) < 0.4
+        assert lock_lost.is_set()
+        assert deferred.run_if_quiesced() is False
+        assert cleanup_events == []
+        assert not stopped_event.is_set()
+
+        # Release PG row lock -> blocked refresh finishes, skips heartbeat DB write, runs deferred cleanup once.
+        release_blocker.set()
+        blocker_thread.join(timeout=5.0)
+        assert stopped_event.wait(timeout=5.0)
+        assert cleanup_done.wait(timeout=5.0)
+        assert cleanup_events == ["lock_released", "engine_disposed"]
+
+        with session_scope(session_factory) as s_verify:
+            job_after = s_verify.get(RebuildJobORM, job_id)
+            assert job_after is not None
+            # Heartbeat timestamp was NOT updated after stop_event was set.
+            assert job_after.last_heartbeat_at == initial_hb
+            lock_after = s_verify.get(DistributedLockORM, lock_name)
+            assert lock_after is None
+    finally:
+        release_blocker.set()
+        blocker_thread.join(timeout=5.0)
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM rebuild_jobs WHERE job_id = :jid"), {"jid": job_id})
+            conn.execute(text("DELETE FROM distributed_locks WHERE lock_name = :name"), {"name": lock_name})
+        engine.dispose()

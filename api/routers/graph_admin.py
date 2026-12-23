@@ -9,7 +9,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
@@ -1160,7 +1160,18 @@ def _heartbeat_keeper(
         if stopped_event is not None:
             stopped_event.set()
         if on_exit is not None:
-            on_exit()
+            try:
+                on_exit()
+            except Exception as exit_exc:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    ObservabilityEvent(
+                        event="rebuild_heartbeat_exit_callback_failed",
+                        message=(f"Heartbeat keeper exit callback failed for job {job_id}: {type(exit_exc).__name__}."),
+                        metadata={"job_id": job_id, "error": type(exit_exc).__name__},
+                    ),
+                )
 
 
 def _is_job_cancel_requested(
@@ -1347,6 +1358,7 @@ def _quiesce_heartbeat(
     stopped_event: threading.Event,
     *,
     timeout_seconds: float = 5.0,
+    deadline_ref: list[float | None] | None = None,
 ) -> None:
     """Stop the background heartbeat thread before transactional publication fencing.
 
@@ -1356,20 +1368,45 @@ def _quiesce_heartbeat(
     stop_event.set()
     if not started_event.is_set():
         return
-    if not stopped_event.wait(timeout=timeout_seconds):
+    now = time.monotonic()
+    if deadline_ref is not None:
+        deadline = deadline_ref[0]
+        if deadline is None:
+            deadline = now + timeout_seconds
+            deadline_ref[0] = deadline
+        remaining = max(0.0, deadline - now)
+    else:
+        remaining = timeout_seconds
+    if not stopped_event.wait(timeout=remaining):
         raise _DistributedLockLostError("Heartbeat keeper did not quiesce before publication")
 
 
 class _DeferredResourceCleanup:
     """Coordinate single-owner lock release and engine disposal across heartbeat quiesce timeout."""
 
-    def __init__(self, cleanup_fn: Callable[[], None]) -> None:
-        self._cleanup_fn = cleanup_fn
+    def __init__(self, cleanup_steps: Sequence[tuple[str, Callable[[], None]]]) -> None:
+        self._cleanup_steps = tuple(cleanup_steps)
         self._lock = threading.Lock()
         self._keeper_alive_on_timeout = False
         self._keeper_exited = False
         self._deferred_to_keeper = False
         self._cleaned_up = False
+
+    def _execute_cleanup_steps(self) -> None:
+        """Run every cleanup step independently so one failure cannot suppress remaining steps."""
+        for step_name, step_fn in self._cleanup_steps:
+            try:
+                step_fn()
+            except Exception as exc:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    ObservabilityEvent(
+                        event="rebuild_deferred_cleanup_step_failed",
+                        message=f"Deferred cleanup step '{step_name}' failed: {type(exc).__name__}",
+                        metadata={"step": step_name, "error": type(exc).__name__},
+                    ),
+                )
 
     def mark_quiesce_timeout(self) -> None:
         """Record that the heartbeat keeper was still alive when quiesce timed out."""
@@ -1388,7 +1425,7 @@ class _DeferredResourceCleanup:
             self._cleaned_up = True
             should_run = True
         if should_run:
-            self._cleanup_fn()
+            self._execute_cleanup_steps()
         return should_run
 
     def on_keeper_exit(self) -> None:
@@ -1400,7 +1437,7 @@ class _DeferredResourceCleanup:
                 self._cleaned_up = True
                 should_run = True
         if should_run:
-            self._cleanup_fn()
+            self._execute_cleanup_steps()
 
 
 @contextmanager
@@ -1415,8 +1452,8 @@ def _orchestrate_heartbeat(
     started_event: threading.Event | None = None,
     stopped_event: threading.Event | None = None,
     quiesce_timeout_seconds: float = 5.0,
-    on_quiesce_timeout: Callable[[], None] | None = None,
-    on_keeper_exit: Callable[[], None] | None = None,
+    quiesce_deadline_ref: list[float | None] | None = None,
+    cleanup_coordinator: _DeferredResourceCleanup | None = None,
 ) -> Generator[tuple[threading.Event, threading.Event], None, None]:
     """Context manager to cleanly scope background heartbeat tracking threads.
 
@@ -1441,7 +1478,7 @@ def _orchestrate_heartbeat(
             "cancel_event": cancel_requested,
             "interval_seconds": heartbeat_interval,
             "stopped_event": stopped_event,
-            "on_exit": on_keeper_exit,
+            "on_exit": cleanup_coordinator.on_keeper_exit if cleanup_coordinator is not None else None,
         },
         daemon=True,
         name=f"heartbeat-keeper-{job_id}",
@@ -1454,11 +1491,16 @@ def _orchestrate_heartbeat(
     finally:
         stop_heartbeat.set()
         if heartbeat_thread.is_alive():
-            heartbeat_thread.join(timeout=quiesce_timeout_seconds)
+            if quiesce_deadline_ref is not None and quiesce_deadline_ref[0] is not None:
+                join_timeout = max(0.0, quiesce_deadline_ref[0] - time.monotonic())
+            else:
+                join_timeout = quiesce_timeout_seconds
+            if join_timeout > 0.0:
+                heartbeat_thread.join(timeout=join_timeout)
         if heartbeat_thread.is_alive() or (stopped_event is not None and not stopped_event.is_set()):
             lock_lost.set()
-            if on_quiesce_timeout is not None:
-                on_quiesce_timeout()
+            if cleanup_coordinator is not None:
+                cleanup_coordinator.mark_quiesce_timeout()
             log_event(
                 logger,
                 logging.ERROR,
@@ -1736,20 +1778,27 @@ def _perform_rebuild_and_persist_sync(
     dist_lock: DistributedLock | None = None
     lock_acquired = False
 
-    def _cleanup_resources() -> None:
-        _release_rebuild_lock_safe(dist_lock, lock_acquired)
-        _dispose_rebuild_engine_safe(
-            coordination_engine,
-            event="rebuild_coordination_engine_dispose_failed",
-            message="Failed to dispose coordination database engine",
+    deferred_cleanup = _DeferredResourceCleanup(
+        (
+            ("release_rebuild_lock", lambda: _release_rebuild_lock_safe(dist_lock, lock_acquired)),
+            (
+                "dispose_coordination_engine",
+                lambda: _dispose_rebuild_engine_safe(
+                    coordination_engine,
+                    event="rebuild_coordination_engine_dispose_failed",
+                    message="Failed to dispose coordination database engine",
+                ),
+            ),
+            (
+                "dispose_domain_engine",
+                lambda: _dispose_rebuild_engine_safe(
+                    domain_engine,
+                    event="rebuild_domain_engine_dispose_failed",
+                    message="Failed to dispose domain database engine",
+                ),
+            ),
         )
-        _dispose_rebuild_engine_safe(
-            domain_engine,
-            event="rebuild_domain_engine_dispose_failed",
-            message="Failed to dispose domain database engine",
-        )
-
-    deferred_cleanup = _DeferredResourceCleanup(_cleanup_resources)
+    )
 
     try:
         lock_ttl = min(settings.rebuild_lock_ttl_seconds, 300)
@@ -1779,6 +1828,7 @@ def _perform_rebuild_and_persist_sync(
         stop_heartbeat = threading.Event()
         heartbeat_started = threading.Event()
         heartbeat_stopped = threading.Event()
+        quiesce_deadline_ref: list[float | None] = [None]
         with _orchestrate_heartbeat(
             domain_session_factory,
             dist_lock,
@@ -1788,8 +1838,8 @@ def _perform_rebuild_and_persist_sync(
             stop_event=stop_heartbeat,
             started_event=heartbeat_started,
             stopped_event=heartbeat_stopped,
-            on_quiesce_timeout=deferred_cleanup.mark_quiesce_timeout,
-            on_keeper_exit=deferred_cleanup.on_keeper_exit,
+            quiesce_deadline_ref=quiesce_deadline_ref,
+            cleanup_coordinator=deferred_cleanup,
         ) as (lock_lost, cancel_event):
             return _run_rebuild_pipeline(
                 domain_session_factory,
@@ -1810,6 +1860,7 @@ def _perform_rebuild_and_persist_sync(
                     stop_heartbeat,
                     heartbeat_started,
                     heartbeat_stopped,
+                    deadline_ref=quiesce_deadline_ref,
                 ),
             )
 
