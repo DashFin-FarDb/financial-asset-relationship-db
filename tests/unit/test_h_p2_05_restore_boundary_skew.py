@@ -14,7 +14,7 @@ from scripts.check_restore_boundary_skew import (
     main,
 )
 from src.data.database import create_engine_from_url, create_session_factory, init_db
-from src.data.db_models import DistributedLockORM, RebuildJobORM, RebuildJobStatus
+from src.data.db_models import AssetORM, DistributedLockORM, RebuildJobORM, RebuildJobStatus
 
 UTC = timezone.utc
 
@@ -152,3 +152,59 @@ def test_missing_graph_url_returns_usage_error(monkeypatch) -> None:
     monkeypatch.delenv("ASSET_GRAPH_DATABASE_URL", raising=False)
     monkeypatch.delenv("COORDINATION_DATABASE_URL", raising=False)
     assert main([]) == USAGE_ERROR
+
+
+def test_post_restore_stranded_cancel_requested_job_and_published_graph_gate(tmp_path: Path) -> None:
+    """Stranded CANCEL_REQUESTED jobs and missing published graph snapshots fail closed after restore."""
+    graph_url = _init_sqlite(tmp_path / "graph_dr.db")
+    coord_url = _init_sqlite(tmp_path / "coord_dr.db")
+    now = datetime.now(UTC)
+
+    g_eng = create_engine_from_url(graph_url)
+    with create_session_factory(g_eng)() as session:
+        session.add(
+            RebuildJobORM(
+                job_id="job-cancel-stranded",
+                requested_by="op",
+                status=RebuildJobStatus.CANCEL_REQUESTED.value,
+                active_worker_id="worker-dead",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.commit()
+    g_eng.dispose()
+
+    report = evaluate_restore_boundary_skew(graph_url, coord_url, require_published_graph=True, now=now)
+    assert report.status == "FAIL"
+    assert report.cancel_requested_jobs_count == 1
+    assert any(r.startswith("post_restore_cancel_requested_jobs_present:1") for r in report.reasons)
+    assert "restored_graph_missing_assets" in report.reasons
+    assert "restored_graph_missing_succeeded_rebuild" in report.reasons
+
+    # Populate a valid restored graph snapshot and resolve the stranded job -> PASS.
+    g_eng = create_engine_from_url(graph_url)
+    with create_session_factory(g_eng)() as session:
+        job = session.get(RebuildJobORM, "job-cancel-stranded")
+        assert job is not None
+        job.status = RebuildJobStatus.SUCCEEDED.value
+        job.active_worker_id = None
+        session.add(
+            AssetORM(
+                id="ASSET_DR_1",
+                symbol="DR1",
+                name="DR Test Asset",
+                asset_class="equity",
+                sector="Technology",
+                price=100.0,
+                currency="USD",
+            )
+        )
+        session.commit()
+    g_eng.dispose()
+
+    clean = evaluate_restore_boundary_skew(graph_url, coord_url, require_published_graph=True, now=now)
+    assert clean.status == "PASS"
+    assert clean.cancel_requested_jobs_count == 0
+    assert clean.persisted_assets_count == 1
+    assert clean.succeeded_jobs_count == 1

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1815,3 +1816,80 @@ def evaluate_profile_drift(
         legacy_count,
         helper_count,
     )
+
+
+_PG_DUMP_ARRAY_CAST_RE = re.compile(r"ARRAY\[((?:\('[^']*'::character varying\)::text(?:,\s*)?)+)\]")
+_PG_DUMP_ARRAY_ELEM_RE = re.compile(r"\(('[^']*'::character varying)\)::text")
+_PG_DUMP_STRENGTH_PARENS_PREFIX = "CHECK ((((length((strength)::text) >= 1) AND (length((strength)::text) <= 32)) AND "
+_PG_DUMP_STRENGTH_PARENS_CANON = "CHECK (((length((strength)::text) >= 1) AND (length((strength)::text) <= 32) AND "
+
+
+def _rewrite_pg_dump_array_cast(match: re.Match[str]) -> str:
+    """Normalize pg_dump-rewritten ARRAY elements without using backslashes inside f-strings (Python 3.10+ safe)."""
+    inner = _PG_DUMP_ARRAY_ELEM_RE.sub(r"\1", match.group(1))
+    return f"(ARRAY[{inner}])::text[]"
+
+
+def canonicalize_check_constraint_roundtrip(definition: str) -> str:
+    """Canonicalize only the two verified PostgreSQL pg_dump/pg_restore CHECK deparser round-trips.
+
+    Preserves every literal, column, operator, and predicate; any semantic constraint drift
+    continues to produce a distinct definition and fail parity.
+    """
+    normalized = _PG_DUMP_ARRAY_CAST_RE.sub(_rewrite_pg_dump_array_cast, definition)
+    if normalized.startswith(_PG_DUMP_STRENGTH_PARENS_PREFIX):
+        normalized = _PG_DUMP_STRENGTH_PARENS_CANON + normalized[len(_PG_DUMP_STRENGTH_PARENS_PREFIX) :]
+    return normalized
+
+
+def normalize_logical_restore_catalog(
+    document: dict[str, object],
+    *,
+    owner_role: str = "postgres",
+) -> dict[str, object]:
+    """Return a deep-copied catalog normalized strictly for verified pg_dump/pg_restore round-trip parity.
+
+    Leaves ``normalized_managed_catalog`` and frozen ledger-profile digests unchanged.
+    """
+    copied: dict[str, object] = json.loads(json.dumps(document))
+    constraints = copied.get("constraints")
+    if isinstance(constraints, list):
+        for row in constraints:
+            if isinstance(row, dict) and row.get("constraint_type") == "c" and isinstance(row.get("definition"), str):
+                row["definition"] = canonicalize_check_constraint_roundtrip(row["definition"])
+
+    owner_default_acl = [f"{owner_role}=rwU/{owner_role}"]
+    sequences = copied.get("sequences")
+    if isinstance(sequences, list):
+        for row in sequences:
+            if isinstance(row, dict) and row.get("acl") == owner_default_acl:
+                row["acl"] = []
+    return copied
+
+
+def logical_restore_catalog_digest(
+    cursor: Cursor,
+    profile: str,
+    *,
+    owner_role: str = "postgres",
+) -> tuple[str, dict[str, object]]:
+    """Capture a managed catalog and return its logical-restore canonical digest and document."""
+    raw = normalized_managed_catalog(cursor, profile)
+    canonical = normalize_logical_restore_catalog(raw, owner_role=owner_role)
+    return catalog_digest(canonical), canonical
+
+
+def verify_logical_restore_parity(
+    source_cursor: Cursor,
+    restored_cursor: Cursor,
+    profile: str,
+    *,
+    owner_role: str = "postgres",
+) -> tuple[bool, str, str, list[str]]:
+    """Compare source and pg_restore-recovered databases for exact logical-restore catalog parity."""
+    src_digest, src_doc = logical_restore_catalog_digest(source_cursor, profile, owner_role=owner_role)
+    dst_digest, dst_doc = logical_restore_catalog_digest(restored_cursor, profile, owner_role=owner_role)
+    if src_digest == dst_digest:
+        return True, src_digest, dst_digest, []
+    diff_sections = [sec for sec in sorted(set(src_doc) | set(dst_doc)) if src_doc.get(sec) != dst_doc.get(sec)]
+    return False, src_digest, dst_digest, diff_sections

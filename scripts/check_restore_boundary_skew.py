@@ -22,7 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
 
 from src.data.database import create_engine_from_url, create_session_factory
-from src.data.db_models import DistributedLockORM, RebuildJobORM, RebuildJobStatus
+from src.data.db_models import AssetORM, DistributedLockORM, RebuildJobORM, RebuildJobStatus
 
 UTC = timezone.utc
 
@@ -38,8 +38,11 @@ class BoundarySkewReport:
     status: str
     same_boundary: bool
     running_jobs_count: int
+    cancel_requested_jobs_count: int
     active_locks_count: int
     total_locks_count: int
+    persisted_assets_count: int
+    succeeded_jobs_count: int
     boundary_skew_seconds: float | None
     max_skew_seconds: float
     reasons: tuple[str, ...]
@@ -50,8 +53,11 @@ class BoundarySkewReport:
             "status": self.status,
             "same_boundary": self.same_boundary,
             "running_jobs_count": self.running_jobs_count,
+            "cancel_requested_jobs_count": self.cancel_requested_jobs_count,
             "active_locks_count": self.active_locks_count,
             "total_locks_count": self.total_locks_count,
+            "persisted_assets_count": self.persisted_assets_count,
+            "succeeded_jobs_count": self.succeeded_jobs_count,
             "boundary_skew_seconds": self.boundary_skew_seconds,
             "max_skew_seconds": self.max_skew_seconds,
             "reasons": list(self.reasons),
@@ -81,6 +87,7 @@ def evaluate_restore_boundary_skew(
     *,
     max_skew_seconds: float = 300.0,
     allow_active: bool = False,
+    require_published_graph: bool = False,
     now: datetime | None = None,
 ) -> BoundarySkewReport:
     """Inspect Graph and Coordination boundaries and evaluate cross-boundary restore skew."""
@@ -98,12 +105,27 @@ def evaluate_restore_boundary_skew(
         coord_sf = graph_sf if same_boundary else create_session_factory(coord_engine)
 
         with graph_sf() as graph_session:
-            running_jobs = list(
+            active_job_rows = list(
                 graph_session.execute(
-                    select(RebuildJobORM).where(RebuildJobORM.status == RebuildJobStatus.RUNNING.value)
-                )
-                .scalars()
-                .all()
+                    select(RebuildJobORM.status, RebuildJobORM.active_worker_id).where(
+                        RebuildJobORM.status.in_(
+                            (RebuildJobStatus.RUNNING.value, RebuildJobStatus.CANCEL_REQUESTED.value)
+                        )
+                    )
+                ).all()
+            )
+            running_jobs = [row for row in active_job_rows if row[0] == RebuildJobStatus.RUNNING.value]
+            cancel_requested_jobs = [
+                row for row in active_job_rows if row[0] == RebuildJobStatus.CANCEL_REQUESTED.value
+            ]
+            persisted_assets_count = int(graph_session.execute(select(func.count(AssetORM.id))).scalar() or 0)
+            succeeded_jobs_count = int(
+                graph_session.execute(
+                    select(func.count(RebuildJobORM.job_id)).where(
+                        RebuildJobORM.status == RebuildJobStatus.SUCCEEDED.value
+                    )
+                ).scalar()
+                or 0
             )
             graph_latest = _to_aware_utc(graph_session.execute(select(func.max(RebuildJobORM.updated_at))).scalar())
 
@@ -122,7 +144,8 @@ def evaluate_restore_boundary_skew(
         for lock in all_locks
         if lock.expires_at is not None and _to_aware_utc(lock.expires_at) > current_time  # type: ignore[operator]
     ]
-    running_worker_ids = {job.active_worker_id for job in running_jobs if job.active_worker_id}
+    active_jobs = running_jobs + cancel_requested_jobs
+    active_worker_ids = {row[1] for row in active_jobs if row[1]}
     active_lock_holders = {lock.holder_id for lock in active_locks if lock.holder_id}
 
     skew_seconds: float | None = None
@@ -131,17 +154,25 @@ def evaluate_restore_boundary_skew(
 
     reasons: list[str] = []
     if allow_active:
-        if len(running_jobs) > 1:
-            reasons.append(f"multiple_running_jobs:{len(running_jobs)}")
-        elif len(running_jobs) == 1 and not running_worker_ids.intersection(active_lock_holders):
+        if len(active_jobs) > 1:
+            reasons.append(f"multiple_running_jobs:{len(active_jobs)}")
+        elif len(active_jobs) == 1 and not active_worker_ids.intersection(active_lock_holders):
             reasons.append("running_job_without_matching_active_lock")
-        elif len(running_jobs) == 0 and len(active_locks) > 0:
+        elif len(active_jobs) == 0 and len(active_locks) > 0:
             reasons.append(f"active_lock_without_running_job:{len(active_locks)}")
     else:
         if len(running_jobs) > 0:
             reasons.append(f"post_restore_running_jobs_present:{len(running_jobs)}")
+        if len(cancel_requested_jobs) > 0:
+            reasons.append(f"post_restore_cancel_requested_jobs_present:{len(cancel_requested_jobs)}")
         if len(active_locks) > 0:
             reasons.append(f"post_restore_active_locks_present:{len(active_locks)}")
+
+    if require_published_graph:
+        if persisted_assets_count <= 0:
+            reasons.append("restored_graph_missing_assets")
+        if succeeded_jobs_count <= 0:
+            reasons.append("restored_graph_missing_succeeded_rebuild")
 
     if skew_seconds is not None and skew_seconds > max_skew_seconds:
         reasons.append(f"boundary_timestamp_skew_exceeded:{skew_seconds}s>{max_skew_seconds}s")
@@ -150,8 +181,11 @@ def evaluate_restore_boundary_skew(
         status="PASS" if not reasons else "FAIL",
         same_boundary=same_boundary,
         running_jobs_count=len(running_jobs),
+        cancel_requested_jobs_count=len(cancel_requested_jobs),
         active_locks_count=len(active_locks),
         total_locks_count=len(all_locks),
+        persisted_assets_count=persisted_assets_count,
+        succeeded_jobs_count=succeeded_jobs_count,
         boundary_skew_seconds=skew_seconds,
         max_skew_seconds=max_skew_seconds,
         reasons=tuple(reasons),
@@ -182,7 +216,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-active",
         action="store_true",
-        help="Allow a single matched RUNNING job + active lock (live check instead of post-restore check).",
+        help="Allow a single matched RUNNING/CANCEL_REQUESTED job + active lock (live check instead of post-restore).",
+    )
+    parser.add_argument(
+        "--require-published-graph",
+        action="store_true",
+        help="Fail closed unless restored Graph DB has persisted assets and at least one SUCCEEDED rebuild job.",
     )
     return parser
 
@@ -205,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
             coordination_url,
             max_skew_seconds=args.max_skew_seconds,
             allow_active=args.allow_active,
+            require_published_graph=args.require_published_graph,
         )
     except ValueError as exc:
         print(json.dumps({"status": "ERROR", "reason": str(exc)}), file=sys.stderr)
