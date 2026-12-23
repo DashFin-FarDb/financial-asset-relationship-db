@@ -62,6 +62,11 @@ def test_enforce_assertion_proposer_rbac_strict_and_opt_in(monkeypatch) -> None:
     monkeypatch.delenv("STRICT_ASSERTION_PROPOSER_RBAC", raising=False)
     assert enforce_assertion_proposer_rbac(viewer, settings) is viewer
 
+    # Explicit strict=True (used by supersession): always fails closed even with no env vars set
+    with pytest.raises(HTTPException) as strict_exc_info:
+        enforce_assertion_proposer_rbac(viewer, settings, strict=True)
+    assert strict_exc_info.value.status_code == 403
+
     # Configured ANALYST_USERNAMES: allows analyst, denies viewer with 403
     monkeypatch.setenv("ANALYST_USERNAMES", "analyst_bob")
     assert enforce_assertion_proposer_rbac(analyst, settings) is analyst

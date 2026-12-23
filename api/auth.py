@@ -934,10 +934,22 @@ def enforce_assertion_proposer_rbac(
     current_user: User,
     settings: Settings,
     request: Request | None = None,
+    *,
+    strict: bool = False,
 ) -> User:
-    """Enforce analyst/operator/admin RBAC on assertion proposals when strict mode or ANALYST_USERNAMES is set."""
+    """Enforce analyst/operator/admin RBAC on assertion proposals.
+
+    When ``strict=True`` (mandatory for dual-principal supersession), proposer RBAC
+    always fails closed regardless of ``ANALYST_USERNAMES`` or
+    ``STRICT_ASSERTION_PROPOSER_RBAC`` environment flags.
+    """
     analysts_configured = bool(_parse_username_csv(os.getenv("ANALYST_USERNAMES", "")))
-    strict_mode = os.getenv("STRICT_ASSERTION_PROPOSER_RBAC", "false").strip().lower() in {"1", "true", "yes", "on"}
+    strict_mode = strict or os.getenv("STRICT_ASSERTION_PROPOSER_RBAC", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     if not analysts_configured and not strict_mode:
         return current_user
 
