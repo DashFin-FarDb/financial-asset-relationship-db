@@ -211,18 +211,32 @@ _AUTH_DB_STATEMENT_TIMEOUT_MS = 15000
 
 def _get_auth_engine(auth_database_url: str) -> Engine:
     """Return a cached SQLAlchemy engine for the authentication primary with bounded timeouts."""
+    from sqlalchemy.engine import make_url
+
     normalized = _normalize_auth_sqlalchemy_url(auth_database_url)
     with _ENGINE_CACHE_LOCK:
         existing = _AUTH_ENGINES.get(normalized)
         if existing is not None:
             return existing
         connect_args: dict[str, object] = {}
+        parsed_url = make_url(normalized)
+        query_params = parsed_url.query
         lower_url = normalized.lower()
         if lower_url.startswith("postgresql"):
-            if "connect_timeout=" not in lower_url:
+            if "connect_timeout" not in query_params:
                 connect_args["connect_timeout"] = _AUTH_DB_CONNECT_TIMEOUT_SECONDS
-            if "statement_timeout" not in lower_url:
-                connect_args["options"] = f"-c statement_timeout={_AUTH_DB_STATEMENT_TIMEOUT_MS}"
+            raw_options = query_params.get("options")
+            if isinstance(raw_options, tuple):
+                existing_options = " ".join(str(item) for item in raw_options if item)
+            elif raw_options:
+                existing_options = str(raw_options)
+            else:
+                existing_options = ""
+            if "statement_timeout" not in existing_options.lower():
+                timeout_opt = f"-c statement_timeout={_AUTH_DB_STATEMENT_TIMEOUT_MS}"
+                connect_args["options"] = (
+                    f"{existing_options} {timeout_opt}".strip() if existing_options else timeout_opt
+                )
         elif lower_url.startswith("sqlite"):
             connect_args["timeout"] = float(_AUTH_DB_CONNECT_TIMEOUT_SECONDS)
         engine = create_engine(normalized, future=True, pool_pre_ping=True, connect_args=connect_args)
@@ -723,6 +737,12 @@ def require_verified_authority_scope(
             raise ResourceAccessDeniedError("Nested operation attempted to broaden admitted authority")
         return scope
 
+    if (
+        scope.resource_class == RESOURCE_CLASS_TENANT_PRIVATE
+        and scope.verified_grant_tenant_id is not None
+        and scope.verified_grant_tenant_id != scope.tenant_id
+    ):
+        raise ResourceAccessDeniedError("Tenant binding mismatch")
     expected_tenant_arg = (
         scope.verified_grant_tenant_id
         if scope.verified_grant_tenant_id is not None
@@ -751,6 +771,8 @@ def require_verified_authority_scope(
     # Exact grant_id check: revocation followed by re-grant mints a new grant_id and never resurrects old scopes.
     if fresh.grant_id != scope.grant_id:
         raise ResourceAccessDeniedError("Original membership grant is no longer active")
+    if scope.resource_class == RESOURCE_CLASS_TENANT_PRIVATE and fresh.tenant_id != scope.tenant_id:
+        raise ResourceAccessDeniedError("Tenant binding mismatch")
     if expected_tenant_arg is not None and fresh.tenant_id != expected_tenant_arg:
         raise ResourceAccessDeniedError("Tenant binding mismatch")
     return scope

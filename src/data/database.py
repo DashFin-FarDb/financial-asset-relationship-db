@@ -1012,7 +1012,7 @@ def _verify_coordination_airlock_triggers(connection: Connection) -> None:
         text(
             "SELECT rel.relname, trg.tgname, proc.proname, trg.tgenabled, trg.tgtype, "
             "trg.tgqual IS NOT NULL AS has_when_clause, "
-            "COALESCE(array_length(trg.tgattr, 1), 0) AS col_filter_count, "
+            "COALESCE(array_length(trg.tgattr::int2[], 1), 0) AS col_filter_count, "
             "proc.prosecdef, proc.proconfig "
             "FROM pg_trigger AS trg "
             "JOIN pg_class AS rel ON rel.oid = trg.tgrelid "

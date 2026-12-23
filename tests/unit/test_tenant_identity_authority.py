@@ -536,6 +536,19 @@ def test_shared_scope_revalidation_retains_selected_tenant_for_multi_tenant_prin
     reverified = require_verified_authority_scope(shared_scope, reverify=True, config=config)
     assert reverified is shared_scope
 
+    # Mutating tenant_id on a minted tenant-private scope via dataclasses.replace must fail closed.
+    from src.data.resource_authority import ResourceAccessDeniedError, mint_tenant_authority_scope
+
+    private_scope = mint_tenant_authority_scope(
+        grant,
+        principal_id="synthetic",
+        classification_source="tenant_api",
+        operation="read",
+    )
+    tampered_scope = replace(private_scope, tenant_id=t2)
+    with pytest.raises(ResourceAccessDeniedError, match="Tenant binding mismatch"):
+        require_verified_authority_scope(tampered_scope, reverify=True, config=config)
+
     stats = get_authorization_overhead_stats()
     assert stats["count"] == 2
     assert stats["min_ms"] <= stats["avg_ms"] <= stats["max_ms"]

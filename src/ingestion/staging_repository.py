@@ -617,7 +617,7 @@ class AirlockStagingRepository:
     def approve_for_emission(
         self,
         *,
-        tenant_id: str | StagingTenantBinding,
+        tenant_id: StagingTenantBinding | ResourceAuthorityScope,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -635,7 +635,7 @@ class AirlockStagingRepository:
     def reject_item(
         self,
         *,
-        tenant_id: str | StagingTenantBinding,
+        tenant_id: StagingTenantBinding | ResourceAuthorityScope,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -653,7 +653,7 @@ class AirlockStagingRepository:
     def revoke_item(
         self,
         *,
-        tenant_id: str | StagingTenantBinding,
+        tenant_id: StagingTenantBinding | ResourceAuthorityScope,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,
@@ -671,7 +671,7 @@ class AirlockStagingRepository:
     def supersede_item(
         self,
         *,
-        tenant_id: str | StagingTenantBinding,
+        tenant_id: StagingTenantBinding | ResourceAuthorityScope,
         staging_id: str,
         reviewer_ctx: AuthorityContext,
         rationale: str,

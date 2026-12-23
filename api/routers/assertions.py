@@ -727,6 +727,7 @@ def get_assertion(
         except HTTPException:
             raise
         except ResourceAccessDeniedError as exc:
+            record_auth_access_denied("resource_authority")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Resource access denied",
@@ -771,6 +772,7 @@ def get_assertion_history(
         except HTTPException:
             raise
         except ResourceAccessDeniedError as exc:
+            record_auth_access_denied("resource_authority")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Resource access denied",

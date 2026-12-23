@@ -137,7 +137,7 @@ def rehearse_sqlite() -> None:
                 # A failed transition leaves PENDING in place for independent reconciliation.
                 _record(journal / "PENDING", b"synthetic maintenance window")
                 with engine.begin() as connection:
-                    insert_transition(connection, table, values)
+                    insert_transition(connection, str(table), dict(values))  # type: ignore[arg-type]
                 following = Checkpoint(current.deployment, current.sequence + 1, current.digest, checkpoint_state())
                 signed = publish(following, current)
                 current = following
