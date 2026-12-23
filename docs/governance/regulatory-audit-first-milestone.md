@@ -6,12 +6,12 @@
 
 ## Pinned provenance
 
-| Label               | Identifier                                 | Role                                                                                                                                                                                                                                          |
-| ------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `FARDB-BASE`        | `6b6622af81d1bf349009c33ea585e7da9a9fcf56` | FarDb `main` review base for DAS-118                                                                                                                                                                                                          |
+| Label               | Identifier                                 | Role                                                                                                                                                                                                                                        |
+| ------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FARDB-BASE`        | `6b6622af81d1bf349009c33ea585e7da9a9fcf56` | FarDb `main` review base for DAS-118                                                                                                                                                                                                        |
 | `R1-REVIEW-COMMIT`  | `4e49029fe08e761c5c3f26e88f7bf0efc3942d4d` | Exact PR #2097 commit independently reviewed by `GN-TJ` on 17 December 2026 ([review comment](https://github.com/DashFin-FarDb/financial-asset-relationship-db/pull/2097#issuecomment-7809417748)); draft code reconciled in Draft PR #2131 |
-| `AGC-PIN`           | `d19774a5e86e928b671c76a92c7cc15983d9ff0e` | Pinned private `DashFin-FarDb/agc-grac` revision inspected for Gate 1 and Gate 3 handoff checks                                                                                                                                               |
-| `AGC-VERIFIER-BLOB` | `8450714309c1f86f465661810532cfd8516224c4` | Expected Git blob SHA for `verifier/verifier.py` at `AGC-PIN`                                                                                                                                                                                 |
+| `AGC-PIN`           | `d19774a5e86e928b671c76a92c7cc15983d9ff0e` | Pinned private `DashFin-FarDb/agc-grac` revision inspected for Gate 1 and Gate 3 handoff checks                                                                                                                                             |
+| `AGC-VERIFIER-BLOB` | `8450714309c1f86f465661810532cfd8516224c4` | Expected Git blob SHA for `verifier/verifier.py` at `AGC-PIN`                                                                                                                                                                               |
 
 ## DAS-118 decision
 
