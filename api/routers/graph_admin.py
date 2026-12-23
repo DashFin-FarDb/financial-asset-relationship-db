@@ -18,6 +18,7 @@ from functools import partial
 from time import perf_counter
 from typing import Annotated, Any, NoReturn, cast
 
+from anyio import to_thread
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import text
 from sqlalchemy.engine import Engine, make_url
@@ -92,6 +93,7 @@ from ..idempotency import (
     IdempotencyConflictError,
     IdempotencyStoreSaturatedError,
     InvalidIdempotencyKeyError,
+    ReservationLeaseKeeper,
     fingerprint_request,
     normalize_idempotency_key,
     rebuild_idempotency_store,
@@ -732,6 +734,7 @@ def _begin_rebuild_idempotency_reservation(
             actor=actor,
             key=normalized_key,
             fingerprint=fingerprint,
+            response_model=GraphRebuildResponse,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
@@ -797,10 +800,13 @@ async def rebuild_graph(
     idempotency_actor = f"{tenant_ctx.tenant_id}:{user_ref}"
     reservation_id: str | None = None
     if normalized_key is not None:
-        is_replay, cached_response, reservation_id = _begin_rebuild_idempotency_reservation(
-            normalized_key=normalized_key,
-            actor=idempotency_actor,
-            fingerprint=request_fp,
+        is_replay, cached_response, reservation_id = await to_thread.run_sync(
+            partial(
+                _begin_rebuild_idempotency_reservation,
+                normalized_key=normalized_key,
+                actor=idempotency_actor,
+                fingerprint=request_fp,
+            )
         )
         if is_replay:
             return cast(GraphRebuildResponse, cached_response)
@@ -834,7 +840,17 @@ async def rebuild_graph(
         await rebuild_lock.acquire()
         lock_acquired = True
 
-        with _scoped_rebuild_tenant(tenant_ctx.tenant_id):
+        with (
+            _scoped_rebuild_tenant(tenant_ctx.tenant_id),
+            ReservationLeaseKeeper(
+                rebuild_idempotency_store,
+                scope=_REBUILD_PATH,
+                actor=idempotency_actor,
+                key=normalized_key or "",
+                fingerprint=request_fp,
+                reservation_id=reservation_id if normalized_key is not None else None,
+            ),
+        ):
             response = await _execute_rebuild_with_error_handling(
                 loop,
                 settings,

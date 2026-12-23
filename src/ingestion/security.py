@@ -33,6 +33,7 @@ DEFAULT_MAX_BATCH_RECORDS = 500
 DEFAULT_MAX_JSON_DEPTH = 12
 DEFAULT_REPLAY_WINDOW_SECONDS = 300
 MAX_NONCE_CACHE_ENTRIES = 16_384
+DEFAULT_NONCE_CACHE_MAX_BYTES = 4 * 1024 * 1024
 
 
 def looks_like_ndjson(raw: bytes) -> bool:
@@ -419,17 +420,21 @@ class NonceReplayCache:
         *,
         ttl_seconds: float = DEFAULT_REPLAY_WINDOW_SECONDS * 2,
         max_entries: int = MAX_NONCE_CACHE_ENTRIES,
+        max_bytes: int = DEFAULT_NONCE_CACHE_MAX_BYTES,
         monotonic_clock: Callable[[], float] | None = None,
         shared_backend: Any | None = None,
         namespace: str = "webhook_replay",
     ) -> None:
-        """Initialize the TTL-bounded anti-replay nonce cache with optional cross-replica shared backend."""
+        """Initialize the TTL- and capacity-bounded anti-replay nonce cache with optional shared backend."""
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be > 0")
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
         self._ttl_seconds = float(ttl_seconds)
         self._max_entries = max_entries
+        self._max_bytes = max_bytes
         self._clock = monotonic_clock or time.monotonic
         self._shared_backend = shared_backend
         self._namespace = namespace.strip() or "webhook_replay"
@@ -447,15 +452,22 @@ class NonceReplayCache:
         with self._lock:
             self._shared_backend = backend
 
+    def _bucket_name(self) -> str:
+        return f"nonce:{self._namespace}"
+
     def _shared_nonce_key(self, source_id: str, nonce: str) -> str:
         digest = hashlib.sha256(f"{self._namespace}\x1f{source_id}\x1f{nonce}".encode()).hexdigest()
         return f"nonce:{self._namespace}:{digest}"
 
+    @staticmethod
+    def _is_capacity_error(exc: Exception) -> bool:
+        return type(exc).__name__ == "SharedStateCapacityError"
+
     def check_and_record(self, source_id: str, nonce: str, *, ttl_seconds: float | None = None) -> bool:
         """Return True and record ``(source_id, nonce)`` if unseen within TTL; False on replay.
 
-        Refuses to evict unexpired live nonces when at capacity (raises ``SignatureVerificationError``
-        fail-closed to prevent CWE-294 cache-flood replay attacks).
+        Refuses to evict unexpired live nonces when at entry or byte capacity (raises
+        ``SignatureVerificationError("replay_cache_capacity_exhausted")`` fail-closed).
         """
         if self._shared_backend is not None:
             effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
@@ -465,9 +477,14 @@ class NonceReplayCache:
                         self._shared_nonce_key(source_id, nonce),
                         "committed",
                         ttl_seconds=effective_ttl,
+                        bucket=self._bucket_name(),
+                        max_entries=self._max_entries,
+                        max_bytes=self._max_bytes,
                     )
                 )
             except Exception as exc:
+                if self._is_capacity_error(exc):
+                    raise SignatureVerificationError("replay_cache_capacity_exhausted") from exc
                 raise SignatureVerificationError("replay_backend_unavailable") from exc
         with self.reserve(source_id, nonce, ttl_seconds=ttl_seconds) as commit:
             if commit is None:
@@ -479,12 +496,24 @@ class NonceReplayCache:
     def _reserve_shared(
         self, backend: Any, source_id: str, nonce: str, *, effective_ttl: float
     ) -> Iterator[Callable[[], None] | None]:
-        """Reserve a nonce on the shared backend with CAS commit and best-effort uncommitted release."""
+        """Reserve a nonce on the shared backend with atomic capacity bounds and CAS commit."""
         skey = self._shared_nonce_key(source_id, nonce)
+        bucket = self._bucket_name()
         pending_token = f"pending-{os.getpid()}-{uuid4().hex}"
         try:
-            acquired = bool(backend.set_if_absent(skey, pending_token, ttl_seconds=effective_ttl))
+            acquired = bool(
+                backend.set_if_absent(
+                    skey,
+                    pending_token,
+                    ttl_seconds=effective_ttl,
+                    bucket=bucket,
+                    max_entries=self._max_entries,
+                    max_bytes=self._max_bytes,
+                )
+            )
         except Exception as exc:
+            if self._is_capacity_error(exc):
+                raise SignatureVerificationError("replay_cache_capacity_exhausted") from exc
             raise SignatureVerificationError("replay_backend_unavailable") from exc
         if not acquired:
             yield None
@@ -500,9 +529,13 @@ class NonceReplayCache:
                         expected=pending_token,
                         new_value="committed",
                         ttl_seconds=effective_ttl,
+                        bucket=bucket,
+                        max_bytes=self._max_bytes,
                     )
                 )
             except Exception as exc:
+                if self._is_capacity_error(exc):
+                    raise SignatureVerificationError("replay_cache_capacity_exhausted") from exc
                 raise SignatureVerificationError("replay_backend_unavailable") from exc
             if not swapped:
                 raise SignatureVerificationError("packet_nonce_reservation_lost")
@@ -513,7 +546,7 @@ class NonceReplayCache:
         finally:
             if not committed:
                 try:
-                    backend.compare_and_delete(skey, expected=pending_token)
+                    backend.compare_and_delete(skey, expected=pending_token, bucket=bucket)
                 except Exception:
                     logger.warning("Failed to release uncommitted shared nonce reservation.")
 

@@ -103,6 +103,7 @@ from ..idempotency import (
     IdempotencyStore,
     IdempotencyStoreSaturatedError,
     InvalidIdempotencyKeyError,
+    ReservationLeaseKeeper,
     fingerprint_request,
     normalize_idempotency_key,
 )
@@ -128,6 +129,7 @@ from ..resource_authority import (
     resolve_tenant_private_authority,
     resolve_webhook_service_authority,
 )
+from ..shared_state import SharedStateUnavailableError
 from .assertions import _assertion_repository_session, _authority_context
 
 logger = logging.getLogger(__name__)
@@ -602,6 +604,7 @@ def _begin_batch_idempotency_reservation(
             actor=actor,
             key=normalized_idem_key,
             fingerprint=fingerprint,
+            response_model=IngestionBatchResponse,
         )
     except IdempotencyConflictError as exc:
         raise HTTPException(
@@ -615,9 +618,57 @@ def _begin_batch_idempotency_reservation(
             detail=str(exc),
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
-    if reservation.is_replay and isinstance(reservation.response, IngestionBatchResponse):
-        return True, reservation.response, reservation.reservation_id
+    if reservation.is_replay:
+        if isinstance(reservation.response, IngestionBatchResponse):
+            return True, reservation.response, reservation.reservation_id
+        return True, IngestionBatchResponse.model_validate(reservation.response), reservation.reservation_id
     return False, None, reservation.reservation_id
+
+
+def _abort_batch_idempotency_safe(*, normalized_idem_key: str | None, actor: str, reservation_id: str | None) -> None:
+    """Release a batch idempotency reservation without masking the underlying error on Redis outage."""
+    if normalized_idem_key is None or reservation_id is None:
+        return
+    try:
+        ingestion_idempotency_store.abort(
+            scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
+            actor=actor,
+            key=normalized_idem_key,
+            reservation_id=reservation_id,
+        )
+    except SharedStateUnavailableError:
+        logger.error(
+            "Shared idempotency abort failed after batch ingestion error (key=%s).",
+            normalized_idem_key,
+        )
+
+
+def _complete_batch_idempotency_safe(
+    *,
+    normalized_idem_key: str | None,
+    actor: str,
+    fingerprint: str,
+    result: IngestionBatchResponse,
+    reservation_id: str | None,
+) -> None:
+    """Record a completed batch response without aborting or failing a committed DB mutation."""
+    if normalized_idem_key is None or reservation_id is None:
+        return
+    try:
+        ingestion_idempotency_store.complete(
+            scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
+            actor=actor,
+            key=normalized_idem_key,
+            fingerprint=fingerprint,
+            response=result,
+            reservation_id=reservation_id,
+        )
+    except (SharedStateUnavailableError, IdempotencyStoreSaturatedError) as exc:
+        logger.error(
+            "Batch ingestion succeeded durably but idempotency completion failed (%s); "
+            "preserving committed outcome without aborting.",
+            type(exc).__name__,
+        )
 
 
 def _consume_detached_batch_exception(done_fut: asyncio.Future[IngestionBatchResponse]) -> None:
@@ -683,10 +734,13 @@ async def ingest_json_batch(
 
     reservation_id: str | None = None
     if normalized_idem_key is not None:
-        is_replay, cached_response, reservation_id = _begin_batch_idempotency_reservation(
-            normalized_idem_key=normalized_idem_key,
-            actor=idempotency_actor,
-            fingerprint=req_fingerprint,
+        is_replay, cached_response, reservation_id = await to_thread.run_sync(
+            functools.partial(
+                _begin_batch_idempotency_reservation,
+                normalized_idem_key=normalized_idem_key,
+                actor=idempotency_actor,
+                fingerprint=req_fingerprint,
+            )
         )
         if is_replay and cached_response is not None:
             return cached_response
@@ -699,45 +753,49 @@ async def ingest_json_batch(
         )
 
         def _run_batch_sync() -> IngestionBatchResponse:
-            try:
-                with _assertion_repository_session() as session:
-                    pipeline = build_runtime_pipeline(
-                        session,
-                        settings,
-                        tenant_id=verified_tenant,
-                        allow_fuzzy=allow_fuzzy,
-                        dry_run=dry_run,
-                    )
-                    report = pipeline.ingest_raw_json_batch(
-                        raw_bytes,
-                        source_id=safe_source,
-                        transport="rest_batch",
-                        proposer_ctx=proposer_ctx,
-                        session=None if dry_run else session,
-                        authority_scope=authority_scope,
-                        default_effective_from=default_effective_from,
-                        dry_run=dry_run,
-                    )
-                    result = _batch_to_response(report)
-            except BaseException:
-                if normalized_idem_key is not None and reservation_id is not None:
-                    ingestion_idempotency_store.abort(
-                        scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
+            with ReservationLeaseKeeper(
+                ingestion_idempotency_store,
+                scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
+                actor=idempotency_actor,
+                key=normalized_idem_key or "",
+                fingerprint=req_fingerprint,
+                reservation_id=reservation_id if normalized_idem_key is not None else None,
+            ):
+                try:
+                    with _assertion_repository_session() as session:
+                        pipeline = build_runtime_pipeline(
+                            session,
+                            settings,
+                            tenant_id=verified_tenant,
+                            allow_fuzzy=allow_fuzzy,
+                            dry_run=dry_run,
+                        )
+                        report = pipeline.ingest_raw_json_batch(
+                            raw_bytes,
+                            source_id=safe_source,
+                            transport="rest_batch",
+                            proposer_ctx=proposer_ctx,
+                            session=None if dry_run else session,
+                            authority_scope=authority_scope,
+                            default_effective_from=default_effective_from,
+                            dry_run=dry_run,
+                        )
+                        result = _batch_to_response(report)
+                except BaseException:
+                    _abort_batch_idempotency_safe(
+                        normalized_idem_key=normalized_idem_key,
                         actor=idempotency_actor,
-                        key=normalized_idem_key,
                         reservation_id=reservation_id,
                     )
-                raise
+                    raise
 
-            if normalized_idem_key is not None and reservation_id is not None:
-                ingestion_idempotency_store.complete(
-                    scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
-                    actor=idempotency_actor,
-                    key=normalized_idem_key,
-                    fingerprint=req_fingerprint,
-                    response=result,
-                    reservation_id=reservation_id,
-                )
+            _complete_batch_idempotency_safe(
+                normalized_idem_key=normalized_idem_key,
+                actor=idempotency_actor,
+                fingerprint=req_fingerprint,
+                result=result,
+                reservation_id=reservation_id,
+            )
             return result
 
         loop = asyncio.get_running_loop()
@@ -924,16 +982,19 @@ async def ingest_signed_webhook(
     raw_bytes = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
 
     try:
-        verify_hmac_envelope(
-            SignedPacketVerificationRequest(
-                source_id=safe_source,
-                signature_header=signature or "",
-                timestamp_raw=timestamp_hdr or "",
-                nonce=nonce_hdr or "",
-                payload_bytes=raw_bytes,
-                secrets_by_id=secrets_by_id,
-                replay_cache=_shared_replay_cache,
-                replay_window_seconds=settings.grac_ingestion_replay_window_seconds,
+        await to_thread.run_sync(
+            functools.partial(
+                verify_hmac_envelope,
+                SignedPacketVerificationRequest(
+                    source_id=safe_source,
+                    signature_header=signature or "",
+                    timestamp_raw=timestamp_hdr or "",
+                    nonce=nonce_hdr or "",
+                    payload_bytes=raw_bytes,
+                    secrets_by_id=secrets_by_id,
+                    replay_cache=_shared_replay_cache,
+                    replay_window_seconds=settings.grac_ingestion_replay_window_seconds,
+                ),
             )
         )
     except SignatureVerificationError as exc:
@@ -946,7 +1007,7 @@ async def ingest_signed_webhook(
                 level=logging.WARNING,
             )
         )
-        if exc.reason_code == "replay_backend_unavailable":
+        if exc.reason_code in {"replay_backend_unavailable", "replay_cache_capacity_exhausted"}:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Shared replay coordination unavailable",
