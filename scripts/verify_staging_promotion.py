@@ -9,6 +9,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, TypedDict
+from urllib.parse import urlparse
 
 UTC = timezone.utc
 DEFAULT_MAX_EVIDENCE_AGE_DAYS = 14
@@ -24,6 +25,23 @@ _EXPIRY_DATE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _SOD_WAIVER_PATTERN = re.compile(r"^\s*sod_waiver\s*:\s*\S+", re.IGNORECASE | re.MULTILINE)
+_FULL_GIT_SHA_PATTERN = re.compile(r"^[0-9a-fA-F]{40}$")
+_TARGET_COMMIT_PATTERN = re.compile(
+    r"(?:\*\*Target commit SHA:\*\*|target_commit_sha\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_TARGET_ENV_PATTERN = re.compile(
+    r"(?:\*\*Target environment:\*\*|target_environment\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_TARGET_BASE_URL_PATTERN = re.compile(
+    r"(?:\*\*Target base URL:\*\*|target_base_url\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_GITHUB_RUN_OR_ARTIFACT_URL_PATTERN = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:actions/runs/\d+|suites/\d+/artifacts/\d+|actions/runs/\d+/artifacts/\d+)",
+    re.IGNORECASE,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DISTINCT_BOUNDARY_PATTERN = re.compile(
@@ -473,6 +491,177 @@ def check_evidence_expiry(
         missing.append("Evidence expiry (H-P3-05): Evidence capture date or evidence_expires_at is required")
 
 
+def _normalize_target_base_url(raw_url: str) -> str | None:
+    """Normalize a canonical target base URL (scheme://host[:port]), rejecting credentials/paths/queries."""
+    cleaned = raw_url.strip().rstrip("/")
+    if not cleaned:
+        return None
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or parsed.hostname is None:
+        return None
+    if (
+        parsed.username
+        or parsed.password
+        or parsed.path not in {"", "/"}
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    host = parsed.hostname.lower()
+    scheme = parsed.scheme.lower()
+    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+        return f"{scheme}://{host}:{port}"
+    return f"{scheme}://{host}"
+
+
+def _extract_single_marker(
+    content_raw: str,
+    pattern: re.Pattern[str],
+    label: str,
+    missing: List[str],
+) -> str | None:
+    """Extract a unique non-placeholder marker; record a failure on conflicting duplicates."""
+    matches = [m.group(1).strip().strip("`*@ ") for m in pattern.finditer(content_raw)]
+    cleaned = [val for val in matches if val and val.lower() not in _PLACEHOLDER_OWNERS]
+    unique_lower = {val.lower(): val for val in cleaned}
+    if len(unique_lower) > 1:
+        missing.append(f"Target identity: conflicting {label} markers found")
+        return None
+    if not cleaned:
+        return None
+    return cleaned[0]
+
+
+def _check_target_commit(
+    commit_val: str | None,
+    expected_commit: str | None,
+    need_commit: bool,
+    missing: List[str],
+) -> None:
+    """Validate declared target_commit_sha against full 40-hex syntax and expected commit."""
+    if expected_commit is not None and _FULL_GIT_SHA_PATTERN.fullmatch(expected_commit.strip()) is None:
+        missing.append("Target identity: expected_commit must be a full 40-character hex Git SHA")
+        return
+    if commit_val is None:
+        if need_commit:
+            missing.append("Target identity: target_commit_sha (full 40-character Git SHA) is required")
+    elif _FULL_GIT_SHA_PATTERN.fullmatch(commit_val) is None:
+        missing.append("Target identity: target_commit_sha must be a full 40-character hex Git SHA")
+    elif expected_commit is not None and commit_val.lower() != expected_commit.strip().lower():
+        missing.append(
+            f"Target identity: target_commit_sha {commit_val} does not match expected commit {expected_commit.strip()}"
+        )
+
+
+def _check_target_url_and_repo(
+    content_raw: str,
+    url_val: str | None,
+    expected_base_url: str | None,
+    expected_repository: str | None,
+    need_url: bool,
+    missing: List[str],
+) -> str | None:
+    """Validate canonical target_base_url and repository-scoped workflow/artifact URLs."""
+    normalized_url = _normalize_target_base_url(url_val) if url_val is not None else None
+    normalized_expected = _normalize_target_base_url(expected_base_url) if expected_base_url is not None else None
+    if expected_base_url is not None and normalized_expected is None:
+        missing.append("Target identity: expected_base_url is malformed")
+    elif url_val is None:
+        if need_url:
+            missing.append("Target identity: target_base_url is required")
+    elif normalized_url is None:
+        missing.append(
+            "Target identity: target_base_url must be a valid canonical http(s) origin without credentials/path"
+        )
+    elif normalized_expected is not None and normalized_url != normalized_expected:
+        missing.append(
+            f"Target identity: target_base_url {normalized_url} does not match expected {normalized_expected}"
+        )
+
+    if expected_repository is not None:
+        expected_repo_lower = expected_repository.strip().lower()
+        found_repos = {m.group(1).lower() for m in _GITHUB_RUN_OR_ARTIFACT_URL_PATTERN.finditer(content_raw)}
+        if not found_repos:
+            missing.append(
+                f"Target identity: no GitHub workflow run/artifact URL found for repository {expected_repository}"
+            )
+        elif found_repos != {expected_repo_lower}:
+            missing.append(
+                f"Target identity: workflow/artifact URLs must reference only repository {expected_repository}"
+            )
+    return normalized_url
+
+
+def _check_persistence_json_identity(
+    content_raw: str,
+    *,
+    commit_val: str | None,
+    env_val: str | None,
+    normalized_url: str | None,
+    missing: List[str],
+) -> None:
+    """Cross-check optional commit_sha, environment, and base_url embedded in persistence proof JSON."""
+    for block in _iter_parsed_json_blocks(content_raw):
+        if not _json_object_has_persistence_proof(block):
+            continue
+        block_sha = block.get("commit_sha")
+        if isinstance(block_sha, str) and commit_val is not None and block_sha.strip().lower() != commit_val.lower():
+            missing.append("Target identity: persistence JSON commit_sha does not match target_commit_sha")
+        block_env = block.get("environment")
+        if isinstance(block_env, str) and env_val is not None and block_env.strip().lower() != env_val.lower():
+            missing.append("Target identity: persistence JSON environment does not match target_environment")
+        block_url = block.get("base_url")
+        if isinstance(block_url, str) and normalized_url is not None:
+            if _normalize_target_base_url(block_url) != normalized_url:
+                missing.append("Target identity: persistence JSON base_url does not match target_base_url")
+
+
+def check_target_identity(
+    content_raw: str,
+    missing: List[str],
+    *,
+    expected_commit: str | None = None,
+    expected_environment: str | None = None,
+    expected_base_url: str | None = None,
+    expected_repository: str | None = None,
+    require_explicit: bool = False,
+) -> None:
+    """Verify release-evidence target identity (commit SHA, environment, base URL, repository)."""
+    commit_val = _extract_single_marker(content_raw, _TARGET_COMMIT_PATTERN, "target_commit_sha", missing)
+    env_val = _extract_single_marker(content_raw, _TARGET_ENV_PATTERN, "target_environment", missing)
+    url_val = _extract_single_marker(content_raw, _TARGET_BASE_URL_PATTERN, "target_base_url", missing)
+
+    _check_target_commit(commit_val, expected_commit, require_explicit or expected_commit is not None, missing)
+    if env_val is None:
+        if require_explicit or expected_environment is not None:
+            missing.append("Target identity: target_environment is required")
+    elif expected_environment is not None and env_val.lower() != expected_environment.strip().lower():
+        missing.append(
+            f"Target identity: target_environment {env_val!r} does not match expected {expected_environment.strip()!r}"
+        )
+
+    normalized_url = _check_target_url_and_repo(
+        content_raw,
+        url_val,
+        expected_base_url,
+        expected_repository,
+        require_explicit or expected_base_url is not None,
+        missing,
+    )
+    _check_persistence_json_identity(
+        content_raw,
+        commit_val=commit_val,
+        env_val=env_val,
+        normalized_url=normalized_url,
+        missing=missing,
+    )
+
+
 def verify_staging_promotion(
     evidence_file: str,
     *,
@@ -480,6 +669,11 @@ def verify_staging_promotion(
     enforce_expiry: bool = False,
     max_evidence_age_days: int = DEFAULT_MAX_EVIDENCE_AGE_DAYS,
     now: datetime | None = None,
+    expected_commit: str | None = None,
+    expected_environment: str | None = None,
+    expected_base_url: str | None = None,
+    expected_repository: str | None = None,
+    require_target_identity: bool = False,
 ) -> None:
     """Verify baseline items in a staging promotion evidence file."""
     evidence_path_obj = REPO_ROOT / _repo_relative_evidence_path(evidence_file)
@@ -512,6 +706,15 @@ def verify_staging_promotion(
         require_explicit=enforce_expiry,
         max_age_days=max_evidence_age_days,
         now=now,
+    )
+    check_target_identity(
+        content_raw,
+        missing,
+        expected_commit=expected_commit,
+        expected_environment=expected_environment,
+        expected_base_url=expected_base_url,
+        expected_repository=expected_repository,
+        require_explicit=require_target_identity,
     )
 
     if missing:
@@ -546,6 +749,15 @@ if __name__ == "__main__":
         default=DEFAULT_MAX_EVIDENCE_AGE_DAYS,
         help=f"Maximum allowed evidence age in days (default: {DEFAULT_MAX_EVIDENCE_AGE_DAYS}).",
     )
+    parser.add_argument("--expected-commit", default=None, help="Expected 40-char hex Git commit SHA.")
+    parser.add_argument("--expected-environment", default=None, help="Expected target environment name.")
+    parser.add_argument("--expected-base-url", default=None, help="Expected canonical target base URL.")
+    parser.add_argument("--expected-repository", default=None, help="Expected GitHub owner/repo for run URLs.")
+    parser.add_argument(
+        "--require-target-identity",
+        action="store_true",
+        help="Require explicit target_commit_sha, target_environment, and target_base_url markers.",
+    )
     args = parser.parse_args()
 
     verify_staging_promotion(
@@ -553,4 +765,9 @@ if __name__ == "__main__":
         enforce_sod=args.enforce_sod,
         enforce_expiry=args.enforce_expiry,
         max_evidence_age_days=args.max_evidence_age_days,
+        expected_commit=args.expected_commit,
+        expected_environment=args.expected_environment,
+        expected_base_url=args.expected_base_url,
+        expected_repository=args.expected_repository,
+        require_target_identity=args.require_target_identity,
     )
