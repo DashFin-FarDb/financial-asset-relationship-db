@@ -13,6 +13,8 @@ pandas>=1.5.0
 dataclasses-json>=0.5.7
 yfinance>=0.2.51
 fastapi==0.162.5  # pinned for API compatibility and stability; 0.133+ allows Starlette 1.x
+anyio>=4.0.0  # direct async worker-thread offload in api/rate_limit.py and routers
+python-multipart>=0.0.9  # required by FastAPI OAuth2PasswordRequestForm (/token)
 uvicorn[standard]>=0.24.0
 pydantic==2.14.4  # pinned for FastAPI compatibility
 h11==0.16.0  # pinned for compatibility with uvicorn/httpx
@@ -35,6 +37,7 @@ cryptography>=46.0.0  # Direct Ed25519 custody-journal signature verification
 PyJWT>=2.13.0  # CVE-2026-48526 / GHSA-xgmm-8j9v-c9wx security floor
 passlib[bcrypt]>=1.7.4
 slowapi==0.1.10  # Pin the tested FastAPI included-router rate-limit adapter helpers.
+limits>=3.0.0  # direct rate-limit storage reconfiguration & StorageError handling in api/rate_limit.py
 redis==7.4.1  # Shared tenant admission; Python 3.10-compatible, MIT licensed.
 
 # Observability dependencies
