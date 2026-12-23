@@ -9,6 +9,12 @@ on:
       evidence_file:
         description: "Path to the release-candidate evidence file"
         required: true
+      candidate_sha:
+        description: "Full 40-character Git commit SHA of the staging release candidate"
+        required: true
+      evidence_run_id:
+        description: "Numeric GitHub Actions run ID that produced the qualifying staging evidence"
+        required: true
       base_url:
         description: "Staging base URL (optional; falls back to HOSTED_READINESS_BASE_URL secret)"
         required: false
@@ -27,6 +33,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.candidate_sha }}
           persist-credentials: false
 
       - name: Setup Python
@@ -41,6 +48,10 @@ jobs:
         id: db_authz
         env:
           EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
+          CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
+          EVIDENCE_RUN_ID: ${{ github.event.inputs.evidence_run_id }}
+          HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
+          BASE_URL_INPUT: ${{ github.event.inputs.base_url }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ASSET_GRAPH_DATABASE_URL: ${{ secrets.ASSET_GRAPH_DATABASE_URL }}
           COORDINATION_DATABASE_URL: ${{ secrets.COORDINATION_DATABASE_URL }}
@@ -52,7 +63,23 @@ jobs:
           FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION }}
           FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES }}
         run: |
-          python scripts/verify_staging_promotion.py "$EVIDENCE_FILE"
+          TARGET_URL="${BASE_URL_INPUT:-$HOSTED_READINESS_BASE_URL}"
+          if [ -z "$TARGET_URL" ] || [ -z "$CANDIDATE_SHA" ] || [ -z "$EVIDENCE_RUN_ID" ]; then
+            echo "Error: candidate_sha, evidence_run_id, and target base URL are required."
+            exit 1
+          fi
+          if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]; then
+            echo "Error: evidence_run_id must be the evidence-producing run, not this promotion run."
+            exit 1
+          fi
+          echo "::add-mask::$TARGET_URL"
+          python scripts/verify_staging_promotion.py "$EVIDENCE_FILE" \
+            --require-target-identity \
+            --expected-commit "$CANDIDATE_SHA" \
+            --expected-environment "staging" \
+            --expected-base-url "$TARGET_URL" \
+            --expected-repository "$GITHUB_REPOSITORY" \
+            --expected-run-id "$EVIDENCE_RUN_ID"
 
           # Fail closed on missing required boundaries before authz runs.
           # The checker only validates URLs that are present, so a partial
