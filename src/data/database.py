@@ -190,6 +190,16 @@ def _read_pool_int(env_var: str, default: int, *, minimum: int = 1) -> int:
     return max(minimum, parsed)
 
 
+def _selected_engine_url(url: str | None) -> tuple[str, bool]:
+    """Select the configured or explicit URL and whether parse errors must propagate."""
+    if url is None:
+        settings = get_settings()
+        return settings.asset_graph_database_url or DEFAULT_DATABASE_URL, False
+    if url == "":
+        return DEFAULT_DATABASE_URL, False
+    return url, True
+
+
 def create_engine_from_url(url: str | None = None) -> Engine:
     """
     Resolve a database URL and create a SQLAlchemy Engine for the asset store.
@@ -213,15 +223,7 @@ def create_engine_from_url(url: str | None = None) -> Engine:
     Raises:
         ArgumentError: If an explicit ``url`` cannot be parsed as a SQLAlchemy URL.
     """
-    is_explicit_url = url is not None and url != ""
-    if url is None:
-        settings = get_settings()
-        resolved_url = settings.asset_graph_database_url or DEFAULT_DATABASE_URL
-    elif url == "":
-        resolved_url = DEFAULT_DATABASE_URL
-    else:
-        resolved_url = url
-
+    resolved_url, is_explicit_url = _selected_engine_url(url)
     try:
         parsed_url = make_url(resolved_url)
     except ArgumentError:
@@ -287,25 +289,9 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     )
 
 
-def init_db(engine: Engine) -> None:
-    """
-    Create database tables for all ORM models declared on Base.metadata.
-
-    Creates any missing tables in the database referenced by the provided SQLAlchemy Engine.
-    Also applies any pending SQL migrations to ensure schema is up-to-date, then installs
-    GRAC v1 assertion immutability guards.
-
-    Parameters:
-        engine (Engine): SQLAlchemy Engine connected to the target database where tables will be created.
-    """
-    backend = make_url(engine.url).get_backend_name()
-    if backend == "postgresql":
-        raise SchemaCompatibilityError("PostgreSQL schema mutation is owned by the profile-scoped Supabase ledger")
-
-    # Register GRAC ORM tables on Base.metadata before SQLite create_all.
-    from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+def _initialize_sqlite_tables(engine: Engine) -> None:
+    """Configure SQLite connections, create tables, and migrate file databases."""
     from .migrations import apply_migrations
-    from .relationship_assertion_schema import ensure_relationship_assertion_schema
 
     # Apply SQL migrations (e.g., adding heartbeat columns to rebuild_jobs)
     # Extract database path from engine URL for SQLite databases
@@ -323,6 +309,28 @@ def init_db(engine: Engine) -> None:
 
     if backend == "sqlite" and url.database and not is_sqlite_memory:
         apply_migrations(url.database)
+
+
+def init_db(engine: Engine) -> None:
+    """
+    Create database tables for all ORM models declared on Base.metadata.
+
+    Creates any missing tables in the database referenced by the provided SQLAlchemy Engine.
+    Also applies any pending SQL migrations to ensure schema is up-to-date, then installs
+    GRAC v1 assertion immutability guards.
+
+    Parameters:
+        engine (Engine): SQLAlchemy Engine connected to the target database where tables will be created.
+    """
+    backend = make_url(engine.url).get_backend_name()
+    if backend == "postgresql":
+        raise SchemaCompatibilityError("PostgreSQL schema mutation is owned by the profile-scoped Supabase ledger")
+
+    # Register GRAC ORM tables on Base.metadata before SQLite create_all.
+    from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+    from .relationship_assertion_schema import ensure_relationship_assertion_schema
+
+    _initialize_sqlite_tables(engine)
     ensure_relationship_assertion_schema(engine)
 
 
@@ -1069,6 +1077,22 @@ class _ConnectionBoundEngine:
         return nullcontext(self._connection)
 
 
+def _schema_verification_profile(
+    engine: Engine, required_capabilities: tuple[str, ...] | set[str] | frozenset[str]
+) -> tuple[str, tuple[str, ...]]:
+    """Select backend and validate the explicit PostgreSQL capability profile."""
+    backend = make_url(engine.url).get_backend_name()
+    normalized_capabilities = _normalized_runtime_capabilities(required_capabilities)
+    if backend == "postgresql" and not normalized_capabilities:
+        raise SchemaCompatibilityError(
+            "PostgreSQL schema verification requires an explicit non-empty capability profile"
+        )
+    if backend == "sqlite":
+        # Connection-local UDF/pragma setup is not persistent schema mutation.
+        configure_sqlite_engine(engine)
+    return backend, normalized_capabilities
+
+
 def verify_database_schema(
     engine: Engine,
     *,
@@ -1095,15 +1119,7 @@ def verify_database_schema(
     # Register every ORM table on Base.metadata before selecting the profile scope.
     from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
 
-    backend = make_url(engine.url).get_backend_name()
-    normalized_capabilities = _normalized_runtime_capabilities(required_capabilities)
-    if backend == "postgresql" and not normalized_capabilities:
-        raise SchemaCompatibilityError(
-            "PostgreSQL schema verification requires an explicit non-empty capability profile"
-        )
-    if backend == "sqlite":
-        # Connection-local UDF/pragma setup is not persistent schema mutation.
-        configure_sqlite_engine(engine)
+    backend, normalized_capabilities = _schema_verification_profile(engine, required_capabilities)
 
     try:
         bound_engine = (
