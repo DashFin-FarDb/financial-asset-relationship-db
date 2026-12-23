@@ -98,3 +98,18 @@ def test_artifact_rejects_invalid_values(tmp_path: Path, field: str, value: obje
     """TypedDict field declarations are checked before publication."""
     with pytest.raises(ValueError, match="invalid field values"):
         write_assertion_artifact(cast(AssertionRecord, {**dict(RECORD), field: value}), tmp_path / "notice.json")
+
+
+def test_artifact_skips_parent_directory_sync_on_windows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Native Windows does not support os.open on directories for fsync."""
+    from src.regulatory_audit.r1_artifact import _sync_parent
+
+    path = tmp_path / "notice.json"
+
+    def fail_open(*_args: object, **_kwargs: object) -> int:
+        raise AssertionError("os.open should not be called on Windows")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "name", "nt")
+        patch.setattr(os, "open", fail_open)
+        _sync_parent(path)

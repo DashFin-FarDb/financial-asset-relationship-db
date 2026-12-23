@@ -68,15 +68,16 @@ def test_malformed_support_does_not_count_as_confirmed_delivery() -> None:
     assert result.state == State.UNDETERMINED
 
 
-def test_blank_scope_is_rejected() -> None:
-    """A blank scope cannot identify an assessment."""
+@pytest.mark.parametrize("applies", [True, False, None])
+def test_blank_scope_is_rejected(applies: bool | None) -> None:
+    """A blank scope cannot identify an assessment, even when excluded or unsettled."""
     with pytest.raises(ValueError, match="Scope reference"):
         extract_applicant_notice(
             rule_version="synthetic-v1",
             assessed_at=AS_OF,
             scope_ref=" ",
-            applies=True,
-            applicability_ref="synthetic-review",
+            applies=applies,
+            applicability_ref="synthetic-review" if applies is not None else None,
             recipients=("applicant",),
             observations=(NOTIFIED,),
         )

@@ -37,6 +37,8 @@ def _validate_record(record: object) -> None:
 
 def _sync_parent(path: Path) -> None:
     """Confirm the directory entry is durable where the platform permits it."""
+    if os.name == "nt":
+        return
     parent_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
         os.fsync(parent_fd)
