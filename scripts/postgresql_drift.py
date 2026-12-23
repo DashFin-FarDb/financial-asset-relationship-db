@@ -1824,16 +1824,19 @@ _PG_DUMP_STRENGTH_PARENS_PREFIX = "CHECK ((((length((strength)::text) >= 1) AND 
 _PG_DUMP_STRENGTH_PARENS_CANON = "CHECK (((length((strength)::text) >= 1) AND (length((strength)::text) <= 32) AND "
 
 
+def _rewrite_pg_dump_array_cast(match: re.Match[str]) -> str:
+    """Normalize pg_dump-rewritten ARRAY elements without using backslashes inside f-strings (Python 3.10+ safe)."""
+    inner = _PG_DUMP_ARRAY_ELEM_RE.sub(r"\1", match.group(1))
+    return f"(ARRAY[{inner}])::text[]"
+
+
 def canonicalize_check_constraint_roundtrip(definition: str) -> str:
     """Canonicalize only the two verified PostgreSQL pg_dump/pg_restore CHECK deparser round-trips.
 
     Preserves every literal, column, operator, and predicate; any semantic constraint drift
     continues to produce a distinct definition and fail parity.
     """
-    normalized = _PG_DUMP_ARRAY_CAST_RE.sub(
-        lambda m: f"(ARRAY[{_PG_DUMP_ARRAY_ELEM_RE.sub(r'\1', m.group(1))}])::text[]",
-        definition,
-    )
+    normalized = _PG_DUMP_ARRAY_CAST_RE.sub(_rewrite_pg_dump_array_cast, definition)
     if normalized.startswith(_PG_DUMP_STRENGTH_PARENS_PREFIX):
         normalized = _PG_DUMP_STRENGTH_PARENS_CANON + normalized[len(_PG_DUMP_STRENGTH_PARENS_PREFIX) :]
     return normalized

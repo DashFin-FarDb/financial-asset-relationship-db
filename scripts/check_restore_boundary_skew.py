@@ -105,20 +105,19 @@ def evaluate_restore_boundary_skew(
         coord_sf = graph_sf if same_boundary else create_session_factory(coord_engine)
 
         with graph_sf() as graph_session:
-            running_jobs = list(
+            active_job_rows = list(
                 graph_session.execute(
-                    select(RebuildJobORM).where(RebuildJobORM.status == RebuildJobStatus.RUNNING.value)
-                )
-                .scalars()
-                .all()
+                    select(RebuildJobORM.status, RebuildJobORM.active_worker_id).where(
+                        RebuildJobORM.status.in_(
+                            (RebuildJobStatus.RUNNING.value, RebuildJobStatus.CANCEL_REQUESTED.value)
+                        )
+                    )
+                ).all()
             )
-            cancel_requested_jobs = list(
-                graph_session.execute(
-                    select(RebuildJobORM).where(RebuildJobORM.status == RebuildJobStatus.CANCEL_REQUESTED.value)
-                )
-                .scalars()
-                .all()
-            )
+            running_jobs = [row for row in active_job_rows if row[0] == RebuildJobStatus.RUNNING.value]
+            cancel_requested_jobs = [
+                row for row in active_job_rows if row[0] == RebuildJobStatus.CANCEL_REQUESTED.value
+            ]
             persisted_assets_count = int(graph_session.execute(select(func.count(AssetORM.id))).scalar() or 0)
             succeeded_jobs_count = int(
                 graph_session.execute(
@@ -146,7 +145,7 @@ def evaluate_restore_boundary_skew(
         if lock.expires_at is not None and _to_aware_utc(lock.expires_at) > current_time  # type: ignore[operator]
     ]
     active_jobs = running_jobs + cancel_requested_jobs
-    active_worker_ids = {job.active_worker_id for job in active_jobs if job.active_worker_id}
+    active_worker_ids = {row[1] for row in active_jobs if row[1]}
     active_lock_holders = {lock.holder_id for lock in active_locks if lock.holder_id}
 
     skew_seconds: float | None = None
