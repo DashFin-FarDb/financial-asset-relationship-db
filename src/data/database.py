@@ -1000,16 +1000,20 @@ def _verify_coordination_airlock_stage_function(connection: Connection) -> None:
 
 
 def _verify_coordination_airlock_triggers(connection: Connection) -> None:
-    """Verify exact immutability triggers and guard functions on airlock tables."""
+    """Verify exact immutability triggers, event bitmasks, and guard functions on airlock tables."""
+    # pg_trigger.tgtype bitmasks: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16, TRUNCATE=32
     expected_triggers = {
-        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_row", "fardb_airlock_staging_guard"),
-        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_truncate", "fardb_airlock_staging_guard"),
-        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_row", "fardb_airlock_authority_guard"),
-        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_truncate", "fardb_airlock_authority_guard"),
+        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_row", "fardb_airlock_staging_guard", 27),
+        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_truncate", "fardb_airlock_staging_guard", 34),
+        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_row", "fardb_airlock_authority_guard", 31),
+        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_truncate", "fardb_airlock_authority_guard", 34),
     }
     rows = connection.execute(
         text(
-            "SELECT rel.relname, trg.tgname, proc.proname, trg.tgenabled, proc.prosecdef, proc.proconfig "
+            "SELECT rel.relname, trg.tgname, proc.proname, trg.tgenabled, trg.tgtype, "
+            "trg.tgqual IS NOT NULL AS has_when_clause, "
+            "COALESCE(array_length(trg.tgattr, 1), 0) AS col_filter_count, "
+            "proc.prosecdef, proc.proconfig "
             "FROM pg_trigger AS trg "
             "JOIN pg_class AS rel ON rel.oid = trg.tgrelid "
             "JOIN pg_namespace AS ns ON ns.oid = rel.relnamespace "
@@ -1020,13 +1024,29 @@ def _verify_coordination_airlock_triggers(connection: Connection) -> None:
         ),
         {"airlock_tables": list(_AIRLOCK_TABLES)},
     ).all()
-    actual_triggers: set[tuple[str, str, str]] = set()
-    for table_name, trigger_name, func_name, enabled, secdef, proconfig in rows:
-        if enabled != "O" or bool(secdef) or list(proconfig or ()) != ["search_path=pg_catalog"]:
+    actual_triggers: set[tuple[str, str, str, int]] = set()
+    for (
+        table_name,
+        trigger_name,
+        func_name,
+        enabled,
+        tgtype,
+        has_when_clause,
+        col_filter_count,
+        secdef,
+        proconfig,
+    ) in rows:
+        if (
+            enabled != "O"
+            or bool(has_when_clause)
+            or int(col_filter_count or 0) != 0
+            or bool(secdef)
+            or list(proconfig or ()) != ["search_path=pg_catalog"]
+        ):
             raise SchemaCompatibilityError(
                 f"coordination airlock trigger posture is incompatible on {table_name}.{trigger_name}"
             )
-        actual_triggers.add((str(table_name), str(trigger_name), str(func_name)))
+        actual_triggers.add((str(table_name), str(trigger_name), str(func_name), int(tgtype)))
     if actual_triggers != expected_triggers:
         raise SchemaCompatibilityError("coordination airlock immutability triggers do not match the contract")
 

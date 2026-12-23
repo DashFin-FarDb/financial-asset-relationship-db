@@ -478,3 +478,65 @@ def test_custody_interruption_boundaries(identity_engine, tmp_path):
     with identity_engine.begin() as db:
         db.exec_driver_sql("BEGIN")
         verify_current_state(db, second, sig2, public_key=public, openssl=openssl, read_latest=latest)
+
+
+def test_shared_scope_revalidation_retains_selected_tenant_for_multi_tenant_principal(
+    identity_engine,
+    tmp_path: Path,
+) -> None:
+    """Multi-tenant principal minting a shared scope retains its selected grant tenant on re-verification."""
+    from src.data.resource_authority import (
+        TenantAuthorityConfig,
+        authorize_human_principal,
+        get_authorization_overhead_stats,
+        mint_platform_shared_authority_scope,
+        require_verified_authority_scope,
+        reset_authorization_overhead_stats,
+    )
+
+    t1, p1, _g1 = _seed(identity_engine)
+    t2, g2 = new_tenant_id(), new_principal_id()
+    with identity_engine.begin() as db:
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": t2, "registration_ref": "multi-2"})
+        insert_transition(
+            db,
+            "tenant_membership_grants",
+            {"grant_id": g2, "tenant_id": t2, "principal_id": p1, "grant_ref": "multi-2"},
+        )
+
+    openssl, private, public = _create_keypair(tmp_path)
+    journal = tmp_path / "journal_multi"
+    journal.mkdir()
+    with identity_engine.begin() as db:
+        db.exec_driver_sql("BEGIN")
+        cp = Checkpoint("synthetic", 1, "0" * 64, state_digest(db))
+    sig = _sign_checkpoint(openssl, private, cp, tmp_path)
+    (journal / f"{1:020d}.checkpoint").write_bytes(cp.bytes())
+    (journal / f"{1:020d}.signature").write_bytes(sig)
+
+    config = TenantAuthorityConfig(
+        auth_database_url=str(identity_engine.url),
+        custody_journal_dir=journal,
+        custody_public_key=public,
+        custody_openssl=openssl,
+    )
+
+    reset_authorization_overhead_stats()
+    grant = authorize_human_principal("synthetic", expected_tenant_id=t1, config=config)
+    shared_scope = mint_platform_shared_authority_scope(
+        grant,
+        principal_id="synthetic",
+        classification_source="platform_governance",
+        operation="read",
+    )
+    assert shared_scope.tenant_id is None
+    assert shared_scope.verified_grant_tenant_id == t1
+
+    # Re-verification succeeds even though principal holds 2 active tenant grants.
+    reverified = require_verified_authority_scope(shared_scope, reverify=True, config=config)
+    assert reverified is shared_scope
+
+    stats = get_authorization_overhead_stats()
+    assert stats["count"] == 2
+    assert stats["min_ms"] <= stats["avg_ms"] <= stats["max_ms"]
+    assert stats["last_ms"] >= 0.0

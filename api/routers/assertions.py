@@ -726,6 +726,16 @@ def get_assertion(
             return _assertion_read_response(authorized.as_of, authorized.evidence_by_id)
         except HTTPException:
             raise
+        except ResourceAccessDeniedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Resource access denied",
+            ) from exc
+        except TenantAuthorityUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
         except ResourceAuthorityIntegrityError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -760,6 +770,16 @@ def get_assertion_history(
             return _assertion_history_response(authorized.as_of)
         except HTTPException:
             raise
+        except ResourceAccessDeniedError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Resource access denied",
+            ) from exc
+        except TenantAuthorityUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
         except ResourceAuthorityIntegrityError as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

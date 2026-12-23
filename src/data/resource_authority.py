@@ -108,34 +108,58 @@ _ENGINE_CACHE_LOCK = threading.Lock()
 _AUTH_ENGINES: dict[str, Engine] = {}
 
 _TIMING_LOCK = threading.Lock()
-_TIMING_SAMPLES_MS: list[float] = []
+_TIMING_COUNT: int = 0
+_TIMING_SUM_MS: float = 0.0
+_TIMING_MIN_MS: float = 0.0
+_TIMING_MAX_MS: float = 0.0
+_TIMING_LAST_MS: float = 0.0
 
 
 def _record_authorization_duration_ms(duration_ms: float) -> None:
-    """Record live authorization verification latency without caching decisions."""
+    """Record live authorization verification latency in O(1) memory without caching decisions."""
+    global _TIMING_COUNT, _TIMING_SUM_MS, _TIMING_MIN_MS, _TIMING_MAX_MS, _TIMING_LAST_MS
     with _TIMING_LOCK:
-        _TIMING_SAMPLES_MS.append(duration_ms)
+        if _TIMING_COUNT == 0:
+            _TIMING_MIN_MS = duration_ms
+            _TIMING_MAX_MS = duration_ms
+        else:
+            if duration_ms < _TIMING_MIN_MS:
+                _TIMING_MIN_MS = duration_ms
+            if duration_ms > _TIMING_MAX_MS:
+                _TIMING_MAX_MS = duration_ms
+        _TIMING_COUNT += 1
+        _TIMING_SUM_MS += duration_ms
+        _TIMING_LAST_MS = duration_ms
 
 
 def get_authorization_overhead_stats() -> dict[str, float | int]:
     """Return observed live authorization overhead statistics (in milliseconds)."""
     with _TIMING_LOCK:
-        if not _TIMING_SAMPLES_MS:
+        if _TIMING_COUNT == 0:
             return {"count": 0, "min_ms": 0.0, "max_ms": 0.0, "avg_ms": 0.0, "last_ms": 0.0}
-        samples = list(_TIMING_SAMPLES_MS)
+        count = _TIMING_COUNT
+        min_ms = _TIMING_MIN_MS
+        max_ms = _TIMING_MAX_MS
+        avg_ms = _TIMING_SUM_MS / count
+        last_ms = _TIMING_LAST_MS
     return {
-        "count": len(samples),
-        "min_ms": round(min(samples), 3),
-        "max_ms": round(max(samples), 3),
-        "avg_ms": round(sum(samples) / len(samples), 3),
-        "last_ms": round(samples[-1], 3),
+        "count": count,
+        "min_ms": round(min_ms, 3),
+        "max_ms": round(max_ms, 3),
+        "avg_ms": round(avg_ms, 3),
+        "last_ms": round(last_ms, 3),
     }
 
 
 def reset_authorization_overhead_stats() -> None:
-    """Reset recorded authorization timing samples (for qualification measurement)."""
+    """Reset recorded authorization timing aggregates (for qualification measurement)."""
+    global _TIMING_COUNT, _TIMING_SUM_MS, _TIMING_MIN_MS, _TIMING_MAX_MS, _TIMING_LAST_MS
     with _TIMING_LOCK:
-        _TIMING_SAMPLES_MS.clear()
+        _TIMING_COUNT = 0
+        _TIMING_SUM_MS = 0.0
+        _TIMING_MIN_MS = 0.0
+        _TIMING_MAX_MS = 0.0
+        _TIMING_LAST_MS = 0.0
 
 
 def dispose_tenant_authority_engines() -> None:
@@ -181,14 +205,27 @@ def _normalize_auth_sqlalchemy_url(raw_url: str) -> str:
     return cleaned
 
 
+_AUTH_DB_CONNECT_TIMEOUT_SECONDS = 10
+_AUTH_DB_STATEMENT_TIMEOUT_MS = 15000
+
+
 def _get_auth_engine(auth_database_url: str) -> Engine:
-    """Return a cached SQLAlchemy engine for the authentication primary."""
+    """Return a cached SQLAlchemy engine for the authentication primary with bounded timeouts."""
     normalized = _normalize_auth_sqlalchemy_url(auth_database_url)
     with _ENGINE_CACHE_LOCK:
         existing = _AUTH_ENGINES.get(normalized)
         if existing is not None:
             return existing
-        engine = create_engine(normalized, future=True, pool_pre_ping=True)
+        connect_args: dict[str, object] = {}
+        lower_url = normalized.lower()
+        if lower_url.startswith("postgresql"):
+            if "connect_timeout=" not in lower_url:
+                connect_args["connect_timeout"] = _AUTH_DB_CONNECT_TIMEOUT_SECONDS
+            if "statement_timeout" not in lower_url:
+                connect_args["options"] = f"-c statement_timeout={_AUTH_DB_STATEMENT_TIMEOUT_MS}"
+        elif lower_url.startswith("sqlite"):
+            connect_args["timeout"] = float(_AUTH_DB_CONNECT_TIMEOUT_SECONDS)
+        engine = create_engine(normalized, future=True, pool_pre_ping=True, connect_args=connect_args)
         if engine.dialect.name == "sqlite":
 
             @event.listens_for(engine, "connect")
@@ -487,6 +524,7 @@ class ResourceAuthorityScope:
     classification_source: str
     registry_principal_id: str | None = field(default=None, repr=False, compare=False)
     grant_id: str | None = field(default=None, repr=False, compare=False)
+    verified_grant_tenant_id: str | None = field(default=None, repr=False, compare=False)
     custody_sequence: int | None = field(default=None, repr=False, compare=False)
     custody_digest: str | None = field(default=None, repr=False, compare=False)
     verified_username: str | None = field(default=None, repr=False, compare=False)
@@ -600,6 +638,7 @@ def mint_tenant_authority_scope(
         classification_source=classification_source,
         registry_principal_id=grant.registry_principal_id,
         grant_id=grant.grant_id,
+        verified_grant_tenant_id=canonical_tenant,
         custody_sequence=grant.custody_sequence,
         custody_digest=grant.custody_digest,
         verified_username=grant.username,
@@ -620,6 +659,7 @@ def mint_platform_shared_authority_scope(
 ) -> ResourceAuthorityScope:
     """Mint a T2-verified platform-shared ``ResourceAuthorityScope`` from a live ``VerifiedTenantGrant``."""
     _validate_grant_principal_binding(grant, principal_id)
+    canonical_grant_tenant = normalize_canonical_tenant_id(grant.tenant_id)
     return ResourceAuthorityScope(
         resource_class="shared",
         tenant_id=None,
@@ -627,6 +667,7 @@ def mint_platform_shared_authority_scope(
         classification_source=classification_source,
         registry_principal_id=grant.registry_principal_id,
         grant_id=grant.grant_id,
+        verified_grant_tenant_id=canonical_grant_tenant,
         custody_sequence=grant.custody_sequence,
         custody_digest=grant.custody_digest,
         verified_username=grant.username,
@@ -643,6 +684,7 @@ def _same_verified_provenance(outer: ResourceAuthorityScope, inner: ResourceAuth
         inner.is_registry_verified
         and inner.registry_principal_id == outer.registry_principal_id
         and inner.grant_id == outer.grant_id
+        and inner.verified_grant_tenant_id == outer.verified_grant_tenant_id
         and inner.resource_class == outer.resource_class
         and inner.tenant_id == outer.tenant_id
         and inner.principal_id == outer.principal_id
@@ -681,7 +723,11 @@ def require_verified_authority_scope(
             raise ResourceAccessDeniedError("Nested operation attempted to broaden admitted authority")
         return scope
 
-    expected_tenant_arg = scope.tenant_id if scope.resource_class == RESOURCE_CLASS_TENANT_PRIVATE else None
+    expected_tenant_arg = (
+        scope.verified_grant_tenant_id
+        if scope.verified_grant_tenant_id is not None
+        else (scope.tenant_id if scope.resource_class == RESOURCE_CLASS_TENANT_PRIVATE else None)
+    )
     if scope.verified_username is not None:
         if scope.principal_id != scope.verified_username:
             raise ResourceAccessDeniedError("Human principal binding mismatch")
@@ -705,7 +751,7 @@ def require_verified_authority_scope(
     # Exact grant_id check: revocation followed by re-grant mints a new grant_id and never resurrects old scopes.
     if fresh.grant_id != scope.grant_id:
         raise ResourceAccessDeniedError("Original membership grant is no longer active")
-    if scope.resource_class == RESOURCE_CLASS_TENANT_PRIVATE and fresh.tenant_id != scope.tenant_id:
+    if expected_tenant_arg is not None and fresh.tenant_id != expected_tenant_arg:
         raise ResourceAccessDeniedError("Tenant binding mismatch")
     return scope
 
