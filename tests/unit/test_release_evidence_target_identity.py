@@ -349,6 +349,11 @@ def test_staging_promotion_enforces_secret_free_trust_boundary() -> None:
     # Privileged job must never check out candidate-controlled ref or install candidate requirements.txt.
     assert "ref: ${{ inputs.candidate_sha }}" not in raw
     assert "pip install -r requirements.txt" not in raw
+    # Candidate commit identity is separated from the subsequent evidence record on the trusted controller.
+    assert 'git show "${CANDIDATE_SHA}:${EVIDENCE_FILE}"' not in raw
+    assert 'git cat-file -e "${CANDIDATE_SHA}:${EVIDENCE_FILE}"' not in raw
+    assert 'if [ ! -f "$EVIDENCE_FILE" ]; then' in raw
+    assert "^[1-9][0-9]*$" in raw
     assert '--expected-base-url "$HOSTED_READINESS_BASE_URL"' in raw
     assert 'if [ -n "$BASE_URL_INPUT" ] && [ "$BASE_URL_INPUT" != "$HOSTED_READINESS_BASE_URL" ]' in raw
     # Evidence verification step must not receive DB secrets (credential segregation).
