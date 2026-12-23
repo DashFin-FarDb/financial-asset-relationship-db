@@ -1,5 +1,6 @@
 """System and metadata API routes."""
 
+import asyncio
 import hmac
 import logging
 import os
@@ -93,18 +94,67 @@ async def health_check() -> dict[str, Any]:
     return {"status": "healthy", "graph_initialized": True}
 
 
-@router.get(
-    "/api/ready",
-    responses={
-        200: {"description": "Service is ready to serve traffic"},
-        503: {"description": "Service is not ready (graph unavailable or database unreachable)"},
-    },
-)
-async def readiness_check() -> JSONResponse:
-    """Return strict readiness status (200 only when graph is available and DB is reachable, else 503)."""
+_READY_LIFECYCLE_STATES = frozenset({"ready", "rebuilding"})
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _check_graph_database_reachable() -> tuple[bool, bool]:
+    """Check whether durable graph persistence is configured and reachable.
+
+    Returns:
+        tuple[bool, bool]: ``(configured, reachable)``. When durable graph persistence is
+        not configured, returns ``(False, True)`` so local sample-data mode stays ready.
+    """
+    try:
+        settings = get_graph_lifecycle_settings()
+        graph_url = resolve_durable_graph_persistence_url(resolve_hosted_graph_database_url(settings))
+    except (GraphPersistenceNotConfiguredError, GraphPersistenceNonDurableError):
+        return False, True
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="readiness_graph_db_config_failed",
+                message=f"Readiness graph DB config check failed: {type(exc).__name__}",
+                metadata={"error": type(exc).__name__},
+            ),
+        )
+        return True, False
+
+    from sqlalchemy import text
+
+    from src.data.database import create_engine_from_url
+
+    engine = None
+    try:
+        engine = create_engine_from_url(graph_url)
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True, True
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="readiness_graph_db_unreachable",
+                message=f"Readiness graph database reachability probe failed: {type(exc).__name__}",
+                metadata={"error": type(exc).__name__},
+            ),
+        )
+        return True, False
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def _evaluate_readiness_sync() -> tuple[bool, dict[str, Any]]:
+    """Run blocking graph, auth-DB, and durable graph-DB readiness probes off the event loop."""
     graph_health = _get_graph_health()
     db_health = _get_database_health()
-    is_ready = bool(graph_health.available and db_health.reachable)
+    graph_db_configured, graph_db_reachable = _check_graph_database_reachable()
+    lifecycle_ok = (graph_health.lifecycle_state or "").strip().lower() in _READY_LIFECYCLE_STATES
+    is_ready = bool(graph_health.available and lifecycle_ok and db_health.reachable and graph_db_reachable)
     payload: dict[str, Any] = {
         "status": "ready" if is_ready else "not_ready",
         "checks": {
@@ -119,11 +169,31 @@ async def readiness_check() -> JSONResponse:
                 "type": db_health.type,
                 "reachable": db_health.reachable,
             },
+            "graph_database": {
+                "configured": graph_db_configured,
+                "reachable": graph_db_reachable,
+            },
         },
     }
+    return is_ready, payload
+
+
+@router.get(
+    "/api/ready",
+    responses={
+        200: {"description": "Service is ready to serve traffic"},
+        503: {
+            "description": "Service is not ready (graph unavailable, non-serving lifecycle, or database unreachable)"
+        },
+    },
+)
+async def readiness_check() -> JSONResponse:
+    """Return strict non-cached readiness status off the async event loop (200 ready, else 503)."""
+    is_ready, payload = await asyncio.to_thread(_evaluate_readiness_sync)
     return JSONResponse(
         status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload,
+        headers=_NO_STORE_HEADERS,
     )
 
 

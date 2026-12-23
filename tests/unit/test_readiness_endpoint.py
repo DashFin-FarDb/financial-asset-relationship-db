@@ -67,3 +67,61 @@ async def test_readiness_returns_503_when_database_unreachable() -> None:
     body = json.loads(response.body.decode("utf-8"))
     assert body["status"] == "not_ready"
     assert body["checks"]["database"]["reachable"] is False
+    assert response.headers.get("cache-control") == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_readiness_returns_503_for_non_serving_lifecycle_and_unreachable_graph_db() -> None:
+    """Readiness rejects non-serving lifecycle states (FAILED/SHUTTING_DOWN) and unreachable graph DB with 503."""
+    db_ok = DatabaseHealthResponse(configured=True, type="postgresql", reachable=True)
+
+    for bad_state in ("FAILED", "SHUTTING_DOWN", "INITIALIZING", "STOPPED"):
+        graph_bad = GraphHealthResponse(
+            available=True, lifecycle_state=bad_state, asset_count=13, relationship_count=19
+        )
+        with (
+            patch("api.routers.system._get_graph_health", return_value=graph_bad),
+            patch("api.routers.system._get_database_health", return_value=db_ok),
+            patch("api.routers.system._check_graph_database_reachable", return_value=(True, True)),
+        ):
+            resp = await readiness_check()
+        assert resp.status_code == 503
+        assert resp.headers.get("cache-control") == "no-store"
+        assert json.loads(resp.body.decode("utf-8"))["status"] == "not_ready"
+
+    # Split graph DB unreachable must fail closed with 503 even if auth DB and in-memory graph are up.
+    graph_ok = GraphHealthResponse(available=True, lifecycle_state="READY", asset_count=13, relationship_count=19)
+    with (
+        patch("api.routers.system._get_graph_health", return_value=graph_ok),
+        patch("api.routers.system._get_database_health", return_value=db_ok),
+        patch("api.routers.system._check_graph_database_reachable", return_value=(True, False)),
+    ):
+        resp_graph_db_down = await readiness_check()
+    assert resp_graph_db_down.status_code == 503
+    body = json.loads(resp_graph_db_down.body.decode("utf-8"))
+    assert body["status"] == "not_ready"
+    assert body["checks"]["graph_database"] == {"configured": True, "reachable": False}
+
+
+@pytest.mark.asyncio
+async def test_readiness_offloads_blocking_probes_off_event_loop() -> None:
+    """Readiness executes blocking DB probes in a worker thread without stalling the asyncio event loop."""
+    import asyncio
+    import threading
+
+    main_thread_id = threading.get_ident()
+    probe_thread_ids: list[int] = []
+
+    def _recording_db_health() -> DatabaseHealthResponse:
+        probe_thread_ids.append(threading.get_ident())
+        return DatabaseHealthResponse(configured=True, type="sqlite", reachable=True)
+
+    graph_ok = GraphHealthResponse(available=True, lifecycle_state="READY", asset_count=13, relationship_count=19)
+    with (
+        patch("api.routers.system._get_graph_health", return_value=graph_ok),
+        patch("api.routers.system._get_database_health", side_effect=_recording_db_health),
+        patch("api.routers.system._check_graph_database_reachable", return_value=(False, True)),
+    ):
+        resp = await asyncio.wait_for(readiness_check(), timeout=5.0)
+    assert resp.status_code == 200
+    assert probe_thread_ids and probe_thread_ids[0] != main_thread_id
