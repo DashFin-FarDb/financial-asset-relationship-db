@@ -14,7 +14,15 @@ def test_codeowners_covers_authority_migration_and_promotion_boundaries() -> Non
     repo_root = Path(__file__).resolve().parents[2]
     codeowners = repo_root / ".github/CODEOWNERS"
     assert codeowners.is_file(), ".github/CODEOWNERS is required"
-    raw = codeowners.read_text(encoding="utf-8")
+    entries: dict[str, list[str]] = {}
+    for line in codeowners.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        assert len(parts) >= 2, f"CODEOWNERS rule missing owner: {stripped!r}"
+        entries[parts[0]] = parts[1:]
+
     for required_path in (
         "/api/auth.py",
         "/api/resource_authority.py",
@@ -25,7 +33,10 @@ def test_codeowners_covers_authority_migration_and_promotion_boundaries() -> Non
         "/Dockerfile.api",
         "/AGENTS.md",
     ):
-        assert required_path in raw, f"Missing CODEOWNERS entry for {required_path}"
+        assert required_path in entries, f"Missing CODEOWNERS entry for {required_path}"
+        assert (
+            "@DashFin-FarDb/maintainers" in entries[required_path]
+        ), f"CODEOWNERS entry for {required_path} must assign @DashFin-FarDb/maintainers"
 
 
 def test_obsolete_unused_ecosystem_workflows_removed() -> None:
