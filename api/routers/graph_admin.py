@@ -1054,6 +1054,7 @@ def _heartbeat_keeper(
     cancel_event: threading.Event,
     interval_seconds: float,
     stopped_event: threading.Event | None = None,
+    on_exit: Callable[[], None] | None = None,
 ) -> None:
     """Maintain a background heartbeat loop for the distributed lock.
 
@@ -1101,6 +1102,11 @@ def _heartbeat_keeper(
                     return
 
                 LOCK_REFRESH_TOTAL.labels(status="success").inc()
+
+                # Stop/quiesce check after refresh returns: a blocked refresh must never
+                # resume into further database writes after cleanup has begun.
+                if stop_event.is_set() or cancel_event.is_set():
+                    return
 
                 # Heartbeat update with metrics instrumentation
                 try:
@@ -1153,6 +1159,8 @@ def _heartbeat_keeper(
     finally:
         if stopped_event is not None:
             stopped_event.set()
+        if on_exit is not None:
+            on_exit()
 
 
 def _is_job_cancel_requested(
@@ -1352,6 +1360,49 @@ def _quiesce_heartbeat(
         raise _DistributedLockLostError("Heartbeat keeper did not quiesce before publication")
 
 
+class _DeferredResourceCleanup:
+    """Coordinate single-owner lock release and engine disposal across heartbeat quiesce timeout."""
+
+    def __init__(self, cleanup_fn: Callable[[], None]) -> None:
+        self._cleanup_fn = cleanup_fn
+        self._lock = threading.Lock()
+        self._keeper_alive_on_timeout = False
+        self._keeper_exited = False
+        self._deferred_to_keeper = False
+        self._cleaned_up = False
+
+    def mark_quiesce_timeout(self) -> None:
+        """Record that the heartbeat keeper was still alive when quiesce timed out."""
+        with self._lock:
+            self._keeper_alive_on_timeout = True
+
+    def run_if_quiesced(self) -> bool:
+        """Run cleanup now if keeper has exited; otherwise hand off cleanup to keeper exit."""
+        should_run = False
+        with self._lock:
+            if self._cleaned_up:
+                return False
+            if self._keeper_alive_on_timeout and not self._keeper_exited:
+                self._deferred_to_keeper = True
+                return False
+            self._cleaned_up = True
+            should_run = True
+        if should_run:
+            self._cleanup_fn()
+        return should_run
+
+    def on_keeper_exit(self) -> None:
+        """Mark keeper exited and execute deferred cleanup if ownership was transferred."""
+        should_run = False
+        with self._lock:
+            self._keeper_exited = True
+            if self._deferred_to_keeper and not self._cleaned_up:
+                self._cleaned_up = True
+                should_run = True
+        if should_run:
+            self._cleanup_fn()
+
+
 @contextmanager
 def _orchestrate_heartbeat(
     session_factory: Callable[[], Session],
@@ -1363,6 +1414,9 @@ def _orchestrate_heartbeat(
     stop_event: threading.Event | None = None,
     started_event: threading.Event | None = None,
     stopped_event: threading.Event | None = None,
+    quiesce_timeout_seconds: float = 5.0,
+    on_quiesce_timeout: Callable[[], None] | None = None,
+    on_keeper_exit: Callable[[], None] | None = None,
 ) -> Generator[tuple[threading.Event, threading.Event], None, None]:
     """Context manager to cleanly scope background heartbeat tracking threads.
 
@@ -1387,6 +1441,7 @@ def _orchestrate_heartbeat(
             "cancel_event": cancel_requested,
             "interval_seconds": heartbeat_interval,
             "stopped_event": stopped_event,
+            "on_exit": on_keeper_exit,
         },
         daemon=True,
         name=f"heartbeat-keeper-{job_id}",
@@ -1399,9 +1454,11 @@ def _orchestrate_heartbeat(
     finally:
         stop_heartbeat.set()
         if heartbeat_thread.is_alive():
-            heartbeat_thread.join(timeout=5.0)
+            heartbeat_thread.join(timeout=quiesce_timeout_seconds)
         if heartbeat_thread.is_alive() or (stopped_event is not None and not stopped_event.is_set()):
             lock_lost.set()
+            if on_quiesce_timeout is not None:
+                on_quiesce_timeout()
             log_event(
                 logger,
                 logging.ERROR,
@@ -1679,6 +1736,21 @@ def _perform_rebuild_and_persist_sync(
     dist_lock: DistributedLock | None = None
     lock_acquired = False
 
+    def _cleanup_resources() -> None:
+        _release_rebuild_lock_safe(dist_lock, lock_acquired)
+        _dispose_rebuild_engine_safe(
+            coordination_engine,
+            event="rebuild_coordination_engine_dispose_failed",
+            message="Failed to dispose coordination database engine",
+        )
+        _dispose_rebuild_engine_safe(
+            domain_engine,
+            event="rebuild_domain_engine_dispose_failed",
+            message="Failed to dispose domain database engine",
+        )
+
+    deferred_cleanup = _DeferredResourceCleanup(_cleanup_resources)
+
     try:
         lock_ttl = min(settings.rebuild_lock_ttl_seconds, 300)
         dist_lock = _acquire_rebuild_lock(coordination_session_factory, lock_ttl)
@@ -1716,6 +1788,8 @@ def _perform_rebuild_and_persist_sync(
             stop_event=stop_heartbeat,
             started_event=heartbeat_started,
             stopped_event=heartbeat_stopped,
+            on_quiesce_timeout=deferred_cleanup.mark_quiesce_timeout,
+            on_keeper_exit=deferred_cleanup.on_keeper_exit,
         ) as (lock_lost, cancel_event):
             return _run_rebuild_pipeline(
                 domain_session_factory,
@@ -1740,17 +1814,7 @@ def _perform_rebuild_and_persist_sync(
             )
 
     finally:
-        _release_rebuild_lock_safe(dist_lock, lock_acquired)
-        _dispose_rebuild_engine_safe(
-            coordination_engine,
-            event="rebuild_coordination_engine_dispose_failed",
-            message="Failed to dispose coordination database engine",
-        )
-        _dispose_rebuild_engine_safe(
-            domain_engine,
-            event="rebuild_domain_engine_dispose_failed",
-            message="Failed to dispose domain database engine",
-        )
+        deferred_cleanup.run_if_quiesced()
 
 
 def _validate_coordination_database_primary(session_factory: Callable[[], Session]) -> None:

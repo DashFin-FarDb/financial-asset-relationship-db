@@ -359,3 +359,67 @@ def test_recovery_gate_recovers_stranded_cancel_requested_job_to_cancelled(tmp_p
             assert still_active.status == RebuildJobStatus.CANCEL_REQUESTED
     finally:
         engine.dispose()
+
+
+def test_heartbeat_quiesce_timeout_defers_cleanup_and_blocks_post_refresh_db_work() -> None:
+    """When heartbeat quiesce times out, cleanup waits for keeper exit and blocked refresh does zero DB work."""
+    refresh_entered = threading.Event()
+    release_refresh = threading.Event()
+    cleanup_done = threading.Event()
+    cleanup_calls = 0
+    session_calls = 0
+
+    class _BlockingLock:
+        holder_id = "worker-blocked"
+
+        def refresh(self) -> bool:
+            refresh_entered.set()
+            assert release_refresh.wait(timeout=5.0)
+            return True
+
+    def _counting_session_factory():
+        nonlocal session_calls
+        session_calls += 1
+        raise AssertionError("session_factory must never be called after stop_event is set")
+
+    def _cleanup() -> None:
+        nonlocal cleanup_calls
+        cleanup_calls += 1
+        cleanup_done.set()
+
+    deferred = graph_admin._DeferredResourceCleanup(_cleanup)
+    stop_event = threading.Event()
+    started_event = threading.Event()
+    stopped_event = threading.Event()
+
+    with graph_admin._orchestrate_heartbeat(
+        _counting_session_factory,
+        _BlockingLock(),  # type: ignore[arg-type]
+        "job-blocked-refresh",
+        "exec-blocked-refresh",
+        lock_ttl=1,
+        stop_event=stop_event,
+        started_event=started_event,
+        stopped_event=stopped_event,
+        quiesce_timeout_seconds=0.05,
+        on_quiesce_timeout=deferred.mark_quiesce_timeout,
+        on_keeper_exit=deferred.on_keeper_exit,
+    ) as (lock_lost, _cancel_event):
+        assert refresh_entered.wait(timeout=5.0)
+
+    # Quiesce timed out while keeper is still blocked inside refresh():
+    # lock_lost is set, and outer finally must NOT release/dispose while keeper is alive.
+    assert lock_lost.is_set()
+    assert deferred.run_if_quiesced() is False
+    assert cleanup_calls == 0
+    assert not stopped_event.is_set()
+
+    # Unblock refresh() -> keeper checks stop_event, skips session_factory, and runs deferred cleanup once.
+    release_refresh.set()
+    assert stopped_event.wait(timeout=5.0)
+    assert cleanup_done.wait(timeout=5.0)
+    assert session_calls == 0
+    assert cleanup_calls == 1
+    # Repeated run_if_quiesced is an idempotent no-op.
+    assert deferred.run_if_quiesced() is False
+    assert cleanup_calls == 1
