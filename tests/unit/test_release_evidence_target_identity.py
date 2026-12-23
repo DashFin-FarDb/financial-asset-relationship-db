@@ -93,7 +93,7 @@ def test_require_target_identity_rejects_self_consistent_report_without_controll
     """Self-consistent claims inside a report must fail when controller expectations are omitted."""
     missing: list[str] = []
     check_target_identity(_build_evidence(), missing, require_explicit=True)
-    assert any("controller-supplied expected_commit" in item for item in missing)
+    assert any("all five controller expectations" in item for item in missing)
 
     missing_run: list[str] = []
     check_target_identity(
@@ -107,6 +107,227 @@ def test_require_target_identity_rejects_self_consistent_report_without_controll
         require_explicit=True,
     )
     assert any("controller-expected run id 99999999" in item for item in missing_run)
+
+    # All five controller expectations are mandatory in required mode (omitting repo or run_id fails closed).
+    missing_repo_or_run: list[str] = []
+    check_target_identity(
+        _build_evidence(),
+        missing_repo_or_run,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        require_explicit=True,
+    )
+    assert any("all five controller expectations" in item for item in missing_repo_or_run)
+
+
+def test_run_provenance_rejects_mixed_malformed_and_foreign_run_ids_and_supports_qualifying_run() -> None:
+    """Mixed/malformed/foreign run IDs fail closed; explicit qualifying_run_url distinguishes historical refs."""
+    # Mixed run IDs (expected + stale run) without qualifying_run_url -> fail closed.
+    mixed = (
+        _build_evidence()
+        + "\nHistorical run: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/99999999\n"
+    )
+    missing_mixed: list[str] = []
+    check_target_identity(
+        mixed,
+        missing_mixed,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+    )
+    assert any("match only controller-expected run id 12345678" in item for item in missing_mixed)
+
+    # Malformed non-numeric run ID -> fail closed.
+    malformed_run = _build_evidence(
+        run_url="https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/1234abc"
+    )
+    missing_malformed: list[str] = []
+    check_target_identity(
+        malformed_run,
+        missing_malformed,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="1234",
+    )
+    assert any("malformed non-numeric workflow run id" in item for item in missing_malformed)
+
+    # Foreign repo URL with matching run_id must NOT satisfy expected_run_id.
+    foreign_same_id = _build_evidence(run_url="https://github.com/evil-org/fork-repo/actions/runs/12345678")
+    missing_foreign: list[str] = []
+    check_target_identity(
+        foreign_same_id,
+        missing_foreign,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+    )
+    assert any("reference only repository" in item for item in missing_foreign)
+    assert any("match only controller-expected run id 12345678" in item for item in missing_foreign)
+
+    # Explicit qualifying_run_url allows supporting historical references while binding the qualifying run.
+    with_qualifying = (
+        _build_evidence(
+            proof_extra={
+                "commit_sha": _VALID_SHA,
+                "environment": "staging",
+                "base_url": "https://staging.example.test",
+            }
+        )
+        + "\nqualifying_run_url: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/12345678"
+        + "\nHistorical baseline: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/11111111\n"
+    )
+    missing_ok: list[str] = []
+    check_target_identity(
+        with_qualifying,
+        missing_ok,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert missing_ok == []
+
+
+def test_origin_parsing_rejects_malformed_delimiters_multi_slash_and_ipv6_ambiguity() -> None:
+    """Canonical origin parsing rejects empty credentials/query/fragment, multi-slash paths, and IPv6 ambiguity."""
+    from scripts.verify_staging_promotion import _normalize_target_base_url
+
+    for bad_origin in (
+        "https://@staging.example.test",
+        "https://user:pass@staging.example.test",
+        "https://staging.example.test?",
+        "https://staging.example.test#",
+        "https://staging.example.test;",
+        "https://staging.example.test//",
+        "https://staging.example.test///",
+        "https://staging.example.test/api",
+        "https://[::1",
+        "https://[::1]:99999",
+    ):
+        assert _normalize_target_base_url(bad_origin) is None, bad_origin
+
+    # IPv6 host/port distinction: [::1]:80 vs [::1:80] must NEVER normalize to the same string.
+    assert _normalize_target_base_url("https://[::1]:80") == "https://[::1]:80"
+    assert _normalize_target_base_url("https://[::1:80]") == "https://[::1:80]"
+    assert _normalize_target_base_url("https://[::1]:443") == "https://[::1]"
+
+
+def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
+    """Both JSON proof formats (including observed_fields) require valid non-duplicate identity fields."""
+    # observed_fields format with valid identity passes.
+    observed_ok = _build_evidence().split("```json")[0] + (
+        "```json\n"
+        + json.dumps(
+            {
+                "observed_fields": {
+                    "graph_persistence_configured": True,
+                    "graph.persistence_enabled": True,
+                    "graph.persistence_loaded": True,
+                    "graph.startup_source": "persisted",
+                    "commit_sha": _VALID_SHA,
+                    "environment": "staging",
+                    "base_url": "https://staging.example.test",
+                }
+            }
+        )
+        + "\n```"
+    )
+    missing_obs_ok: list[str] = []
+    check_target_identity(
+        observed_ok,
+        missing_obs_ok,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert missing_obs_ok == []
+
+    # Missing identity inside proof JSON fails closed in required mode.
+    missing_in_proof: list[str] = []
+    check_target_identity(
+        _build_evidence(),
+        missing_in_proof,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("missing required commit_sha" in item for item in missing_in_proof)
+    assert any("missing required environment" in item for item in missing_in_proof)
+    assert any("missing required base_url" in item for item in missing_in_proof)
+
+    # Incorrectly typed identity field (int/bool) fails closed.
+    bad_type = _build_evidence(proof_extra={"commit_sha": 12345, "environment": True, "base_url": ""})  # type: ignore[dict-item]
+    missing_type: list[str] = []
+    check_target_identity(
+        bad_type,
+        missing_type,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("commit_sha must be a non-empty string" in item for item in missing_type)
+    assert any("environment must be a non-empty string" in item for item in missing_type)
+    assert any("base_url must be a non-empty string" in item for item in missing_type)
+
+    # Duplicate JSON keys inside proof block fail closed.
+    dup_json = _build_evidence().split("```json")[0] + (
+        "```json\n"
+        '{"graph_persistence_configured": true, "graph": {"persistence_enabled": true, '
+        '"persistence_loaded": true, "startup_source": "persisted"}, '
+        f'"commit_sha": "{_OTHER_SHA}", "commit_sha": "{_VALID_SHA}", '
+        '"environment": "staging", "base_url": "https://staging.example.test"}\n'
+        "```"
+    )
+    missing_dup: list[str] = []
+    check_target_identity(
+        dup_json,
+        missing_dup,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("duplicate keys" in item for item in missing_dup)
+
+
+def test_promotion_workflows_activate_required_target_identity_distinctly() -> None:
+    """Local contract validation: both promotion workflows enforce required target identity distinctly."""
+    import yaml  # type: ignore[import-untyped]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for name, expected_env in (
+        (".github/workflows/staging-promotion.yml", "staging"),
+        (".github/workflows/production-promotion.yml", "production"),
+    ):
+        raw = (repo_root / name).read_text(encoding="utf-8")
+        parsed = yaml.safe_load(raw)
+        assert isinstance(parsed, dict)
+        assert "--require-target-identity" in raw
+        assert '--expected-commit "$CANDIDATE_SHA"' in raw
+        assert f'--expected-environment "{expected_env}"' in raw
+        assert '--expected-repository "$GITHUB_REPOSITORY"' in raw
+        assert '--expected-run-id "$EVIDENCE_RUN_ID"' in raw
+        assert 'if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]' in raw
 
 
 def test_target_identity_rejects_short_sha_mismatches_and_foreign_repo() -> None:

@@ -8,6 +8,12 @@ on:
       evidence_file:
         description: "Path to the release-candidate evidence file"
         required: true
+      candidate_sha:
+        description: "Full 40-character Git commit SHA of the approved main release candidate"
+        required: true
+      evidence_run_id:
+        description: "Numeric GitHub Actions run ID that produced the qualifying production-candidate evidence"
+        required: true
       base_url:
         description: >-
           Optional exact match for HOSTED_READINESS_BASE_URL
@@ -53,7 +59,7 @@ jobs:
         # v7.0.1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Setup Python
@@ -74,6 +80,10 @@ jobs:
         id: db_authz
         env:
           EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
+          CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
+          EVIDENCE_RUN_ID: ${{ github.event.inputs.evidence_run_id }}
+          HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
+          BASE_URL_INPUT: ${{ github.event.inputs.base_url }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ASSET_GRAPH_DATABASE_URL: ${{ secrets.ASSET_GRAPH_DATABASE_URL }}
           COORDINATION_DATABASE_URL: ${{ secrets.COORDINATION_DATABASE_URL }}
@@ -91,7 +101,30 @@ jobs:
           FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES: >-
             ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES }}
         run: |
-          python scripts/verify_staging_promotion.py "$EVIDENCE_FILE"
+          if [ -z "$HOSTED_READINESS_BASE_URL" ] || [ -z "$CANDIDATE_SHA" ] || [ -z "$EVIDENCE_RUN_ID" ]; then
+            echo "Error: candidate_sha, evidence_run_id, and HOSTED_READINESS_BASE_URL are required."
+            exit 1
+          fi
+          if [ -n "$BASE_URL_INPUT" ] && [ "$BASE_URL_INPUT" != "$HOSTED_READINESS_BASE_URL" ]; then
+            echo "Error: base_url must match the hosted readiness secret"
+            exit 1
+          fi
+          if [ "$CANDIDATE_SHA" != "$GITHUB_SHA" ]; then
+            echo "Error: candidate_sha must match the pinned main commit ($GITHUB_SHA)."
+            exit 1
+          fi
+          if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]; then
+            echo "Error: evidence_run_id must be the evidence-producing run, not this promotion run."
+            exit 1
+          fi
+          echo "::add-mask::$HOSTED_READINESS_BASE_URL"
+          python scripts/verify_staging_promotion.py "$EVIDENCE_FILE" \
+            --require-target-identity \
+            --expected-commit "$CANDIDATE_SHA" \
+            --expected-environment "production" \
+            --expected-base-url "$HOSTED_READINESS_BASE_URL" \
+            --expected-repository "$GITHUB_REPOSITORY" \
+            --expected-run-id "$EVIDENCE_RUN_ID"
 
           # Fail closed on missing required boundaries before authz runs.
           # The checker only validates URLs that are present, so an app-only
