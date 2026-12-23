@@ -1,0 +1,32 @@
+# Code ownership and authority boundaries (Audit Objective 14)
+# Default repository maintainers
+* @DashFin-FarDb/maintainers
+
+# Authority, identity, custody, and database capability boundaries
+/api/auth.py @DashFin-FarDb/maintainers
+/api/resource_authority.py @DashFin-FarDb/maintainers
+/api/shared_state.py @DashFin-FarDb/maintainers
+/src/data/resource_authority.py @DashFin-FarDb/maintainers
+/src/data/database.py @DashFin-FarDb/maintainers
+/supabase/migrations/ @DashFin-FarDb/maintainers
+/supabase/ledger-profiles.json @DashFin-FarDb/maintainers
+
+# Release promotion gates, CI security workflows, and production containers
+/.github/workflows/staging-promotion.yml @DashFin-FarDb/maintainers
+/.github/workflows/production-promotion.yml @DashFin-FarDb/maintainers
+/.github/workflows/release-evidence-verify.yml @DashFin-FarDb/maintainers
+/.github/workflows/production-container.yml @DashFin-FarDb/maintainers
+/scripts/verify_staging_promotion.py @DashFin-FarDb/maintainers
+/scripts/postgresql_drift.py @DashFin-FarDb/maintainers
+/scripts/postgresql_ledger.py @DashFin-FarDb/maintainers
+/Dockerfile.api @DashFin-FarDb/maintainers
+/Dockerfile.frontend @DashFin-FarDb/maintainers
+/requirements-api.txt @DashFin-FarDb/maintainers
+
+# Governance, ADR, and operational authority documentation
+/AGENTS.md @DashFin-FarDb/maintainers
+/GEMINI.md @DashFin-FarDb/maintainers
+/docs/adr/ @DashFin-FarDb/maintainers
+/docs/governance/ @DashFin-FarDb/maintainers
+/docs/release-evidence-pack.md @DashFin-FarDb/maintainers
+/docs/enterprise-readiness-index.md @DashFin-FarDb/maintainers
