@@ -45,13 +45,52 @@ _ALLOWED_STORAGE_SCHEMES = frozenset(
 )
 
 
+def _is_vercel_runtime() -> bool:
+    """Return True only when running inside a Vercel deployment runtime."""
+    return bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+
+
 def _trust_proxy_headers() -> bool:
-    """Return True when reverse-proxy IP headers should be trusted."""
+    """Return True only when reverse-proxy IP header trust is explicitly enabled.
+
+    A hosting environment flag (such as ``VERCEL``/``VERCEL_ENV``) alone must not
+    establish that client-supplied forwarding headers are trustworthy.
+    """
     raw = os.getenv("TRUST_PROXY_HEADERS")
     if raw is not None and raw.strip():
         return raw.strip().lower() in {"1", "true", "yes", "on"}
-    # Trust Vercel edge proxy headers automatically in Vercel deployments.
-    return bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV"))
+    return False
+
+
+def _trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None:
+    """Parse mandatory TRUSTED_PROXY_CIDRS allowlist; return None (fail-closed) when absent or invalid."""
+    raw = os.getenv("TRUSTED_PROXY_CIDRS", "").strip()
+    if not raw:
+        return None
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for entry in raw.split(","):
+        cleaned = entry.strip()
+        if not cleaned:
+            return None
+        try:
+            networks.append(ipaddress.ip_network(cleaned, strict=False))
+        except ValueError:
+            return None
+    return tuple(networks) if networks else None
+
+
+def _ip_in_trusted_networks(
+    raw_ip: str,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    """Return True when ``raw_ip`` is a valid IP literal contained in ``networks``."""
+    try:
+        peer_ip = ipaddress.ip_address(raw_ip.strip())
+    except ValueError:
+        return False
+    if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
+        peer_ip = peer_ip.ipv4_mapped
+    return any(peer_ip in net for net in networks)
 
 
 def _trusted_proxy_hops() -> int:
@@ -76,28 +115,76 @@ def _parse_valid_ip(candidate: str | None) -> str | None:
         return None
 
 
+def _get_raw_header_values(headers: Any, name: str) -> list[str]:
+    """Return all raw values (including empty strings) for ``name`` across Headers or plain dicts."""
+    if hasattr(headers, "getlist"):
+        return [str(v) for v in headers.getlist(name)]
+    if name in headers:
+        return [str(headers[name])]
+    return []
+
+
+def _extract_xff_client_ip(
+    xff_values: list[str],
+    *,
+    trusted_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    hops: int,
+) -> str | None:
+    """Extract client IP from RFC 7230 concatenated X-Forwarded-For chain, verifying intermediate hops."""
+    parts = [part.strip() for header in xff_values for part in header.split(",")]
+    if not parts or any(not part for part in parts) or len(parts) < hops:
+        return None
+    client_index = len(parts) - hops
+    # Every intermediate proxy hop to the right of the client IP must be a valid trusted proxy IP.
+    for intermediate in parts[client_index + 1 :]:
+        if not _ip_in_trusted_networks(intermediate, trusted_networks):
+            return None
+    return _parse_valid_ip(parts[client_index])
+
+
 def get_client_ip(request: Request) -> str:
-    """Extract the client IP address with optional proxy-header awareness (H-P3-02)."""
-    if _trust_proxy_headers():
-        vercel_ip = _parse_valid_ip(request.headers.get("x-vercel-forwarded-for"))
-        if vercel_ip is not None:
-            return vercel_ip
+    """Extract the client IP address with fail-closed proxy-header trust (H-P3-02 / Objective 8).
 
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            parts = [part.strip() for part in forwarded_for.split(",") if part.strip()]
-            if parts:
-                hops = _trusted_proxy_hops()
-                target_index = max(0, len(parts) - hops)
-                candidate = _parse_valid_ip(parts[target_index])
-                if candidate is not None:
-                    return candidate
+    Forwarded headers are honored only when ``TRUST_PROXY_HEADERS=true`` AND a non-empty,
+    valid ``TRUSTED_PROXY_CIDRS`` allowlist matches the direct socket peer (and every
+    intermediate proxy hop when ``TRUSTED_PROXY_COUNT > 1``). Malformed, empty, undersized,
+    or duplicate forwarding headers fail closed to the direct peer without falling through
+    to another client-controlled header.
+    """
+    direct_peer = str(get_remote_address(request) or "127.0.0.1")
+    if not _trust_proxy_headers():
+        return direct_peer
+    trusted_networks = _trusted_proxy_networks()
+    if trusted_networks is None or not _ip_in_trusted_networks(direct_peer, trusted_networks):
+        return direct_peer
 
-        real_ip = _parse_valid_ip(request.headers.get("x-real-ip"))
-        if real_ip is not None:
-            return real_ip
+    if _is_vercel_runtime():
+        vercel_values = _get_raw_header_values(request.headers, "x-vercel-forwarded-for")
+        if vercel_values:
+            if len(vercel_values) == 1:
+                vercel_ip = _parse_valid_ip(vercel_values[0])
+                if vercel_ip is not None:
+                    return vercel_ip
+            return direct_peer
 
-    return str(get_remote_address(request) or "127.0.0.1")
+    xff_values = _get_raw_header_values(request.headers, "x-forwarded-for")
+    if xff_values:
+        candidate = _extract_xff_client_ip(
+            xff_values,
+            trusted_networks=trusted_networks,
+            hops=_trusted_proxy_hops(),
+        )
+        return candidate if candidate is not None else direct_peer
+
+    real_ip_values = _get_raw_header_values(request.headers, "x-real-ip")
+    if real_ip_values:
+        if len(real_ip_values) == 1:
+            real_ip = _parse_valid_ip(real_ip_values[0])
+            if real_ip is not None:
+                return real_ip
+        return direct_peer
+
+    return direct_peer
 
 
 def _require_shared_rate_limit_store() -> bool:

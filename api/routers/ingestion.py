@@ -41,6 +41,7 @@ from src.data.resource_authority import (
     ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
     TenantAuthorityUnavailableError,
+    credential_fingerprint,
 )
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import (
@@ -125,6 +126,7 @@ from ..resource_authority import (
     get_primary_command_principal,
     resolve_staging_tenant_authority,
     resolve_tenant_private_authority,
+    resolve_webhook_service_authority,
 )
 from .assertions import _assertion_repository_session, _authority_context
 
@@ -821,27 +823,25 @@ async def ingest_ndjson_packet_stream(
     return await asyncio.to_thread(_run_ndjson_sync)
 
 
-@router.post("/api/ingestion/webhooks/{source_id}", response_model=IngestionBatchResponse)
-async def ingest_signed_webhook(
-    source_id: str,
-    request: Request,
-    response: Response,
-    signature: Annotated[str | None, Header(alias="X-Ingestion-Signature-256")] = None,
-    timestamp_hdr: Annotated[str | None, Header(alias="X-Ingestion-Timestamp")] = None,
-    nonce_hdr: Annotated[str | None, Header(alias="X-Ingestion-Nonce")] = None,
-) -> IngestionBatchResponse:
-    """Verify HMAC-SHA256 + timestamp + single-use nonce and fail closed until trusted tenant mapping exists."""
-    _apply_private_cache_headers(response)
-    settings = get_settings()
-    try:
-        safe_source = validate_source_identifier(source_id)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Invalid source_id",
-            headers=_PRIVATE_INGESTION_HEADERS,
-        ) from exc
+def _webhook_authority_denial_reason(exc: HTTPException) -> str:
+    """Return a sanitized security-audit reason code for a webhook authority HTTPException."""
+    if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE:
+        return "webhook_authority_unavailable"
+    if exc.status_code == status.HTTP_400_BAD_REQUEST:
+        return "webhook_tenant_header_malformed"
+    if exc.detail == "Cross-tenant access denied.":
+        return "webhook_tenant_header_mismatch"
+    return "webhook_tenant_mapping_unconfigured"
 
+
+def _has_duplicate_webhook_secrets(secrets_by_id: dict[str, str]) -> bool:
+    """Return True when two configured webhook sources share the same HMAC secret fingerprint."""
+    fingerprints = {credential_fingerprint(secret) for secret in secrets_by_id.values()}
+    return len(fingerprints) != len(secrets_by_id)
+
+
+def _load_unique_webhook_secrets(settings: Settings, *, request: Request, safe_source: str) -> dict[str, str]:
+    """Load configured webhook HMAC secrets and fail closed on empty, invalid, or reused secrets."""
     try:
         secrets_by_id = settings.grac_ingestion_hmac_secrets
     except ValueError as exc:
@@ -857,6 +857,69 @@ async def ingest_signed_webhook(
             detail="Webhook HMAC verification is not configured",
             headers=_PRIVATE_INGESTION_HEADERS,
         )
+
+    if _has_duplicate_webhook_secrets(secrets_by_id):
+        _log_security_event(
+            _SecurityAuditEvent(
+                event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+                attempted_username=f"webhook:{safe_source}",
+                request=request,
+                metadata={"reason": "webhook_ambiguous_shared_hmac_secret"},
+                level=logging.ERROR,
+            )
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Webhook HMAC secrets are misconfigured",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        )
+    return secrets_by_id
+
+
+@router.post("/api/ingestion/webhooks/{source_id}", response_model=IngestionBatchResponse)
+async def ingest_signed_webhook(
+    source_id: str,
+    request: Request,
+    response: Response,
+    signature: Annotated[str | None, Header(alias="X-Ingestion-Signature-256")] = None,
+    timestamp_hdr: Annotated[str | None, Header(alias="X-Ingestion-Timestamp")] = None,
+    nonce_hdr: Annotated[str | None, Header(alias="X-Ingestion-Nonce")] = None,
+) -> IngestionBatchResponse:
+    """Verify HMAC-SHA256 + timestamp + single-use nonce and T1 service-principal tenant authority.
+
+    Unsigned query parameters are rejected fail-closed; ingestion uses server-defined defaults
+    (``dry_run=False``, ``allow_fuzzy=True``, ``default_effective_from=None``). Single-use
+    nonces are consumed before authority/DB execution and are never released after validation;
+    callers retrying after a transient ``503`` must re-sign with a fresh nonce and timestamp.
+    """
+    _apply_private_cache_headers(response)
+    settings = get_settings()
+    try:
+        safe_source = validate_source_identifier(source_id)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid source_id",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+
+    if request.query_params:
+        _log_security_event(
+            _SecurityAuditEvent(
+                event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+                attempted_username=f"webhook:{safe_source}",
+                request=request,
+                metadata={"reason": "webhook_unsigned_query_params_rejected"},
+                level=logging.WARNING,
+            )
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Query parameters are not permitted on signed webhook endpoints",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        )
+
+    secrets_by_id = _load_unique_webhook_secrets(settings, request=request, safe_source=safe_source)
 
     raw_bytes = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
 
@@ -889,23 +952,95 @@ async def ingest_signed_webhook(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    # Per docs/governance/fardb-resource-authority-v1.md §7, webhook sources without a trusted
-    # server-side tenant mapping MUST fail closed for assertion creation until PR 8 establishes it.
-    record_auth_access_denied("tenant_boundary")
-    _log_security_event(
-        _SecurityAuditEvent(
-            event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
-            attempted_username=f"webhook:{safe_source}",
-            request=request,
-            metadata={"reason": "webhook_tenant_mapping_unconfigured"},
-            level=logging.WARNING,
+    try:
+        authority_scope = await to_thread.run_sync(
+            functools.partial(
+                resolve_webhook_service_authority,
+                secrets_by_id[safe_source],
+                source_id=safe_source,
+                x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+            )
         )
+    except HTTPException as exc:
+        _log_security_event(
+            _SecurityAuditEvent(
+                event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+                attempted_username=f"webhook:{safe_source}",
+                request=request,
+                metadata={
+                    "reason": _webhook_authority_denial_reason(exc),
+                    "status_code": exc.status_code,
+                },
+                level=logging.WARNING,
+            )
+        )
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+
+    verified_tenant = _require_scope_tenant_id(authority_scope)
+    proposer_ctx = build_proposer_authority_context(
+        authority_scope.principal_id,
+        correlation_id=request.headers.get("x-correlation-id"),
     )
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Webhook source lacks a trusted tenant authority mapping.",
-        headers=_PRIVATE_INGESTION_HEADERS,
-    )
+
+    def _run_webhook_sync() -> IngestionBatchResponse:
+        with _assertion_repository_session() as session:
+            pipeline = build_runtime_pipeline(
+                session,
+                settings,
+                tenant_id=verified_tenant,
+                allow_fuzzy=True,
+                dry_run=False,
+            )
+            report = pipeline.ingest_raw_json_batch(
+                raw_bytes,
+                source_id=safe_source,
+                transport="webhook",
+                proposer_ctx=proposer_ctx,
+                session=session,
+                authority_scope=authority_scope,
+                default_effective_from=None,
+                dry_run=False,
+            )
+            return _batch_to_response(report)
+
+    try:
+        return await asyncio.to_thread(_run_webhook_sync)
+    except TenantAuthorityUnavailableError as exc:
+        record_auth_access_denied("tenant_boundary")
+        _log_security_event(
+            _SecurityAuditEvent(
+                event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+                attempted_username=f"webhook:{safe_source}",
+                request=request,
+                metadata={"reason": "webhook_authority_unavailable", "status_code": 503},
+                level=logging.WARNING,
+            )
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant identity authority is unavailable",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+    except ResourceAccessDeniedError as exc:
+        record_auth_access_denied("tenant_boundary")
+        _log_security_event(
+            _SecurityAuditEvent(
+                event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+                attempted_username=f"webhook:{safe_source}",
+                request=request,
+                metadata={"reason": "webhook_authority_denied", "status_code": 403},
+                level=logging.WARNING,
+            )
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Webhook source lacks active tenant authority.",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
 
 
 def _authenticate_websocket_proposer(
