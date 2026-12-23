@@ -90,6 +90,7 @@ from ..graph_lifecycle_providers import (
 )
 from ..idempotency import (
     IdempotencyConflictError,
+    IdempotencyStoreSaturatedError,
     InvalidIdempotencyKeyError,
     fingerprint_request,
     normalize_idempotency_key,
@@ -718,15 +719,41 @@ def _invoke_idempotency_callback_safe(
         )
 
 
+def _begin_rebuild_idempotency_reservation(
+    *,
+    normalized_key: str,
+    actor: str,
+    fingerprint: str,
+) -> tuple[bool, GraphRebuildResponse | None, str | None]:
+    """Reserve or replay an idempotency key for graph rebuild, mapping errors to HTTP status."""
+    try:
+        reservation = rebuild_idempotency_store.begin_reservation(
+            scope=_REBUILD_PATH,
+            actor=actor,
+            key=normalized_key,
+            fingerprint=fingerprint,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+    except IdempotencyStoreSaturatedError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+    if reservation.is_replay:
+        return True, cast(GraphRebuildResponse, reservation.response), reservation.reservation_id
+    return False, None, reservation.reservation_id
+
+
 def _build_idempotency_callbacks(
     *,
     normalized_key: str | None,
     actor: str,
     fingerprint: str,
+    reservation_id: str | None = None,
 ) -> tuple[Callable[[GraphRebuildResponse], None], Callable[[], None]]:
-    """Build idempotency complete/abort callbacks bound to the active request key."""
-    if normalized_key is None:
+    """Build idempotency complete/abort callbacks bound to the active request key and reservation."""
+    if normalized_key is None or reservation_id is None:
         return _noop_complete, _noop_abort
+
+    bound_reservation_id = reservation_id
 
     def _complete(rebuild_response: GraphRebuildResponse) -> None:
         rebuild_idempotency_store.complete(
@@ -735,6 +762,7 @@ def _build_idempotency_callbacks(
             key=normalized_key,
             fingerprint=fingerprint,
             response=rebuild_response,
+            reservation_id=bound_reservation_id,
         )
 
     def _abort() -> None:
@@ -742,6 +770,7 @@ def _build_idempotency_callbacks(
             scope=_REBUILD_PATH,
             actor=actor,
             key=normalized_key,
+            reservation_id=bound_reservation_id,
         )
 
     return _complete, _abort
@@ -766,16 +795,13 @@ async def rebuild_graph(
 
     request_fp = fingerprint_request(_REBUILD_PATH, str(settings.use_real_data_fetcher))
     idempotency_actor = f"{tenant_ctx.tenant_id}:{user_ref}"
+    reservation_id: str | None = None
     if normalized_key is not None:
-        try:
-            is_replay, cached_response = rebuild_idempotency_store.begin(
-                scope=_REBUILD_PATH,
-                actor=idempotency_actor,
-                key=normalized_key,
-                fingerprint=request_fp,
-            )
-        except IdempotencyConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from None
+        is_replay, cached_response, reservation_id = _begin_rebuild_idempotency_reservation(
+            normalized_key=normalized_key,
+            actor=idempotency_actor,
+            fingerprint=request_fp,
+        )
         if is_replay:
             return cast(GraphRebuildResponse, cached_response)
 
@@ -783,20 +809,20 @@ async def rebuild_graph(
         normalized_key=normalized_key,
         actor=idempotency_actor,
         fingerprint=request_fp,
+        reservation_id=reservation_id,
     )
 
-    _log_rebuild_requested(user_ref=user_ref)
-
     try:
+        _log_rebuild_requested(user_ref=user_ref)
         rebuild_lock = _claim_rebuild_or_raise()
-    except HTTPException as exc:
+    except BaseException as exc:
         _invoke_idempotency_callback_safe(
             abort_idempotency,
             action="abort",
             user_ref=user_ref,
             execution_id="pre-launch",
         )
-        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+        if isinstance(exc, HTTPException) and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
         raise
 

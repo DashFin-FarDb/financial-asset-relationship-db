@@ -254,7 +254,7 @@ RESEARCH_RUNS_CREATED_TOTAL = Counter(
 _KNOWN_RESEARCH_DOMAINS = frozenset({"financial", "human_resources"})
 
 _KNOWN_RATE_LIMIT_BACKENDS = frozenset({"memory", "redis", "memcached", "mongodb"})
-_KNOWN_IDEMPOTENCY_OUTCOMES = frozenset({"hit", "miss", "conflict"})
+_KNOWN_IDEMPOTENCY_OUTCOMES = frozenset({"hit", "miss", "conflict", "saturated"})
 _KNOWN_LOGIN_OUTCOMES = frozenset({"success", "failure"})
 _KNOWN_INGESTION_OUTCOMES = frozenset({"success", "retry", "circuit_open", "failure"})
 _KNOWN_GRAC_TRANSPORTS = frozenset(
@@ -337,7 +337,7 @@ def record_rate_limit_exceeded(route: str) -> None:
 
 
 def record_rebuild_idempotency(outcome: str) -> None:
-    """Record an Idempotency-Key evaluation outcome (hit, miss, or conflict)."""
+    """Record an Idempotency-Key evaluation outcome (hit, miss, conflict, or saturated)."""
     label = outcome if outcome in _KNOWN_IDEMPOTENCY_OUTCOMES else "conflict"
     REBUILD_IDEMPOTENCY_TOTAL.labels(outcome=label).inc()
 

@@ -587,7 +587,7 @@ async def test_rebuild_graph_aborts_idempotency_key_when_cancelled_before_worker
             await task
 
         # Key was aborted immediately because no worker was ever launched.
-        is_replay, cached = graph_admin.rebuild_idempotency_store.begin(
+        res = graph_admin.rebuild_idempotency_store.begin_reservation(
             scope="/api/graph/rebuild",
             actor="tenant-a:admin",
             key=idem_key,
@@ -595,9 +595,15 @@ async def test_rebuild_graph_aborts_idempotency_key_when_cancelled_before_worker
                 "/api/graph/rebuild", str(graph_admin.get_graph_lifecycle_settings().use_real_data_fetcher)
             ),
         )
-        assert is_replay is False
-        assert cached is None
-        graph_admin.rebuild_idempotency_store.abort(scope="/api/graph/rebuild", actor="tenant-a:admin", key=idem_key)
+        assert res.is_replay is False
+        assert res.response is None
+        assert res.reservation_id is not None
+        assert graph_admin.rebuild_idempotency_store.abort(
+            scope="/api/graph/rebuild",
+            actor="tenant-a:admin",
+            key=idem_key,
+            reservation_id=res.reservation_id,
+        )
     finally:
         graph_admin.rebuild_idempotency_store.clear()
         reset_graph()

@@ -29,35 +29,44 @@ def test_idempotency_store_replay_conflict_abort_and_expiry() -> None:
     fp_a = fingerprint_request("/api/graph/rebuild", "False")
     fp_b = fingerprint_request("/api/graph/rebuild", "True")
 
-    is_replay, cached = store.begin(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
-    assert not is_replay
-    assert cached is None
+    res1 = store.begin_reservation(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
+    assert not res1.is_replay
+    assert res1.response is None
+    assert res1.reservation_id is not None
 
     # Concurrent duplicate while in-progress raises conflict
     with pytest.raises(IdempotencyConflictError, match="already in progress"):
-        store.begin(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
+        store.begin_reservation(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
 
-    store.complete(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a, response={"job_id": "job-123"})
+    assert store.complete(
+        scope="rebuild",
+        actor="admin",
+        key="req-1",
+        fingerprint=fp_a,
+        response={"job_id": "job-123"},
+        reservation_id=res1.reservation_id,
+    )
 
     # Duplicate after completion replays original response
-    is_replay, cached = store.begin(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
-    assert is_replay
-    assert cached == {"job_id": "job-123"}
+    replay = store.begin_reservation(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
+    assert replay.is_replay
+    assert replay.response == {"job_id": "job-123"}
 
     # Reusing same key with different parameters raises conflict
     with pytest.raises(IdempotencyConflictError, match="different request parameters"):
-        store.begin(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_b)
+        store.begin_reservation(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_b)
 
     # Aborted key can be retried cleanly
-    store.begin(scope="rebuild", actor="admin", key="req-2", fingerprint=fp_a)
-    store.abort(scope="rebuild", actor="admin", key="req-2")
-    is_replay, cached = store.begin(scope="rebuild", actor="admin", key="req-2", fingerprint=fp_a)
-    assert not is_replay
+    res2 = store.begin_reservation(scope="rebuild", actor="admin", key="req-2", fingerprint=fp_a)
+    assert res2.reservation_id is not None
+    assert store.abort(scope="rebuild", actor="admin", key="req-2", reservation_id=res2.reservation_id)
+    res2_retry = store.begin_reservation(scope="rebuild", actor="admin", key="req-2", fingerprint=fp_a)
+    assert not res2_retry.is_replay
 
     # Expired key is pruned and treated as fresh
     now = now + timedelta(seconds=61)
-    is_replay, cached = store.begin(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
-    assert not is_replay
+    res1_expired = store.begin_reservation(scope="rebuild", actor="admin", key="req-1", fingerprint=fp_a)
+    assert not res1_expired.is_replay
 
 
 def test_normalize_idempotency_key_rejects_invalid_values() -> None:

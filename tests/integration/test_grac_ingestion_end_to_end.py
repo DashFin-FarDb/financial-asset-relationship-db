@@ -330,12 +330,20 @@ class TestGRACIngestionAirlockEndToEnd:
         assert client.get(f"/api/assertions/{item_b['assertion_id']}", headers=_headers(alpha_token)).status_code == 404
 
         # 3. Pre-C5 cached response under legacy scope ("grac_ingest_batch") cannot bypass C5 authority.
-        ingestion_idempotency_store.complete(
+        legacy_res = ingestion_idempotency_store.begin_reservation(
+            scope="grac_ingest_batch",
+            actor="tenant-alpha:proposer_a",
+            key="legacy-cache-key",
+            fingerprint="irrelevant",
+        )
+        assert legacy_res.reservation_id is not None
+        assert ingestion_idempotency_store.complete(
             scope="grac_ingest_batch",
             actor="tenant-alpha:proposer_a",
             key="legacy-cache-key",
             fingerprint="irrelevant",
             response=resp_a.json(),
+            reservation_id=legacy_res.reservation_id,
         )
         # Rebinding proposer_a away from tenant-alpha must deny replay of BOTH new and legacy keys with 403!
         monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-gamma,proposer_b:tenant-beta,admin:tenant-alpha")
