@@ -49,7 +49,6 @@ from .graph_lifecycle_providers import (
 from .middleware.correlation import CorrelationMiddleware
 from .middleware.request_metrics import RequestMetricsMiddleware
 from .middleware.tenant_quota import InstitutionalIPLimitMiddleware, TenantQuotaMiddleware
-from .rate_limit import limiter
 from .routers.assertions import router as assertions_router
 from .routers.assets import router as assets_router
 from .routers.auth import router as auth_router
@@ -64,6 +63,7 @@ from .routers.research_runs import router as research_runs_router
 from .routers.sla import router as sla_router
 from .routers.system import router as system_router
 from .routers.visualization import router as visualization_router
+from .shared_state import SharedStateUnavailableError, configure_runtime_shared_state
 
 # pylint: enable=import-error
 
@@ -1030,8 +1030,20 @@ def create_app() -> FastAPI:
         openapi_url=openapi_url,
     )
 
-    app.state.limiter = limiter
+    configure_runtime_shared_state()
+    from . import rate_limit as rate_limit_module
+
+    app.state.limiter = rate_limit_module.limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
+
+    @app.exception_handler(SharedStateUnavailableError)
+    async def _shared_state_unavailable_handler(_request: Request, _exc: SharedStateUnavailableError) -> JSONResponse:
+        """Fail closed with sanitized 503 when shared coordination state is unavailable."""
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Shared coordination state unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.exception_handler(Exception)
     async def _server_error_handler(_request: Request, _exc: Exception) -> PlainTextResponse:

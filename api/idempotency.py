@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
+
+from .shared_state import SharedKeyValueBackend, SharedStateUnavailableError
 
 UTC = timezone.utc
 
@@ -76,22 +81,92 @@ class IdempotencyStore:
         ttl_seconds: float = 3600.0,
         max_entries: int = 1024,
         clock: Callable[[], datetime] | None = None,
+        shared_backend: SharedKeyValueBackend | None = None,
+        namespace: str = "default",
+        in_progress_lease_seconds: float | None = 900.0,
     ) -> None:
-        """Initialize the idempotency store with bounded TTL and capacity."""
+        """Initialize the idempotency store with bounded TTL, capacity, and optional shared backend."""
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be > 0")
         if max_entries < 1:
             raise ValueError("max_entries must be >= 1")
+        if in_progress_lease_seconds is not None and in_progress_lease_seconds <= 0:
+            raise ValueError("in_progress_lease_seconds must be > 0")
         self._ttl = timedelta(seconds=ttl_seconds)
+        self._ttl_seconds = float(ttl_seconds)
+        self._in_progress_lease_seconds = (
+            float(in_progress_lease_seconds) if in_progress_lease_seconds is not None else None
+        )
+        self._namespace = namespace.strip() or "default"
         self._max_entries = max_entries
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._shared_backend = shared_backend
         self._lock = threading.RLock()
         self._entries: dict[tuple[str, str, str], _IdempotencyEntry] = {}
-        self._reservation_seq = 0
+
+    @property
+    def is_shared(self) -> bool:
+        """Return True when backed by a cross-replica shared backend."""
+        return self._shared_backend is not None
+
+    def set_shared_backend(self, backend: SharedKeyValueBackend | None) -> None:
+        """Attach or replace the shared cross-replica backend."""
+        with self._lock:
+            self._shared_backend = backend
+
+    def _shared_key(self, scope: str, actor: str, key: str) -> str:
+        digest = hashlib.sha256(f"{self._namespace}\x1f{scope}\x1f{actor}\x1f{key}".encode()).hexdigest()
+        return f"idem:{self._namespace}:{digest}"
+
+    @staticmethod
+    def _new_reservation_id() -> str:
+        return f"res-{os.getpid()}-{uuid4().hex}"
+
+    def _begin_shared_reservation(
+        self,
+        *,
+        scope: str,
+        actor: str,
+        key: str,
+        fingerprint: str,
+    ) -> IdempotencyReservation:
+        assert self._shared_backend is not None
+        from .metrics import record_rebuild_idempotency
+
+        skey = self._shared_key(scope, actor, key)
+        reservation_id = self._new_reservation_id()
+        payload = json.dumps(
+            {
+                "fingerprint": fingerprint,
+                "in_progress": True,
+                "reservation_id": reservation_id,
+                "response": None,
+            },
+            sort_keys=True,
+        )
+        if self._shared_backend.set_if_absent(skey, payload, ttl_seconds=self._in_progress_lease_seconds):
+            record_rebuild_idempotency("miss")
+            return IdempotencyReservation(is_replay=False, response=None, reservation_id=reservation_id)
+
+        raw_existing = self._shared_backend.get(skey)
+        if raw_existing is None:
+            raise SharedStateUnavailableError("Shared idempotency entry vanished during reservation check.")
+        existing = json.loads(raw_existing)
+        if existing.get("fingerprint") != fingerprint:
+            record_rebuild_idempotency("conflict")
+            raise IdempotencyConflictError("Idempotency-Key was already used with different request parameters.")
+        if existing.get("in_progress"):
+            record_rebuild_idempotency("conflict")
+            raise IdempotencyConflictError("A request with this Idempotency-Key is already in progress.")
+        record_rebuild_idempotency("hit")
+        return IdempotencyReservation(
+            is_replay=True,
+            response=existing.get("response"),
+            reservation_id=existing.get("reservation_id"),
+        )
 
     def _next_reservation_id_locked(self) -> str:
-        self._reservation_seq += 1
-        return f"res-{self._reservation_seq}"
+        return self._new_reservation_id()
 
     def _prune_expired_locked(self, now: datetime) -> None:
         expired = [k for k, entry in self._entries.items() if not entry.in_progress and entry.expires_at <= now]
@@ -122,6 +197,13 @@ class IdempotencyStore:
         pressure. If all slots are occupied by live in-progress reservations, this fails
         closed by raising ``IdempotencyStoreSaturatedError``.
         """
+        if self._shared_backend is not None:
+            return self._begin_shared_reservation(
+                scope=scope,
+                actor=actor,
+                key=key,
+                fingerprint=fingerprint,
+            )
         now = self._clock()
         composite = (scope, actor, key)
         from .metrics import record_rebuild_idempotency
@@ -206,6 +288,32 @@ class IdempotencyStore:
         """
         if not reservation_id:
             return False
+        if self._shared_backend is not None:
+            skey = self._shared_key(scope, actor, key)
+            expected = json.dumps(
+                {
+                    "fingerprint": fingerprint,
+                    "in_progress": True,
+                    "reservation_id": reservation_id,
+                    "response": None,
+                },
+                sort_keys=True,
+            )
+            completed = json.dumps(
+                {
+                    "fingerprint": fingerprint,
+                    "in_progress": False,
+                    "reservation_id": reservation_id,
+                    "response": response,
+                },
+                sort_keys=True,
+            )
+            return self._shared_backend.compare_and_swap(
+                skey,
+                expected=expected,
+                new_value=completed,
+                ttl_seconds=self._ttl_seconds,
+            )
         now = self._clock()
         composite = (scope, actor, key)
         with self._lock:
@@ -243,6 +351,15 @@ class IdempotencyStore:
         """
         if not reservation_id:
             return False
+        if self._shared_backend is not None:
+            skey = self._shared_key(scope, actor, key)
+            raw_existing = self._shared_backend.get(skey)
+            if raw_existing is None:
+                return False
+            existing_obj = json.loads(raw_existing)
+            if not existing_obj.get("in_progress") or existing_obj.get("reservation_id") != reservation_id:
+                return False
+            return self._shared_backend.compare_and_delete(skey, expected=raw_existing)
         composite = (scope, actor, key)
         with self._lock:
             existing = self._entries.get(composite)
@@ -257,4 +374,4 @@ class IdempotencyStore:
             self._entries.clear()
 
 
-rebuild_idempotency_store = IdempotencyStore()
+rebuild_idempotency_store = IdempotencyStore(namespace="rebuild")

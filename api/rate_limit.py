@@ -189,8 +189,11 @@ def get_client_ip(request: Request) -> str:
 
 def _require_shared_rate_limit_store() -> bool:
     """Return True when in-memory rate-limit storage must fail closed."""
-    raw = os.getenv("REQUIRE_SHARED_RATE_LIMIT_STORE", "false").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
+    for env_var in ("REQUIRE_SHARED_RATE_LIMIT_STORE", "REQUIRE_SHARED_STATE"):
+        raw = os.getenv(env_var, "false").strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+    return False
 
 
 def validate_rate_limit_storage_uri(uri: str) -> str:
@@ -234,7 +237,7 @@ def resolve_rate_limit_storage_uri() -> str:
     3. ``REDIS_URL``
     4. ``memory://`` fallback
     """
-    for env_name in ("RATE_LIMIT_STORAGE_URI", "UPSTASH_REDIS_URL", "REDIS_URL"):
+    for env_name in ("RATE_LIMIT_STORAGE_URI", "SHARED_STATE_REDIS_URL", "UPSTASH_REDIS_URL", "REDIS_URL"):
         candidate = (os.getenv(env_name) or "").strip()
         if candidate:
             return validate_rate_limit_storage_uri(candidate)
@@ -343,6 +346,7 @@ def build_limiter(
         default_limits=limits,  # type: ignore[arg-type]
         storage_uri=resolved_storage,
         headers_enabled=False,
+        swallow_errors=False,
     )
 
 

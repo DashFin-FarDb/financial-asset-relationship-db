@@ -141,8 +141,8 @@ _airlock_state_lock = RLock()
 _airlock_staging_lock = Lock()
 _shared_quarantine_ledger: QuarantineLedger | None = None
 _shared_quarantine_spool_key: str | None = None
-_shared_replay_cache = NonceReplayCache()
-ingestion_idempotency_store = IdempotencyStore()
+_shared_replay_cache = NonceReplayCache(namespace="webhook_replay")
+ingestion_idempotency_store = IdempotencyStore(namespace="ingestion")
 _INTERNAL_ERROR_DETAIL = "An internal error occurred. Please try again later."
 _MAX_KNOWN_AT = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
 _INGEST_BATCH_IDEMPOTENCY_SCOPE = "grac_ingest_batch_v2"
@@ -946,6 +946,12 @@ async def ingest_signed_webhook(
                 level=logging.WARNING,
             )
         )
+        if exc.reason_code == "replay_backend_unavailable":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Shared replay coordination unavailable",
+                headers=_PRIVATE_INGESTION_HEADERS,
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Webhook signature verification failed",

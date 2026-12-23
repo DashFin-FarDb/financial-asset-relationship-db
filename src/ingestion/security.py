@@ -10,7 +10,9 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
+import os
 import re
 import socket
 import threading
@@ -21,6 +23,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_PACKET_BYTES = 65_536
 DEFAULT_MAX_BATCH_BYTES = 2_097_152
@@ -415,8 +420,10 @@ class NonceReplayCache:
         ttl_seconds: float = DEFAULT_REPLAY_WINDOW_SECONDS * 2,
         max_entries: int = MAX_NONCE_CACHE_ENTRIES,
         monotonic_clock: Callable[[], float] | None = None,
+        shared_backend: Any | None = None,
+        namespace: str = "webhook_replay",
     ) -> None:
-        """Initialize the TTL-bounded anti-replay nonce cache."""
+        """Initialize the TTL-bounded anti-replay nonce cache with optional cross-replica shared backend."""
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be > 0")
         if max_entries < 1:
@@ -424,9 +431,25 @@ class NonceReplayCache:
         self._ttl_seconds = float(ttl_seconds)
         self._max_entries = max_entries
         self._clock = monotonic_clock or time.monotonic
+        self._shared_backend = shared_backend
+        self._namespace = namespace.strip() or "webhook_replay"
         self._lock = threading.RLock()
         self._seen: dict[tuple[str, str], float] = {}
         self._pending: dict[tuple[str, str], object] = {}
+
+    @property
+    def is_shared(self) -> bool:
+        """Return True when backed by a cross-replica shared backend."""
+        return self._shared_backend is not None
+
+    def set_shared_backend(self, backend: Any | None) -> None:
+        """Attach or replace the cross-replica shared backend."""
+        with self._lock:
+            self._shared_backend = backend
+
+    def _shared_nonce_key(self, source_id: str, nonce: str) -> str:
+        digest = hashlib.sha256(f"{self._namespace}\x1f{source_id}\x1f{nonce}".encode()).hexdigest()
+        return f"nonce:{self._namespace}:{digest}"
 
     def check_and_record(self, source_id: str, nonce: str, *, ttl_seconds: float | None = None) -> bool:
         """Return True and record ``(source_id, nonce)`` if unseen within TTL; False on replay.
@@ -434,6 +457,18 @@ class NonceReplayCache:
         Refuses to evict unexpired live nonces when at capacity (raises ``SignatureVerificationError``
         fail-closed to prevent CWE-294 cache-flood replay attacks).
         """
+        if self._shared_backend is not None:
+            effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
+            try:
+                return bool(
+                    self._shared_backend.set_if_absent(
+                        self._shared_nonce_key(source_id, nonce),
+                        "committed",
+                        ttl_seconds=effective_ttl,
+                    )
+                )
+            except Exception as exc:
+                raise SignatureVerificationError("replay_backend_unavailable") from exc
         with self.reserve(source_id, nonce, ttl_seconds=ttl_seconds) as commit:
             if commit is None:
                 return False
@@ -441,13 +476,60 @@ class NonceReplayCache:
             return True
 
     @contextmanager
+    def _reserve_shared(
+        self, backend: Any, source_id: str, nonce: str, *, effective_ttl: float
+    ) -> Iterator[Callable[[], None] | None]:
+        """Reserve a nonce on the shared backend with CAS commit and best-effort uncommitted release."""
+        skey = self._shared_nonce_key(source_id, nonce)
+        pending_token = f"pending-{os.getpid()}-{uuid4().hex}"
+        try:
+            acquired = bool(backend.set_if_absent(skey, pending_token, ttl_seconds=effective_ttl))
+        except Exception as exc:
+            raise SignatureVerificationError("replay_backend_unavailable") from exc
+        if not acquired:
+            yield None
+            return
+        committed = False
+
+        def shared_commit() -> None:
+            nonlocal committed
+            try:
+                swapped = bool(
+                    backend.compare_and_swap(
+                        skey,
+                        expected=pending_token,
+                        new_value="committed",
+                        ttl_seconds=effective_ttl,
+                    )
+                )
+            except Exception as exc:
+                raise SignatureVerificationError("replay_backend_unavailable") from exc
+            if not swapped:
+                raise SignatureVerificationError("packet_nonce_reservation_lost")
+            committed = True
+
+        try:
+            yield shared_commit
+        finally:
+            if not committed:
+                try:
+                    backend.compare_and_delete(skey, expected=pending_token)
+                except Exception:
+                    logger.warning("Failed to release uncommitted shared nonce reservation.")
+
+    @contextmanager
     def reserve(
         self, source_id: str, nonce: str, *, ttl_seconds: float | None = None
     ) -> Iterator[Callable[[], None] | None]:
         """Exclude concurrent replays until the caller commits or exits before ingestion."""
+        effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
+        backend = self._shared_backend
+        if backend is not None:
+            with self._reserve_shared(backend, source_id, nonce, effective_ttl=effective_ttl) as shared_commit:
+                yield shared_commit
+            return
         key = (source_id, nonce)
         token = object()
-        effective_ttl = max(self._ttl_seconds, float(ttl_seconds)) if ttl_seconds is not None else self._ttl_seconds
         with self._lock:
             now = self._clock()
             for expired in [item for item, expiry in self._seen.items() if expiry <= now]:
