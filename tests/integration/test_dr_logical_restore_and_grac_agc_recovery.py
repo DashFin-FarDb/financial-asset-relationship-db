@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,6 +36,76 @@ from src.regulatory_audit.r1_evidence import NoticeObservation
 from src.regulatory_audit.r1_extraction import extract_applicant_notice
 
 UTC = timezone.utc
+AGC_REVISION = "d19774a5e86e928b671c76a92c7cc15983d9ff0e"
+AGC_GATE = Path("synthetic/gate3/baseline")
+_AGC_BIND_SNAPSHOT = """
+import json
+import sys
+from pathlib import Path
+from engine.canonical import Canonicalizer
+
+gate = Path("synthetic/gate3/baseline")
+lock_path = gate / "gate3.lock.json"
+snapshot_path = gate / "input.snapshot.json"
+lock = json.loads(lock_path.read_text())
+snapshot = json.loads(snapshot_path.read_text())
+contract = json.loads(Path(lock["agc_contract_path"]).read_text())
+original = snapshot["evidence"][0]["content_sha256"]
+for evidence in snapshot["evidence"]:
+    if evidence["content_sha256"] == original:
+        evidence["content_sha256"] = sys.argv[1]
+snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
+if sys.argv[2] == "issue":
+    rules = contract["canonicalization"]
+    canonicalizer = Canonicalizer(rules["array_sort_keys"])
+    lock["snapshot_id"] = canonicalizer.identifier(rules["domains"]["input_snapshot"], snapshot)
+    lock_path.write_text(json.dumps(lock), encoding="utf-8")
+"""
+
+
+def _replay_restored_evidence_through_pinned_agc_verifier(
+    *, agc_repo: str, artifact_path: Path, digest: str, work_dir: Path
+) -> None:
+    """Replay a restored GRAC evidence artifact through the pinned AGC verifier and prove tamper rejection."""
+    agc_root = work_dir / "agc_replay"
+    if agc_root.exists():
+        shutil.rmtree(agc_root)
+    agc_root.mkdir(parents=True)
+    archive = subprocess.check_output(["git", "-C", agc_repo, "archive", AGC_REVISION], timeout=30)
+    subprocess.run(["tar", "-xf", "-", "-C", str(agc_root)], input=archive, check=True, timeout=30)
+    python = os.environ.get("FARDB_R1_AGC_PYTHON", sys.executable)
+
+    def _agc(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        if args[0] == "-m":
+            args = (*args, "--lock", str(AGC_GATE / "gate3.lock.json"))
+        return subprocess.run([python, *args], cwd=agc_root, check=check, capture_output=True, text=True, timeout=30)
+
+    _agc("-c", _AGC_BIND_SNAPSHOT, digest, "issue")
+    gate = agc_root / AGC_GATE
+    for module in ("control", "engine", "reference"):
+        out = gate / module
+        if out.exists():
+            shutil.rmtree(out)
+        _agc("-m", module, "--output-dir", str(out))
+    for module, name in (("reconciliation", "reconciliation.json"), ("certificate", "certificate-manifest.json")):
+        out = gate / name
+        out.unlink(missing_ok=True)
+        _agc("-m", module, "--output-path", str(out))
+
+    # Positive replay of restored evidence artifact passes pinned AGC verifier.
+    verified = _agc("-m", "verifier")
+    assert verified.stdout.startswith("PASS sha256:"), verified.stdout + verified.stderr
+
+    # Negative tamper control: mutated restored evidence artifact is rejected by AGC verifier.
+    tampered_bytes = artifact_path.read_bytes().replace(
+        b'"reason":"applicant_notice_supported"', b'"reason":"tampered_after_restore"'
+    )
+    tampered_digest = hashlib.sha256(tampered_bytes).hexdigest()
+    assert tampered_digest != digest
+    _agc("-c", _AGC_BIND_SNAPSHOT, tampered_digest, "verify")
+    rejected = _agc("-m", "verifier", check=False)
+    assert rejected.returncode != 0
+    assert "input_hash_mismatch" in (rejected.stdout + rejected.stderr)
 
 
 def test_logical_restore_canonicalizer_normalizes_only_verified_pg_dump_roundtrips() -> None:
@@ -174,7 +246,8 @@ def test_disposable_postgres_logical_restore_and_grac_agc_evidence_recovery(prof
             matched, src_dig, dst_dig, diffs = verify_logical_restore_parity(cur1, cur2, profile)
             assert matched is True, f"Logical restore catalog drift on {profile}: {diffs} ({src_dig} != {dst_dig})"
 
-    # 2. Restored snapshot attestation digest and GRAC-AGC artifact digest match verbatim.
+    # 2. Restored snapshot attestation digest and GRAC-AGC artifact digest match verbatim,
+    #    and the restored evidence artifact is replayed through the pinned AGC verifier.
     dst_engine = create_engine_from_url(dst_url)
     try:
         with create_session_factory(dst_engine)() as session:
@@ -187,6 +260,15 @@ def test_disposable_postgres_logical_restore_and_grac_agc_evidence_recovery(prof
             assert recomputed_artifact_digest == expected_artifact_digest
     finally:
         dst_engine.dispose()
+
+    agc_repo = os.getenv("FARDB_R1_AGC_REPOSITORY", "").strip()
+    if agc_repo:
+        _replay_restored_evidence_through_pinned_agc_verifier(
+            agc_repo=agc_repo,
+            artifact_path=artifact_path,
+            digest=recomputed_artifact_digest,
+            work_dir=tmp_path,
+        )
 
     # 3. Restore boundary skew check passes on combined (has distributed_locks + rebuild_jobs + assets).
     if profile == "combined":
