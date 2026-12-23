@@ -18,13 +18,14 @@ def _build_test_app() -> FastAPI:
 
 
 def test_openapi_docs_disabled_in_production(monkeypatch) -> None:
-    """Production hides /docs, /redoc, and /openapi.json unless explicitly enabled."""
-    monkeypatch.setenv("ENV", "production")
-    monkeypatch.delenv("ENABLE_OPENAPI_DOCS", raising=False)
-    client = TestClient(_build_test_app())
-    assert client.get("/docs").status_code == 404
-    assert client.get("/redoc").status_code == 404
-    assert client.get("/openapi.json").status_code == 404
+    """Production and staging hide /docs, /redoc, and /openapi.json unless explicitly enabled."""
+    for env_name in ("production", "staging"):
+        monkeypatch.setenv("ENV", env_name)
+        monkeypatch.delenv("ENABLE_OPENAPI_DOCS", raising=False)
+        client = TestClient(_build_test_app())
+        assert client.get("/docs").status_code == 404
+        assert client.get("/redoc").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
 
 
 def test_openapi_docs_available_in_non_production(monkeypatch) -> None:
@@ -43,18 +44,25 @@ def test_observability_endpoints_require_auth_in_production(monkeypatch) -> None
         client = TestClient(_build_test_app())
 
         for path in ("/api/metrics", "/api/slo/status"):
-            assert client.get(path).status_code == 401
-            assert client.get(path, headers={"Authorization": "Bearer wrong-token"}).status_code == 401
+            r_unauth = client.get(path)
+            assert r_unauth.status_code == 401
+            assert r_unauth.headers.get("cache-control") == "no-store"
+            r_wrong = client.get(path, headers={"Authorization": "Bearer wrong-token"})
+            assert r_wrong.status_code == 401
+            assert r_wrong.headers.get("cache-control") == "no-store"
             resp = client.get(path, headers={"Authorization": "Bearer prod-scrape-token-123"})
             assert resp.status_code == 200
             assert resp.headers.get("cache-control") == "no-store"
+            assert resp.headers.get("pragma") == "no-cache"
 
 
 def test_observability_jwt_denies_viewer_and_allows_operator_in_production(monkeypatch) -> None:
     """JWT access to /api/metrics and /api/slo/status in production requires operator/admin role."""
     from api import auth as auth_module
     from api.models import User
+    from src.config.settings import get_settings
 
+    get_settings.cache_clear()
     monkeypatch.setenv("ENV", "production")
     monkeypatch.delenv("OBSERVABILITY_BEARER_TOKEN", raising=False)
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "ops_user")
@@ -71,13 +79,17 @@ def test_observability_jwt_denies_viewer_and_allows_operator_in_production(monke
     client = TestClient(_build_test_app())
 
     for path in ("/api/metrics", "/api/slo/status"):
-        assert client.get(path, headers={"Authorization": "Bearer jwt-viewer"}).status_code == 403
+        r_viewer = client.get(path, headers={"Authorization": "Bearer jwt-viewer"})
+        assert r_viewer.status_code == 403
+        assert r_viewer.headers.get("cache-control") == "no-store"
 
     active_username[0] = "ops_user"
     for path in ("/api/metrics", "/api/slo/status"):
         resp = client.get(path, headers={"Authorization": "Bearer jwt-operator"})
         assert resp.status_code == 200
         assert resp.headers.get("cache-control") == "no-store"
+        assert resp.headers.get("pragma") == "no-cache"
+    get_settings.cache_clear()
 
 
 def test_observability_endpoints_open_in_non_production(monkeypatch) -> None:
