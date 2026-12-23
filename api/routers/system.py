@@ -653,56 +653,86 @@ def detailed_health_check() -> DetailedHealthResponse:
     )
 
 
+_OBSERVABILITY_NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
 async def _require_observability_access(request: Request) -> None:
-    """Require authentication for observability endpoints when running in production (H-P3-01)."""
-    if os.getenv("ENV", "development").strip().lower() != "production":
+    """Require operator/admin JWT or scrape bearer token on observability routes in staging/production (H-P3-01)."""
+    env = os.getenv("ENV", "development").strip().lower()
+    explicit_require = os.getenv("OBSERVABILITY_REQUIRE_AUTH", "false").strip().lower() in {"1", "true", "yes", "on"}
+    if env not in {"production", "staging"} and not explicit_require:
         return
     auth_header = request.headers.get("authorization", "")
     scheme, _, token = auth_header.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Authentication required for observability endpoints in production",
-            headers={"WWW-Authenticate": "Bearer"},
+            detail="Authentication required for observability endpoints",
+            headers={"WWW-Authenticate": "Bearer", **_OBSERVABILITY_NO_STORE_HEADERS},
         )
     token = token.strip()
     configured_token = os.getenv("OBSERVABILITY_BEARER_TOKEN", "").strip()
-    if configured_token and hmac.compare_digest(token, configured_token):
+    if configured_token and hmac.compare_digest(token.encode("utf-8"), configured_token.encode("utf-8")):
         return
-    from ..auth import get_current_active_user, get_current_user
+    from src.config.settings import get_settings
 
-    user = await get_current_user(token=token, request=request)
-    await get_current_active_user(current_user=user, request=request)
+    from ..auth import get_current_active_user, get_current_user, resolve_user_roles
+
+    try:
+        user = await get_current_user(token=token, request=request)
+        active_user = await get_current_active_user(current_user=user, request=request)
+    except HTTPException as exc:
+        merged_headers = dict(exc.headers or {})
+        merged_headers.update(_OBSERVABILITY_NO_STORE_HEADERS)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
+
+    roles = resolve_user_roles(active_user.username, get_settings())
+    if not roles.intersection({"admin", "operator"}):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Operator or admin role required for observability endpoints",
+            headers=_OBSERVABILITY_NO_STORE_HEADERS,
+        )
 
 
 @router.get(
     "/api/slo/status",
     dependencies=[Depends(_require_observability_access)],
     responses={
-        401: {"description": "Authentication required in production"},
+        401: {"description": "Authentication required in staging/production"},
+        403: {"description": "Operator or admin role required"},
         500: {"description": "SLO evaluation failed"},
     },
 )
-def get_slo_status() -> SLOSummary:
-    """Return the current SLO compliance status."""
+def get_slo_status(response: Response) -> SLOSummary:
+    """Return the current SLO compliance status with no-store cache headers."""
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
     return _get_slo_summary()
 
 
 @router.get(
     "/api/metrics",
     dependencies=[Depends(_require_observability_access)],
-    responses={401: {"description": "Authentication required in production"}},
+    responses={
+        401: {"description": "Authentication required in staging/production"},
+        403: {"description": "Operator or admin role required"},
+    },
 )
 async def metrics() -> Response:
     """
     Expose Prometheus metrics in OpenMetrics format.
 
     Returns:
-        Response: HTTP response containing OpenMetrics-formatted metrics with the OpenMetrics media type;
+        Response: HTTP response containing OpenMetrics-formatted metrics with no-store headers;
             on generation failure returns a 500 response with plain-text body "metrics generation error".
     """
     try:
-        return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+        return Response(
+            content=generate_latest(),
+            media_type=CONTENT_TYPE_LATEST,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
     except Exception as exc:
         log_event(
             logger,
@@ -713,7 +743,12 @@ async def metrics() -> Response:
                 metadata={"error": type(exc).__name__},
             ),
         )
-        return Response(status_code=500, content="metrics generation error", media_type="text/plain")
+        return Response(
+            status_code=500,
+            content="metrics generation error",
+            media_type="text/plain",
+            headers=_OBSERVABILITY_NO_STORE_HEADERS,
+        )
 
 
 def _raise_system_route_error(message: str, exc: Exception) -> NoReturn:
