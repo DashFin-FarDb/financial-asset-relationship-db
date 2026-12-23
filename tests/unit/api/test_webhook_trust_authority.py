@@ -267,3 +267,30 @@ def test_revoked_webhook_grant_and_stale_custody_fail_closed(webhook_env: dict[s
     )
     assert resp_revoked.status_code == 403
     assert webhook_env["assertion_count"]() == 0
+
+
+def test_concurrent_webhook_replay_allows_exactly_one_admission(webhook_env: dict[str, Any]) -> None:
+    """Concurrent submissions reusing one signed webhook nonce admit exactly one request and deny all replays."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    client: TestClient = webhook_env["client"]
+    secret: str = webhook_env["mapped_secret"]
+    payload = _sample_webhook_payload("2026-10-03T00:00:00Z")
+    headers = _sign_headers(secret, payload, nonce="wh-nonce-concurrent-001")
+    barrier = threading.Barrier(6)
+
+    authority_cfg = webhook_env["authority_cfg"]
+
+    def _fire() -> int:
+        with bind_tenant_identity_authority(authority_cfg):
+            barrier.wait(timeout=5.0)
+            resp = client.post("/api/ingestion/webhooks/bloomberg_wh", content=payload, headers=headers)
+            return resp.status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(lambda _i: _fire(), range(6)))
+
+    assert statuses.count(200) == 1
+    assert statuses.count(401) == 5
+    assert webhook_env["assertion_count"]() == 1

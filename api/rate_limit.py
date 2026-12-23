@@ -51,12 +51,15 @@ def _is_vercel_runtime() -> bool:
 
 
 def _trust_proxy_headers() -> bool:
-    """Return True when reverse-proxy IP headers should be trusted."""
+    """Return True only when reverse-proxy IP header trust is explicitly enabled.
+
+    A hosting environment flag (such as ``VERCEL``/``VERCEL_ENV``) alone must not
+    establish that client-supplied forwarding headers are trustworthy.
+    """
     raw = os.getenv("TRUST_PROXY_HEADERS")
     if raw is not None and raw.strip():
         return raw.strip().lower() in {"1", "true", "yes", "on"}
-    # Trust Vercel edge proxy headers automatically in Vercel deployments.
-    return _is_vercel_runtime()
+    return False
 
 
 def _trusted_proxy_networks() -> tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None, bool]:
@@ -131,11 +134,13 @@ def get_client_ip(request: Request) -> str:
         return direct_peer
 
     if _is_vercel_runtime():
-        vercel_values = _get_header_values(request.headers, "x-vercel-forwarded-for")
-        if len(vercel_values) == 1:
-            vercel_ip = _parse_valid_ip(vercel_values[0])
-            if vercel_ip is not None:
-                return vercel_ip
+        networks, invalid = _trusted_proxy_networks()
+        if not invalid and networks is not None:
+            vercel_values = _get_header_values(request.headers, "x-vercel-forwarded-for")
+            if len(vercel_values) == 1:
+                vercel_ip = _parse_valid_ip(vercel_values[0])
+                if vercel_ip is not None:
+                    return vercel_ip
 
     xff_values = _get_header_values(request.headers, "x-forwarded-for")
     if xff_values:

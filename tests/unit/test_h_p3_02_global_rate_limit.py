@@ -54,14 +54,27 @@ def test_get_client_ip_uses_trusted_proxy_headers_and_rejects_invalid_values(
 
     # Outside Vercel runtime, spoofed X-Vercel-Forwarded-For must be ignored in favor of X-Forwarded-For.
     req_vercel_spoof = _fake_request(
-        headers={"X-Vercel-Forwarded-For": "203.0.113.77", "X-Forwarded-For": "198.51.100.1"}
+        headers={"X-Vercel-Forwarded-For": "203.0.113.77", "X-Forwarded-For": "198.51.100.1"},
+        client_host="10.0.0.5",
     )
     assert get_client_ip(req_vercel_spoof) == "198.51.100.1"
 
-    # Inside Vercel runtime, X-Vercel-Forwarded-For is honored.
+    # A bare VERCEL=1 env flag without verified TRUSTED_PROXY_CIDRS must NOT trust X-Vercel-Forwarded-For.
     monkeypatch.setenv("VERCEL", "1")
+    assert get_client_ip(req_vercel_spoof) == "198.51.100.1"
+
+    # Even with VERCEL=1 + VERCEL_ENV=production, if TRUST_PROXY_HEADERS is unset, ALL forwarded headers are ignored.
+    monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    monkeypatch.setenv("VERCEL_ENV", "production")
+    assert get_client_ip(req_vercel_spoof) == "10.0.0.5"
+
+    # Only when TRUST_PROXY_HEADERS=true + VERCEL=1 + verified TRUSTED_PROXY_CIDRS matching peer is X-Vercel-Forwarded-For honored.
+    monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
     assert get_client_ip(req_vercel_spoof) == "203.0.113.77"
     monkeypatch.delenv("VERCEL", raising=False)
+    monkeypatch.delenv("VERCEL_ENV", raising=False)
+    monkeypatch.delenv("TRUSTED_PROXY_CIDRS", raising=False)
 
     req_invalid = _fake_request(
         headers={"X-Forwarded-For": "not-an-ip", "X-Real-IP": "203.0.113.88"},
@@ -74,7 +87,7 @@ def test_get_client_ip_uses_trusted_proxy_headers_and_rejects_invalid_values(
 def test_get_client_ip_enforces_trusted_proxy_cidrs_and_multi_xff_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TRUSTED_PROXY_CIDRS gates proxy trust on direct peer; multiple X-Forwarded-For headers are concatenated."""
+    """TRUSTED_PROXY_CIDRS gates proxy trust on direct peer; multi-hop XFF chains are parsed right-to-left."""
     from starlette.datastructures import Headers
 
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
@@ -93,14 +106,18 @@ def test_get_client_ip_enforces_trusted_proxy_cidrs_and_multi_xff_headers(
     # Direct peer inside TRUSTED_PROXY_CIDRS is trusted; multiple XFF headers are concatenated right-to-left.
     multi_headers = Headers(
         raw=[
-            (b"x-forwarded-for", b"203.0.113.1"),
-            (b"x-forwarded-for", b"198.51.100.25"),
+            (b"x-forwarded-for", b"203.0.113.1, 198.51.100.25"),
+            (b"x-forwarded-for", b"10.2.3.4"),
         ]
     )
     trusted_multi_req = cast(
         Request,
         SimpleNamespace(headers=multi_headers, client=SimpleNamespace(host="10.1.2.3")),
     )
+    assert get_client_ip(trusted_multi_req) == "10.2.3.4"
+
+    # With TRUSTED_PROXY_COUNT=2 (2-hop trusted proxy chain), strips the proxy hop and selects real client IP.
+    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "2")
     assert get_client_ip(trusted_multi_req) == "198.51.100.25"
 
     # Invalid TRUSTED_PROXY_CIDRS fails closed to direct peer.
