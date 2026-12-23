@@ -17,8 +17,9 @@ capability-role separation (``fardb_runtime_auth`` / ``fardb_runtime_graph`` /
 from __future__ import annotations
 
 import contextvars
+import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -67,6 +68,7 @@ _TENANT_ALPHA = "tid_" + "1" * 32
 _TEN_TABLES: tuple[str, ...] = (*GRAC_TABLE_NAMES, "asset_relationships", *RESOURCE_AUTHORITY_TABLE_NAMES)
 _PG_CONNECT_ARGS = {"connect_timeout": 5, "options": "-c statement_timeout=15000 -c lock_timeout=10000"}
 _UTC = timezone.utc
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +115,11 @@ def _resolve_disposable_postgres_target() -> tuple[str, bool] | None:
     standalone = (os.environ.get("FARDB_OBJ3_DISPOSABLE_PG_URL") or "").strip()
     if not standalone:
         return None
+    if os.environ.get("FARDB_OBJ3_DISPOSABLE_PG_OPT_IN") != "1":
+        pytest.fail(
+            "FARDB_OBJ3_DISPOSABLE_PG_OPT_IN=1 is required when FARDB_OBJ3_DISPOSABLE_PG_URL is set "
+            "to confirm destructive DDL against a disposable loopback PostgreSQL instance"
+        )
     from tests.integration.postgresql_disposable_cluster import validate_effective_loopback_url
 
     validate_effective_loopback_url(standalone)
@@ -185,70 +192,82 @@ def _bootstrap_pg_environment(base_url: str, *, use_attested_harness: bool) -> _
 
     created_dbs: list[str] = []
     created_logins: list[str] = []
-    admin_conn = _open_admin_connection(base_url, use_attested_harness=use_attested_harness)
-    admin_conn.autocommit = True
     try:
-        with admin_conn.cursor() as cur:
-            cur.execute(
-                "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
-                (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
-            )
-            preexisting = {row[0] for row in cur.fetchall()}
-            execute_capability_bootstrap(cur, target_database_url=base_url)
-            cur.execute(
-                "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
-                (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
-            )
-            for (role_name,) in cur.fetchall():
-                if use_attested_harness and role_name not in preexisting:
-                    record_created_role(admin_conn, role_name, canonical_test_role=True)
-
-            for db_name in (auth_db_name, graph_db_name, coord_db_name):
-                cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
-                created_dbs.append(db_name)
-
-            for login_name, pw, capability_role in (
-                (auth_login, auth_pw, "fardb_runtime_auth"),
-                (graph_login, graph_pw, RUNTIME_CAPABILITY_ROLES["graph"]),
-                (coord_login, coord_pw, RUNTIME_CAPABILITY_ROLES["coordination"]),
-            ):
+        admin_conn = _open_admin_connection(base_url, use_attested_harness=use_attested_harness)
+        admin_conn.autocommit = True
+        try:
+            with admin_conn.cursor() as cur:
                 cur.execute(
-                    sql.SQL(
-                        "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOBYPASSRLS NOREPLICATION PASSWORD %s"
-                    ).format(sql.Identifier(login_name)),
-                    (pw,),
+                    "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
+                    (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
                 )
-                created_logins.append(login_name)
-                if use_attested_harness:
-                    record_created_role(admin_conn, login_name, canonical_test_role=True)
+                preexisting = {row[0] for row in cur.fetchall()}
+                execute_capability_bootstrap(cur, target_database_url=base_url)
                 cur.execute(
-                    sql.SQL("GRANT {} TO {}").format(
-                        sql.Identifier(capability_role),
-                        sql.Identifier(login_name),
+                    "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
+                    (["fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"],),
+                )
+                for (role_name,) in cur.fetchall():
+                    if use_attested_harness and role_name not in preexisting:
+                        record_created_role(admin_conn, role_name, canonical_test_role=True)
+
+                for db_name in (auth_db_name, graph_db_name, coord_db_name):
+                    cur.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db_name)))
+                    created_dbs.append(db_name)
+
+                for login_name, pw, capability_role in (
+                    (auth_login, auth_pw, "fardb_runtime_auth"),
+                    (graph_login, graph_pw, RUNTIME_CAPABILITY_ROLES["graph"]),
+                    (coord_login, coord_pw, RUNTIME_CAPABILITY_ROLES["coordination"]),
+                ):
+                    cur.execute(
+                        sql.SQL(
+                            "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                            "NOBYPASSRLS NOREPLICATION PASSWORD %s"
+                        ).format(sql.Identifier(login_name)),
+                        (pw,),
                     )
-                )
-    finally:
-        admin_conn.close()
+                    created_logins.append(login_name)
+                    if use_attested_harness:
+                        record_created_role(admin_conn, login_name, canonical_test_role=True)
+                    cur.execute(
+                        sql.SQL("GRANT {} TO {}").format(
+                            sql.Identifier(capability_role),
+                            sql.Identifier(login_name),
+                        )
+                    )
+        finally:
+            admin_conn.close()
 
-    for profile_name, target_url in (
-        ("auth", auth_target_url),
-        ("graph", graph_target_url),
-        ("coordination", coord_target_url),
-    ):
-        if use_attested_harness:
-            planned = PlannedTarget(
-                logical_targets=(profile_name,),
-                profile=profile_name,
-                lineage="fresh-v1",
-                execution_class="loopback",
-                fingerprint="0" * 64,
-                database_url=target_url,
+        for profile_name, target_url in (
+            ("auth", auth_target_url),
+            ("graph", graph_target_url),
+            ("coordination", coord_target_url),
+        ):
+            if use_attested_harness:
+                planned = PlannedTarget(
+                    logical_targets=(profile_name,),
+                    profile=profile_name,
+                    lineage="fresh-v1",
+                    execution_class="loopback",
+                    fingerprint="0" * 64,
+                    database_url=target_url,
+                )
+                with ContainerCliRunner(target_url) as runner:
+                    apply_profile_to_database(planned, manifest, runner=runner)
+            else:
+                _apply_profile_sql_directly(target_url, manifest, profile_name)
+    except BaseException:
+        try:
+            _drop_disposable_resources(
+                base_url,
+                created_dbs,
+                created_logins,
+                use_attested_harness=use_attested_harness,
             )
-            with ContainerCliRunner(target_url) as runner:
-                apply_profile_to_database(planned, manifest, runner=runner)
-        else:
-            _apply_profile_sql_directly(target_url, manifest, profile_name)
+        except Exception:
+            _LOGGER.warning("Failed to clean up partially created disposable PostgreSQL resources", exc_info=True)
+        raise
 
     return _PgQualificationEnv(
         base_url=base_url,
@@ -283,29 +302,47 @@ def _seed_auth_users(env: _PgQualificationEnv) -> None:
         seed_conn.close()
 
 
-def _cleanup_pg_environment(env: _PgQualificationEnv, *, test_failed: bool) -> None:
-    """Drop disposable qualification databases and restricted logins."""
+def _drop_disposable_resources(
+    base_url: str,
+    created_dbs: Sequence[str],
+    created_logins: Sequence[str],
+    *,
+    use_attested_harness: bool,
+) -> None:
+    """Drop disposable qualification databases and restricted logins created by this test."""
+    if not created_dbs and not created_logins:
+        return
     from psycopg2 import sql
 
     from tests.integration.postgresql_disposable_cluster import owned_role_oid
 
+    cleanup_conn = _open_admin_connection(base_url, use_attested_harness=use_attested_harness)
+    cleanup_conn.autocommit = True
     try:
-        cleanup_conn = _open_admin_connection(env.base_url, use_attested_harness=env.use_attested_harness)
-        cleanup_conn.autocommit = True
-        try:
-            with cleanup_conn.cursor() as cur:
-                for db_name in env.created_dbs:
-                    cur.execute(
-                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                        "WHERE datname = %s AND pid <> pg_backend_pid()",
-                        (db_name,),
-                    )
-                    cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
-                for login_name in env.created_logins:
-                    if not env.use_attested_harness or owned_role_oid(login_name) is not None:
-                        cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login_name)))
-        finally:
-            cleanup_conn.close()
+        with cleanup_conn.cursor() as cur:
+            for db_name in created_dbs:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (db_name,),
+                )
+                cur.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
+            for login_name in created_logins:
+                if not use_attested_harness or owned_role_oid(login_name) is not None:
+                    cur.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(login_name)))
+    finally:
+        cleanup_conn.close()
+
+
+def _cleanup_pg_environment(env: _PgQualificationEnv, *, test_failed: bool) -> None:
+    """Drop disposable qualification databases and restricted logins."""
+    try:
+        _drop_disposable_resources(
+            env.base_url,
+            env.created_dbs,
+            env.created_logins,
+            use_attested_harness=env.use_attested_harness,
+        )
     except Exception:
         if not test_failed:
             raise
@@ -396,14 +433,14 @@ def _make_concurrent_supersession_worker(
     """Build a barrier-synchronized worker that posts one supersession request via TestClient."""
 
     def _worker(barrier: Barrier) -> tuple[int, dict[str, object]]:
-        thread_client = TestClient(app)
-        barrier.wait(timeout=10)
-        resp = thread_client.post(
-            f"/api/assertions/{predecessor_id}/supersessions",
-            json=_supersede_body(successor_id, rationale),
-            headers={**_supersession_headers(admin_tok, proposer_jwt), "X-Tenant-ID": _TENANT_ALPHA},
-        )
-        return resp.status_code, resp.json()
+        with TestClient(app) as thread_client:
+            barrier.wait(timeout=10)
+            resp = thread_client.post(
+                f"/api/assertions/{predecessor_id}/supersessions",
+                json=_supersede_body(successor_id, rationale),
+                headers={**_supersession_headers(admin_tok, proposer_jwt), "X-Tenant-ID": _TENANT_ALPHA},
+            )
+            return resp.status_code, resp.json()
 
     return _worker
 
