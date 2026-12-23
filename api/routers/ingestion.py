@@ -805,11 +805,13 @@ async def ingest_json_batch(
         worker_future.add_done_callback(_consume_detached_batch_exception)
     except BaseException:
         if not worker_launched and normalized_idem_key is not None and reservation_id is not None:
-            ingestion_idempotency_store.abort(
-                scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
-                actor=idempotency_actor,
-                key=normalized_idem_key,
-                reservation_id=reservation_id,
+            await to_thread.run_sync(
+                functools.partial(
+                    _abort_batch_idempotency_safe,
+                    normalized_idem_key=normalized_idem_key,
+                    actor=idempotency_actor,
+                    reservation_id=reservation_id,
+                )
             )
         raise
 

@@ -267,7 +267,7 @@ class IdempotencyStore:
             acquired = backend.set_if_absent(
                 skey,
                 payload,
-                ttl_seconds=self._in_progress_lease_seconds,
+                ttl_seconds=None,
                 bucket=self._bucket_name(),
                 max_entries=self._max_entries,
                 max_bytes=self._max_bytes,
@@ -392,7 +392,7 @@ class IdempotencyStore:
         fingerprint: str,
         reservation_id: str,
     ) -> bool:
-        """Atomically renew a live shared in-progress reservation lease via CAS."""
+        """Verify and touch a live shared in-progress reservation via CAS without TTL auto-eviction."""
         if not reservation_id:
             return False
         backend = self._shared_backend
@@ -409,9 +409,29 @@ class IdempotencyStore:
             skey,
             expected=expected,
             new_value=expected,
-            ttl_seconds=self._in_progress_lease_seconds,
+            ttl_seconds=None,
             bucket=self._bucket_name(),
             max_bytes=self._max_bytes,
+        )
+
+    def reconcile_orphaned_reservation(
+        self,
+        *,
+        scope: str,
+        actor: str,
+        key: str,
+        expected_reservation_id: str,
+    ) -> bool:
+        """Explicitly release an orphaned in-progress reservation after proving non-execution/rollback.
+
+        Live reservations never auto-expire by timeout; callers must invoke this explicitly
+        only after external reconciliation proves the previous worker did not commit.
+        """
+        return self.abort(
+            scope=scope,
+            actor=actor,
+            key=key,
+            reservation_id=expected_reservation_id,
         )
 
     def begin(

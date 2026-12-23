@@ -463,10 +463,14 @@ def _is_loopback_host(hostname: str | None) -> bool:
 def resolve_shared_state_namespace() -> str:
     """Return the validated deployment namespace isolating keys across shared Redis deployments."""
     raw = os.getenv("SHARED_STATE_NAMESPACE")
-    if raw is None:
+    if raw is None or not raw.strip():
+        if is_shared_state_required():
+            raise SharedStateConfigurationError(
+                "SHARED_STATE_NAMESPACE must be explicitly configured when shared state is required."
+            )
         return "default"
     cleaned = raw.strip()
-    if not cleaned or not _NAMESPACE_RE.fullmatch(cleaned):
+    if not _NAMESPACE_RE.fullmatch(cleaned):
         raise SharedStateConfigurationError("SHARED_STATE_NAMESPACE must be 1-64 characters matching [A-Za-z0-9._-].")
     return cleaned
 

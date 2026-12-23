@@ -183,10 +183,23 @@ def test_paused_live_worker_retains_ownership_beyond_lease_and_dead_worker_recov
         is True
     )
 
-    # Dead worker (no keeper) stops renewing -> after lease expiry, new worker recovers & fences stale token.
+    # Dead/interrupted worker (no keeper) does NOT auto-expire by timeout -> retry MUST still fail closed (409).
     res_dead = store.begin_reservation(scope="s", actor="a", key="k-dead", fingerprint=fp)
     assert res_dead.reservation_id is not None
     time.sleep(0.45)
+    with pytest.raises(IdempotencyConflictError, match="already in progress"):
+        store.begin_reservation(scope="s", actor="a", key="k-dead", fingerprint=fp)
+    # Only explicit reconciliation after proving non-execution/rollback releases the reservation.
+    assert (
+        store.reconcile_orphaned_reservation(scope="s", actor="a", key="k-dead", expected_reservation_id="res-wrong")
+        is False
+    )
+    assert (
+        store.reconcile_orphaned_reservation(
+            scope="s", actor="a", key="k-dead", expected_reservation_id=res_dead.reservation_id
+        )
+        is True
+    )
     res_new = store.begin_reservation(scope="s", actor="a", key="k-dead", fingerprint=fp)
     assert res_new.is_replay is False and res_new.reservation_id != res_dead.reservation_id
     assert (
@@ -260,6 +273,14 @@ def test_tls_validation_deployment_namespace_and_in_place_limiter_preservation(
         "REDIS_URL",
     ):
         monkeypatch.delenv(env_var, raising=False)
+
+    # Missing SHARED_STATE_NAMESPACE under REQUIRE_SHARED_STATE=true must fail closed.
+    monkeypatch.delenv("SHARED_STATE_NAMESPACE", raising=False)
+    monkeypatch.setenv("REQUIRE_SHARED_STATE", "true")
+    monkeypatch.setenv("SHARED_STATE_REDIS_URL", "redis://127.0.0.1:6399/0")
+    with pytest.raises(SharedStateConfigurationError, match="SHARED_STATE_NAMESPACE"):
+        configure_runtime_shared_state()
+    monkeypatch.delenv("SHARED_STATE_REDIS_URL", raising=False)
 
     monkeypatch.setenv("SHARED_STATE_NAMESPACE", "staging-eu-1")
     monkeypatch.setenv("REQUIRE_SHARED_STATE", "true")
@@ -555,6 +576,46 @@ elif action == "paused_worker":
     pw = _run_w("paused_worker", redis_url, prefix)
     assert isinstance(pw["renewed"], int) and pw["renewed"] >= 2 and pw["lost"] is False and pw["completed"] is True
 
+    # Two-process test: failed completion / interrupted worker across lease window NEVER auto-re-admits!
+    ambig_script = """
+import json, os, sys
+from api.shared_state import RedisSharedKeyValueBackend
+from api.idempotency import IdempotencyStore, IdempotencyConflictError
+
+action, url, prefix = sys.argv[1], sys.argv[2], sys.argv[3]
+backend = RedisSharedKeyValueBackend(url, key_prefix=prefix)
+store = IdempotencyStore(
+    ttl_seconds=30.0,
+    in_progress_lease_seconds=0.3,
+    shared_backend=backend,
+    namespace="ambig",
+)
+if action == "reserve_and_drop":
+    r = store.begin_reservation(scope="/api/graph/rebuild", actor="t1:op", key="k-ambig-mp", fingerprint="fp-a")
+    # Simulates durable DB commit followed by Redis outage on complete() or process crash.
+    print(json.dumps({"pid": os.getpid(), "res_id": r.reservation_id}))
+elif action == "retry_conflict":
+    try:
+        store.begin_reservation(scope="/api/graph/rebuild", actor="t1:op", key="k-ambig-mp", fingerprint="fp-a")
+        print(json.dumps({"pid": os.getpid(), "conflict": False}))
+    except IdempotencyConflictError:
+        print(json.dumps({"pid": os.getpid(), "conflict": True}))
+"""
+    a1 = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", ambig_script, "reserve_and_drop", redis_url, prefix], text=True, timeout=15
+        ).strip()
+    )
+    # Wait past the 0.3s lease window to simulate an outage spanning the lease / process crash.
+    time.sleep(0.6)
+    a2 = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-c", ambig_script, "retry_conflict", redis_url, prefix], text=True, timeout=15
+        ).strip()
+    )
+    assert a1["pid"] != a2["pid"]
+    assert a2["conflict"] is True
+
 
 def test_actual_api_endpoints_replay_and_ambiguous_completion_after_redis_failure(
     monkeypatch: pytest.MonkeyPatch,
@@ -623,3 +684,85 @@ def test_actual_api_endpoints_replay_and_ambiguous_completion_after_redis_failur
     r3_retry = client.post("/api/graph/rebuild", headers={"Idempotency-Key": "real-ep-rb-ambig"})
     assert r3_retry.status_code == 409
     assert rebuild_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_detached_http_cancellation_retains_worker_reservation_ownership_and_replays(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the HTTP task while the shielded worker runs retains ownership until worker completion."""
+    from api.auth import User
+    from api.routers import graph_admin as graph_admin_router_module
+    from api.tenant_context import TenantContext
+
+    backend = InMemorySharedKeyValueBackend()
+    store = IdempotencyStore(
+        ttl_seconds=60.0,
+        in_progress_lease_seconds=0.25,
+        shared_backend=backend,
+        namespace="detached_cancel",
+    )
+    monkeypatch.setattr(graph_admin_router_module, "rebuild_idempotency_store", store)
+
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    calls = 0
+
+    def _slow_rebuild(_settings: object, *, user_ref: str, execution_id: str) -> GraphRebuildResponse:
+        nonlocal calls
+        calls += 1
+        worker_started.set()
+        assert release_worker.wait(timeout=5.0)
+        return GraphRebuildResponse(
+            status="persisted",
+            source="cache",
+            asset_count=19,
+            relationship_count=38,
+            regulatory_event_count=4,
+        )
+
+    monkeypatch.setattr(graph_admin_router_module, "_perform_rebuild_and_persist_sync", _slow_rebuild)
+    user = User(username="op-cancel", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-cancel", actor_id="op-cancel", isolation_enforced=True)
+
+    task = asyncio.create_task(
+        graph_admin_router_module.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key="detached-key-1",
+        )
+    )
+    assert await asyncio.to_thread(worker_started.wait, 5.0)
+    # Cancel HTTP caller while shielded worker is still running.
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Wait past lease duration while worker is still running -> retry MUST get 409 (no duplicate start).
+    await asyncio.sleep(0.35)
+    with pytest.raises(graph_admin_router_module.HTTPException) as conflict_exc:
+        await graph_admin_router_module.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key="detached-key-1",
+        )
+    assert conflict_exc.value.status_code == 409
+    assert calls == 1
+
+    # Release detached worker -> finishes and records completed response off the event loop; retry replays!
+    release_worker.set()
+    for _ in range(50):
+        try:
+            replayed = await graph_admin_router_module.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key="detached-key-1",
+            )
+            assert isinstance(replayed, GraphRebuildResponse)
+            assert replayed.asset_count == 19
+            assert calls == 1
+            return
+        except graph_admin_router_module.HTTPException as exc:
+            assert exc.status_code in {409, 429}
+            await asyncio.sleep(0.05)
+    pytest.fail("Detached worker did not complete and replay within timeout")
