@@ -293,6 +293,19 @@ def test_recovery_gate_recovers_stranded_cancel_requested_job_to_cancelled(tmp_p
                     updated_at=stale_hb,
                 )
             )
+            session.add(
+                RebuildJobORM(
+                    job_id="job-cancel-stranded-2",
+                    execution_id="exec-cancel-1b",
+                    tenant_id="tenant-obj6",
+                    requested_by="admin",
+                    status=RebuildJobStatus.CANCEL_REQUESTED,
+                    active_worker_id="dead-worker-2",
+                    last_heartbeat_at=stale_hb,
+                    created_at=stale_hb,
+                    updated_at=stale_hb,
+                )
+            )
 
         lock = DistributedLock(session_factory=session_factory, lock_name="rebuild_lock", ttl_seconds=30)
         gate = RecoveryGate(
@@ -305,12 +318,13 @@ def test_recovery_gate_recovers_stranded_cancel_requested_job_to_cancelled(tmp_p
         gate.ensure_safe_to_execute()
 
         with session_scope(session_factory) as session:
-            job = session.get(RebuildJobORM, "job-cancel-stranded")
-            assert job is not None
-            assert job.status == RebuildJobStatus.CANCELLED
-            assert job.completed_at is not None
+            for jid in ("job-cancel-stranded", "job-cancel-stranded-2"):
+                job = session.get(RebuildJobORM, jid)
+                assert job is not None
+                assert job.status == RebuildJobStatus.CANCELLED
+                assert job.completed_at is not None
             assert AssetGraphRepository(session).get_active_rebuild_state() is None
-        assert transitions == [("cancel_requested", "cancelled")]
+        assert transitions == [("cancel_requested", "cancelled"), ("cancel_requested", "cancelled")]
         lock.release()
 
         # Live CANCEL_REQUESTED job with a fresh heartbeat must NOT be reset.

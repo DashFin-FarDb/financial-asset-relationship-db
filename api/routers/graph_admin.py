@@ -1050,10 +1050,15 @@ def _heartbeat_keeper(
     """
     try:
         while not stop_event.wait(timeout=interval_seconds):
+            if cancel_event.is_set():
+                return
             try:
-                # Lock refresh with metrics instrumentation
+                # Lock refresh with metrics instrumentation (max_retries=0 keeps keeper responsive to stop/quiesce)
                 with LOCK_REFRESH_DURATION.time():
-                    refresh_ok = dist_lock.refresh()
+                    if isinstance(dist_lock, DistributedLock):
+                        refresh_ok = dist_lock.refresh(max_retries=0)
+                    else:
+                        refresh_ok = dist_lock.refresh()
 
                 if not refresh_ok:
                     LOCK_REFRESH_TOTAL.labels(status="failure").inc()
@@ -1368,7 +1373,18 @@ def _orchestrate_heartbeat(
     finally:
         stop_heartbeat.set()
         if heartbeat_thread.is_alive():
-            heartbeat_thread.join(timeout=2.0)
+            heartbeat_thread.join(timeout=5.0)
+        if heartbeat_thread.is_alive() or (stopped_event is not None and not stopped_event.is_set()):
+            lock_lost.set()
+            log_event(
+                logger,
+                logging.ERROR,
+                ObservabilityEvent(
+                    event="rebuild_heartbeat_quiesce_timeout",
+                    message=f"Heartbeat keeper thread for job {job_id} did not terminate before cleanup.",
+                    metadata={"job_id": job_id},
+                ),
+            )
 
 
 def _run_rebuild_pipeline(

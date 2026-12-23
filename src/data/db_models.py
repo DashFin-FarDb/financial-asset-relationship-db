@@ -47,6 +47,11 @@ class RebuildJobStatus(StrEnum):
         return [status.value for status in cls]
 
 
+ACTIVE_REBUILD_STATUSES: frozenset[RebuildJobStatus] = frozenset(
+    {RebuildJobStatus.RUNNING, RebuildJobStatus.CANCEL_REQUESTED}
+)
+
+
 class AssetORM(Base):
     """Persistent representation of an asset."""
 

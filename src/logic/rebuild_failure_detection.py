@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 
-from src.data.db_models import RebuildJobORM, RebuildJobStatus
+from src.data.db_models import ACTIVE_REBUILD_STATUSES, RebuildJobORM
 
 UTC = timezone.utc
 
@@ -49,7 +49,7 @@ def _to_aware_utc(value: datetime) -> datetime:
     return value
 
 
-_ACTIVE_REBUILD_STATUSES = frozenset({RebuildJobStatus.RUNNING, RebuildJobStatus.CANCEL_REQUESTED})
+_ACTIVE_REBUILD_STATUSES = ACTIVE_REBUILD_STATUSES
 
 
 def detect_stale_ownership(
