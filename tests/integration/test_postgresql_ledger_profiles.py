@@ -1282,9 +1282,9 @@ def _verify_resource_authority_concurrent_insert(
         assert isinstance(contender_pid, int)
 
         # Hold transaction A open until PostgreSQL confirms transaction B is blocked on A's PK lock.
-        assert _wait_for_pg_lock_contention(target_url, holder_pid, contender_pid), (
-            "expected PostgreSQL lock contention between overlapping PK inserts"
-        )
+        assert _wait_for_pg_lock_contention(
+            target_url, holder_pid, contender_pid
+        ), "expected PostgreSQL lock contention between overlapping PK inserts"
 
         conn_a.commit()
         committed = True
