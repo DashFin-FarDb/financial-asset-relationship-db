@@ -7,16 +7,17 @@ import threading
 import time
 from collections.abc import Coroutine
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, TypeVar
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import anyio
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Request, WebSocket, status
 from fastapi.security import OAuth2PasswordRequestForm
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from starlette.responses import JSONResponse
 
 from api import auth
 from api.middleware import tenant_quota as tenant_quota_module
@@ -43,9 +44,10 @@ _TICK_INTERVAL = 0.01
 _MIN_EXPECTED_TICKS = 5
 _MAX_ALLOWED_GAP_SECONDS = 0.09
 _TENANT_ID = "tid_" + "a" * 32
+_T = TypeVar("_T")
 
 
-async def _measure_event_loop_liveness[T](coro: Coroutine[Any, Any, T]) -> tuple[T, int, float]:
+async def _measure_event_loop_liveness(coro: Coroutine[Any, Any, _T]) -> tuple[_T, int, float]:
     """Run ``coro`` alongside a 10ms ticker and return ``(result, ticks, max_tick_gap_s)``."""
     ticks = 0
     max_gap = 0.0
@@ -80,12 +82,16 @@ def _make_user(username: str = "alice") -> UserInDB:
     )
 
 
-def _make_request(path: str = "/test", headers: list[tuple[bytes, bytes]] | None = None) -> Request:
+def _make_request(
+    path: str = "/test",
+    headers: list[tuple[bytes, bytes]] | None = None,
+    method: str = "POST",
+) -> Request:
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
         "http_version": "1.1",
-        "method": "POST",
+        "method": method,
         "scheme": "http",
         "path": path,
         "raw_path": path.encode("ascii"),
@@ -558,3 +564,100 @@ async def test_tenant_quota_middleware_cancellation_releases_slots_and_preserves
     assert response is None
     assert middleware.account_slots.value == 1
     assert middleware.quota_slots.value == 1
+
+
+@pytest.mark.asyncio
+async def test_nonblocking_limiter_accepts_websocket_keyword_parameter(monkeypatch) -> None:
+    """``NonBlockingLimiter`` must look up a ``websocket`` parameter by name and accept ``WebSocket``."""
+    test_limiter = build_limiter(default_limits=[], storage_uri="memory://")
+    checked: list[object] = []
+
+    def _slow_check(conn, endpoint, in_middleware: bool) -> None:
+        del endpoint, in_middleware
+        time.sleep(_BLOCK_SECONDS)
+        checked.append(conn)
+
+    monkeypatch.setattr(test_limiter, "_check_request_limit", _slow_check)
+
+    @test_limiter.limit("1/minute")
+    async def ws_handler(websocket: WebSocket) -> str:
+        return websocket.url.path
+
+    async def _receive() -> dict[str, str]:
+        return {"type": "websocket.connect"}
+
+    async def _send(_message: dict[str, Any]) -> None:
+        return None
+
+    ws = WebSocket(
+        {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/ws/test",
+            "raw_path": b"/ws/test",
+            "query_string": b"",
+            "root_path": "",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("test", 80),
+        },
+        receive=_receive,
+        send=_send,
+    )
+
+    path, ticks, max_gap = await _measure_event_loop_liveness(ws_handler(websocket=ws))
+    assert path == "/ws/test"
+    assert checked == [ws]
+    assert ticks >= _MIN_EXPECTED_TICKS
+    assert max_gap < _MAX_ALLOWED_GAP_SECONDS
+
+
+@pytest.mark.asyncio
+async def test_ip_limit_middleware_uses_dedicated_capacity_limiter(monkeypatch) -> None:
+    """``InstitutionalIPLimitMiddleware`` and ``TenantQuotaMiddleware._limit_failure`` use bounded limiters."""
+    observed_limiters: list[anyio.CapacityLimiter | None] = []
+    real_run_sync = tenant_quota_module.to_thread.run_sync
+
+    async def _recording_run_sync(func, *args, **kwargs):
+        observed_limiters.append(kwargs.get("limiter"))
+        return await real_run_sync(func, *args, **kwargs)
+
+    monkeypatch.setattr(tenant_quota_module.to_thread, "run_sync", _recording_run_sync)
+
+    app = FastAPI()
+    app.state.limiter = build_limiter(default_limits=["5/minute"], storage_uri="memory://")
+    app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+    dedicated_ip_limiter = anyio.CapacityLimiter(16)
+    app.add_middleware(InstitutionalIPLimitMiddleware, ip_limit_threads=dedicated_ip_limiter)
+
+    @app.get("/ping")
+    async def ping() -> dict[str, bool]:
+        return {"ok": True}
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        resp = await client.get("/ping")
+        assert resp.status_code == 200
+
+    assert dedicated_ip_limiter in observed_limiters
+
+    settings = Settings(
+        tenant_quota_enabled=True,
+        tenant_quota_redis_url="redis://127.0.0.1:6379/15",
+        tenant_quota_limits={_TENANT_ID: 50},
+    )
+
+    async def _noop_app(_scope, _receive, _send) -> None:
+        return None
+
+    quota_mw = TenantQuotaMiddleware(_noop_app, settings=settings, store=MagicMock())
+    assert isinstance(quota_mw.ip_limit_threads, anyio.CapacityLimiter)
+    assert quota_mw.ip_limit_threads.total_tokens == 16
+    req = _make_request("/ping", method="GET")
+    req.scope["app"] = app
+    observed_limiters.clear()
+    await quota_mw._limit_failure(req, JSONResponse({"detail": "unavailable"}, status_code=503))
+    assert quota_mw.ip_limit_threads in observed_limiters

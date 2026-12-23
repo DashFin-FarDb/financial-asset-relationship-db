@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import re
@@ -12,6 +13,7 @@ from pathlib import Path
 from threading import Lock, RLock
 from typing import Annotated, NoReturn
 
+from anyio import to_thread
 from fastapi import (
     APIRouter,
     Depends,
@@ -607,11 +609,13 @@ async def ingest_json_batch(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    authority_scope = await asyncio.to_thread(
-        resolve_tenant_private_authority,
-        principal,
-        classification_source=f"api:ingestion:batch:{safe_source}",
-        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    authority_scope = await to_thread.run_sync(
+        functools.partial(
+            resolve_tenant_private_authority,
+            principal,
+            classification_source=f"api:ingestion:batch:{safe_source}",
+            x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+        )
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
     idempotency_actor = f"{authority_scope.resource_class}:{verified_tenant}:{authority_scope.principal_id}"
@@ -724,11 +728,13 @@ async def ingest_ndjson_packet_stream(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    authority_scope = await asyncio.to_thread(
-        resolve_tenant_private_authority,
-        principal,
-        classification_source=f"api:ingestion:stream:{safe_source}",
-        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+    authority_scope = await to_thread.run_sync(
+        functools.partial(
+            resolve_tenant_private_authority,
+            principal,
+            classification_source=f"api:ingestion:stream:{safe_source}",
+            x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+        )
     )
     verified_tenant = _require_scope_tenant_id(authority_scope)
 
@@ -893,11 +899,13 @@ async def ingest_websocket_packets(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    initial_scope = await asyncio.to_thread(
-        _authenticate_websocket_proposer,
-        websocket,
-        settings,
-        source_id=safe_source,
+    initial_scope = await to_thread.run_sync(
+        functools.partial(
+            _authenticate_websocket_proposer,
+            websocket,
+            settings,
+            source_id=safe_source,
+        )
     )
     if initial_scope is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)

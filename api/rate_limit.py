@@ -19,11 +19,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from anyio import to_thread
-from fastapi import Request, Response
+from fastapi import Request, Response, WebSocket
 
 # pylint: disable=import-error
 from slowapi import Limiter  # type: ignore[import-not-found]
 from slowapi.util import get_remote_address  # type: ignore[import-not-found]
+from starlette.requests import HTTPConnection
 
 # pylint: enable=import-error
 
@@ -193,18 +194,23 @@ class NonBlockingLimiter(Limiter):
                 return wrapped
 
             sig = inspect.signature(func)
+            param_name = "request"
             request_idx = 0
             for idx, parameter in enumerate(sig.parameters.values()):
                 if parameter.name in {"request", "websocket"}:
+                    param_name = parameter.name
                     request_idx = idx
                     break
 
             @functools.wraps(func)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                request = kwargs.get("request", args[request_idx] if len(args) > request_idx else None)
+                request = kwargs.get(param_name, args[request_idx] if len(args) > request_idx else None)
                 if self.enabled:
-                    if not isinstance(request, Request):
-                        raise Exception("parameter `request` must be an instance of starlette.requests.Request")
+                    if not isinstance(request, (Request, WebSocket, HTTPConnection)):
+                        raise Exception(
+                            f"parameter `{param_name}` must be an instance of "
+                            "starlette.requests.Request or starlette.websockets.WebSocket"
+                        )
                     if self._auto_check and not getattr(request.state, "_rate_limiting_complete", False):
                         await to_thread.run_sync(self._check_request_limit, request, func, False)
                         request.state._rate_limiting_complete = True

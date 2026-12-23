@@ -84,6 +84,11 @@ def _is_core_operation(request: Request) -> bool:
 class InstitutionalIPLimitMiddleware(SlowAPIMiddleware):
     """Resolve lazy FastAPI routers and skip the default IP gate after admission."""
 
+    def __init__(self, app: ASGIApp, *, ip_limit_threads: CapacityLimiter | None = None) -> None:
+        """Bind a dedicated worker pool so slow IP-limit Redis I/O cannot starve auth DB lookups."""
+        super().__init__(app)
+        self.ip_limit_threads = ip_limit_threads or CapacityLimiter(16)
+
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Preserve SlowAPI exemptions, explicit decorators and response headers."""
         limiter = request.app.state.limiter
@@ -93,13 +98,17 @@ class InstitutionalIPLimitMiddleware(SlowAPIMiddleware):
         if _should_exempt(limiter, handler):
             return await call_next(request)
         error_response, inject_headers = await to_thread.run_sync(
-            sync_check_limits, limiter, request, handler, request.app
+            partial(sync_check_limits, limiter, request, handler, request.app),
+            limiter=self.ip_limit_threads,
         )
         if error_response is not None:
             return error_response
         response = await call_next(request)
         if inject_headers:
-            response = await to_thread.run_sync(limiter._inject_headers, response, request.state.view_rate_limit)
+            response = await to_thread.run_sync(
+                partial(limiter._inject_headers, response, request.state.view_rate_limit),
+                limiter=self.ip_limit_threads,
+            )
         return response
 
 
@@ -116,6 +125,7 @@ class TenantQuotaMiddleware:
         self.account_slots = Semaphore(16)
         self.quota_threads = CapacityLimiter(16)
         self.account_threads = CapacityLimiter(16)
+        self.ip_limit_threads = CapacityLimiter(16)
         if settings.tenant_quota_enabled and store is None:
             self.store = RedisTenantQuota(settings.tenant_quota_redis_url, settings.tenant_quota_namespace)
 
@@ -147,8 +157,7 @@ class TenantQuotaMiddleware:
             return
         await self.app(scope, receive, send)
 
-    @staticmethod
-    async def _limit_failure(request: Request, response: Response) -> Response:
+    async def _limit_failure(self, request: Request, response: Response) -> Response:
         """Charge early failures to the IP budget while preserving tenant exhaustion."""
         if response.status_code == 429:
             return response
@@ -156,11 +165,17 @@ class TenantQuotaMiddleware:
         limiter = request.app.state.limiter
         if not limiter.enabled or _should_exempt(limiter, handler):
             return response
-        limited, inject_headers = await to_thread.run_sync(sync_check_limits, limiter, request, handler, request.app)
+        limited, inject_headers = await to_thread.run_sync(
+            partial(sync_check_limits, limiter, request, handler, request.app),
+            limiter=self.ip_limit_threads,
+        )
         if limited is not None:
             return limited
         if inject_headers:
-            response = await to_thread.run_sync(limiter._inject_headers, response, request.state.view_rate_limit)
+            response = await to_thread.run_sync(
+                partial(limiter._inject_headers, response, request.state.view_rate_limit),
+                limiter=self.ip_limit_threads,
+            )
         return response
 
     async def _run_isolated(self, slots: Semaphore, threads: CapacityLimiter, function, *args):
