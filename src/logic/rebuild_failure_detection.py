@@ -49,6 +49,9 @@ def _to_aware_utc(value: datetime) -> datetime:
     return value
 
 
+_ACTIVE_REBUILD_STATUSES = frozenset({RebuildJobStatus.RUNNING, RebuildJobStatus.CANCEL_REQUESTED})
+
+
 def detect_stale_ownership(
     job: RebuildJobORM,
     ttl_seconds: int,
@@ -72,7 +75,7 @@ def detect_stale_ownership(
     Returns:
         True if ownership is stale, False otherwise.
     """
-    if job.status != RebuildJobStatus.RUNNING:
+    if job.status not in _ACTIVE_REBUILD_STATUSES:
         return False
 
     if job.last_heartbeat_at is None:
@@ -103,7 +106,7 @@ def detect_orphaned_running_state(
     Returns:
         True if state is orphaned (running in DB, no executor in runtime).
     """
-    if job.status != RebuildJobStatus.RUNNING:
+    if job.status not in _ACTIVE_REBUILD_STATUSES:
         return False
 
     return not runtime_has_active_executor
@@ -135,8 +138,8 @@ def detect_crash_suspicion(
     Returns:
         True if crash is suspected, False otherwise.
     """
-    if job.status != RebuildJobStatus.RUNNING or not job.active_worker_id:
-        # Not running or no worker assigned - not a crash
+    if job.status not in _ACTIVE_REBUILD_STATUSES or not job.active_worker_id:
+        # Not running/cancel_requested or no worker assigned - not a crash
         return False
 
     if job.last_heartbeat_at is None:
@@ -189,17 +192,18 @@ def _check_divergence(
     current_time: datetime,
 ) -> RebuildInconsistency | None:
     """Check for orphaned running or zombie executor divergence. Returns None if no divergence."""
-    is_db_running = job.status == RebuildJobStatus.RUNNING
+    is_db_active = job.status in _ACTIVE_REBUILD_STATUSES
 
-    if is_db_running and not runtime_has_active_executor:
+    if is_db_active and not runtime_has_active_executor:
+        status_label = getattr(job.status, "value", str(job.status)).upper()
         return RebuildInconsistency(
             inconsistency_type=InconsistencyType.ORPHANED_RUNNING,
             job_id=job.job_id,
-            reason=f"Job {job.job_id} divergence: DB is 'RUNNING' but no active executor found",
+            reason=f"Job {job.job_id} divergence: DB is '{status_label}' but no active executor found",
             detected_at=current_time,
         )
 
-    if runtime_has_active_executor and not is_db_running:
+    if runtime_has_active_executor and not is_db_active:
         return RebuildInconsistency(
             inconsistency_type=InconsistencyType.ZOMBIE_EXECUTOR,
             job_id=job.job_id,

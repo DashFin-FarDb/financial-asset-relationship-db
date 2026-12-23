@@ -264,3 +264,84 @@ def test_release_rebuild_lock_safe_skips_contented_and_lost_locks() -> None:
         mock_lock.state = state
         graph_admin._release_rebuild_lock_safe(mock_lock, lock_acquired=True)  # pylint: disable=protected-access
         mock_lock.release.assert_not_called()
+
+
+def test_recovery_gate_recovers_stranded_cancel_requested_job_to_cancelled(tmp_path: Path) -> None:
+    """RecoveryGate sees stranded CANCEL_REQUESTED jobs and transitions them to CANCELLED (never FAILED)."""
+    from src.data.db_models import Base, RebuildJobORM, RebuildJobStatus
+    from src.data.repository import AssetGraphRepository, session_scope
+    from src.logic.recovery_gate import ExecutionBlockedError, RecoveryGate
+
+    engine = create_engine_from_url(f"sqlite:///{tmp_path / 'cancel_recovery.db'}")
+    session_factory = create_session_factory(engine)
+    transitions: list[tuple[str, str]] = []
+    try:
+        Base.metadata.create_all(engine)
+        now = datetime.now(UTC)
+        stale_hb = now - timedelta(seconds=600)
+        with session_scope(session_factory) as session:
+            session.add(
+                RebuildJobORM(
+                    job_id="job-cancel-stranded",
+                    execution_id="exec-cancel-1",
+                    tenant_id="tenant-obj6",
+                    requested_by="admin",
+                    status=RebuildJobStatus.CANCEL_REQUESTED,
+                    active_worker_id="dead-worker",
+                    last_heartbeat_at=stale_hb,
+                    created_at=stale_hb,
+                    updated_at=stale_hb,
+                )
+            )
+
+        lock = DistributedLock(session_factory=session_factory, lock_name="rebuild_lock", ttl_seconds=30)
+        gate = RecoveryGate(
+            session_factory=session_factory,
+            lock=lock,
+            lock_ttl_seconds=30,
+            enable_automatic_recovery=True,
+            record_state_transition=lambda frm, to: transitions.append((frm, to)),
+        )
+        gate.ensure_safe_to_execute()
+
+        with session_scope(session_factory) as session:
+            job = session.get(RebuildJobORM, "job-cancel-stranded")
+            assert job is not None
+            assert job.status == RebuildJobStatus.CANCELLED
+            assert job.completed_at is not None
+            assert AssetGraphRepository(session).get_active_rebuild_state() is None
+        assert transitions == [("cancel_requested", "cancelled")]
+        lock.release()
+
+        # Live CANCEL_REQUESTED job with a fresh heartbeat must NOT be reset.
+        fresh_now = datetime.now(UTC)
+        with session_scope(session_factory) as session:
+            session.add(
+                RebuildJobORM(
+                    job_id="job-cancel-fresh",
+                    execution_id="exec-cancel-2",
+                    tenant_id="tenant-obj6",
+                    requested_by="admin",
+                    status=RebuildJobStatus.CANCEL_REQUESTED,
+                    active_worker_id="live-worker",
+                    last_heartbeat_at=fresh_now,
+                    created_at=fresh_now,
+                    updated_at=fresh_now,
+                )
+            )
+
+        lock2 = DistributedLock(session_factory=session_factory, lock_name="rebuild_lock", ttl_seconds=30)
+        gate2 = RecoveryGate(
+            session_factory=session_factory,
+            lock=lock2,
+            lock_ttl_seconds=30,
+            enable_automatic_recovery=True,
+        )
+        with pytest.raises(ExecutionBlockedError):
+            gate2.ensure_safe_to_execute()
+        with session_scope(session_factory) as session:
+            still_active = session.get(RebuildJobORM, "job-cancel-fresh")
+            assert still_active is not None
+            assert still_active.status == RebuildJobStatus.CANCEL_REQUESTED
+    finally:
+        engine.dispose()

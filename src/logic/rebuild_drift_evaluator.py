@@ -68,7 +68,10 @@ class RebuildDriftEvaluator:
         if self.runtime_has_active_executor is not None:
             return self.runtime_has_active_executor
 
-        if job is None or getattr(job, "status", None) != RebuildJobStatus.RUNNING:
+        if job is None or getattr(job, "status", None) not in (
+            RebuildJobStatus.RUNNING,
+            RebuildJobStatus.CANCEL_REQUESTED,
+        ):
             return False
 
         active_worker_id = getattr(job, "active_worker_id", None)

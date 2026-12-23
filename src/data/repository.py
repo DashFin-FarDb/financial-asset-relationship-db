@@ -2040,30 +2040,34 @@ class AssetGraphRepository:
         """
         Get the current authoritative rebuild state from the database.
 
-        Returns the running job when exactly one is active, or None if no
-        rebuild is currently active.
+        Returns the active job (RUNNING or CANCEL_REQUESTED) when exactly one is
+        active, or None if no rebuild is currently active.
 
         Returns:
-            The active rebuild job, or None if no job is running.
+            The active rebuild job, or None if no job is active.
 
         Raises:
-            ValueError: If multiple rebuild jobs are simultaneously in running
-                status.
+            ValueError: If multiple rebuild jobs are simultaneously in an active
+                (RUNNING or CANCEL_REQUESTED) status.
         """
         stmt = (
             select(RebuildJobORM)
-            .where(RebuildJobORM.status == RebuildJobStatus.RUNNING)
+            .where(
+                RebuildJobORM.status.in_(
+                    (RebuildJobStatus.RUNNING, RebuildJobStatus.CANCEL_REQUESTED),
+                )
+            )
             .order_by(RebuildJobORM.created_at.desc())
-            # Fetch up to two rows to detect invalid multi-running state.
+            # Fetch up to two rows to detect invalid multi-active state.
             .limit(2)
         )
         result = self.session.execute(stmt)
-        running_jobs = list(result.scalars())
-        if len(running_jobs) > 1:
-            raise ValueError("Multiple rebuild jobs are in RUNNING state")
-        if not running_jobs:
+        active_jobs = list(result.scalars())
+        if len(active_jobs) > 1:
+            raise ValueError("Multiple rebuild jobs are in RUNNING/CANCEL_REQUESTED state")
+        if not active_jobs:
             return None
-        return running_jobs[0]
+        return active_jobs[0]
 
     def get_last_successful_rebuild(self) -> RebuildJobORM | None:
         """
