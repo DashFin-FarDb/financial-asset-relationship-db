@@ -552,6 +552,19 @@ def _validate_component_inventory(
         raise LedgerContractError(f"component {component} migration directory does not match the manifest")
 
 
+def _validated_migration_directory(manifest_path: Path, component: str) -> Path:
+    """Check each directory from the component down before opening migration files."""
+    ledger_root = manifest_path.parent / "ledgers"
+    component_directory = ledger_root / component
+    migration_directory = component_directory / "migrations"
+    for directory in (component_directory, migration_directory):
+        if directory.is_symlink() or not directory.is_dir():
+            raise LedgerContractError(f"component migration directory is invalid: {component}")
+    if component_directory.resolve(strict=True).parent != ledger_root.resolve(strict=True):
+        raise LedgerContractError(f"component migration directory is unsafe: {component}")
+    return migration_directory
+
+
 def _validate_component_migrations(
     manifest_path: Path,
     component: str,
@@ -562,18 +575,7 @@ def _validate_component_migrations(
     migrations_value = component_value.get("migrations")
     if not isinstance(migrations_value, list) or not migrations_value:
         raise LedgerContractError(f"component {component} must declare migrations")
-    ledger_root = manifest_path.parent / "ledgers"
-    component_directory = ledger_root / component
-    migration_directory = component_directory / "migrations"
-    if (
-        component_directory.is_symlink()
-        or not component_directory.is_dir()
-        or migration_directory.is_symlink()
-        or not migration_directory.is_dir()
-    ):
-        raise LedgerContractError(f"component migration directory is invalid: {component}")
-    if component_directory.resolve(strict=True).parent != ledger_root.resolve(strict=True):
-        raise LedgerContractError(f"component migration directory is unsafe: {component}")
+    migration_directory = _validated_migration_directory(manifest_path, component)
 
     entries: list[MigrationEntry] = []
     expected_filenames: set[str] = set()
@@ -617,6 +619,18 @@ def _validate_hosted_receipt(receipt: object, expected: tuple[str, str, int, str
         raise LedgerContractError("hosted-legacy-v1 provenance is not bounded")
 
 
+def _validate_hosted_lineage(hosted: Mapping[str, Any]) -> frozenset[str]:
+    """Validate the unadopted hosted lineage and return its protected receipt timestamps."""
+    if hosted.get("adoption_state") != "not-adopted-before-cq-03d":
+        raise LedgerContractError("hosted-legacy-v1 must remain unadopted")
+    receipts = hosted.get("receipts")
+    if not isinstance(receipts, list) or len(receipts) != len(_EXPECTED_RECEIPTS):
+        raise LedgerContractError("hosted-legacy-v1 receipt count is invalid")
+    for receipt, expected in zip(receipts, _EXPECTED_RECEIPTS, strict=True):
+        _validate_hosted_receipt(receipt, expected)
+    return frozenset(receipt[0] for receipt in _EXPECTED_RECEIPTS)
+
+
 def _validate_lineages(lineages: object) -> frozenset[str]:
     """Validate the fresh and bounded legacy-hosted lineage records."""
     if not isinstance(lineages, dict) or set(lineages) != {"fresh-v1", "hosted-legacy-v1"}:
@@ -629,14 +643,7 @@ def _validate_lineages(lineages: object) -> frozenset[str]:
     _require_exact_keys(hosted, {"adoption_state", "receipts"}, "lineages.hosted-legacy-v1")
     if fresh != {"adoption_state": "canonical-fresh", "receipts": []}:
         raise LedgerContractError("fresh-v1 lineage is invalid")
-    if hosted.get("adoption_state") != "not-adopted-before-cq-03d":
-        raise LedgerContractError("hosted-legacy-v1 must remain unadopted")
-    receipts = hosted.get("receipts")
-    if not isinstance(receipts, list) or len(receipts) != len(_EXPECTED_RECEIPTS):
-        raise LedgerContractError("hosted-legacy-v1 receipt count is invalid")
-    for receipt, expected in zip(receipts, _EXPECTED_RECEIPTS, strict=True):
-        _validate_hosted_receipt(receipt, expected)
-    return frozenset(receipt[0] for receipt in _EXPECTED_RECEIPTS)
+    return _validate_hosted_lineage(hosted)
 
 
 def _validate_manifest_header(manifest: Mapping[str, Any]) -> None:
@@ -786,6 +793,25 @@ def _binding_document_targets(document: Mapping[str, Any], manifest: LedgerManif
     return targets
 
 
+def _validated_binding_fields(value: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    """Check target selection and assurance before deriving the physical identity."""
+    logical_target = value["logical_target"]
+    profile = value["profile"]
+    lineage = value["lineage"]
+    execution_class = value["execution_class"]
+    if not all(isinstance(item, str) for item in (logical_target, profile, lineage, execution_class)):
+        raise TargetIdentityError()
+    if not _SAFE_LOGICAL_TARGET.fullmatch(logical_target) or logical_target not in LOGICAL_TARGET_ORDER:
+        raise TargetIdentityError()
+    if profile not in EXPECTED_PROFILES or lineage not in ("fresh-v1", "hosted-legacy-v1"):
+        raise TargetIdentityError()
+    if execution_class not in ("disposable", "loopback", "hosted"):
+        raise TargetIdentityError()
+    if value["identity_assurance"] != "operator-attested-immutable-v1":
+        raise TargetIdentityError()
+    return logical_target, profile, lineage, execution_class
+
+
 def _parse_target_binding(value: object) -> TargetBinding:
     """Validate one protected binding and compute its opaque fingerprint."""
     if not isinstance(value, dict):
@@ -804,20 +830,7 @@ def _parse_target_binding(value: object) -> TargetBinding:
         },
         "target binding",
     )
-    logical_target = value["logical_target"]
-    profile = value["profile"]
-    lineage = value["lineage"]
-    execution_class = value["execution_class"]
-    if not all(isinstance(item, str) for item in (logical_target, profile, lineage, execution_class)):
-        raise TargetIdentityError()
-    if not _SAFE_LOGICAL_TARGET.fullmatch(logical_target) or logical_target not in LOGICAL_TARGET_ORDER:
-        raise TargetIdentityError()
-    if profile not in EXPECTED_PROFILES or lineage not in ("fresh-v1", "hosted-legacy-v1"):
-        raise TargetIdentityError()
-    if execution_class not in ("disposable", "loopback", "hosted"):
-        raise TargetIdentityError()
-    if value["identity_assurance"] != "operator-attested-immutable-v1":
-        raise TargetIdentityError()
+    logical_target, profile, lineage, execution_class = _validated_binding_fields(value)
     canonical_identity = canonical_target_identity(
         value["adapter_id"],
         value["authority_namespace_id"],
@@ -1178,15 +1191,19 @@ def _run_cli(
         raise SupabaseCliError("Supabase CLI execution failed") from exc
 
 
+def _decode_cli_error(stdout: str) -> Mapping[str, object]:
+    """Read the CLI error object, treating malformed or unexpected output as empty."""
+    try:
+        payload = json.loads(stdout)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
 def _bounded_cli_failure_reason(result: subprocess.CompletedProcess[str]) -> str:
     """Return only non-sensitive structured failure identifiers from CLI JSON output."""
-    try:
-        payload = json.loads(result.stdout)
-    except (TypeError, json.JSONDecodeError):
-        return "unclassified"
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if not isinstance(error, dict):
-        return "unclassified"
+    error = _decode_cli_error(result.stdout)
     identifiers: list[str] = []
     code = error.get("code")
     if isinstance(code, str) and _SAFE_CLI_ERROR_CODE.fullmatch(code):

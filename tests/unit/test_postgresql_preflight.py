@@ -25,6 +25,7 @@ from scripts.postgresql_drift import (
     DRIFT_DETECTED,
     EVALUATION_INCOMPLETE,
     PASS,
+    RUNTIME_COMPATIBILITY_MISMATCH,
     RuntimeCompatibilityMismatch,
 )
 from scripts.postgresql_ledger import (
@@ -698,7 +699,18 @@ def _evaluate_runtime_callback(kwargs):
     return None
 
 
-def test_collection_uses_five_ratified_checks_without_migration_parity(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("drift_status", "authority_result", "status", "reasons"),
+    [
+        (PASS, CHECK_PASSED, PASS, ()),
+        (PASS, preflight.NOT_EVALUATED, EVALUATION_INCOMPLETE, (preflight.REQUIRED_CHECK_NOT_EVALUATED,)),
+        (PASS, CHECK_DRIFT, DRIFT_DETECTED, (preflight.RUNTIME_AUTHORITY_MISMATCH,)),
+        (DRIFT_DETECTED, None, DRIFT_DETECTED, (RUNTIME_COMPATIBILITY_MISMATCH,)),
+    ],
+)
+def test_collection_uses_five_ratified_checks_without_migration_parity(
+    tmp_path: Path, monkeypatch, drift_status: str, authority_result: str | None, status: str, reasons: tuple[str, ...]
+) -> None:
     """Collection reports only identity, history, catalog, compatibility, and authority."""
 
     class FrozenDateTime(datetime):
@@ -725,8 +737,8 @@ def test_collection_uses_five_ratified_checks_without_migration_parity(tmp_path:
     target = _collection_target("postgresql://operator:secret@localhost:5432/postgres")
     route = preflight.RouteIdentity(target.database_url, PROJECT_REF)
     drift = SimpleNamespace(
-        status=PASS,
-        reason_codes=(),
+        status=drift_status,
+        reason_codes=reasons if drift_status != PASS else (),
         history="PASSED",
         catalog="PASSED",
         runtime_compatibility="PASSED",
@@ -752,7 +764,8 @@ def test_collection_uses_five_ratified_checks_without_migration_parity(tmp_path:
     monkeypatch.setattr(preflight, "_psycopg_database_identity", lambda _connection, **_kwargs: object())
     monkeypatch.setattr(preflight, "_retained_target_identity", lambda *_args: None)
     monkeypatch.setattr(preflight, "_evaluate_verified_drift", lambda *_args: drift)
-    monkeypatch.setattr(preflight, "_runtime_authority", lambda *_args: CHECK_PASSED)
+    authority_check = Mock(return_value=authority_result)
+    monkeypatch.setattr(preflight, "_runtime_authority", authority_check)
     monkeypatch.setattr(
         preflight,
         "expected_adoption_history",
@@ -768,8 +781,12 @@ def test_collection_uses_five_ratified_checks_without_migration_parity(tmp_path:
 
     report = preflight.run_collection(tmp_path / "authorization.json")
 
-    assert report.status == PASS
-    assert report.required_check_count == report.evaluated_check_count == 5
+    assert report.status == status
+    assert report.reason_codes == reasons
+    assert report.repository_sha == authorization.repository_sha
+    assert report.required_check_count == 5
+    assert report.evaluated_check_count == (4 if authority_result in (None, preflight.NOT_EVALUATED) else 5)
+    assert authority_check.call_count == int(authority_result is not None)
     assert report.history_timestamp_count == 6
     assert "migration_parity" not in report.as_public_dict()
     connection.close.assert_called_once()
@@ -795,6 +812,25 @@ def test_permit_descriptor_closes_when_handle_creation_fails(tmp_path: Path, mon
 
     with pytest.raises(preflight.PreflightContractError, match=preflight.PERMIT_INVALID):
         preflight._open_permit_handle(path)
+
+    assert len(closed) == 1
+
+
+def test_permit_descriptor_closes_when_file_is_not_regular(tmp_path: Path, monkeypatch) -> None:
+    """A rejected directory descriptor is closed before the contract error escapes."""
+    if os.name == "nt":
+        pytest.skip("Windows rejects directory opens before returning a descriptor")
+    closed: list[int] = []
+    real_close = preflight.os.close
+
+    def close(fd: int) -> None:
+        """Record and close the descriptor opened by the production helper."""
+        closed.append(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(preflight.os, "close", close)
+    with pytest.raises(preflight.PreflightContractError, match=preflight.PERMIT_INVALID):
+        preflight._open_permit_handle(tmp_path)
 
     assert len(closed) == 1
 

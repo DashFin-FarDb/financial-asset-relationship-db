@@ -7,10 +7,13 @@ import os
 import shutil
 import subprocess  # nosec B404 - test double types for an allowlisted shell-free command
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
+from scripts import migrate_database
 from scripts import postgresql_ledger as ledger
+from src.config.settings import Settings
 from src.data.database import POSTGRESQL_MANAGED_TABLES
 
 pytestmark = pytest.mark.unit
@@ -152,6 +155,76 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
         _assert_profile_migration_identities(profile, selected)
         assert [entry.timestamp for entry in selected] == sorted(entry.timestamp for entry in selected)
         assert all(ledger.sha256_bytes(entry.path.read_bytes()) == entry.sha256 for entry in selected)
+
+
+@pytest.mark.parametrize(
+    ("migrations", "reason"),
+    [
+        ([], "component auth must declare migrations"),
+        ([{}], "component migration directory is invalid: auth"),
+    ],
+)
+def test_migration_directory_checked_between_declaration_and_entries(tmp_path: Path, migrations, reason: str) -> None:
+    """Reject empty declarations first, then symlinked directories before reading any entry."""
+    path = _copy_manifest(tmp_path)
+    directory = _migration_path(path, "auth").parent
+    external = tmp_path / "external"
+    directory.rename(external)
+    directory.symlink_to(external, target_is_directory=True)
+    document = _read_manifest(path)
+    document["components"]["auth"]["migrations"] = migrations
+    _write_manifest(path, document)
+
+    with pytest.raises(ledger.LedgerContractError) as failure:
+        ledger.load_and_validate_manifest(path)
+
+    assert str(failure.value) == reason
+
+
+def test_migration_digest_precedes_directory_inventory(tmp_path: Path) -> None:
+    """A damaged migration remains the first error even if the inventory is wrong."""
+    path = _copy_manifest(tmp_path)
+    migration = _migration_path(path, "auth")
+    migration.write_bytes(b"changed")
+    migration.with_name("extra.sql").touch()
+
+    with pytest.raises(ledger.LedgerContractError, match="component auth migration digest does not match"):
+        ledger.load_and_validate_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("fresh_changes", "hosted_changes", "reason"),
+    [
+        ({"receipts": [None]}, {"extra": True}, "lineages.hosted-legacy-v1 keys do not match the contract"),
+        ({"receipts": [None]}, {"adoption_state": "invalid"}, "fresh-v1 lineage is invalid"),
+        ({}, {"adoption_state": "invalid", "receipts": []}, "hosted-legacy-v1 must remain unadopted"),
+        ({}, {"receipts": []}, "hosted-legacy-v1 receipt count is invalid"),
+        ({}, {"receipts": None}, "hosted-legacy-v1 receipt count is invalid"),
+    ],
+)
+def test_lineage_error_precedence(tmp_path: Path, fresh_changes: dict, hosted_changes: dict, reason: str) -> None:
+    """Both key sets precede fresh semantics, hosted adoption and receipt validation."""
+    path = _copy_manifest(tmp_path)
+    document = _read_manifest(path)
+    document["lineages"]["fresh-v1"].update(fresh_changes)
+    document["lineages"]["hosted-legacy-v1"].update(hosted_changes)
+    _write_manifest(path, document)
+
+    with pytest.raises(ledger.LedgerContractError) as failure:
+        ledger.load_and_validate_manifest(path)
+
+    assert str(failure.value) == reason
+
+
+def test_hosted_receipt_order_is_protected(tmp_path: Path) -> None:
+    """Preserve receipt order even when the receipt count is unchanged."""
+    path = _copy_manifest(tmp_path)
+    document = _read_manifest(path)
+    document["lineages"]["hosted-legacy-v1"]["receipts"].reverse()
+    _write_manifest(path, document)
+
+    with pytest.raises(ledger.LedgerContractError, match="receipt metadata does not match protected evidence"):
+        ledger.load_and_validate_manifest(path)
 
 
 def test_profile_migration_identity_assertion_rejects_duplicates_and_wrong_order() -> None:
@@ -315,6 +388,66 @@ def test_manifest_rejects_noncanonical_control_input(tmp_path: Path, mutation: s
         ledger.load_and_validate_manifest(manifest_path)
 
 
+@pytest.mark.parametrize("case", ["stale-digest", "wrong-target"])
+def test_binding_mismatch_stops_before_database_or_cli_access(tmp_path: Path, monkeypatch, case: str) -> None:
+    """A stale manifest or absent required binding must stop migration before any access."""
+    manifest = ledger.load_and_validate_manifest()
+    targets = [_binding_target(name) for name in ledger.LOGICAL_TARGET_ORDER]
+    if case == "wrong-target":
+        targets = [target for target in targets if target["logical_target"] != "graph"]
+    path = _write_bindings(tmp_path / "bindings.json", manifest, targets)
+    if case == "stale-digest":
+        document = _read_manifest(path)
+        document["manifest_sha256"] = "0" * 64
+        _write_manifest(path, document)
+    monkeypatch.setenv(ledger.TARGET_BINDINGS_ENV, str(path))
+    settings = Settings(
+        secret_key="s" * 32,
+        database_url="postgresql://operator@localhost/auth",
+        asset_graph_database_url="postgresql://operator@localhost/graph",
+        coordination_database_url="postgresql://operator@localhost/coordination",
+    )
+    engine_factory = MagicMock()
+    apply_profile = MagicMock()
+    bind_auth = MagicMock()
+    monkeypatch.setattr(migrate_database, "apply_profile_to_database", apply_profile)
+    monkeypatch.setattr(migrate_database, "bind_database_url", bind_auth)
+
+    with pytest.raises(ledger.TargetIdentityError, match=ledger.TARGET_IDENTITY_INDETERMINATE):
+        migrate_database.migrate_configured_databases(settings, engine_factory=engine_factory)
+
+    apply_profile.assert_not_called()
+    engine_factory.assert_not_called()
+    bind_auth.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("logical_target", "unknown"),
+        ("profile", "unknown"),
+        ("lineage", "unknown"),
+        ("execution_class", "unknown"),
+        ("identity_assurance", "unknown"),
+        ("profile", None),
+    ],
+)
+def test_invalid_binding_fields_stop_before_fingerprinting(tmp_path: Path, monkeypatch, field: str, invalid) -> None:
+    """Reject unsupported binding fields before computing identity."""
+    manifest = ledger.load_and_validate_manifest()
+    target = _binding_target("auth")
+    target[field] = invalid
+    path = _write_bindings(tmp_path / "bindings.json", manifest, [target])
+    fingerprint = MagicMock()
+    monkeypatch.setattr(ledger, "target_fingerprint", fingerprint)
+
+    with pytest.raises(ledger.TargetIdentityError) as failure:
+        ledger.load_target_bindings(path, manifest)
+
+    assert str(failure.value) == ledger.TARGET_IDENTITY_INDETERMINATE
+    fingerprint.assert_not_called()
+
+
 def test_separate_target_bindings_resolve_in_stable_order(tmp_path: Path) -> None:
     """Distinct protected identities select only their component profiles."""
     manifest = ledger.load_and_validate_manifest()
@@ -333,6 +466,7 @@ def test_separate_target_bindings_resolve_in_stable_order(tmp_path: Path) -> Non
         ("postgresql-test-adapter-v1", "namespace-coordination", "database-coordination"),
     }
     assert len({item.fingerprint for item in plan}) == 3
+    assert plan[0].fingerprint == "046fa032205c51b66df780042880f44a619e8cfe1421b36e18444fd496b0bfeb"
 
 
 def test_target_binding_document_may_cover_more_targets_than_the_current_run(tmp_path: Path) -> None:
@@ -700,6 +834,48 @@ def test_profile_application_uses_pinned_cli_fixed_command_and_clean_environment
     assert private_cwd != Path.cwd()
     assert projected_workdir is not None
     assert not projected_workdir.exists()
+
+
+@pytest.mark.parametrize("case", ["valid", "stale", "malformed"])
+def test_validate_command_output(case: str, tmp_path: Path, monkeypatch, capsys) -> None:
+    """Pin exit status and public output without leaking manifest or migration content."""
+    path = _copy_manifest(tmp_path)
+    if case == "stale":
+        _migration_path(path, "auth").write_bytes(b"-- protected replacement\n")
+    elif case == "malformed":
+        path.write_text("protected invalid JSON", encoding="utf-8")
+    load = ledger.load_and_validate_manifest
+    monkeypatch.setattr(ledger, "load_and_validate_manifest", lambda: load(path))
+
+    status = ledger.main(["validate"])
+    captured = capsys.readouterr()
+    if case == "valid":
+        assert status == 0
+        assert captured.out == f"PostgreSQL ledger manifest valid: {ledger.sha256_bytes(path.read_bytes())}\n"
+        assert captured.err == ""
+    else:
+        assert status == 1
+        assert captured.out == ""
+        assert captured.err == "PostgreSQL ledger validation failed (LedgerContractError)\n"
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        (None, "unclassified"),
+        ("protected invalid JSON", "unclassified"),
+        ("[]", "unclassified"),
+        ('{"error":"protected"}', "unclassified"),
+        ('{"error":{"code":42,"message":false}}', "unclassified"),
+        ('{"error":{"code":"PushError","message":"SQLSTATE 220000"}}', "PushError"),
+        ('{"error":{"code":"unsafe:code","message":"SQLSTATE 23505 SQLSTATE 42501"}}', "SQLSTATE 23505"),
+        ('{"error":{"code":"PushError","message":"protected SQLSTATE 25P01"}}', "PushError; SQLSTATE 25P01"),
+    ],
+)
+def test_bounded_cli_failure_reason(stdout: str | None, expected: str) -> None:
+    """Keep only the safe error code and first SQLSTATE in the original order."""
+    result = subprocess.CompletedProcess(["supabase"], 1, stdout=stdout, stderr="protected SQLSTATE 99999")
+    assert ledger._bounded_cli_failure_reason(result) == expected
 
 
 def test_profile_application_reports_only_bounded_cli_failure_identifiers(monkeypatch) -> None:

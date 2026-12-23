@@ -3,6 +3,11 @@
 [![Board Status](https://dev.azure.com/mohavro/2e48cc65-ae36-4c98-98b5-0eb4c1a1b5df/7f564e5b-a967-4110-9d79-7aeaaf540ef4/_apis/work/boardbadge/b59b599b-e6ab-41bd-8d76-d02d17a77a9d)](https://dev.azure.com/mohavro/2e48cc65-ae36-4c98-98b5-0eb4c1a1b5df/_boards/board/t/7f564e5b-a967-4110-9d79-7aeaaf540ef4/Microsoft.RequirementCategory)
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://codspeed.io/DashFin-FarDb/financial-asset-relationship-db?utm_source=badge)
 [![CodeScene general](https://codescene.io/images/analyzed-by-codescene-badge.svg)](https://codescene.io/projects/85212)
+[![CodeScene Average Code Health](https://codescene.io/projects/89025/status-badges/average-code-health)](https://codescene.io/projects/89025)
+[![CodeScene Hotspot Code Health](https://codescene.io/projects/89025/status-badges/hotspot-code-health)](https://codescene.io/projects/89025)
+[![CodeScene System Mastery](https://codescene.io/projects/89025/status-badges/system-mastery)](https://codescene.io/projects/89025)
+[![CodeScene Missed Goals](https://codescene.io/projects/89025/status-badges/missed-goals)](https://codescene.io/projects/89025)
+
 [![Maintainability](https://qlty.sh/gh/DashFin-FarDb/projects/financial-asset-relationship-db/maintainability.svg)](https://qlty.sh/gh/DashFin-FarDb/projects/financial-asset-relationship-db)
 
 > **Note:** These docs use the defaults `FRONTEND_PORT=3000`, `BACKEND_PORT=8000`, and

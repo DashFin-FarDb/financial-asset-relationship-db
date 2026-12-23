@@ -16,6 +16,13 @@ from fardb_grac_contract.runtime import (
     FarDbContractUnavailableError,
     load_fardb_contract,
 )
+from fardb_grac_contract.verification_contract import (
+    RECEIPT_VERSION,
+    REQUEST_VERSION,
+    VerificationOutcome,
+    VerificationReceipt,
+    VerificationRequest,
+)
 from fardb_grac_contract.version import (
     ATTESTATION_VERSION,
     CONTRACT_API_VERSION,
@@ -34,6 +41,11 @@ __all__ = [
     "FarDbContractBundle",
     "FarDbContractUnavailableError",
     "GRAC_SCHEMA_VERSION",
+    "RECEIPT_VERSION",
+    "REQUEST_VERSION",
+    "VerificationOutcome",
+    "VerificationReceipt",
+    "VerificationRequest",
     "load_fardb_contract",
     "validate_disclosure_safe_summary",
 ]

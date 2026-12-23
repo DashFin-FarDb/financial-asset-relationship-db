@@ -149,12 +149,12 @@ jobs:
       postgres:
         image: postgres:${{ matrix.postgres-version }}
         env:
-          POSTGRES_USER: test
+          POSTGRES_USER: postgres
           POSTGRES_PASSWORD: test
           POSTGRES_DB: test_db
         options: >-
           --publish=127.0.0.1:5432:5432
-          --health-cmd="pg_isready -U test -d test_db"
+          --health-cmd="pg_isready -U postgres -d test_db"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -230,8 +230,8 @@ jobs:
         env:
           FARDB_EPHEMERAL_POSTGRES_LEDGER_TESTS: "1"
           FARDB_EPHEMERAL_POSTGRES_AUTHORITY_TESTS: "1"
-          FARDB_EPHEMERAL_POSTGRES_URL: postgresql://test:test@127.0.0.1:5432/test_db?sslmode=disable
-          FARDB_POSTGRES_TEST_URL: postgresql://test:test@127.0.0.1:5432/test_db?sslmode=disable
+          FARDB_EPHEMERAL_POSTGRES_URL: postgresql://postgres:test@127.0.0.1:5432/test_db?sslmode=disable
+          FARDB_POSTGRES_TEST_URL: postgresql://postgres:test@127.0.0.1:5432/test_db?sslmode=disable
           SECRET_KEY: ci-grac-schema-test-key-not-a-real-secret
           DATABASE_URL: sqlite:///./ci-auth.db
         run: |

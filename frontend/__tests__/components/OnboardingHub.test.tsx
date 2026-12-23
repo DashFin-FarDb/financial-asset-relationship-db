@@ -80,6 +80,11 @@ const MOCK_STATUS = {
   },
 };
 
+const GRAPH_UNAVAILABLE = [
+  "Authoritative graph is unavailable; AGC readiness cannot be verified.",
+  "Internal detail",
+];
+
 describe("OnboardingHub", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -102,6 +107,9 @@ describe("OnboardingHub", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByText("4. Algebraic Graph Certification Readiness Gate"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/verification status unavailable until sign-in/i),
     ).toBeInTheDocument();
   });
 
@@ -156,13 +164,17 @@ describe("OnboardingHub", () => {
     // Security check: no credentials or tokens persisted in browser storage
     expect(window.localStorage.length).toBe(0);
     expect(window.sessionStorage.length).toBe(0);
-    expect(screen.getByText("envelope_verified")).toBeInTheDocument();
+    expect(
+      screen.getByText("Provenance envelope verified"),
+    ).toBeInTheDocument();
     expect(screen.getByText("Enforced (True)")).toBeInTheDocument();
     expect(
       screen.getByText(
-        /Ingestion Airlock: Chain Valid \(Sequence: 3\) \| Payloads & Digests Redacted/i,
+        /Ingestion Airlock: Shared ledger chain valid \| Payloads & Digests Redacted/i,
       ),
     ).toBeInTheDocument();
+
+    expect(screen.queryByText(/sequence:/i)).not.toBeInTheDocument();
 
     // Stage 2: Run Domain Conformance
     fireEvent.click(screen.getByText("Run Conformance Check"));
@@ -192,6 +204,126 @@ describe("OnboardingHub", () => {
         "ephemeral-jwt-token",
       );
     });
+  });
+
+  it.each([
+    ["plugin_verified", true, "Verification status unavailable"],
+    ["envelope_verified", false, "Verification status unavailable"],
+    ["failed", true, "Verification not established"],
+  ] as const)(
+    "does not show affirmative envelope verification for %s with readiness %s",
+    async (certificate_status, deterministic_canonicalization_ready, label) => {
+      mockedApi.signInForSLA.mockResolvedValue({
+        access_token: "ephemeral-jwt-token",
+      });
+      mockedApi.getOnboardingStatus.mockResolvedValue({
+        ...MOCK_STATUS,
+        agc_readiness: {
+          ...MOCK_STATUS.agc_readiness,
+          certificate_status,
+          deterministic_canonicalization_ready,
+        },
+      });
+      render(<OnboardingHub />);
+
+      fireEvent.change(screen.getByLabelText("Username"), {
+        target: { value: "alice_proposer" },
+      });
+      fireEvent.change(screen.getByLabelText("Password (in-memory only)"), {
+        target: { value: "test-secret" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Inspect Tenant Readiness" }),
+      );
+
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(
+        screen.queryByText("Provenance envelope verified"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByText("Verified (v2)")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    [
+      "external_agc_plugin",
+      "plugin_verified",
+      "External AGC verifier reported verified",
+      [],
+    ],
+    [
+      "jcs_provenance_envelope",
+      "plugin_verified",
+      "Verification status unavailable",
+      [],
+    ],
+    ["external_agc_plugin", "failed", "Verification not established", []],
+    [
+      "jcs_provenance_envelope",
+      "failed",
+      "Authoritative graph unavailable",
+      GRAPH_UNAVAILABLE,
+    ],
+    [
+      "external_agc_plugin",
+      "failed",
+      "Authoritative graph unavailable",
+      GRAPH_UNAVAILABLE,
+    ],
+  ] as const)(
+    "labels %s / %s as %s",
+    async (mode, certificate_status, label, diagnostics) => {
+      mockedApi.signInForSLA.mockResolvedValue({
+        access_token: "ephemeral-jwt-token",
+      });
+      mockedApi.getOnboardingStatus.mockResolvedValue({
+        ...MOCK_STATUS,
+        agc_readiness: {
+          ...MOCK_STATUS.agc_readiness,
+          mode,
+          diagnostics: [...diagnostics],
+          certificate_status,
+          deterministic_canonicalization_ready: certificate_status !== "failed",
+        },
+      });
+      render(<OnboardingHub />);
+
+      fireEvent.change(screen.getByLabelText("Username"), {
+        target: { value: "alice_proposer" },
+      });
+      fireEvent.change(screen.getByLabelText("Password (in-memory only)"), {
+        target: { value: "test-secret" },
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Inspect Tenant Readiness" }),
+      );
+
+      expect(await screen.findByText(label)).toBeInTheDocument();
+      expect(screen.queryByText(/Internal detail/)).not.toBeInTheDocument();
+    },
+  );
+
+  it("revokes the token and shows no verification on status timeout", async () => {
+    mockedApi.signInForSLA.mockResolvedValue({ access_token: "timed-out" });
+    mockedApi.getOnboardingStatus.mockRejectedValue({
+      isAxiosError: true,
+      code: "ECONNABORTED",
+    });
+    mockedApi.signOutForSLA.mockResolvedValue(undefined);
+    render(<OnboardingHub />);
+    fireEvent.change(screen.getByLabelText("Username"), {
+      target: { value: "alice_proposer" },
+    });
+    fireEvent.change(screen.getByLabelText("Password (in-memory only)"), {
+      target: { value: "test-secret" },
+    });
+    fireEvent.click(screen.getByText("Inspect Tenant Readiness"));
+
+    expect(
+      await screen.findByText("Unable to establish tenant onboarding session."),
+    ).toBeInTheDocument();
+    expect(mockedApi.signOutForSLA).toHaveBeenCalledWith("timed-out");
+    expect(screen.queryByText("Verification Result")).not.toBeInTheDocument();
   });
 
   it("revokes freshly issued token and caps oversized error detail when status fetch fails", async () => {

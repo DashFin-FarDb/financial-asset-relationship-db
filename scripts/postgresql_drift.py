@@ -784,9 +784,9 @@ def collect_legacy_catalog_evidence(cursor: Cursor) -> dict[str, object]:
     }
 
 
-def _restricted_helper_posture(cursor: Cursor) -> bool:
-    """Require the reviewed helper definition, configuration, signature and role restrictions."""
-    rows = _rows(
+def _restricted_helper_rows(cursor: Cursor) -> list[dict[str, object]]:
+    """Read all matching overloads and their effective privileges."""
+    return _rows(
         cursor,
         """
         SELECT p.proname AS name, pg_catalog.pg_get_function_identity_arguments(p.oid) AS arguments,
@@ -818,10 +818,20 @@ def _restricted_helper_posture(cursor: Cursor) -> bool:
         """,
         (sorted(_RESTRICTED_ROLES),),
     )
+
+
+def _restricted_helper_posture(cursor: Cursor) -> bool:
+    """Require one reviewed helper with the exact signature and access restrictions."""
+    rows = _restricted_helper_rows(cursor)
     if len(rows) != 1 or _RESTRICTED_HELPER_DEFINITION_SHA256 is None or _RESTRICTED_HELPER_PROCONFIG is None:
         return False
-    definition = rows[0]["definition"]
-    proconfig = rows[0]["proconfig"]
+    return _matches_restricted_helper(rows[0], _RESTRICTED_HELPER_DEFINITION_SHA256, _RESTRICTED_HELPER_PROCONFIG)
+
+
+def _matches_restricted_helper(row: Mapping[str, object], digest: str, configuration: Sequence[str]) -> bool:
+    """Check the helper against the reviewed definition, configuration and execution boundary."""
+    definition = row["definition"]
+    proconfig = row["proconfig"]
     if not isinstance(definition, str) or not isinstance(proconfig, (tuple, list)):
         return False
     if not all(isinstance(value, str) for value in proconfig):
@@ -829,20 +839,55 @@ def _restricted_helper_posture(cursor: Cursor) -> bool:
     definition_digest = hashlib.sha256(definition.encode("utf-8")).hexdigest()
     normalized_proconfig = tuple(sorted(proconfig))
     return (
-        definition_digest == _RESTRICTED_HELPER_DEFINITION_SHA256
-        and normalized_proconfig == tuple(sorted(_RESTRICTED_HELPER_PROCONFIG))
+        definition_digest == digest
+        and normalized_proconfig == tuple(sorted(configuration))
         and all(
             (
-                rows[0]["arguments"] == "",
-                rows[0]["return_type"] == "boolean",
-                rows[0]["returns_set"] is False,
-                rows[0]["language"] == "sql",
-                rows[0]["volatility"] == "v",
-                rows[0]["security_definer"] is True,
-                rows[0]["owner_role"] == "postgres",
-                rows[0]["acl_entries"] == ["postgres=X/postgres", "service_role=X/postgres"],
-                rows[0]["effective_untrusted_roles"] == [],
+                row["arguments"] == "",
+                row["return_type"] == "boolean",
+                row["returns_set"] is False,
+                row["language"] == "sql",
+                row["volatility"] == "v",
+                row["security_definer"] is True,
+                row["owner_role"] == "postgres",
+                row["acl_entries"] == ["postgres=X/postgres", "service_role=X/postgres"],
+                row["effective_untrusted_roles"] == [],
             )
+        )
+    )
+
+
+def _legacy_index_nulls_match(
+    item: Mapping[str, object], expected: tuple[str, bool, bool], nulls_not_distinct: bool | None
+) -> bool:
+    """Only a non-unique or primary index can omit the reviewed NULL mode."""
+    if nulls_not_distinct is None:
+        _, unique, primary = expected
+        return not unique or primary
+    return item.get("nulls_not_distinct") is nulls_not_distinct
+
+
+def _legacy_index_matches(item: Mapping[str, object], safe_tables: set[str]) -> bool:
+    """Require a reviewed, usable index on a protected parent with the exact definition."""
+    name = str(item.get("name"))
+    expected = _LEGACY_INDEXES.get(name)
+    baseline = _LEGACY_INDEX_BASELINES.get(name)
+    definition = item.get("index_definition")
+    if expected is None or baseline is None or not isinstance(definition, str):
+        return False
+    digest, nulls_not_distinct, valid, ready = baseline
+    nulls_match = _legacy_index_nulls_match(item, expected, nulls_not_distinct)
+    if hashlib.sha256(_normalize_sql_text(definition).encode("utf-8")).hexdigest() != digest:
+        return False
+    return all(
+        (
+            (item.get("parent_table"), item.get("is_unique"), item.get("is_primary")) == expected,
+            nulls_match,
+            valid is True,
+            item.get("is_valid") is valid,
+            ready is True,
+            item.get("is_ready") is ready,
+            expected[0] in safe_tables,
         )
     )
 
@@ -856,29 +901,7 @@ def _classify_legacy_object(item: Mapping[str, object], safe_tables: set[str]) -
         if item.get("kind") == "r":
             return name in safe_tables and item.get("parent_table") is None
         if item.get("kind") == "i":
-            expected = _LEGACY_INDEXES.get(str(name))
-            baseline = _LEGACY_INDEX_BASELINES.get(str(name))
-            definition = item.get("index_definition")
-            null_semantics_match = expected is not None and (
-                baseline is not None
-                and (
-                    (baseline[1] is None and (not expected[1] or expected[2]))
-                    or (baseline[1] is not None and item.get("nulls_not_distinct") is baseline[1])
-                )
-            )
-            return (
-                expected is not None
-                and baseline is not None
-                and isinstance(definition, str)
-                and hashlib.sha256(_normalize_sql_text(definition).encode("utf-8")).hexdigest() == baseline[0]
-                and (item.get("parent_table"), item.get("is_unique"), item.get("is_primary")) == expected
-                and null_semantics_match
-                and baseline[2] is True
-                and item.get("is_valid") is baseline[2]
-                and baseline[3] is True
-                and item.get("is_ready") is baseline[3]
-                and expected[0] in safe_tables
-            )
+            return _legacy_index_matches(item, safe_tables)
     if item.get("object_type") == "type":
         return name in safe_tables and item.get("parent_table") == name and item.get("type_kind") == "c"
     return False
@@ -1107,14 +1130,8 @@ def _public_scope(
     return application_count, provider_count, legacy_count, helper_count, tuple(unknown)
 
 
-def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object]:
-    """Read and normalize the complete managed portable catalog subset."""
-    tables = expected_managed_tables(profile)
-    parameters = (list(tables),)
-    document: dict[str, object] = {
-        "normalization_profile": CATALOG_NORMALIZATION_VERSION,
-        "managed_scope_version": MANAGED_SCOPE_VERSION,
-        "profile": profile,
+def _catalog_relations(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "schemas": _rows(
             cursor,
             """
@@ -1159,6 +1176,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_constraints_and_indexes(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "constraints": _rows(
             cursor,
             """
@@ -1186,6 +1208,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_policies_and_triggers(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "policies": _rows(
             cursor,
             """
@@ -1216,6 +1243,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_sequences_and_types(cursor: Cursor, parameters: tuple[list[str]]) -> dict[str, object]:
+    return {
         "sequences": _rows(
             cursor,
             """
@@ -1262,6 +1294,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             """,
             parameters,
         ),
+    }
+
+
+def _catalog_extensions_and_privileges(cursor: Cursor, profile: str) -> dict[str, object]:
+    return {
         "extensions": _rows(
             cursor,
             """
@@ -1295,6 +1332,11 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             ORDER BY 1, 2, 3
             """,
         ),
+    }
+
+
+def _catalog_functions(cursor: Cursor, profile: str) -> dict[str, object]:
+    return {
         "functions": _rows(
             cursor,
             """
@@ -1312,13 +1354,19 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
             ([name for name, _arguments in _PUBLIC_FUNCTIONS.get(profile, ())],),
         ),
     }
-    table_rows = document["tables"]
+
+
+def _managed_table_owner(table_rows: object) -> str | None:
     owner_roles = (
         {str(row["owner_role"]) for row in table_rows if isinstance(row, Mapping)}
         if isinstance(table_rows, list)
         else set()
     )
-    managed_owner = sorted(owner_roles)[0] if len(owner_roles) == 1 else None
+    return sorted(owner_roles)[0] if len(owner_roles) == 1 else None
+
+
+def _normalize_catalog_owners(document: dict[str, object]) -> None:
+    managed_owner = _managed_table_owner(document["tables"])
     for section in ("tables", "functions"):
         rows = document[section]
         if not isinstance(rows, list):
@@ -1326,6 +1374,24 @@ def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object
         for row in rows:
             if isinstance(row, dict) and "owner_role" in row:
                 row["owner_role"] = "managed-owner" if row["owner_role"] == managed_owner else "unexpected-owner"
+
+
+def normalized_managed_catalog(cursor: Cursor, profile: str) -> dict[str, object]:
+    """Read and normalize the complete managed portable catalog subset."""
+    tables = expected_managed_tables(profile)
+    parameters = (list(tables),)
+    document: dict[str, object] = {
+        "normalization_profile": CATALOG_NORMALIZATION_VERSION,
+        "managed_scope_version": MANAGED_SCOPE_VERSION,
+        "profile": profile,
+        **_catalog_relations(cursor, parameters),
+        **_catalog_constraints_and_indexes(cursor, parameters),
+        **_catalog_policies_and_triggers(cursor, parameters),
+        **_catalog_sequences_and_types(cursor, parameters),
+        **_catalog_extensions_and_privileges(cursor, profile),
+        **_catalog_functions(cursor, profile),
+    }
+    _normalize_catalog_owners(document)
     _normalize_provider_acls(document)
     return document
 

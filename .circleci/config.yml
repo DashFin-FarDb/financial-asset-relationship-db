@@ -1,5 +1,8 @@
 version: 2.1
 
+orbs:
+  qlty-orb: qltysh/qlty-orb@0.1.2
+
 executors:
   dummy-executor:
     docker:
@@ -52,6 +55,9 @@ jobs:
           command: circleci testsuite run "python-test"
       - store_test_results:
           path: test-results/pytest
+      - qlty-orb/coverage_publish:
+          files: reports/lcov.info
+          total-parts-count: 2
   python-security:
     executor: dummy-executor
     steps: [dummy-step]

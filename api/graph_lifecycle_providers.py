@@ -281,6 +281,36 @@ def resolve_durable_graph_persistence_url(database_url: str | None) -> str:
     return resolved_url
 
 
+def _rebuild_from_real_data(
+    settings: GraphLifecycleSettings,
+    *,
+    on_checkpoint: Callable[[dict[str, Any]], None] | None,
+    initial_checkpoint: dict[str, Any] | None,
+    cancel_event: threading.Event | None,
+) -> tuple[AssetRelationshipGraph, GraphRebuildSource]:
+    """Fetch the configured source, resume the rebuild and cache a completed graph when enabled."""
+    from src.data.real_data_fetcher import RealDataFetcher
+
+    fetcher = RealDataFetcher(cache_path=settings.real_data_cache_path, enable_network=True)
+    assets, events, raw_source = fetcher.fetch_raw_data_with_source(cancel_event=cancel_event)
+    source = cast(GraphRebuildSource, raw_source)
+
+    from src.logic.rebuild_executor import RebuildExecutor
+
+    graph = RebuildExecutor().run_rebuild(
+        assets=assets,
+        regulatory_events=events,
+        on_checkpoint=on_checkpoint,
+        initial_checkpoint=initial_checkpoint,
+        cancel_event=cancel_event,
+    )
+
+    if settings.real_data_cache_path:
+        fetcher._persist_cache(graph)  # pylint: disable=protected-access
+
+    return graph, source
+
+
 def build_rebuild_graph(
     settings: GraphLifecycleSettings,
     *,
@@ -324,27 +354,12 @@ def build_rebuild_graph(
             return graph, source
 
         if settings.use_real_data_fetcher:
-            from src.data.real_data_fetcher import RealDataFetcher
-
-            fetcher = RealDataFetcher(cache_path=settings.real_data_cache_path, enable_network=True)
-            assets, events, raw_source = fetcher.fetch_raw_data_with_source(cancel_event=cancel_event)
-            source = cast(GraphRebuildSource, raw_source)
-
-            from src.logic.rebuild_executor import RebuildExecutor
-
-            graph = RebuildExecutor().run_rebuild(
-                assets=assets,
-                regulatory_events=events,
+            return _rebuild_from_real_data(
+                settings,
                 on_checkpoint=on_checkpoint,
                 initial_checkpoint=initial_checkpoint,
                 cancel_event=cancel_event,
             )
-
-            if settings.real_data_cache_path:
-                # Still persist to cache if configured
-                fetcher._persist_cache(graph)  # pylint: disable=protected-access
-
-            return (graph, source)
 
         raise AuthoritativeGraphUnavailableError("No valid rebuild source available.")
     except DataAcquisitionIncompleteError:
@@ -596,6 +611,40 @@ def _log_in_memory_sqlite_persistence_skip() -> None:
     )
 
 
+def _execution_identity_matches(
+    publication: RelationshipProjectionPublicationORM,
+    job: RebuildJobORM,
+) -> bool:
+    """Report missing execution identities separately from mismatched identities."""
+    pub_exec_id = publication.execution_id
+    job_exec_id = job.execution_id
+    if not (pub_exec_id or "").strip() or not (job_exec_id or "").strip():
+        classification = SnapshotProvenanceClassification.MISSING_PROVENANCE
+        message = "Missing execution identity on publication or rebuild job"
+    elif pub_exec_id != job_exec_id:
+        classification = SnapshotProvenanceClassification.INCONSISTENT_ATTESTATION
+        message = "Inconsistent execution identity between publication and rebuild job"
+    else:
+        return True
+
+    log_event(
+        logger,
+        logging.WARNING,
+        ObservabilityEvent(
+            event="graph_provenance_evaluation",
+            message=message,
+            metadata={
+                "classification": classification.value,
+                "publication_id": publication.id,
+                "job_id": job.job_id,
+                "publication_execution_id": pub_exec_id,
+                "job_execution_id": job_exec_id,
+            },
+        ),
+    )
+    return False
+
+
 def _validate_publication_attestation_metadata(
     publication: RelationshipProjectionPublicationORM,
     job: RebuildJobORM,
@@ -621,42 +670,7 @@ def _validate_publication_attestation_metadata(
         )
         return None
 
-    pub_exec_id = publication.execution_id
-    job_exec_id = job.execution_id
-    if not pub_exec_id or not pub_exec_id.strip() or not job_exec_id or not job_exec_id.strip():
-        log_event(
-            logger,
-            logging.WARNING,
-            ObservabilityEvent(
-                event="graph_provenance_evaluation",
-                message="Missing execution identity on publication or rebuild job",
-                metadata={
-                    "classification": SnapshotProvenanceClassification.MISSING_PROVENANCE.value,
-                    "publication_id": publication.id,
-                    "job_id": job.job_id,
-                    "publication_execution_id": pub_exec_id,
-                    "job_execution_id": job_exec_id,
-                },
-            ),
-        )
-        return None
-
-    if pub_exec_id != job_exec_id:
-        log_event(
-            logger,
-            logging.WARNING,
-            ObservabilityEvent(
-                event="graph_provenance_evaluation",
-                message="Inconsistent execution identity between publication and rebuild job",
-                metadata={
-                    "classification": SnapshotProvenanceClassification.INCONSISTENT_ATTESTATION.value,
-                    "publication_id": publication.id,
-                    "job_id": job.job_id,
-                    "publication_execution_id": pub_exec_id,
-                    "job_execution_id": job_exec_id,
-                },
-            ),
-        )
+    if not _execution_identity_matches(publication, job):
         return None
 
     if job.snapshot_sha256 != expected_digest:
@@ -698,6 +712,126 @@ def _validate_publication_attestation_metadata(
     return expected_digest
 
 
+def _latest_successful_publication(
+    session: Session,
+) -> tuple[RelationshipProjectionPublicationORM, RebuildJobORM] | None:
+    """Distinguish a clean installation from a store missing successful publication history."""
+    has_assets = _has_persisted_graph_rows(session)
+    has_publications = (
+        session.execute(select(RelationshipProjectionPublicationORM.id).limit(1)).scalar_one_or_none() is not None
+    )
+    if not has_assets and not has_publications:
+        log_event(
+            logger,
+            logging.INFO,
+            ObservabilityEvent(
+                event="graph_provenance_evaluation",
+                message="Clean installation detected; no persisted graph or publication",
+                metadata={"classification": SnapshotProvenanceClassification.CLEAN_INSTALLATION.value},
+            ),
+        )
+        return None
+
+    stmt = (
+        select(RelationshipProjectionPublicationORM, RebuildJobORM)
+        .join(RebuildJobORM, RebuildJobORM.job_id == RelationshipProjectionPublicationORM.rebuild_job_id)
+        .where(RebuildJobORM.status == "succeeded")
+        .order_by(
+            RelationshipProjectionPublicationORM.published_at.desc(),
+            RelationshipProjectionPublicationORM.id.desc(),
+        )
+        .limit(1)
+    )
+    row = session.execute(stmt).first()
+    if row is None:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="graph_provenance_evaluation",
+                message="Missing publication provenance: no publication found for a succeeded rebuild job",
+                metadata={"classification": SnapshotProvenanceClassification.MISSING_PROVENANCE.value},
+            ),
+        )
+        return None
+
+    publication, job = row
+    return publication, job
+
+
+def _load_verified_snapshot(
+    session: Session,
+    publication: RelationshipProjectionPublicationORM,
+    job: RebuildJobORM,
+) -> AssetRelationshipGraph | None:
+    """Read and verify the graph once within the transaction that selected its publication."""
+    if (
+        publication.snapshot_sha256 is None
+        and job.snapshot_sha256 is None
+        and publication.execution_id
+        and publication.execution_id.strip()
+        and publication.execution_id == job.execution_id
+    ):
+        raise LegacyPublicationNeedsRebuild("Legacy publication requires an authorized rebuild.")
+
+    expected_digest = _validate_publication_attestation_metadata(publication, job)
+    if expected_digest is None:
+        return None
+
+    repo = AssetGraphRepository(session)
+    try:
+        graph, actual_digest = repo.load_graph_with_attestation_hash(
+            attestation_version=publication.snapshot_attestation_version,
+        )
+    except CanonicalizationValidationError as val_exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="graph_provenance_evaluation",
+                message=f"Contaminated or invalid entity in persisted graph: {val_exc}",
+                metadata={"classification": SnapshotProvenanceClassification.CONTAMINATION.value},
+            ),
+        )
+        return None
+
+    if actual_digest != expected_digest:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="graph_provenance_evaluation",
+                message=(
+                    f"Persisted graph attestation mismatch: computed {actual_digest} != expected {expected_digest}"
+                ),
+                metadata={
+                    "classification": SnapshotProvenanceClassification.INCONSISTENT_ATTESTATION.value,
+                    "computed_hash": actual_digest,
+                    "expected_hash": expected_digest,
+                    "publication_id": publication.id,
+                    "job_id": job.job_id,
+                },
+            ),
+        )
+        return None
+
+    log_event(
+        logger,
+        logging.INFO,
+        ObservabilityEvent(
+            event="graph_provenance_evaluation",
+            message="Persisted graph provenance verified successfully",
+            metadata={
+                "classification": SnapshotProvenanceClassification.VERIFIED.value,
+                "publication_id": publication.id,
+                "job_id": job.job_id,
+                "snapshot_sha256": expected_digest,
+            },
+        ),
+    )
+    return graph
+
+
 def _load_persisted_graph_from_configured_store(
     database_url: str,
 ) -> AssetRelationshipGraph | None:
@@ -733,118 +867,10 @@ def _load_persisted_graph_from_configured_store(
         if engine.dialect.name == "sqlite":
             session.connection().exec_driver_sql("BEGIN")
         try:
-            # 1. Clean installation check
-            has_assets = _has_persisted_graph_rows(session)
-            has_publications = (
-                session.execute(select(RelationshipProjectionPublicationORM.id).limit(1)).scalar_one_or_none()
-                is not None
-            )
-            if not has_assets and not has_publications:
-                log_event(
-                    logger,
-                    logging.INFO,
-                    ObservabilityEvent(
-                        event="graph_provenance_evaluation",
-                        message="Clean installation detected; no persisted graph or publication",
-                        metadata={"classification": SnapshotProvenanceClassification.CLEAN_INSTALLATION.value},
-                    ),
-                )
+            selected = _latest_successful_publication(session)
+            if selected is None:
                 return None
-
-            # 2. Query latest publication linked to a succeeded rebuild job
-            stmt = (
-                select(RelationshipProjectionPublicationORM, RebuildJobORM)
-                .join(RebuildJobORM, RebuildJobORM.job_id == RelationshipProjectionPublicationORM.rebuild_job_id)
-                .where(RebuildJobORM.status == "succeeded")
-                .order_by(
-                    RelationshipProjectionPublicationORM.published_at.desc(),
-                    RelationshipProjectionPublicationORM.id.desc(),
-                )
-                .limit(1)
-            )
-            row = session.execute(stmt).first()
-            if row is None:
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    ObservabilityEvent(
-                        event="graph_provenance_evaluation",
-                        message="Missing publication provenance: no publication found for a succeeded rebuild job",
-                        metadata={"classification": SnapshotProvenanceClassification.MISSING_PROVENANCE.value},
-                    ),
-                )
-                return None
-
-            publication, job = row
-            if (
-                publication.snapshot_sha256 is None
-                and job.snapshot_sha256 is None
-                and publication.execution_id
-                and publication.execution_id.strip()
-                and publication.execution_id == job.execution_id
-            ):
-                raise LegacyPublicationNeedsRebuild("Legacy publication requires an authorized rebuild.")
-
-            # 3. Check publication attestation metadata and execution identity binding
-            expected_digest = _validate_publication_attestation_metadata(publication, job)
-            if expected_digest is None:
-                return None
-
-            # 6. Load graph once from persisted rows and recompute canonical digest
-            repo = AssetGraphRepository(session)
-            try:
-                graph, actual_digest = repo.load_graph_with_attestation_hash(
-                    attestation_version=publication.snapshot_attestation_version,
-                )
-            except CanonicalizationValidationError as val_exc:
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    ObservabilityEvent(
-                        event="graph_provenance_evaluation",
-                        message=f"Contaminated or invalid entity in persisted graph: {val_exc}",
-                        metadata={"classification": SnapshotProvenanceClassification.CONTAMINATION.value},
-                    ),
-                )
-                return None
-
-            if actual_digest != expected_digest:
-                log_event(
-                    logger,
-                    logging.WARNING,
-                    ObservabilityEvent(
-                        event="graph_provenance_evaluation",
-                        message=(
-                            f"Persisted graph attestation mismatch: "
-                            f"computed {actual_digest} != expected {expected_digest}"
-                        ),
-                        metadata={
-                            "classification": SnapshotProvenanceClassification.INCONSISTENT_ATTESTATION.value,
-                            "computed_hash": actual_digest,
-                            "expected_hash": expected_digest,
-                            "publication_id": publication.id,
-                            "job_id": job.job_id,
-                        },
-                    ),
-                )
-                return None
-
-            # 7. Verification succeeded - return the verified graph object directly
-            log_event(
-                logger,
-                logging.INFO,
-                ObservabilityEvent(
-                    event="graph_provenance_evaluation",
-                    message="Persisted graph provenance verified successfully",
-                    metadata={
-                        "classification": SnapshotProvenanceClassification.VERIFIED.value,
-                        "publication_id": publication.id,
-                        "job_id": job.job_id,
-                        "snapshot_sha256": expected_digest,
-                    },
-                ),
-            )
-            return graph
+            return _load_verified_snapshot(session, *selected)
         finally:
             session.close()
     except LegacyPublicationNeedsRebuild:

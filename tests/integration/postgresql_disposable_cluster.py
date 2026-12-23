@@ -47,7 +47,7 @@ class DisposableTargetError(RuntimeError):
         *,
         category: str | None = None,
         operation: str | None = None,
-        timeout: int | None = None,
+        timeout: int | float | None = None,
         returncode: int | None = None,
     ):
         super().__init__(message)
@@ -546,7 +546,7 @@ def _docker_operation_type(command: list[str]) -> str:
     return f"docker {subcommand}"
 
 
-def _docker_command(command: list[str], *, stdin: IO[bytes] | None = None, timeout: int = 30):
+def _docker_command(command: list[str], *, stdin: IO[bytes] | None = None, timeout: int | float = 30):
     """Run a fixed Docker argv without publishing captured credentials."""
     import subprocess
 
@@ -610,7 +610,7 @@ def _validate_container_process(container, major, host, env, mounts) -> None:
         and not host.get("Binds")
         and not host.get("Mounts")
         and host["RestartPolicy"]["Name"] == "no"
-        and env.get("POSTGRES_USER") == "test"
+        and env.get("POSTGRES_USER") == "postgres"
         and env.get("POSTGRES_DB") == "test_db"
         and len(mounts) == 1
     )
@@ -686,9 +686,11 @@ def _internal_cli_url(database_url: str, record: dict) -> str:
     _validate_owned_host_endpoint(database_url, record)
     parsed = urlsplit(database_url)
     query = parse_qs(parsed.query, keep_blank_values=True)
-    if parsed.username != "test" or parsed.password != "test" or query.get("sslmode") != ["disable"]:
+    if parsed.username != "postgres" or parsed.password != "test" or query.get("sslmode") != ["disable"]:
         raise DisposableTargetError("CLI target does not match the harness-owned published endpoint")
-    return urlunsplit(("postgresql", "test:test@127.0.0.1:5432", parsed.path, urlencode({"sslmode": "disable"}), ""))
+    return urlunsplit(
+        ("postgresql", "postgres:test@127.0.0.1:5432", parsed.path, urlencode({"sslmode": "disable"}), "")
+    )
 
 
 def _validate_harness_container(record: dict, database_url: str) -> None:
@@ -1008,6 +1010,53 @@ def _capture_record(cli: str, container_id: str, major: int, invocation: str, ow
     }
 
 
+# Per-resource absence-verification budget and cadence (independent of overall harness duration).
+_CLEANUP_ABSENCE_TIMEOUT_SECONDS = 10.0
+_CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS = 0.2
+
+
+def _wait_for_docker_resource_absence(
+    list_command: list[str],
+    resource_id: str,
+    *,
+    timeout_seconds: float = _CLEANUP_ABSENCE_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = _CLEANUP_ABSENCE_POLL_INTERVAL_SECONDS,
+) -> bool:
+    """Poll a Docker inventory command within its bounded absence budget until resource_id is absent."""
+    import time
+
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        current = set(_docker_command(list_command, timeout=remaining).stdout.decode().split())
+        remaining = deadline - time.monotonic()
+        if remaining < 0:
+            return False
+        if resource_id not in current:
+            return True
+        if remaining <= poll_interval_seconds:
+            return False
+        time.sleep(poll_interval_seconds)
+
+
+def _remove_owned_docker_resource(
+    remove_command: list[str],
+    list_command: list[str],
+    resource_id: str,
+    expected_operation: str,
+) -> None:
+    """Remove a positively identified owned Docker resource, tolerating only verified --rm absence."""
+    try:
+        _docker_command(remove_command)
+    except DisposableTargetError as exc:
+        if exc.category != "nonzero_exit" or exc.operation != expected_operation or exc.returncode != 1:
+            raise
+        if not _wait_for_docker_resource_absence(list_command, resource_id):
+            raise
+
+
 def _cleanup_local_container(
     cli: str, container_id: str, volume: str | None, invocation: str, old_ids: set[str], old_volumes: set[str]
 ) -> None:
@@ -1027,7 +1076,12 @@ def _cleanup_local_container(
         pass
     current = set(_docker_command([cli, "ps", "-aq", "--no-trunc"]).stdout.decode().split())
     if container_id in current:
-        _docker_command([cli, "rm", "--force", container_id])
+        _remove_owned_docker_resource(
+            [cli, "rm", "--force", container_id],
+            [cli, "ps", "-aq", "--no-trunc"],
+            container_id,
+            "docker rm",
+        )
     remaining = set(_docker_command([cli, "volume", "ls", "-q"]).stdout.decode().split())
     if (
         volume
@@ -1036,7 +1090,12 @@ def _cleanup_local_container(
         and owned_mount
         and re.fullmatch(r"[0-9a-f]{64}", volume)
     ):
-        _docker_command([cli, "volume", "rm", volume])
+        _remove_owned_docker_resource(
+            [cli, "volume", "rm", volume],
+            [cli, "volume", "ls", "-q"],
+            volume,
+            "docker volume rm",
+        )
 
 
 @contextmanager
@@ -1135,7 +1194,7 @@ def _create_harness_container(cli: str, major: int, invocation: str) -> str:
                 "--label",
                 "fardb.test.invocation=" + invocation,
                 "-e",
-                "POSTGRES_USER=test",
+                "POSTGRES_USER=postgres",
                 "-e",
                 "POSTGRES_PASSWORD=test",
                 "-e",
@@ -1171,7 +1230,7 @@ def _wait_for_owned_postgres(cli: str, container_id: str) -> None:
     deadline = time.monotonic() + 45
     while True:
         try:
-            _docker_command([cli, "exec", container_id, "pg_isready", "-U", "test", "-d", "test_db"])
+            _docker_command([cli, "exec", container_id, "pg_isready", "-U", "postgres", "-d", "test_db"])
             break
         except DisposableTargetError:
             if time.monotonic() > deadline:
@@ -1212,7 +1271,7 @@ def _run_locked_container_harness(cli: str, major: int, pytest_args: list[str]) 
         record_path = evidence / "ownership.json"
         record_path.write_text(json.dumps(record, indent=2))
         record_path.chmod(0o600)
-        target = f"postgresql://test:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
+        target = f"postgresql://postgres:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
         os.environ.update(
             {
                 ENABLE_ENVIRONMENTS[0]: "1",
@@ -1275,7 +1334,7 @@ def _main() -> int:
     path = Path(options.record)
     path.write_text(json.dumps(record))
     path.chmod(0o600)
-    target = f"postgresql://test:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
+    target = f"postgresql://postgres:test@127.0.0.1:{record['port']}/test_db?sslmode=disable"
     os.environ.update(
         {
             ENABLE_ENVIRONMENTS[0]: "1",

@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy import event as sql_event
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -512,6 +515,71 @@ class TestAirlockStagingRepositorySQLite:
         )
         assert approved.state == "APPROVED_PENDING_EMIT"
         assert approved.reviewer_id == "reviewer-bob"
+
+    @staticmethod
+    def test_concurrent_issuer_emissions_persist_one_proposal(tmp_path: Path) -> None:
+        """Two workers replaying one approved delivery must observe the same durable effect."""
+        coordination = create_engine(f"sqlite:///{tmp_path / 'issuer-staging.db'}")
+        staging = AirlockStagingRepository(coordination, clock=_SteppingClock())
+        staging.ensure_sqlite_schema()
+        staged = staging.stage_item(
+            AirlockStagingCreate(
+                tenant_id="tenant-alpha",
+                delivery_key="bond-issuer-42",
+                raw_packet_sha256=_sha256(b"issuer-filing-42"),
+                source_id="issuer-filings",
+                actor_id="ingest-svc-alpha",
+                payload_metadata={
+                    "predicate_id": "financial.bond.issuer_reference@1",
+                    "subject_id": "BOND_42",
+                    "object_id": "EQ_ISSUER",
+                },
+            )
+        )
+        staging.approve_for_emission(
+            tenant_id=staged.tenant_id,
+            staging_id=staged.staging_id,
+            reviewer_ctx=_reviewer_ctx(),
+            rationale="checked filing",
+        )
+        observer, _ = _build_graph_repo(tmp_path)
+        engine = observer.get_bind()
+        both_entered = Event()
+        ready = Barrier(2, action=both_entered.set)
+
+        @sql_event.listens_for(coordination, "before_cursor_execute")
+        def synchronize_writers(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+            """Require both workers to reach the staging write boundary before either can proceed."""
+            if statement == "BEGIN IMMEDIATE":
+                ready.wait(timeout=10)
+
+        def emit() -> tuple[str, str, str]:
+            """Use a separate graph transaction for each simultaneous request."""
+            with Session(engine) as session:
+                item, assertion, event, action = staging.emit_approved_to_grac_with_outcome(
+                    tenant_id=staged.tenant_id,
+                    delivery_key=staged.delivery_key,
+                    proposal_builder=_sample_proposal,
+                    proposer_ctx=_proposer_ctx(),
+                    graph_repo=RelationshipAssertionRepository(session, clock=_SteppingClock()),
+                    commit_graph=session.commit,
+                    expected_digest_sha256=staged.envelope_digest_sha256,
+                )
+                assert item.state == "EMITTED"
+                assert item.emitted_assertion_id == assertion.assertion_id
+                assert item.emitted_event_id == event.event_id
+                return action, assertion.assertion_id, event.event_id
+
+        with observer:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first, second = [future.result(timeout=20) for future in (workers.submit(emit), workers.submit(emit))]
+            assert both_entered.is_set()
+            assert {first[0], second[0]} == {"emit", "already_emitted"}
+            assert first[1:] == second[1:]
+            rows = observer.execute(text("SELECT predicate_id, subject_id, object_id FROM relationship_assertions"))
+            assert rows.all() == [("financial.bond.issuer_reference@1", "BOND_42", "EQ_ISSUER")]
+            assert observer.scalar(text("SELECT COUNT(*) FROM relationship_assertion_events")) == 1
+            assert staging.list_pending_emissions(tenant_id=staged.tenant_id) == []
 
     @staticmethod
     def test_two_step_outbox_emission_crash_recovery_and_idempotency(tmp_path: Path) -> None:
