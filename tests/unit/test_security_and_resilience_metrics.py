@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from api.idempotency import IdempotencyConflictError, IdempotencyStore
+from api.idempotency import IdempotencyConflictError, IdempotencyStore, IdempotencyStoreSaturatedError
 from api.metrics import (
     AUTH_LOGIN_TOTAL,
     AUTH_TOKEN_REVOCATIONS_TOTAL,
@@ -54,23 +54,37 @@ def test_rate_limit_backend_and_exceeded_metrics() -> None:
 
 
 def test_idempotency_store_records_miss_hit_and_conflict_metrics() -> None:
-    """IdempotencyStore emits miss, hit, and conflict counters."""
-    store = IdempotencyStore(ttl_seconds=60.0)
+    """IdempotencyStore emits miss, hit, conflict, and saturated counters distinctly."""
+    store = IdempotencyStore(ttl_seconds=60.0, max_entries=1)
     before_miss = REBUILD_IDEMPOTENCY_TOTAL.labels(outcome="miss")._value.get()  # pylint: disable=protected-access
     before_hit = REBUILD_IDEMPOTENCY_TOTAL.labels(outcome="hit")._value.get()  # pylint: disable=protected-access
     before_conflict = REBUILD_IDEMPOTENCY_TOTAL.labels(
         outcome="conflict"
     )._value.get()  # pylint: disable=protected-access
+    before_saturated = REBUILD_IDEMPOTENCY_TOTAL.labels(
+        outcome="saturated"
+    )._value.get()  # pylint: disable=protected-access
 
-    is_replay, _ = store.begin(scope="rebuild", actor="admin", key="k1", fingerprint="fp1")
-    assert is_replay is False
-    store.complete(scope="rebuild", actor="admin", key="k1", fingerprint="fp1", response={"ok": True})
+    res = store.begin_reservation(scope="rebuild", actor="admin", key="k1", fingerprint="fp1")
+    assert res.is_replay is False and res.reservation_id is not None
 
-    is_replay, cached = store.begin(scope="rebuild", actor="admin", key="k1", fingerprint="fp1")
-    assert is_replay is True and cached == {"ok": True}
+    with pytest.raises(IdempotencyStoreSaturatedError):
+        store.begin_reservation(scope="rebuild", actor="admin", key="k2", fingerprint="fp2")
+
+    assert store.complete(
+        scope="rebuild",
+        actor="admin",
+        key="k1",
+        fingerprint="fp1",
+        response={"ok": True},
+        reservation_id=res.reservation_id,
+    )
+
+    replay = store.begin_reservation(scope="rebuild", actor="admin", key="k1", fingerprint="fp1")
+    assert replay.is_replay is True and replay.response == {"ok": True}
 
     with pytest.raises(IdempotencyConflictError):
-        store.begin(scope="rebuild", actor="admin", key="k1", fingerprint="fp2")
+        store.begin_reservation(scope="rebuild", actor="admin", key="k1", fingerprint="fp2")
 
     assert (
         REBUILD_IDEMPOTENCY_TOTAL.labels(outcome="miss")._value.get() == before_miss + 1
@@ -80,6 +94,9 @@ def test_idempotency_store_records_miss_hit_and_conflict_metrics() -> None:
     )  # pylint: disable=protected-access
     assert (
         REBUILD_IDEMPOTENCY_TOTAL.labels(outcome="conflict")._value.get() == before_conflict + 1
+    )  # pylint: disable=protected-access
+    assert (
+        REBUILD_IDEMPOTENCY_TOTAL.labels(outcome="saturated")._value.get() == before_saturated + 1
     )  # pylint: disable=protected-access
 
 

@@ -148,7 +148,7 @@ class IdempotencyStore:
             try:
                 self._evict_completed_for_capacity_locked()
             except IdempotencyStoreSaturatedError:
-                record_rebuild_idempotency("conflict")
+                record_rebuild_idempotency("saturated")
                 raise
 
             reservation_id = self._next_reservation_id_locked()
@@ -196,37 +196,35 @@ class IdempotencyStore:
         key: str,
         fingerprint: str,
         response: Any,
-        reservation_id: str | None = None,
+        reservation_id: str,
     ) -> bool:
         """Record a completed response for replay within the TTL window.
 
-        When ``reservation_id`` is supplied, only the matching live in-progress reservation
-        may transition to completed; stale completions are ignored and return ``False``.
+        Requires the matching live in-progress ``reservation_id`` and request ``fingerprint``.
+        Stale, mismatched, or already-completed finalization attempts are ignored without
+        mutation and return ``False``.
         """
+        if not reservation_id:
+            return False
         now = self._clock()
         composite = (scope, actor, key)
         with self._lock:
             self._prune_expired_locked(now)
             existing = self._entries.get(composite)
-            if reservation_id is not None:
-                if existing is None or not existing.in_progress or existing.reservation_id != reservation_id:
-                    return False
-                effective_reservation_id: str | None = reservation_id
-            else:
-                if existing is None:
-                    self._evict_completed_for_capacity_locked()
-                    effective_reservation_id = self._next_reservation_id_locked()
-                else:
-                    effective_reservation_id = existing.reservation_id
-
-            if composite in self._entries:
-                del self._entries[composite]
+            if (
+                existing is None
+                or not existing.in_progress
+                or existing.reservation_id != reservation_id
+                or existing.fingerprint != fingerprint
+            ):
+                return False
+            del self._entries[composite]
             self._entries[composite] = _IdempotencyEntry(
                 fingerprint=fingerprint,
                 in_progress=False,
                 expires_at=now + self._ttl,
                 response=response,
-                reservation_id=effective_reservation_id,
+                reservation_id=reservation_id,
             )
             return True
 
@@ -236,19 +234,19 @@ class IdempotencyStore:
         scope: str,
         actor: str,
         key: str,
-        reservation_id: str | None = None,
+        reservation_id: str,
     ) -> bool:
         """Release an in-progress reservation when the underlying operation fails.
 
-        When ``reservation_id`` is supplied, only the matching live in-progress reservation
-        is released; stale aborts for an earlier reservation are ignored and return ``False``.
+        Requires the matching live in-progress ``reservation_id``. Stale or mismatched
+        aborts are ignored without mutation and return ``False``.
         """
+        if not reservation_id:
+            return False
         composite = (scope, actor, key)
         with self._lock:
             existing = self._entries.get(composite)
-            if existing is None or not existing.in_progress:
-                return False
-            if reservation_id is not None and existing.reservation_id != reservation_id:
+            if existing is None or not existing.in_progress or existing.reservation_id != reservation_id:
                 return False
             del self._entries[composite]
             return True

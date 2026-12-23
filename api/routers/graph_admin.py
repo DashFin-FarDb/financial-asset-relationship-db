@@ -750,8 +750,10 @@ def _build_idempotency_callbacks(
     reservation_id: str | None = None,
 ) -> tuple[Callable[[GraphRebuildResponse], None], Callable[[], None]]:
     """Build idempotency complete/abort callbacks bound to the active request key and reservation."""
-    if normalized_key is None:
+    if normalized_key is None or reservation_id is None:
         return _noop_complete, _noop_abort
+
+    bound_reservation_id = reservation_id
 
     def _complete(rebuild_response: GraphRebuildResponse) -> None:
         rebuild_idempotency_store.complete(
@@ -760,7 +762,7 @@ def _build_idempotency_callbacks(
             key=normalized_key,
             fingerprint=fingerprint,
             response=rebuild_response,
-            reservation_id=reservation_id,
+            reservation_id=bound_reservation_id,
         )
 
     def _abort() -> None:
@@ -768,7 +770,7 @@ def _build_idempotency_callbacks(
             scope=_REBUILD_PATH,
             actor=actor,
             key=normalized_key,
-            reservation_id=reservation_id,
+            reservation_id=bound_reservation_id,
         )
 
     return _complete, _abort
@@ -810,18 +812,17 @@ async def rebuild_graph(
         reservation_id=reservation_id,
     )
 
-    _log_rebuild_requested(user_ref=user_ref)
-
     try:
+        _log_rebuild_requested(user_ref=user_ref)
         rebuild_lock = _claim_rebuild_or_raise()
-    except HTTPException as exc:
+    except BaseException as exc:
         _invoke_idempotency_callback_safe(
             abort_idempotency,
             action="abort",
             user_ref=user_ref,
             execution_id="pre-launch",
         )
-        if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
+        if isinstance(exc, HTTPException) and exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
         raise
 

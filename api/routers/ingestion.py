@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import logging
 import os
@@ -99,6 +100,7 @@ from ..graph_lifecycle_providers import (
 from ..idempotency import (
     IdempotencyConflictError,
     IdempotencyStore,
+    IdempotencyStoreSaturatedError,
     InvalidIdempotencyKeyError,
     fingerprint_request,
     normalize_idempotency_key,
@@ -585,6 +587,43 @@ async def _read_bounded_request_body(request: Request, *, max_bytes: int) -> byt
     return b"".join(chunks)
 
 
+def _begin_batch_idempotency_reservation(
+    *,
+    normalized_idem_key: str,
+    actor: str,
+    fingerprint: str,
+) -> tuple[bool, IngestionBatchResponse | None, str | None]:
+    """Reserve or replay an idempotency key for batch ingestion, preserving private headers on errors."""
+    try:
+        reservation = ingestion_idempotency_store.begin_reservation(
+            scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
+            actor=actor,
+            key=normalized_idem_key,
+            fingerprint=fingerprint,
+        )
+    except IdempotencyConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+    except IdempotencyStoreSaturatedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+    if reservation.is_replay and isinstance(reservation.response, IngestionBatchResponse):
+        return True, reservation.response, reservation.reservation_id
+    return False, None, reservation.reservation_id
+
+
+def _consume_detached_batch_exception(done_fut: asyncio.Future[IngestionBatchResponse]) -> None:
+    """Consume exceptions on detached in-flight batch worker futures after HTTP cancellation."""
+    if not done_fut.cancelled():
+        done_fut.exception()
+
+
 @router.post("/api/ingestion/batches", response_model=IngestionBatchResponse)
 async def ingest_json_batch(
     request: Request,
@@ -640,69 +679,81 @@ async def ingest_json_batch(
         compute_raw_sha256(raw_bytes),
     )
 
+    reservation_id: str | None = None
     if normalized_idem_key is not None:
-        try:
-            is_replay, cached = ingestion_idempotency_store.begin(
-                scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
-                actor=idempotency_actor,
-                key=normalized_idem_key,
-                fingerprint=req_fingerprint,
-            )
-        except IdempotencyConflictError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=str(exc),
-                headers=_PRIVATE_INGESTION_HEADERS,
-            ) from exc
-        if is_replay and isinstance(cached, IngestionBatchResponse):
-            return cached
+        is_replay, cached_response, reservation_id = _begin_batch_idempotency_reservation(
+            normalized_idem_key=normalized_idem_key,
+            actor=idempotency_actor,
+            fingerprint=req_fingerprint,
+        )
+        if is_replay and cached_response is not None:
+            return cached_response
 
-    proposer_ctx = build_proposer_authority_context(
-        authority_scope.principal_id,
-        correlation_id=request.headers.get("x-correlation-id"),
-    )
+    worker_launched = False
+    try:
+        proposer_ctx = build_proposer_authority_context(
+            authority_scope.principal_id,
+            correlation_id=request.headers.get("x-correlation-id"),
+        )
 
-    def _run_batch_sync() -> IngestionBatchResponse:
-        try:
-            with _assertion_repository_session() as session:
-                pipeline = build_runtime_pipeline(
-                    session,
-                    settings,
-                    tenant_id=verified_tenant,
-                    allow_fuzzy=allow_fuzzy,
-                    dry_run=dry_run,
-                )
-                report = pipeline.ingest_raw_json_batch(
-                    raw_bytes,
-                    source_id=safe_source,
-                    transport="rest_batch",
-                    proposer_ctx=proposer_ctx,
-                    session=None if dry_run else session,
-                    authority_scope=authority_scope,
-                    default_effective_from=default_effective_from,
-                    dry_run=dry_run,
-                )
-                result = _batch_to_response(report)
-        except BaseException:
-            if normalized_idem_key is not None:
-                ingestion_idempotency_store.abort(
+        def _run_batch_sync() -> IngestionBatchResponse:
+            try:
+                with _assertion_repository_session() as session:
+                    pipeline = build_runtime_pipeline(
+                        session,
+                        settings,
+                        tenant_id=verified_tenant,
+                        allow_fuzzy=allow_fuzzy,
+                        dry_run=dry_run,
+                    )
+                    report = pipeline.ingest_raw_json_batch(
+                        raw_bytes,
+                        source_id=safe_source,
+                        transport="rest_batch",
+                        proposer_ctx=proposer_ctx,
+                        session=None if dry_run else session,
+                        authority_scope=authority_scope,
+                        default_effective_from=default_effective_from,
+                        dry_run=dry_run,
+                    )
+                    result = _batch_to_response(report)
+            except BaseException:
+                if normalized_idem_key is not None and reservation_id is not None:
+                    ingestion_idempotency_store.abort(
+                        scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
+                        actor=idempotency_actor,
+                        key=normalized_idem_key,
+                        reservation_id=reservation_id,
+                    )
+                raise
+
+            if normalized_idem_key is not None and reservation_id is not None:
+                ingestion_idempotency_store.complete(
                     scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
                     actor=idempotency_actor,
                     key=normalized_idem_key,
+                    fingerprint=req_fingerprint,
+                    response=result,
+                    reservation_id=reservation_id,
                 )
-            raise
+            return result
 
-        if normalized_idem_key is not None:
-            ingestion_idempotency_store.complete(
+        loop = asyncio.get_running_loop()
+        ctx = contextvars.copy_context()
+        worker_future = loop.run_in_executor(None, ctx.run, _run_batch_sync)
+        worker_launched = True
+        worker_future.add_done_callback(_consume_detached_batch_exception)
+    except BaseException:
+        if not worker_launched and normalized_idem_key is not None and reservation_id is not None:
+            ingestion_idempotency_store.abort(
                 scope=_INGEST_BATCH_IDEMPOTENCY_SCOPE,
                 actor=idempotency_actor,
                 key=normalized_idem_key,
-                fingerprint=req_fingerprint,
-                response=result,
+                reservation_id=reservation_id,
             )
-        return result
+        raise
 
-    return await asyncio.to_thread(_run_batch_sync)
+    return await asyncio.shield(worker_future)
 
 
 @router.post("/api/ingestion/packets/stream", response_model=IngestionBatchResponse)

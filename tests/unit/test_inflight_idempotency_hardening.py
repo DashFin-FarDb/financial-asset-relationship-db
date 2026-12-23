@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -220,46 +221,93 @@ async def test_capacity_pressure_fails_closed_without_evicting_live_shielded_wor
 def test_capacity_pressure_evicts_oldest_completed_before_failing_closed() -> None:
     """Capacity eviction removes oldest completed entries first and never evicts live reservations."""
     clock = _MutableClock(datetime(2026, 12, 23, 12, 0, 0, tzinfo=UTC))
-    store = IdempotencyStore(ttl_seconds=60.0, max_entries=2, clock=clock)
+    store = IdempotencyStore(ttl_seconds=60.0, max_entries=3, clock=clock)
     fp = fingerprint_request("/api/graph/rebuild", "False")
 
-    res_completed = store.begin_reservation(scope="rebuild", actor="a", key="completed-1", fingerprint=fp)
+    res_completed_1 = store.begin_reservation(scope="rebuild", actor="a", key="completed-1", fingerprint=fp)
+    assert res_completed_1.reservation_id is not None
     assert store.complete(
         scope="rebuild",
         actor="a",
         key="completed-1",
         fingerprint=fp,
         response={"job": 1},
-        reservation_id=res_completed.reservation_id,
+        reservation_id=res_completed_1.reservation_id,
+    )
+
+    clock.advance(seconds=5.0)
+    res_completed_2 = store.begin_reservation(scope="rebuild", actor="a", key="completed-2", fingerprint=fp)
+    assert res_completed_2.reservation_id is not None
+    assert store.complete(
+        scope="rebuild",
+        actor="a",
+        key="completed-2",
+        fingerprint=fp,
+        response={"job": 2},
+        reservation_id=res_completed_2.reservation_id,
     )
 
     res_live_1 = store.begin_reservation(scope="rebuild", actor="a", key="live-1", fingerprint=fp)
     assert not res_live_1.is_replay
 
-    # At max_entries=2 (1 completed + 1 live), a new live reservation evicts completed-1 and keeps live-1.
+    # At max_entries=3 (2 completed + 1 live), adding live-2 evicts oldest completed-1 and preserves completed-2 + live-1.
     res_live_2 = store.begin_reservation(scope="rebuild", actor="a", key="live-2", fingerprint=fp)
     assert not res_live_2.is_replay
 
-    # Now both slots are occupied by live reservations -> new distinct key must fail closed.
-    with pytest.raises(IdempotencyStoreSaturatedError):
-        store.begin_reservation(scope="rebuild", actor="a", key="live-3", fingerprint=fp)
+    # completed-2 must still replay cleanly (proving oldest completed-1 was evicted first).
+    replay_2 = store.begin_reservation(scope="rebuild", actor="a", key="completed-2", fingerprint=fp)
+    assert replay_2.is_replay is True
+    assert replay_2.response == {"job": 2}
 
-    # Both live reservations remain protected against concurrent reuse.
-    with pytest.raises(IdempotencyConflictError, match="already in progress"):
-        store.begin_reservation(scope="rebuild", actor="a", key="live-1", fingerprint=fp)
-    with pytest.raises(IdempotencyConflictError, match="already in progress"):
-        store.begin_reservation(scope="rebuild", actor="a", key="live-2", fingerprint=fp)
+    # Adding live-3 evicts completed-2, filling all 3 slots with live reservations.
+    res_live_3 = store.begin_reservation(scope="rebuild", actor="a", key="live-3", fingerprint=fp)
+    assert not res_live_3.is_replay
+
+    # Now all 3 slots are occupied by live reservations -> new distinct key must fail closed.
+    with pytest.raises(IdempotencyStoreSaturatedError):
+        store.begin_reservation(scope="rebuild", actor="a", key="live-4", fingerprint=fp)
+
+    # All 3 live reservations remain protected against concurrent reuse.
+    for live_key in ("live-1", "live-2", "live-3"):
+        with pytest.raises(IdempotencyConflictError, match="already in progress"):
+            store.begin_reservation(scope="rebuild", actor="a", key=live_key, fingerprint=fp)
 
 
 def test_stale_complete_and_abort_cannot_mutate_newer_reservation_for_same_key() -> None:
-    """Stale reservation_id tokens must not mutate or delete a newer reservation or completed result."""
+    """Stale, empty, or mismatched-fingerprint tokens must not mutate a live or completed entry."""
     clock = _MutableClock(datetime(2026, 12, 23, 12, 0, 0, tzinfo=UTC))
     store = IdempotencyStore(ttl_seconds=60.0, max_entries=4, clock=clock)
     fp = fingerprint_request("/api/graph/rebuild", "False")
+    wrong_fp = fingerprint_request("/api/graph/rebuild", "True")
 
     first = store.begin_reservation(scope="rebuild", actor="admin", key="shared-key", fingerprint=fp)
     assert not first.is_replay
     assert first.reservation_id is not None
+
+    # Empty reservation_id or mismatched fingerprint is rejected without mutation.
+    assert (
+        store.complete(
+            scope="rebuild",
+            actor="admin",
+            key="shared-key",
+            fingerprint=fp,
+            response={"job_id": "empty-token"},
+            reservation_id="",
+        )
+        is False
+    )
+    assert (
+        store.complete(
+            scope="rebuild",
+            actor="admin",
+            key="shared-key",
+            fingerprint=wrong_fp,
+            response={"job_id": "wrong-fp"},
+            reservation_id=first.reservation_id,
+        )
+        is False
+    )
+    assert store.abort(scope="rebuild", actor="admin", key="shared-key", reservation_id="") is False
 
     # Release first reservation so a newer reservation can legitimately claim the same key.
     assert store.abort(scope="rebuild", actor="admin", key="shared-key", reservation_id=first.reservation_id) is True
@@ -289,7 +337,7 @@ def test_stale_complete_and_abort_cannot_mutate_newer_reservation_for_same_key()
     with pytest.raises(IdempotencyConflictError, match="already in progress"):
         store.begin_reservation(scope="rebuild", actor="admin", key="shared-key", fingerprint=fp)
 
-    # Active reservation completes cleanly with its own token.
+    # Active reservation completes cleanly with its own token and matching fingerprint.
     assert (
         store.complete(
             scope="rebuild",
@@ -331,3 +379,172 @@ def test_stale_complete_and_abort_cannot_mutate_newer_reservation_for_same_key()
     replay = store.begin_reservation(scope="rebuild", actor="admin", key="shared-key", fingerprint=fp)
     assert replay.is_replay is True
     assert replay.response == {"job_id": "fresh-2"}
+
+
+@pytest.mark.asyncio
+async def test_rebuild_pre_dispatch_exception_releases_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unexpected exception between reservation and worker launch releases only that reservation."""
+    store = IdempotencyStore(ttl_seconds=60.0, max_entries=2)
+    monkeypatch.setattr(graph_admin, "rebuild_idempotency_store", store)
+    monkeypatch.setattr(
+        graph_admin,
+        "_log_rebuild_requested",
+        lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("audit_log_boom")),
+    )
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+    with pytest.raises(RuntimeError, match="audit_log_boom"):
+        await graph_admin.rebuild_graph(current_user=user, tenant_ctx=tenant, idempotency_key="pre-dispatch-key")
+
+    # Reservation was released so a fresh call with the same key does not conflict.
+    fresh = store.begin_reservation(
+        scope=graph_admin._REBUILD_PATH,
+        actor="tenant-a:admin",
+        key="pre-dispatch-key",
+        fingerprint=fingerprint_request(
+            graph_admin._REBUILD_PATH,
+            str(graph_admin.get_graph_lifecycle_settings().use_real_data_fetcher),
+        ),
+    )
+    assert fresh.is_replay is False
+
+
+@pytest.mark.asyncio
+async def test_batch_ingestion_saturation_pre_dispatch_and_inflight_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch ingestion returns 503 with private headers on saturation, aborts pre-dispatch, and shields in-flight."""
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from fastapi import Response
+
+    from api.ingestion_models import IngestionBatchResponse
+    from api.routers import ingestion as ingestion_router
+    from src.data.resource_authority import ResourceAuthorityScope
+
+    store = IdempotencyStore(ttl_seconds=60.0, max_entries=1)
+    monkeypatch.setattr(ingestion_router, "ingestion_idempotency_store", store)
+    monkeypatch.setattr(ingestion_router, "enforce_assertion_proposer_rbac", lambda *_a, **_kw: None)
+
+    scope = ResourceAuthorityScope(
+        resource_class="tenant_private",
+        tenant_id="tenant-a",
+        principal_id="proposer_a",
+        classification_source="test",
+    )
+    monkeypatch.setattr(ingestion_router, "resolve_tenant_private_authority", lambda *_a, **_kw: scope)
+
+    class _FakeRequest:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+            self.headers = SimpleNamespace(getlist=lambda _k: [], get=lambda _k, default=None: default)
+
+        async def stream(self):
+            yield self._body
+
+    principal = SimpleNamespace(user=User(username="proposer_a", disabled=False))
+
+    # 1. Pre-dispatch failure releases reservation cleanly.
+    orig_build_ctx = ingestion_router.build_proposer_authority_context
+    monkeypatch.setattr(
+        ingestion_router,
+        "build_proposer_authority_context",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("pre_dispatch_boom")),
+    )
+    with pytest.raises(RuntimeError, match="pre_dispatch_boom"):
+        await ingestion_router.ingest_json_batch(
+            request=_FakeRequest(b"[]"),  # type: ignore[arg-type]
+            response=Response(),
+            principal=principal,  # type: ignore[arg-type]
+            idempotency_key="batch-pre-dispatch",
+        )
+    monkeypatch.setattr(ingestion_router, "build_proposer_authority_context", orig_build_ctx)
+
+    # 2. In-flight worker stays sole owner on HTTP cancellation; saturation returns 503 with private headers.
+    worker_started = threading.Event()
+    allow_finish = threading.Event()
+    run_count = 0
+
+    @contextmanager
+    def _fake_session():
+        yield object()
+
+    class _FakePipeline:
+        def ingest_raw_json_batch(self, *_a, **_kw):
+            nonlocal run_count
+            run_count += 1
+            worker_started.set()
+            assert allow_finish.wait(timeout=5.0)
+            return SimpleNamespace(
+                source_id="rest_batch",
+                transport="rest_batch",
+                total_count=0,
+                proposed_count=0,
+                idempotent_reuse_count=0,
+                dry_run_valid_count=0,
+                quarantined_count=0,
+                items=(),
+            )
+
+    monkeypatch.setattr(ingestion_router, "_assertion_repository_session", _fake_session)
+    monkeypatch.setattr(ingestion_router, "build_runtime_pipeline", lambda *_a, **_kw: _FakePipeline())
+
+    in_flight_task = asyncio.create_task(
+        ingestion_router.ingest_json_batch(
+            request=_FakeRequest(b"[]"),  # type: ignore[arg-type]
+            response=Response(),
+            principal=principal,  # type: ignore[arg-type]
+            idempotency_key="batch-live-1",
+        )
+    )
+    assert await asyncio.to_thread(worker_started.wait, 5.0)
+
+    # Store is now saturated (max_entries=1 occupied by live worker) -> distinct key must get 503 + private headers.
+    with pytest.raises(HTTPException) as sat_exc:
+        await ingestion_router.ingest_json_batch(
+            request=_FakeRequest(b"[]"),  # type: ignore[arg-type]
+            response=Response(),
+            principal=principal,  # type: ignore[arg-type]
+            idempotency_key="batch-saturated-2",
+        )
+    assert sat_exc.value.status_code == 503
+    assert sat_exc.value.headers is not None
+    assert sat_exc.value.headers.get("Cache-Control") == "no-store"
+
+    # Cancel HTTP coroutine while worker is still running -> worker retains ownership (same key still 409).
+    in_flight_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await in_flight_task
+
+    with pytest.raises(HTTPException) as conflict_exc:
+        await ingestion_router.ingest_json_batch(
+            request=_FakeRequest(b"[]"),  # type: ignore[arg-type]
+            response=Response(),
+            principal=principal,  # type: ignore[arg-type]
+            idempotency_key="batch-live-1",
+        )
+    assert conflict_exc.value.status_code == 409
+
+    # Release worker -> completes reservation once; subsequent retry replays cleanly without re-running pipeline.
+    allow_finish.set()
+    replayed: IngestionBatchResponse | None = None
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            replayed = await ingestion_router.ingest_json_batch(
+                request=_FakeRequest(b"[]"),  # type: ignore[arg-type]
+                response=Response(),
+                principal=principal,  # type: ignore[arg-type]
+                idempotency_key="batch-live-1",
+            )
+            break
+        except HTTPException as exc:
+            if exc.status_code != 409:
+                raise
+            await asyncio.sleep(0.02)
+
+    assert replayed is not None
+    assert replayed.source_id == "rest_batch"
+    assert run_count == 1
