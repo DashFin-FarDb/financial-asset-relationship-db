@@ -148,6 +148,8 @@ jobs:
           fi
           echo "::add-mask::$HOSTED_READINESS_BASE_URL"
           python scripts/verify_staging_promotion.py "$EVIDENCE_FILE" \
+            --enforce-sod \
+            --enforce-expiry \
             --require-target-identity \
             --expected-commit "$CANDIDATE_SHA" \
             --expected-environment "staging" \
