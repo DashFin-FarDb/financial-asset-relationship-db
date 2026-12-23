@@ -57,6 +57,13 @@ CMD ["python", "-m", "scripts.migrate_database"]
 
 FROM base AS runtime
 
+ARG VCS_REF=""
+ARG BUILD_DATE=""
+LABEL org.opencontainers.image.title="fardb-api" \
+      org.opencontainers.image.source="https://github.com/DashFin-FarDb/financial-asset-relationship-db" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
 COPY src/ ./src/
 COPY api/ ./api/
 # Required only for the preserved SQLite compatibility path.
