@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
 import jwt
+from anyio import to_thread
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jwt import ExpiredSignatureError, InvalidSignatureError, InvalidTokenError
@@ -631,7 +632,7 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None):
     return encoded_jwt
 
 
-async def get_current_user(  # noqa: RUF029  # NOSONAR
+async def get_current_user(
     token: str = Depends(oauth2_scheme),  # noqa: B008
     request: Request = None,  # type: ignore[assignment]
 ) -> UserInDB:
@@ -654,7 +655,7 @@ async def get_current_user(  # noqa: RUF029  # NOSONAR
         expired_exception=expired_exception,
         request=request,
     )
-    user = get_user(username)
+    user = await to_thread.run_sync(get_user, username)
     if user is None:
         _log_security_event(
             _SecurityAuditEvent(

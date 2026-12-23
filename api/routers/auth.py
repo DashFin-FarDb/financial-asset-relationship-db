@@ -3,6 +3,7 @@
 import logging
 from datetime import timedelta
 
+from anyio import to_thread
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 
@@ -48,7 +49,7 @@ async def login_for_access_token(
     Returns:
         Token: A `Token` object containing the JWT in `access_token` and `token_type` set to "bearer".
     """
-    user = authenticate_user(form_data.username, form_data.password)
+    user = await to_thread.run_sync(authenticate_user, form_data.username, form_data.password)
     if user is None or user is False:
         record_auth_login("failure")
         _log_security_event(
@@ -69,7 +70,7 @@ async def login_for_access_token(
     access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     auth_settings = get_settings()
     user_roles = sorted(resolve_user_roles(user.username, auth_settings))  # type: ignore[union-attr]
-    user_tenant = resolve_user_tenant(user.username, auth_settings)  # type: ignore[union-attr]
+    user_tenant = await to_thread.run_sync(resolve_user_tenant, user.username, auth_settings)  # type: ignore[union-attr]
     access_token = create_access_token(
         data={"sub": user.username, "roles": user_roles, "tenant_id": user_tenant},  # type: ignore[union-attr]
         expires_delta=access_token_expires,
