@@ -1223,9 +1223,9 @@ class TestCommandRouterArchitectureGuard:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 imported = {alias.name for alias in node.names}
-                assert imported.isdisjoint(_FORBIDDEN_RAW_SYMBOLS), (
-                    f"assertions.py must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
-                )
+                assert imported.isdisjoint(
+                    _FORBIDDEN_RAW_SYMBOLS
+                ), f"assertions.py must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
 
         local_funcs = {
             node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1272,18 +1272,18 @@ class TestCommandRouterArchitectureGuard:
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     imported = {alias.name for alias in node.names}
-                    assert imported.isdisjoint(_FORBIDDEN_RAW_SYMBOLS), (
-                        f"{module_path.name} must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
-                    )
+                    assert imported.isdisjoint(
+                        _FORBIDDEN_RAW_SYMBOLS
+                    ), f"{module_path.name} must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
                 elif isinstance(node, ast.Name):
                     assert node.id not in forbidden_names, f"{module_path.name} references raw symbol {node.id!r}"
                     if node.id == "ScopedAssertionRepository":
                         used_scoped = True
                 elif isinstance(node, ast.Attribute):
                     assert node.attr != "_raw", f"{module_path.name} must not escape via ._raw"
-                    assert node.attr not in _FORBIDDEN_RAW_SYMBOLS, (
-                        f"{module_path.name} accesses raw symbol {node.attr!r}"
-                    )
+                    assert (
+                        node.attr not in _FORBIDDEN_RAW_SYMBOLS
+                    ), f"{module_path.name} accesses raw symbol {node.attr!r}"
                     if node.attr == "ScopedAssertionRepository":
                         used_scoped = True
             assert used_scoped, f"{module_path.name} must use ScopedAssertionRepository"
@@ -1621,9 +1621,9 @@ def _run_pg_synchronized_race(
                 early_err = worker_state["unexpected"]
             assert early_err is None, f"{label}: contender failed before lock wait: {early_err!r}"
             assert isinstance(contender_pid, int)
-            assert _wait_for_lock_wait(pg.target_url, holder_pid, contender_pid), (
-                f"{label}: expected genuine PostgreSQL Lock contention in pg_stat_activity"
-            )
+            assert _wait_for_lock_wait(
+                pg.target_url, holder_pid, contender_pid
+            ), f"{label}: expected genuine PostgreSQL Lock contention in pg_stat_activity"
             session_a.commit()
             worker.join(timeout=15)
             assert not worker.is_alive(), f"{label}: contender thread did not exit cleanly"
