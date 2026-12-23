@@ -1027,6 +1027,7 @@ def _heartbeat_keeper(
     lock_lost_event: threading.Event,
     cancel_event: threading.Event,
     interval_seconds: float,
+    stopped_event: threading.Event | None = None,
 ) -> None:
     """Maintain a background heartbeat loop for the distributed lock.
 
@@ -1047,74 +1048,80 @@ def _heartbeat_keeper(
         cancel_event (threading.Event): Event that will be set if a cancellation request is detected.
         interval_seconds (float): Interval, in seconds, between refresh/update cycles.
     """
-    while not stop_event.wait(timeout=interval_seconds):
-        try:
-            # Lock refresh with metrics instrumentation
-            with LOCK_REFRESH_DURATION.time():
-                refresh_ok = dist_lock.refresh()
+    try:
+        while not stop_event.wait(timeout=interval_seconds):
+            try:
+                # Lock refresh with metrics instrumentation
+                with LOCK_REFRESH_DURATION.time():
+                    refresh_ok = dist_lock.refresh()
 
-            if not refresh_ok:
+                if not refresh_ok:
+                    LOCK_REFRESH_TOTAL.labels(status="failure").inc()
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        ObservabilityEvent(
+                            event="rebuild_heartbeat_lock_lost",
+                            message=f"Heartbeat keeper lost distributed lock for job {job_id}.",
+                            metadata={"job_id": job_id},
+                        ),
+                    )
+                    lock_lost_event.set()
+                    return
+
+                LOCK_REFRESH_TOTAL.labels(status="success").inc()
+
+                # Heartbeat update with metrics instrumentation
+                try:
+                    with session_scope(session_factory) as session:
+                        AssetGraphRepository(session).update_rebuild_heartbeat(job_id, execution_id, worker_id)
+                    HEARTBEAT_UPDATE_TOTAL.labels(status="success").inc()
+                    HEARTBEAT_LAST_SUCCESS_TIMESTAMP.set(time.time())
+                except RebuildCancellationRequestedError:
+                    HEARTBEAT_UPDATE_TOTAL.labels(status="success").inc()
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        ObservabilityEvent(
+                            event="rebuild_heartbeat_cancellation_detected",
+                            message=f"Heartbeat keeper detected cancellation request for job {job_id}.",
+                            metadata={"job_id": job_id},
+                        ),
+                    )
+                    cancel_event.set()
+                    return
+                except Exception as hb_exc:
+                    HEARTBEAT_UPDATE_TOTAL.labels(status="failure").inc()
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        ObservabilityEvent(
+                            event="rebuild_heartbeat_db_update_failed",
+                            message=(
+                                f"Heartbeat keeper database update failed for job {job_id}: {type(hb_exc).__name__}."
+                            ),
+                            metadata={"job_id": job_id, "error": type(hb_exc).__name__},
+                        ),
+                    )
+                    lock_lost_event.set()
+                    return
+            except Exception as exc:
+                # Catches exceptions from lock refresh (e.g., database connectivity issues)
                 LOCK_REFRESH_TOTAL.labels(status="failure").inc()
                 log_event(
                     logger,
                     logging.ERROR,
                     ObservabilityEvent(
-                        event="rebuild_heartbeat_lock_lost",
-                        message=f"Heartbeat keeper lost distributed lock for job {job_id}.",
-                        metadata={"job_id": job_id},
+                        event="rebuild_heartbeat_lock_refresh_failed",
+                        message=f"Heartbeat keeper lock refresh failed for job {job_id}: {type(exc).__name__}.",
+                        metadata={"job_id": job_id, "error": type(exc).__name__},
                     ),
                 )
                 lock_lost_event.set()
                 return
-
-            LOCK_REFRESH_TOTAL.labels(status="success").inc()
-
-            # Heartbeat update with metrics instrumentation
-            try:
-                with session_scope(session_factory) as session:
-                    AssetGraphRepository(session).update_rebuild_heartbeat(job_id, execution_id, worker_id)
-                HEARTBEAT_UPDATE_TOTAL.labels(status="success").inc()
-                HEARTBEAT_LAST_SUCCESS_TIMESTAMP.set(time.time())
-            except RebuildCancellationRequestedError:
-                HEARTBEAT_UPDATE_TOTAL.labels(status="success").inc()
-                log_event(
-                    logger,
-                    logging.INFO,
-                    ObservabilityEvent(
-                        event="rebuild_heartbeat_cancellation_detected",
-                        message=f"Heartbeat keeper detected cancellation request for job {job_id}.",
-                        metadata={"job_id": job_id},
-                    ),
-                )
-                cancel_event.set()
-                return
-            except Exception as hb_exc:
-                HEARTBEAT_UPDATE_TOTAL.labels(status="failure").inc()
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    ObservabilityEvent(
-                        event="rebuild_heartbeat_db_update_failed",
-                        message=f"Heartbeat keeper database update failed for job {job_id}: {type(hb_exc).__name__}.",
-                        metadata={"job_id": job_id, "error": type(hb_exc).__name__},
-                    ),
-                )
-                lock_lost_event.set()
-                return
-        except Exception as exc:
-            # Catches exceptions from lock refresh (e.g., database connectivity issues)
-            LOCK_REFRESH_TOTAL.labels(status="failure").inc()
-            log_event(
-                logger,
-                logging.ERROR,
-                ObservabilityEvent(
-                    event="rebuild_heartbeat_lock_refresh_failed",
-                    message=f"Heartbeat keeper lock refresh failed for job {job_id}: {type(exc).__name__}.",
-                    metadata={"job_id": job_id, "error": type(exc).__name__},
-                ),
-            )
-            lock_lost_event.set()
-            return
+    finally:
+        if stopped_event is not None:
+            stopped_event.set()
 
 
 def _is_job_cancel_requested(
@@ -1295,6 +1302,25 @@ def _create_on_checkpoint_callback(
     return on_checkpoint
 
 
+def _quiesce_heartbeat(
+    stop_event: threading.Event,
+    started_event: threading.Event,
+    stopped_event: threading.Event,
+    *,
+    timeout_seconds: float = 5.0,
+) -> None:
+    """Stop the background heartbeat thread before transactional publication fencing.
+
+    Prevents a concurrent ``dist_lock.refresh()`` from advancing the persisted fencing
+    token or colliding with the uncommitted publication lock renewal transaction.
+    """
+    stop_event.set()
+    if not started_event.is_set():
+        return
+    if not stopped_event.wait(timeout=timeout_seconds):
+        raise _DistributedLockLostError("Heartbeat keeper did not quiesce before publication")
+
+
 @contextmanager
 def _orchestrate_heartbeat(
     session_factory: Callable[[], Session],
@@ -1302,13 +1328,17 @@ def _orchestrate_heartbeat(
     job_id: str,
     execution_id: str,
     lock_ttl: int,
+    *,
+    stop_event: threading.Event | None = None,
+    started_event: threading.Event | None = None,
+    stopped_event: threading.Event | None = None,
 ) -> Generator[tuple[threading.Event, threading.Event], None, None]:
     """Context manager to cleanly scope background heartbeat tracking threads.
 
     Yields:
         tuple[threading.Event, threading.Event]: (lock_lost, cancel_requested) events.
     """
-    stop_heartbeat = threading.Event()
+    stop_heartbeat = stop_event if stop_event is not None else threading.Event()
     lock_lost = threading.Event()
     cancel_requested = threading.Event()
     heartbeat_interval = max(1, lock_ttl // 3)
@@ -1325,11 +1355,14 @@ def _orchestrate_heartbeat(
             "lock_lost_event": lock_lost,
             "cancel_event": cancel_requested,
             "interval_seconds": heartbeat_interval,
+            "stopped_event": stopped_event,
         },
         daemon=True,
         name=f"heartbeat-keeper-{job_id}",
     )
     heartbeat_thread.start()
+    if started_event is not None:
+        started_event.set()
     try:
         yield lock_lost, cancel_requested
     finally:
@@ -1352,6 +1385,7 @@ def _run_rebuild_pipeline(
     coordination_session_factory: Callable[[], Session] | None = None,
     coordination_is_domain: bool = True,
     fencing_token_getter: Callable[[], int] | None = None,
+    quiesce_heartbeat: Callable[[], None] | None = None,
 ) -> GraphRebuildResponse:
     """Run a single rebuild of the asset relationship graph."""
     source: GraphRebuildSource | None = None
@@ -1377,6 +1411,9 @@ def _run_rebuild_pipeline(
 
         _verify_execution_state(lock_lost, cancel_event, "pre-persistence")
         _update_job_source_safe(session_factory, job_id, execution_id, str(source))
+
+        if quiesce_heartbeat is not None:
+            quiesce_heartbeat()
 
         _verify_execution_state(lock_lost, cancel_event, "pre-success-write")
 
@@ -1541,7 +1578,11 @@ def _acquire_rebuild_lock(
 
 def _release_rebuild_lock_safe(dist_lock: DistributedLock | None, lock_acquired: bool) -> None:
     """Release an acquired rebuild lock without masking the rebuild outcome."""
-    if dist_lock is None or not lock_acquired or dist_lock.state == LockLifecycleState.LOST:
+    if (
+        dist_lock is None
+        or not lock_acquired
+        or dist_lock.state in (LockLifecycleState.LOST, LockLifecycleState.CONTENTED)
+    ):
         return
     try:
         dist_lock.release()
@@ -1621,12 +1662,18 @@ def _perform_rebuild_and_persist_sync(
         )
 
         # Heartbeat orchestration
+        stop_heartbeat = threading.Event()
+        heartbeat_started = threading.Event()
+        heartbeat_stopped = threading.Event()
         with _orchestrate_heartbeat(
             domain_session_factory,
             dist_lock,
             job_id,
             execution_id,
             lock_ttl,
+            stop_event=stop_heartbeat,
+            started_event=heartbeat_started,
+            stopped_event=heartbeat_stopped,
         ) as (lock_lost, cancel_event):
             return _run_rebuild_pipeline(
                 domain_session_factory,
@@ -1642,6 +1689,12 @@ def _perform_rebuild_and_persist_sync(
                 coordination_session_factory=coordination_session_factory,
                 coordination_is_domain=coordination_engine is None,
                 fencing_token_getter=lambda: dist_lock.fencing_token,
+                quiesce_heartbeat=partial(
+                    _quiesce_heartbeat,
+                    stop_heartbeat,
+                    heartbeat_started,
+                    heartbeat_stopped,
+                ),
             )
 
     finally:

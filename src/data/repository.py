@@ -88,6 +88,8 @@ class CoordinationLockRepository:
         """Initialize with an active database Session."""
         self.session = session
 
+    _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
     @staticmethod
     def _ensure_utc(ts: datetime) -> datetime:
         """Normalize naive timestamps to UTC."""
@@ -95,8 +97,14 @@ class CoordinationLockRepository:
 
     @classmethod
     def _fencing_token_from_timestamp(cls, ts: datetime) -> int:
-        """Compute microsecond fencing token from a timestamp."""
-        return int(cls._ensure_utc(ts).timestamp() * 1_000_000)
+        """Compute exact microsecond fencing token from a timestamp without float truncation."""
+        delta = cls._ensure_utc(ts) - cls._EPOCH_UTC
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+    @classmethod
+    def _timestamp_from_fencing_token(cls, token: int) -> datetime:
+        """Reconstruct the exact UTC timestamp corresponding to a microsecond fencing token."""
+        return cls._EPOCH_UTC + timedelta(microseconds=token)
 
     @classmethod
     def _next_monotonic_updated_at(cls, now: datetime, previous: datetime | None) -> datetime:
@@ -240,17 +248,77 @@ class CoordinationLockRepository:
         lock_name: str,
         holder_id: str,
         ttl_seconds: int,
+        expected_fencing_token: int | None = None,
     ) -> LockWriteResult:
         """
-        Refresh a distributed lock in the database.
+        Atomically refresh an active, unexpired distributed lock owned by ``holder_id``.
 
-        Delegates to acquire_lock, which uses atomic compare-and-set semantics
-        and guarantees that the fencing token is updated monotonically.
+        Unlike ``acquire_lock``, refresh never revives an expired lease, never takes over
+        another holder's expired lease, and never inserts a deleted/missing lock row.
+        When ``expected_fencing_token`` is supplied, enforcement occurs inside the single
+        ``UPDATE ... WHERE`` CAS predicate and ``updated_at`` advances strictly monotonically.
         """
-        return self.acquire_lock(
-            lock_name=lock_name,
-            holder_id=holder_id,
-            ttl_seconds=ttl_seconds,
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be greater than 0")
+
+        now = datetime.now(timezone.utc)  # noqa: UP017
+        if expected_fencing_token is not None and expected_fencing_token <= 0:
+            return self._contented_lock_result(lock_name=lock_name, now=now)
+
+        where_clauses: list[Any] = [
+            DistributedLockORM.lock_name == lock_name,
+            DistributedLockORM.holder_id == holder_id,
+            DistributedLockORM.expires_at > now,
+        ]
+        prev_ts: datetime | None
+        if expected_fencing_token is not None:
+            expected_utc = self._timestamp_from_fencing_token(expected_fencing_token)
+            expected_naive = expected_utc.replace(tzinfo=None)
+            where_clauses.append(
+                or_(
+                    DistributedLockORM.updated_at == expected_utc,
+                    DistributedLockORM.updated_at == expected_naive,
+                )
+            )
+            prev_ts = expected_utc
+        else:
+            prev_ts = self.session.execute(
+                select(DistributedLockORM.updated_at).where(DistributedLockORM.lock_name == lock_name)
+            ).scalar_one_or_none()
+
+        next_updated_at = self._next_monotonic_updated_at(now, prev_ts)
+        expires_at = now + timedelta(seconds=ttl_seconds)
+        result = self.session.execute(
+            update(DistributedLockORM).where(*where_clauses).values(expires_at=expires_at, updated_at=next_updated_at)
+        )
+        if result.rowcount and result.rowcount > 0:  # type: ignore[attr-defined]
+            return LockWriteResult(
+                success=True,
+                fencing_token=self._fencing_token_from_timestamp(next_updated_at),
+                updated_at=next_updated_at,
+                contention=False,
+            )
+
+        return self._contented_lock_result(lock_name=lock_name, now=now)
+
+    def _contented_lock_result(self, *, lock_name: str, now: datetime) -> LockWriteResult:
+        """Build a failed LockWriteResult reflecting the current persisted lock row, if any."""
+        record = self.session.execute(
+            select(DistributedLockORM).where(DistributedLockORM.lock_name == lock_name)
+        ).scalar_one_or_none()
+        if record is not None and record.updated_at is not None:
+            updated_at = self._ensure_utc(record.updated_at)
+            return LockWriteResult(
+                success=False,
+                fencing_token=self._fencing_token_from_timestamp(updated_at),
+                updated_at=updated_at,
+                contention=True,
+            )
+        return LockWriteResult(
+            success=False,
+            fencing_token=0,
+            updated_at=now,
+            contention=True,
         )
 
     def verify_fencing_token(self, *, lock_name: str, holder_id: str, expected_fencing_token: int) -> bool:
@@ -292,7 +360,7 @@ class CoordinationLockRepository:
         ]
         prev_ts: datetime | None = None
         if expected_fencing_token is not None:
-            expected_utc = datetime.fromtimestamp(expected_fencing_token / 1_000_000, tz=UTC)
+            expected_utc = self._timestamp_from_fencing_token(expected_fencing_token)
             expected_naive = expected_utc.replace(tzinfo=None)
             where_clauses.append(
                 or_(
@@ -345,7 +413,7 @@ class CoordinationLockRepository:
             expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
 
         valid = (record.holder_id == holder_id) and (expires_at is not None and now < expires_at)
-        fencing_token = int(updated_at.timestamp() * 1_000_000) if updated_at is not None else None
+        fencing_token = self._fencing_token_from_timestamp(updated_at) if updated_at is not None else None
 
         return LockStateSnapshot(
             exists=True,
