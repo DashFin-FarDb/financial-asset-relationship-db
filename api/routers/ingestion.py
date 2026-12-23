@@ -118,13 +118,13 @@ from ..ingestion_models import (
     QuarantineInspectionResponse,
     QuarantineReceiptResponse,
 )
-from ..metrics import record_auth_access_denied
 from ..resource_authority import (
     AuthenticatedCommandPrincipal,
     authenticate_bearer_token_string,
     get_primary_command_principal,
     resolve_staging_tenant_authority,
     resolve_tenant_private_authority,
+    resolve_webhook_service_authority,
 )
 from .assertions import _assertion_repository_session, _authority_context
 
@@ -829,8 +829,11 @@ async def ingest_signed_webhook(
     signature: Annotated[str | None, Header(alias="X-Ingestion-Signature-256")] = None,
     timestamp_hdr: Annotated[str | None, Header(alias="X-Ingestion-Timestamp")] = None,
     nonce_hdr: Annotated[str | None, Header(alias="X-Ingestion-Nonce")] = None,
+    dry_run: Annotated[bool, Query()] = False,
+    allow_fuzzy: Annotated[bool, Query()] = True,
+    default_effective_from: Annotated[datetime | None, Query()] = None,
 ) -> IngestionBatchResponse:
-    """Verify HMAC-SHA256 + timestamp + single-use nonce and fail closed until trusted tenant mapping exists."""
+    """Verify HMAC-SHA256 + timestamp + single-use nonce and T1 service-principal tenant authority."""
     _apply_private_cache_headers(response)
     settings = get_settings()
     try:
@@ -889,23 +892,66 @@ async def ingest_signed_webhook(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    # Per docs/governance/fardb-resource-authority-v1.md §7, webhook sources without a trusted
-    # server-side tenant mapping MUST fail closed for assertion creation until PR 8 establishes it.
-    record_auth_access_denied("tenant_boundary")
-    _log_security_event(
-        _SecurityAuditEvent(
-            event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
-            attempted_username=f"webhook:{safe_source}",
-            request=request,
-            metadata={"reason": "webhook_tenant_mapping_unconfigured"},
-            level=logging.WARNING,
+    try:
+        authority_scope = await to_thread.run_sync(
+            functools.partial(
+                resolve_webhook_service_authority,
+                secrets_by_id[safe_source],
+                source_id=safe_source,
+                x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
+            )
         )
+    except HTTPException as exc:
+        _log_security_event(
+            _SecurityAuditEvent(
+                event_slug=_SECURITY_AUDIT_ACCESS_DENIED,
+                attempted_username=f"webhook:{safe_source}",
+                request=request,
+                metadata={
+                    "reason": (
+                        "webhook_authority_unavailable"
+                        if exc.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+                        else "webhook_tenant_mapping_unconfigured"
+                    ),
+                    "status_code": exc.status_code,
+                },
+                level=logging.WARNING,
+            )
+        )
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=exc.detail,
+            headers=_PRIVATE_INGESTION_HEADERS,
+        ) from exc
+
+    verified_tenant = _require_scope_tenant_id(authority_scope)
+    proposer_ctx = build_proposer_authority_context(
+        authority_scope.principal_id,
+        correlation_id=request.headers.get("x-correlation-id"),
     )
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Webhook source lacks a trusted tenant authority mapping.",
-        headers=_PRIVATE_INGESTION_HEADERS,
-    )
+
+    def _run_webhook_sync() -> IngestionBatchResponse:
+        with _assertion_repository_session() as session:
+            pipeline = build_runtime_pipeline(
+                session,
+                settings,
+                tenant_id=verified_tenant,
+                allow_fuzzy=allow_fuzzy,
+                dry_run=dry_run,
+            )
+            report = pipeline.ingest_raw_json_batch(
+                raw_bytes,
+                source_id=safe_source,
+                transport="webhook",
+                proposer_ctx=proposer_ctx,
+                session=None if dry_run else session,
+                authority_scope=authority_scope,
+                default_effective_from=default_effective_from,
+                dry_run=dry_run,
+            )
+            return _batch_to_response(report)
+
+    return await asyncio.to_thread(_run_webhook_sync)
 
 
 def _authenticate_websocket_proposer(

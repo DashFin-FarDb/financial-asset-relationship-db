@@ -560,6 +560,45 @@ def resolve_service_credential_authority(
     )
 
 
+def resolve_webhook_service_authority(
+    hmac_secret: str,
+    *,
+    source_id: str,
+    x_tenant_id_headers: Sequence[str] = (),
+) -> ResourceAuthorityScope:
+    """Resolve T2-verified tenant-private authority for an HMAC-authenticated webhook source.
+
+    Validates the webhook HMAC secret against an immutable T1 service principal and
+    independently verified latest custody checkpoint. Fails closed on unmapped,
+    revoked, retired, ambiguous, or unavailable authority, and enforces exact
+    tenant match when an optional ``X-Tenant-ID`` header is present.
+    """
+    principal_id = _validate_command_principal_id(f"webhook:{source_id}")
+    try:
+        grant = authorize_service_principal(hmac_secret)
+    except TenantAuthorityUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Tenant identity authority is unavailable",
+        ) from exc
+    except ResourceAccessDeniedError as exc:
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Webhook source lacks a trusted tenant authority mapping.",
+        ) from exc
+    _validate_tenant_header_values(
+        x_tenant_id_headers,
+        expected_tenant=grant.tenant_id,
+        forbid_header=False,
+    )
+    return mint_tenant_authority_scope(
+        grant,
+        principal_id=principal_id,
+        classification_source=f"api:ingestion:webhook:{source_id}",
+    )
+
+
 def resolve_operator_cli_tenant_authority(
     *,
     principal_id: str,
@@ -630,4 +669,5 @@ __all__ = [
     "resolve_service_credential_authority",
     "resolve_staging_tenant_authority",
     "resolve_tenant_private_authority",
+    "resolve_webhook_service_authority",
 ]
