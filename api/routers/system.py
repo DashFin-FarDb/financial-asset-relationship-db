@@ -1,9 +1,11 @@
 """System and metadata API routes."""
 
 import asyncio
+import concurrent.futures
 import hmac
 import logging
 import os
+import threading
 from typing import Any, Literal, NoReturn, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -96,15 +98,59 @@ async def health_check() -> dict[str, Any]:
 
 _READY_LIFECYCLE_STATES = frozenset({"ready", "rebuilding"})
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+_READINESS_PROBE_MAX_WORKERS = 2
+_READINESS_PROBE_TIMEOUT_SECONDS = 2.0
+_READINESS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_READINESS_PROBE_MAX_WORKERS,
+    thread_name_prefix="readiness-probe",
+)
+_READINESS_SLOT_SEMAPHORE = threading.BoundedSemaphore(_READINESS_PROBE_MAX_WORKERS)
 
 
-def _check_graph_database_reachable() -> tuple[bool, bool]:
-    """Check whether durable graph persistence is configured and reachable.
+def _probe_sqlalchemy_url(url: str, *, event_prefix: str, timeout_seconds: float) -> bool:
+    """Execute a bounded ``SELECT 1`` reachability probe with driver-level connect/statement deadlines."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
 
-    Returns:
-        tuple[bool, bool]: ``(configured, reachable)``. When durable graph persistence is
-        not configured, returns ``(False, True)`` so local sample-data mode stays ready.
-    """
+    connect_timeout = max(1, int(timeout_seconds))
+    statement_timeout_ms = max(250, int(timeout_seconds * 1000))
+    connect_args: dict[str, Any] = {}
+    try:
+        backend = make_url(url).get_backend_name()
+    except Exception:
+        backend = ""
+    if backend == "postgresql":
+        connect_args = {
+            "connect_timeout": connect_timeout,
+            "options": f"-c statement_timeout={statement_timeout_ms}",
+        }
+    elif backend == "sqlite":
+        connect_args = {"timeout": float(timeout_seconds)}
+
+    engine = None
+    try:
+        engine = create_engine(url, connect_args=connect_args, pool_pre_ping=False)
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return True
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event=f"readiness_{event_prefix}_unreachable",
+                message=f"Readiness {event_prefix} reachability probe failed: {type(exc).__name__}",
+                metadata={"error": type(exc).__name__},
+            ),
+        )
+        return False
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
+def _check_graph_database_reachable(*, timeout_seconds: float = _READINESS_PROBE_TIMEOUT_SECONDS) -> tuple[bool, bool]:
+    """Check whether durable graph persistence is configured and reachable within bounded deadline."""
     try:
         settings = get_graph_lifecycle_settings()
         graph_url = resolve_durable_graph_persistence_url(resolve_hosted_graph_database_url(settings))
@@ -121,46 +167,75 @@ def _check_graph_database_reachable() -> tuple[bool, bool]:
             ),
         )
         return True, False
+    return True, _probe_sqlalchemy_url(graph_url, event_prefix="graph_db", timeout_seconds=timeout_seconds)
 
-    from sqlalchemy import text
 
-    from src.data.database import create_engine_from_url
-
-    engine = None
+def _check_coordination_database_reachable(
+    *, timeout_seconds: float = _READINESS_PROBE_TIMEOUT_SECONDS
+) -> tuple[bool, bool]:
+    """Check whether a separate COORDINATION_DATABASE_URL boundary is configured and reachable."""
+    raw_coord = os.getenv("COORDINATION_DATABASE_URL", "").strip()
+    if not raw_coord:
+        return False, True
     try:
-        engine = create_engine_from_url(graph_url)
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        return True, True
+        coord_url = resolve_durable_graph_persistence_url(raw_coord)
     except Exception as exc:
         log_event(
             logger,
             logging.WARNING,
             ObservabilityEvent(
-                event="readiness_graph_db_unreachable",
-                message=f"Readiness graph database reachability probe failed: {type(exc).__name__}",
+                event="readiness_coordination_db_config_failed",
+                message=f"Readiness coordination DB config check failed: {type(exc).__name__}",
                 metadata={"error": type(exc).__name__},
             ),
         )
         return True, False
-    finally:
-        if engine is not None:
-            engine.dispose()
+    return True, _probe_sqlalchemy_url(coord_url, event_prefix="coordination_db", timeout_seconds=timeout_seconds)
 
 
-def _evaluate_readiness_sync() -> tuple[bool, dict[str, Any]]:
-    """Run blocking graph, auth-DB, and durable graph-DB readiness probes off the event loop."""
+_DRAINING_LIFECYCLE_STATES = frozenset({"shutting_down", "stopped", "failed"})
+
+
+def _is_serving_lifecycle_state(state_value: str | None) -> bool:
+    """Return True only when lifecycle state is an active serving state (not draining/failed)."""
+    return (state_value or "").strip().lower() in _READY_LIFECYCLE_STATES
+
+
+def _is_draining_lifecycle_state(state_value: str | None) -> bool:
+    """Return True when runtime has entered a draining or terminal failure state."""
+    return (state_value or "").strip().lower() in _DRAINING_LIFECYCLE_STATES
+
+
+def _evaluate_readiness_sync(
+    *, timeout_seconds: float = _READINESS_PROBE_TIMEOUT_SECONDS
+) -> tuple[bool, dict[str, Any]]:
+    """Run bounded graph, auth-DB, durable graph-DB, and coordination-DB probes off the event loop."""
+    pre_state = graph_lifecycle.get_runtime_lifecycle_state().value
+    if _is_draining_lifecycle_state(pre_state):
+        return False, {
+            "status": "not_ready",
+            "checks": {
+                "graph": {"available": False, "lifecycle_state": pre_state},
+            },
+        }
+
     graph_health = _get_graph_health()
     db_health = _get_database_health()
-    graph_db_configured, graph_db_reachable = _check_graph_database_reachable()
-    lifecycle_ok = (graph_health.lifecycle_state or "").strip().lower() in _READY_LIFECYCLE_STATES
-    is_ready = bool(graph_health.available and lifecycle_ok and db_health.reachable and graph_db_reachable)
+    graph_db_configured, graph_db_reachable = _check_graph_database_reachable(timeout_seconds=timeout_seconds)
+    coord_db_configured, coord_db_reachable = _check_coordination_database_reachable(timeout_seconds=timeout_seconds)
+    # Re-check lifecycle state AFTER probes finish so shutdown/failure during a probe deterministically drains.
+    post_state = graph_lifecycle.get_runtime_lifecycle_state().value
+    draining_mid_probe = _is_draining_lifecycle_state(post_state)
+    lifecycle_ok = _is_serving_lifecycle_state(graph_health.lifecycle_state) and not draining_mid_probe
+    is_ready = bool(
+        graph_health.available and lifecycle_ok and db_health.reachable and graph_db_reachable and coord_db_reachable
+    )
     payload: dict[str, Any] = {
         "status": "ready" if is_ready else "not_ready",
         "checks": {
             "graph": {
                 "available": graph_health.available,
-                "lifecycle_state": graph_health.lifecycle_state,
+                "lifecycle_state": post_state if draining_mid_probe else graph_health.lifecycle_state,
                 "asset_count": graph_health.asset_count,
                 "relationship_count": graph_health.relationship_count,
             },
@@ -173,6 +248,10 @@ def _evaluate_readiness_sync() -> tuple[bool, dict[str, Any]]:
                 "configured": graph_db_configured,
                 "reachable": graph_db_reachable,
             },
+            "coordination_database": {
+                "configured": coord_db_configured,
+                "reachable": coord_db_reachable,
+            },
         },
     }
     return is_ready, payload
@@ -182,14 +261,49 @@ def _evaluate_readiness_sync() -> tuple[bool, dict[str, Any]]:
     "/api/ready",
     responses={
         200: {"description": "Service is ready to serve traffic"},
-        503: {
-            "description": "Service is not ready (graph unavailable, non-serving lifecycle, or database unreachable)"
-        },
+        503: {"description": "Service is not ready (draining, saturated, graph unavailable, or DB unreachable)"},
     },
 )
 async def readiness_check() -> JSONResponse:
-    """Return strict non-cached readiness status off the async event loop (200 ready, else 503)."""
-    is_ready, payload = await asyncio.to_thread(_evaluate_readiness_sync)
+    """Return strict non-cached readiness status with bounded concurrency and deadlines."""
+    if not _READINESS_SLOT_SEMAPHORE.acquire(blocking=False):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": "readiness_probe_saturated"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    def _run_with_release() -> tuple[bool, dict[str, Any]]:
+        try:
+            return _evaluate_readiness_sync(timeout_seconds=_READINESS_PROBE_TIMEOUT_SECONDS)
+        finally:
+            _READINESS_SLOT_SEMAPHORE.release()
+
+    loop = asyncio.get_running_loop()
+    try:
+        future = loop.run_in_executor(_READINESS_EXECUTOR, _run_with_release)
+    except Exception:
+        _READINESS_SLOT_SEMAPHORE.release()
+        raise
+
+    def _consume_detached_probe_exception(done_fut: asyncio.Future[tuple[bool, dict[str, Any]]]) -> None:
+        if not done_fut.cancelled():
+            done_fut.exception()
+
+    future.add_done_callback(_consume_detached_probe_exception)
+
+    try:
+        is_ready, payload = await asyncio.wait_for(
+            asyncio.shield(future),
+            timeout=_READINESS_PROBE_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": "readiness_probe_timeout"},
+            headers=_NO_STORE_HEADERS,
+        )
+
     return JSONResponse(
         status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
         content=payload,
