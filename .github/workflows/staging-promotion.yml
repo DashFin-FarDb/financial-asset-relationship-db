@@ -1,7 +1,6 @@
 name: Staging Promotion
 
-permissions:
-  contents: read
+permissions: {}
 
 on:
   workflow_dispatch:
@@ -10,13 +9,15 @@ on:
         description: "Path to the release-candidate evidence file"
         required: true
       candidate_sha:
-        description: "Full 40-character Git commit SHA of the staging release candidate"
+        description: "Full 40-character Git commit SHA of the approved staging release candidate"
         required: true
       evidence_run_id:
         description: "Numeric GitHub Actions run ID that produced the qualifying staging evidence"
         required: true
       base_url:
-        description: "Staging base URL (optional; falls back to HOSTED_READINESS_BASE_URL secret)"
+        description: >-
+          Optional exact match for HOSTED_READINESS_BASE_URL
+          (must equal the staging Environment secret when set)
         required: false
       tags:
         description: "Manual sign-off tags (e.g., [manual-stop] or [star])"
@@ -24,16 +25,84 @@ on:
         default: ""
 
 jobs:
+  # Secret-free trust-boundary gate: verifies approved controller ref and
+  # candidate SHA before any environment secrets or privileged access are exposed.
+  validate-candidate:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require approved controller ref and validate inputs
+        env:
+          REF: ${{ github.ref }}
+          CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
+          EVIDENCE_RUN_ID: ${{ github.event.inputs.evidence_run_id }}
+          EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "Error: staging promotion must be dispatched from trusted ref refs/heads/main."
+            echo "Got: $REF"
+            exit 1
+          fi
+          if ! [[ "$CANDIDATE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Error: candidate_sha must be a full 40-character hexadecimal Git commit SHA."
+            exit 1
+          fi
+          if ! [[ "$EVIDENCE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Error: evidence_run_id must be a positive numeric GitHub Actions run ID."
+            exit 1
+          fi
+          if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]; then
+            echo "Error: evidence_run_id must be the evidence-producing run, not this promotion run."
+            exit 1
+          fi
+          if [ -z "$EVIDENCE_FILE" ] || [[ "$EVIDENCE_FILE" = /* ]] || [[ "$EVIDENCE_FILE" == *".."* ]]; then
+            echo "Error: evidence_file must be a clean repository-relative path."
+            exit 1
+          fi
+
+      - name: Checkout trusted promotion controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify candidate SHA belongs to approved main lineage
+        env:
+          CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
+          EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
+        run: |
+          if ! git cat-file -e "${CANDIDATE_SHA}^{commit}" 2>/dev/null; then
+            echo "Error: candidate_sha does not resolve to a commit in this repository."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$CANDIDATE_SHA" HEAD; then
+            echo "Error: candidate_sha is not an ancestor of the approved refs/heads/main controller."
+            exit 1
+          fi
+          if ! git cat-file -e "${CANDIDATE_SHA}:${EVIDENCE_FILE}" 2>/dev/null; then
+            echo "Error: evidence_file does not exist at candidate_sha."
+            exit 1
+          fi
+
   promotion-gate:
+    needs: validate-candidate
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     environment:
       name: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'staging' }}
     timeout-minutes: 15
     steps:
-      - name: Checkout
+      # Always execute controller scripts from the approved main checkout,
+      # never from an unverified candidate ref or candidate requirements.txt.
+      - name: Checkout trusted promotion controller
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.candidate_sha }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Python
@@ -41,17 +110,53 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Gate scripts are stdlib-only except check_database_authorization
+      # (psycopg2). Install only the pinned binary driver; do not install
+      # candidate-controlled requirements.txt under privileged credentials.
       - name: Install Dependencies
-        run: pip install -r requirements.txt
+        run: |
+          python -m pip install \
+            --only-binary ":all:" \
+            "psycopg2-binary==2.9.12"
 
-      - name: Verify Staging Baseline and Database Authorization
-        id: db_authz
+      # Credential segregation: evidence verification only accesses the
+      # protected target origin secret (no database credentials).
+      # Note: live GitHub Actions artifact/run authenticity and deployed-runtime
+      # attestation remain open operational gates until independently qualified.
+      - name: Verify Staging Evidence Target Identity
+        id: evidence_verify
         env:
           EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
           CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
           EVIDENCE_RUN_ID: ${{ github.event.inputs.evidence_run_id }}
           HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
           BASE_URL_INPUT: ${{ github.event.inputs.base_url }}
+        run: |
+          if [ -z "$HOSTED_READINESS_BASE_URL" ] || [ -z "$CANDIDATE_SHA" ] || [ -z "$EVIDENCE_RUN_ID" ]; then
+            echo "Error: candidate_sha, evidence_run_id, and HOSTED_READINESS_BASE_URL are required."
+            exit 1
+          fi
+          if [ -n "$BASE_URL_INPUT" ] && [ "$BASE_URL_INPUT" != "$HOSTED_READINESS_BASE_URL" ]; then
+            echo "Error: base_url must match the protected staging HOSTED_READINESS_BASE_URL secret."
+            exit 1
+          fi
+          if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]; then
+            echo "Error: evidence_run_id must be the evidence-producing run, not this promotion run."
+            exit 1
+          fi
+          echo "::add-mask::$HOSTED_READINESS_BASE_URL"
+          git show "${CANDIDATE_SHA}:${EVIDENCE_FILE}" > candidate-evidence.md
+          python scripts/verify_staging_promotion.py candidate-evidence.md \
+            --require-target-identity \
+            --expected-commit "$CANDIDATE_SHA" \
+            --expected-environment "staging" \
+            --expected-base-url "$HOSTED_READINESS_BASE_URL" \
+            --expected-repository "$GITHUB_REPOSITORY" \
+            --expected-run-id "$EVIDENCE_RUN_ID"
+
+      - name: Verify Database Authorization
+        id: db_authz
+        env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ASSET_GRAPH_DATABASE_URL: ${{ secrets.ASSET_GRAPH_DATABASE_URL }}
           COORDINATION_DATABASE_URL: ${{ secrets.COORDINATION_DATABASE_URL }}
@@ -63,24 +168,6 @@ jobs:
           FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION }}
           FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES }}
         run: |
-          TARGET_URL="${BASE_URL_INPUT:-$HOSTED_READINESS_BASE_URL}"
-          if [ -z "$TARGET_URL" ] || [ -z "$CANDIDATE_SHA" ] || [ -z "$EVIDENCE_RUN_ID" ]; then
-            echo "Error: candidate_sha, evidence_run_id, and target base URL are required."
-            exit 1
-          fi
-          if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]; then
-            echo "Error: evidence_run_id must be the evidence-producing run, not this promotion run."
-            exit 1
-          fi
-          echo "::add-mask::$TARGET_URL"
-          python scripts/verify_staging_promotion.py "$EVIDENCE_FILE" \
-            --require-target-identity \
-            --expected-commit "$CANDIDATE_SHA" \
-            --expected-environment "staging" \
-            --expected-base-url "$TARGET_URL" \
-            --expected-repository "$GITHUB_REPOSITORY" \
-            --expected-run-id "$EVIDENCE_RUN_ID"
-
           # Fail closed on missing required boundaries before authz runs.
           # The checker only validates URLs that are present, so a partial
           # secret set must not pass H-P0-04 (parity with production-promotion).
@@ -141,11 +228,15 @@ jobs:
           HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
           BASE_URL_INPUT: ${{ github.event.inputs.base_url }}
         run: |
-          URL="${BASE_URL_INPUT:-$HOSTED_READINESS_BASE_URL}"
-          if [ -z "$URL" ]; then
-            echo "Error: Base URL is missing"
+          if [ -z "$HOSTED_READINESS_BASE_URL" ]; then
+            echo "Error: hosted readiness base URL secret is required"
             exit 1
           fi
+          if [ -n "$BASE_URL_INPUT" ] && [ "$BASE_URL_INPUT" != "$HOSTED_READINESS_BASE_URL" ]; then
+            echo "Error: base_url must match the protected staging HOSTED_READINESS_BASE_URL secret."
+            exit 1
+          fi
+          URL="$HOSTED_READINESS_BASE_URL"
           echo "::add-mask::$URL"
 
           # --require-persistence also enables --assets-smoke (H-P1-01).
