@@ -42,52 +42,78 @@ def test_get_client_ip_ignores_proxy_headers_when_untrusted(monkeypatch: pytest.
 def test_get_client_ip_uses_trusted_proxy_headers_and_rejects_invalid_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When TRUST_PROXY_HEADERS is true, extracts validated client IP from proxy headers."""
+    """Forwarded headers require TRUST_PROXY_HEADERS=true plus non-empty valid TRUSTED_PROXY_CIDRS."""
+    from starlette.datastructures import Headers
+
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
     monkeypatch.setenv("TRUSTED_PROXY_COUNT", "1")
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.delenv("VERCEL_ENV", raising=False)
     monkeypatch.delenv("TRUSTED_PROXY_CIDRS", raising=False)
 
-    req_xff = _fake_request(headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.42"})
+    req_xff = _fake_request(headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.42"}, client_host="10.0.0.5")
+    # Without TRUSTED_PROXY_CIDRS, forwarded headers MUST be ignored fail-closed.
+    assert get_client_ip(req_xff) == "10.0.0.5"
+
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8,fd00::/8")
     assert get_client_ip(req_xff) == "203.0.113.42"
 
-    # Outside Vercel runtime, spoofed X-Vercel-Forwarded-For must be ignored in favor of X-Forwarded-For.
+    # Mixed IPv4/IPv6 CIDR list works cleanly without TypeError for IPv4, IPv6, and IPv4-mapped IPv6 peers.
+    req_ipv6_peer = _fake_request(headers={"X-Forwarded-For": "2001:db8::9"}, client_host="fd00::1")
+    assert get_client_ip(req_ipv6_peer) == "2001:db8::9"
+    req_v4_mapped_peer = _fake_request(headers={"X-Forwarded-For": "203.0.113.50"}, client_host="::ffff:10.0.0.5")
+    assert get_client_ip(req_v4_mapped_peer) == "203.0.113.50"
+
+    # Outside Vercel runtime, spoofed X-Vercel-Forwarded-For is ignored in favor of X-Forwarded-For.
     req_vercel_spoof = _fake_request(
         headers={"X-Vercel-Forwarded-For": "203.0.113.77", "X-Forwarded-For": "198.51.100.1"},
         client_host="10.0.0.5",
     )
     assert get_client_ip(req_vercel_spoof) == "198.51.100.1"
 
-    # A bare VERCEL=1 env flag without verified TRUSTED_PROXY_CIDRS must NOT trust X-Vercel-Forwarded-For.
-    monkeypatch.setenv("VERCEL", "1")
-    assert get_client_ip(req_vercel_spoof) == "198.51.100.1"
-
     # Even with VERCEL=1 + VERCEL_ENV=production, if TRUST_PROXY_HEADERS is unset, ALL forwarded headers are ignored.
     monkeypatch.delenv("TRUST_PROXY_HEADERS", raising=False)
+    monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("VERCEL_ENV", "production")
     assert get_client_ip(req_vercel_spoof) == "10.0.0.5"
 
-    # Only when TRUST_PROXY_HEADERS=true + VERCEL=1 + verified TRUSTED_PROXY_CIDRS matching peer is X-Vercel-Forwarded-For honored.
+    # Inside Vercel runtime with TRUST_PROXY_HEADERS=true + verified TRUSTED_PROXY_CIDRS:
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
-    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
     assert get_client_ip(req_vercel_spoof) == "203.0.113.77"
+
+    # Duplicate or malformed X-Vercel-Forwarded-For fails closed to direct peer (no fallthrough to XFF/X-Real-IP).
+    dup_vercel_headers = Headers(
+        raw=[
+            (b"x-vercel-forwarded-for", b"203.0.113.77"),
+            (b"x-vercel-forwarded-for", b"203.0.113.78"),
+            (b"x-forwarded-for", b"198.51.100.1"),
+            (b"x-real-ip", b"198.51.100.2"),
+        ]
+    )
+    req_dup_vercel = cast(Request, SimpleNamespace(headers=dup_vercel_headers, client=SimpleNamespace(host="10.0.0.5")))
+    assert get_client_ip(req_dup_vercel) == "10.0.0.5"
+
+    req_bad_vercel = _fake_request(
+        headers={"X-Vercel-Forwarded-For": "not-an-ip", "X-Forwarded-For": "198.51.100.1"},
+        client_host="10.0.0.5",
+    )
+    assert get_client_ip(req_bad_vercel) == "10.0.0.5"
     monkeypatch.delenv("VERCEL", raising=False)
     monkeypatch.delenv("VERCEL_ENV", raising=False)
-    monkeypatch.delenv("TRUSTED_PROXY_CIDRS", raising=False)
 
-    req_invalid = _fake_request(
-        headers={"X-Forwarded-For": "not-an-ip", "X-Real-IP": "203.0.113.88"},
-        client_host="198.51.100.8",
-    )
-    # Malformed X-Forwarded-For must fall back to direct peer, not spoofed X-Real-IP.
-    assert get_client_ip(req_invalid) == "198.51.100.8"
+    # Empty XFF, empty XFF elements, or malformed XFF fail closed to direct peer without falling through to X-Real-IP.
+    for bad_xff in ("", "not-an-ip", "198.51.100.1, ", " , 198.51.100.1", "198.51.100.1, , 203.0.113.10"):
+        req_invalid = _fake_request(
+            headers={"X-Forwarded-For": bad_xff, "X-Real-IP": "203.0.113.88"},
+            client_host="10.0.0.8",
+        )
+        assert get_client_ip(req_invalid) == "10.0.0.8"
 
 
 def test_get_client_ip_enforces_trusted_proxy_cidrs_and_multi_xff_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TRUSTED_PROXY_CIDRS gates proxy trust on direct peer; multi-hop XFF chains are parsed right-to-left."""
+    """TRUSTED_PROXY_CIDRS gates peer and intermediate hops; undersized chains fail closed."""
     from starlette.datastructures import Headers
 
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
@@ -116,9 +142,20 @@ def test_get_client_ip_enforces_trusted_proxy_cidrs_and_multi_xff_headers(
     )
     assert get_client_ip(trusted_multi_req) == "10.2.3.4"
 
-    # With TRUSTED_PROXY_COUNT=2 (2-hop trusted proxy chain), strips the proxy hop and selects real client IP.
+    # With TRUSTED_PROXY_COUNT=2, intermediate hop (10.2.3.4) is verified in TRUSTED_PROXY_CIDRS -> selects 198.51.100.25.
     monkeypatch.setenv("TRUSTED_PROXY_COUNT", "2")
     assert get_client_ip(trusted_multi_req) == "198.51.100.25"
+
+    # Untrusted intermediate hop in a 2-hop chain fails closed to direct peer.
+    untrusted_hop_req = _fake_request(
+        headers={"X-Forwarded-For": "203.0.113.1, 198.51.100.99"},
+        client_host="10.1.2.3",
+    )
+    assert get_client_ip(untrusted_hop_req) == "10.1.2.3"
+
+    # Undersized XFF chain (len < hops) fails closed to direct peer instead of clamping to index 0.
+    undersized_req = _fake_request(headers={"X-Forwarded-For": "203.0.113.77"}, client_host="10.1.2.3")
+    assert get_client_ip(undersized_req) == "10.1.2.3"
 
     # Invalid TRUSTED_PROXY_CIDRS fails closed to direct peer.
     monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "not-a-valid-cidr")
@@ -141,6 +178,8 @@ def test_rate_limit_defaults_and_storage_uri_configuration(monkeypatch: pytest.M
 def test_global_rate_limit_middleware_enforces_429(monkeypatch: pytest.MonkeyPatch) -> None:
     """Global SlowAPIMiddleware enforces default rate limits across undecorated endpoints."""
     monkeypatch.setenv("TRUST_PROXY_HEADERS", "true")
+    monkeypatch.setenv("TRUSTED_PROXY_CIDRS", "127.0.0.1/32")
+    monkeypatch.setenv("TRUSTED_PROXY_COUNT", "1")
     test_limiter = build_limiter(default_limits=["2/minute"], storage_uri="memory://")
 
     app = FastAPI()
@@ -152,7 +191,7 @@ def test_global_rate_limit_middleware_enforces_429(monkeypatch: pytest.MonkeyPat
     def ping() -> dict[str, str]:
         return {"status": "ok"}
 
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))
     headers = {"X-Forwarded-For": "203.0.113.55"}
     assert client.get("/ping", headers=headers).status_code == 200
     assert client.get("/ping", headers=headers).status_code == 200

@@ -577,6 +577,7 @@ def resolve_webhook_service_authority(
     try:
         grant = authorize_service_principal(hmac_secret)
     except TenantAuthorityUnavailableError as exc:
+        record_auth_access_denied("tenant_boundary")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Tenant identity authority is unavailable",

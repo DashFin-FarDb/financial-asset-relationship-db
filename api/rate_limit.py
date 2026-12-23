@@ -62,34 +62,30 @@ def _trust_proxy_headers() -> bool:
     return False
 
 
-def _trusted_proxy_networks() -> tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None, bool]:
-    """Parse optional TRUSTED_PROXY_CIDRS allowlist; return ``(networks, invalid_config)``."""
+def _trusted_proxy_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] | None:
+    """Parse mandatory TRUSTED_PROXY_CIDRS allowlist; return None (fail-closed) when absent or invalid."""
     raw = os.getenv("TRUSTED_PROXY_CIDRS", "").strip()
     if not raw:
-        return None, False
+        return None
     networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for entry in raw.split(","):
         cleaned = entry.strip()
         if not cleaned:
-            continue
+            return None
         try:
             networks.append(ipaddress.ip_network(cleaned, strict=False))
         except ValueError:
-            return None, True
-    if not networks:
-        return None, True
-    return tuple(networks), False
+            return None
+    return tuple(networks) if networks else None
 
 
-def _is_direct_peer_trusted_proxy(direct_peer: str) -> bool:
-    """Verify the direct socket peer against TRUSTED_PROXY_CIDRS when configured (fail-closed)."""
-    networks, invalid = _trusted_proxy_networks()
-    if invalid:
-        return False
-    if networks is None:
-        return True
+def _ip_in_trusted_networks(
+    raw_ip: str,
+    networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+) -> bool:
+    """Return True when ``raw_ip`` is a valid IP literal contained in ``networks``."""
     try:
-        peer_ip = ipaddress.ip_address(direct_peer.strip())
+        peer_ip = ipaddress.ip_address(raw_ip.strip())
     except ValueError:
         return False
     if isinstance(peer_ip, ipaddress.IPv6Address) and peer_ip.ipv4_mapped is not None:
@@ -119,45 +115,74 @@ def _parse_valid_ip(candidate: str | None) -> str | None:
         return None
 
 
-def _get_header_values(headers: Any, name: str) -> list[str]:
-    """Return all values for ``name`` across Starlette Headers or plain dicts."""
+def _get_raw_header_values(headers: Any, name: str) -> list[str]:
+    """Return all raw values (including empty strings) for ``name`` across Headers or plain dicts."""
     if hasattr(headers, "getlist"):
-        return [str(v) for v in headers.getlist(name) if v]
-    value = headers.get(name)
-    return [str(value)] if value else []
+        return [str(v) for v in headers.getlist(name)]
+    if name in headers:
+        return [str(headers[name])]
+    return []
+
+
+def _extract_xff_client_ip(
+    xff_values: list[str],
+    *,
+    trusted_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...],
+    hops: int,
+) -> str | None:
+    """Extract client IP from RFC 7230 concatenated X-Forwarded-For chain, verifying intermediate hops."""
+    parts = [part.strip() for header in xff_values for part in header.split(",")]
+    if not parts or any(not part for part in parts) or len(parts) < hops:
+        return None
+    client_index = len(parts) - hops
+    # Every intermediate proxy hop to the right of the client IP must be a valid trusted proxy IP.
+    for intermediate in parts[client_index + 1 :]:
+        if not _ip_in_trusted_networks(intermediate, trusted_networks):
+            return None
+    return _parse_valid_ip(parts[client_index])
 
 
 def get_client_ip(request: Request) -> str:
-    """Extract the client IP address with fail-closed proxy-header trust (H-P3-02 / Objective 8)."""
+    """Extract the client IP address with fail-closed proxy-header trust (H-P3-02 / Objective 8).
+
+    Forwarded headers are honored only when ``TRUST_PROXY_HEADERS=true`` AND a non-empty,
+    valid ``TRUSTED_PROXY_CIDRS`` allowlist matches the direct socket peer (and every
+    intermediate proxy hop when ``TRUSTED_PROXY_COUNT > 1``). Malformed, empty, undersized,
+    or duplicate forwarding headers fail closed to the direct peer without falling through
+    to another client-controlled header.
+    """
     direct_peer = str(get_remote_address(request) or "127.0.0.1")
-    if not _trust_proxy_headers() or not _is_direct_peer_trusted_proxy(direct_peer):
+    if not _trust_proxy_headers():
+        return direct_peer
+    trusted_networks = _trusted_proxy_networks()
+    if trusted_networks is None or not _ip_in_trusted_networks(direct_peer, trusted_networks):
         return direct_peer
 
     if _is_vercel_runtime():
-        networks, invalid = _trusted_proxy_networks()
-        if not invalid and networks is not None:
-            vercel_values = _get_header_values(request.headers, "x-vercel-forwarded-for")
+        vercel_values = _get_raw_header_values(request.headers, "x-vercel-forwarded-for")
+        if vercel_values:
             if len(vercel_values) == 1:
                 vercel_ip = _parse_valid_ip(vercel_values[0])
                 if vercel_ip is not None:
                     return vercel_ip
+            return direct_peer
 
-    xff_values = _get_header_values(request.headers, "x-forwarded-for")
+    xff_values = _get_raw_header_values(request.headers, "x-forwarded-for")
     if xff_values:
-        parts = [part.strip() for header in xff_values for part in header.split(",") if part.strip()]
-        if parts:
-            hops = _trusted_proxy_hops()
-            target_index = max(0, len(parts) - hops)
-            candidate = _parse_valid_ip(parts[target_index])
-            if candidate is not None:
-                return candidate
-        return direct_peer
+        candidate = _extract_xff_client_ip(
+            xff_values,
+            trusted_networks=trusted_networks,
+            hops=_trusted_proxy_hops(),
+        )
+        return candidate if candidate is not None else direct_peer
 
-    real_ip_values = _get_header_values(request.headers, "x-real-ip")
-    if len(real_ip_values) == 1:
-        real_ip = _parse_valid_ip(real_ip_values[0])
-        if real_ip is not None:
-            return real_ip
+    real_ip_values = _get_raw_header_values(request.headers, "x-real-ip")
+    if real_ip_values:
+        if len(real_ip_values) == 1:
+            real_ip = _parse_valid_ip(real_ip_values[0])
+            if real_ip is not None:
+                return real_ip
+        return direct_peer
 
     return direct_peer
 

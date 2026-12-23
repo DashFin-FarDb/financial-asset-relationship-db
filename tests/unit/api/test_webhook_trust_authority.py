@@ -95,7 +95,6 @@ def webhook_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dic
     authority_cfg = harness.config()
 
     test_settings = Settings(
-        env="test",
         database_url=harness.auth_database_url,
         asset_graph_database_url=graph_url,
         secret_key="test-secret-key-for-webhook-trust-qualification-only",
@@ -193,7 +192,7 @@ def test_unmapped_webhook_hmac_secret_fails_closed_without_durable_writes(webhoo
     client: TestClient = webhook_env["client"]
     unmapped_secret: str = webhook_env["unmapped_secret"]
 
-    payload = _sample_webhook_payload("wh-ext-unmapped")
+    payload = _sample_webhook_payload("2026-10-01T00:00:00Z")
     headers = _sign_headers(unmapped_secret, payload, nonce="wh-nonce-unmapped-001")
     resp = client.post("/api/ingestion/webhooks/unmapped_wh", content=payload, headers=headers)
     assert resp.status_code == 403
@@ -212,7 +211,7 @@ def test_webhook_rejects_foreign_or_malformed_tenant_header(webhook_env: dict[st
     secret: str = webhook_env["mapped_secret"]
     tenant_b: str = webhook_env["tenant_b"]
 
-    payload = _sample_webhook_payload("wh-ext-foreign")
+    payload = _sample_webhook_payload("2026-10-01T00:00:00Z")
     resp_foreign = client.post(
         "/api/ingestion/webhooks/bloomberg_wh",
         content=payload,
@@ -249,13 +248,23 @@ def test_revoked_webhook_grant_and_stale_custody_fail_closed(webhook_env: dict[s
 
     # Revoke grant WITHOUT publishing a new checkpoint -> stale custody fails closed with 503
     harness.revoke(grant_a, ref="revoke-webhook-alpha")
-    payload = _sample_webhook_payload("wh-ext-stale")
+    payload = _sample_webhook_payload("2026-10-01T00:00:00Z")
+    stale_headers = _sign_headers(secret, payload, nonce="wh-nonce-stale-001")
     resp_stale = client.post(
         "/api/ingestion/webhooks/bloomberg_wh",
         content=payload,
-        headers=_sign_headers(secret, payload, nonce="wh-nonce-stale-001"),
+        headers=stale_headers,
     )
     assert resp_stale.status_code == 503
+    assert webhook_env["assertion_count"]() == 0
+
+    # Nonce is NOT released after transient 503; replaying the same nonce fails closed with 401.
+    resp_stale_replay = client.post(
+        "/api/ingestion/webhooks/bloomberg_wh",
+        content=payload,
+        headers=stale_headers,
+    )
+    assert resp_stale_replay.status_code == 401
     assert webhook_env["assertion_count"]() == 0
 
     # Publish checkpoint so revocation is attested -> fails closed with 403
@@ -294,3 +303,85 @@ def test_concurrent_webhook_replay_allows_exactly_one_admission(webhook_env: dic
     assert statuses.count(200) == 1
     assert statuses.count(401) == 5
     assert webhook_env["assertion_count"]() == 1
+
+
+def test_webhook_rejects_unsigned_query_params_cross_source_replay_and_shared_secrets(
+    webhook_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsigned query controls, cross-source replay, shared secrets, and late custody failures fail closed."""
+    from src.data.resource_authority import ResourceAccessDeniedError, TenantAuthorityUnavailableError
+
+    client: TestClient = webhook_env["client"]
+    secret: str = webhook_env["mapped_secret"]
+    payload = _sample_webhook_payload("2026-10-04T00:00:00Z")
+
+    # 1. Unsigned query parameters are rejected fail-closed with 400.
+    for qs in ("dry_run=true", "allow_fuzzy=false", "default_effective_from=2026-10-01T00:00:00Z"):
+        resp_qs = client.post(
+            f"/api/ingestion/webhooks/bloomberg_wh?{qs}",
+            content=payload,
+            headers=_sign_headers(secret, payload, nonce=f"wh-nonce-qs-{qs[:5]}"),
+        )
+        assert resp_qs.status_code == 400
+    assert webhook_env["assertion_count"]() == 0
+
+    # 2. Cross-source replay: packet signed for bloomberg_wh is rejected when sent to unmapped_wh.
+    signed_for_bloomberg = _sign_headers(secret, payload, nonce="wh-nonce-cross-src-001")
+    resp_cross = client.post("/api/ingestion/webhooks/unmapped_wh", content=payload, headers=signed_for_bloomberg)
+    assert resp_cross.status_code == 401
+    assert webhook_env["assertion_count"]() == 0
+
+    # 3. Shared HMAC secret across two configured sources fails closed with 503.
+    orig_get_settings = ingestion_router.get_settings
+    shared_settings = Settings(
+        database_url=webhook_env["harness"].auth_database_url,
+        secret_key="test-secret-key-for-webhook-trust-qualification-only",
+        grac_ingestion_hmac_secrets_json=json.dumps(
+            {
+                "source_a": secret,
+                "source_b": secret,
+            }
+        ),
+    )
+    monkeypatch.setattr(ingestion_router, "get_settings", lambda: shared_settings)
+    resp_shared = client.post(
+        "/api/ingestion/webhooks/source_a",
+        content=payload,
+        headers=_sign_headers(secret, payload, nonce="wh-nonce-shared-001"),
+    )
+    assert resp_shared.status_code == 503
+    monkeypatch.setattr(ingestion_router, "get_settings", orig_get_settings)
+
+    # 4. Late custody/revocation exceptions inside the worker map to 503/403 (never 500).
+    class _LateFailPipeline:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def ingest_raw_json_batch(self, *_a: Any, **_kw: Any) -> Any:
+            raise self._exc
+
+    monkeypatch.setattr(
+        ingestion_router,
+        "build_runtime_pipeline",
+        lambda *_a, **_kw: _LateFailPipeline(TenantAuthorityUnavailableError("late_custody_outage")),
+    )
+    resp_late_503 = client.post(
+        "/api/ingestion/webhooks/bloomberg_wh",
+        content=payload,
+        headers=_sign_headers(secret, payload, nonce="wh-nonce-late-503"),
+    )
+    assert resp_late_503.status_code == 503
+
+    monkeypatch.setattr(
+        ingestion_router,
+        "build_runtime_pipeline",
+        lambda *_a, **_kw: _LateFailPipeline(ResourceAccessDeniedError("late_revocation")),
+    )
+    resp_late_403 = client.post(
+        "/api/ingestion/webhooks/bloomberg_wh",
+        content=payload,
+        headers=_sign_headers(secret, payload, nonce="wh-nonce-late-403"),
+    )
+    assert resp_late_403.status_code == 403
+    assert webhook_env["assertion_count"]() == 0
