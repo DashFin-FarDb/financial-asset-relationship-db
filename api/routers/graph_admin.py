@@ -698,6 +698,26 @@ def _noop_abort() -> None:
     """No-op idempotency abort callback used when no key is active."""
 
 
+def _invoke_idempotency_callback_safe(
+    callback: Callable[[], None],
+    *,
+    action: str,
+    user_ref: str,
+    execution_id: str,
+) -> None:
+    """Invoke an idempotency finalization callback without stranding runtime state."""
+    try:
+        callback()
+    except Exception as exc:
+        logger.exception(
+            "Idempotency %s callback failed for user %s (execution_id=%s): %s",
+            action,
+            user_ref,
+            execution_id,
+            type(exc).__name__,
+        )
+
+
 def _build_idempotency_callbacks(
     *,
     normalized_key: str | None,
@@ -770,7 +790,12 @@ async def rebuild_graph(
     try:
         rebuild_lock = _claim_rebuild_or_raise()
     except HTTPException as exc:
-        abort_idempotency()
+        _invoke_idempotency_callback_safe(
+            abort_idempotency,
+            action="abort",
+            user_ref=user_ref,
+            execution_id="pre-launch",
+        )
         if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
         raise
@@ -793,14 +818,27 @@ async def rebuild_graph(
                 on_complete=complete_idempotency,
                 on_abort=abort_idempotency,
             )
-        complete_idempotency(response)
+        # Once the shielded worker is launched, its done callback is the single
+        # idempotency finalization owner; only complete inline when no worker ran.
+        if not tracking_state["worker_launched"]:
+            _invoke_idempotency_callback_safe(
+                partial(complete_idempotency, response),
+                action="complete",
+                user_ref=user_ref,
+                execution_id="inline",
+            )
         return response
     except BaseException:
         # Only abort immediately if the shielded worker was never launched; once in flight,
         # the worker's done callback owns idempotency completion/abort so retries cannot
         # start a duplicate rebuild or lose the eventual result.
         if not tracking_state["worker_launched"]:
-            abort_idempotency()
+            _invoke_idempotency_callback_safe(
+                abort_idempotency,
+                action="abort",
+                user_ref=user_ref,
+                execution_id="pre-launch",
+            )
         raise
     finally:
         if lock_acquired:
@@ -852,9 +890,14 @@ async def _run_rebuild_in_executor(
 
     complete_cb = on_complete or _noop_complete
     abort_cb = on_abort or _noop_abort
+    finalized = False
 
     def on_done(done_future: asyncio.Future[GraphRebuildResponse]) -> None:
-        """Finalize rebuild state, idempotency ownership, and outcome audit logs."""
+        """Finalize rebuild state, idempotency ownership, and outcome audit logs once."""
+        nonlocal finalized
+        if finalized:
+            return
+        finalized = True
         try:
             response = done_future.result()
         except (
@@ -870,7 +913,12 @@ async def _run_rebuild_in_executor(
             RebuildCancelledError,
             asyncio.CancelledError,
         ) as exc:
-            abort_cb()
+            _invoke_idempotency_callback_safe(
+                abort_cb,
+                action="abort",
+                user_ref=user_ref,
+                execution_id=execution_id,
+            )
             if isinstance(_unwrap_rebuild_error(exc), _DistributedLockAcquisitionError):
                 _REBUILD_RUNTIME.clear_busy_after_contention()
                 _log_rebuild_rejected(user_ref=user_ref)
@@ -886,7 +934,12 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except _DistributedLockLostError as exc:
-            abort_cb()
+            _invoke_idempotency_callback_safe(
+                abort_cb,
+                action="abort",
+                user_ref=user_ref,
+                execution_id=execution_id,
+            )
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             _log_rebuild_failed(
                 user_ref=user_ref,
@@ -898,7 +951,12 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except Exception as exc:
-            abort_cb()
+            _invoke_idempotency_callback_safe(
+                abort_cb,
+                action="abort",
+                user_ref=user_ref,
+                execution_id=execution_id,
+            )
             _log_unexpected_rebuild_exception(user_ref=user_ref, exc=exc)
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             _log_rebuild_failed(
@@ -911,11 +969,21 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except BaseException:
-            abort_cb()
+            _invoke_idempotency_callback_safe(
+                abort_cb,
+                action="abort",
+                user_ref=user_ref,
+                execution_id=execution_id,
+            )
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             raise
 
-        complete_cb(response)
+        _invoke_idempotency_callback_safe(
+            partial(complete_cb, response),
+            action="complete",
+            user_ref=user_ref,
+            execution_id=execution_id,
+        )
         _REBUILD_RUNTIME.mark_idle(succeeded=True)
         _log_rebuild_succeeded(
             user_ref=user_ref,
@@ -927,7 +995,15 @@ async def _run_rebuild_in_executor(
 
     future.add_done_callback(on_done)
     tracking_state["worker_launched"] = True
-    return await asyncio.shield(future)
+    try:
+        return await asyncio.shield(future)
+    finally:
+        # If the shielded future already finished before returning/raising (e.g. fast
+        # worker completion where asyncio.shield returned without yielding), flush
+        # finalization synchronously so callers never observe stale REBUILDING or
+        # unfinalized idempotency state.
+        if future.done():
+            on_done(future)
 
 
 def shutdown_rebuild_executor_sync() -> None:
@@ -1046,7 +1122,11 @@ def _is_job_cancel_requested(
     job_id: str,
     execution_id: str,
 ) -> bool:
-    """Return True if durable state shows this execution has a pending cancellation request."""
+    """Return True if durable state shows this execution has a pending cancellation request.
+
+    A failed status read is logged and returns False so callers never infer
+    cancellation or execution ownership from an unreadable status row.
+    """
     try:
         with session_factory() as session:
             job = AssetGraphRepository(session).get_rebuild_job(job_id)
@@ -1060,7 +1140,7 @@ def _is_job_cancel_requested(
             ObservabilityEvent(
                 event="rebuild_cancellation_status_check_failed",
                 message=f"Failed to check cancellation status for job {job_id}: {type(exc).__name__}",
-                metadata={"job_id": job_id, "error": type(exc).__name__},
+                metadata={"job_id": job_id, "execution_id": execution_id, "error": type(exc).__name__},
             ),
         )
         return False
@@ -1086,7 +1166,11 @@ def _handle_rebuild_failure(
         if is_cancelled:
             if cancel_event is not None:
                 cancel_event.set()
-            _finalize_cancellation_safe(session_factory, job_id, execution_id)
+            finalized = _finalize_cancellation_safe(session_factory, job_id, execution_id)
+            if not finalized:
+                raise GraphPersistenceSaveError(
+                    f"Failed to persist durable cancellation for rebuild job {job_id}."
+                ) from exc
             if not isinstance(exc, RebuildCancelledError):
                 raise RebuildCancelledError(f"Rebuild job {job_id} was cancelled before completion.") from exc
         else:
@@ -1102,24 +1186,42 @@ def _handle_rebuild_failure(
     raise exc from None
 
 
-def _finalize_cancellation_safe(session_factory: Callable[[], Session], job_id: str, execution_id: str) -> None:
-    """Attempt to mark a job as cancelled in the database."""
+def _finalize_cancellation_safe(
+    session_factory: Callable[[], Session],
+    job_id: str,
+    execution_id: str,
+) -> bool:
+    """Attempt to mark a job as cancelled in durable persistence.
+
+    Returns:
+        bool: True when durable CANCEL_REQUESTED -> CANCELLED committed, False on failure.
+    """
     try:
         with session_scope(session_factory) as session:
             AssetGraphRepository(session).mark_rebuild_job_cancelled(job_id, execution_id=execution_id)
-        record_rebuild_state_transition("cancel_requested", "cancelled")
-        record_rebuild_cancelled()
-        update_rebuild_state_metric("cancelled")
     except Exception as final_exc:
         log_event(
             logger,
             logging.ERROR,
             ObservabilityEvent(
                 event="rebuild_cancellation_finalization_failed",
-                message=f"Failed to finalize cancellation for job {job_id}: {type(final_exc).__name__}",
-                metadata={"error": type(final_exc).__name__},
+                message=(
+                    f"Failed to finalize cancellation for job {job_id}: {type(final_exc).__name__}; "
+                    "durable row remains recoverable in cancel_requested"
+                ),
+                metadata={
+                    "job_id": job_id,
+                    "execution_id": execution_id,
+                    "error": type(final_exc).__name__,
+                },
             ),
         )
+        return False
+
+    record_rebuild_state_transition("cancel_requested", "cancelled")
+    record_rebuild_cancelled()
+    update_rebuild_state_metric("cancelled")
+    return True
 
 
 def _verify_execution_state(lock_lost: threading.Event, cancel_event: threading.Event, stage: str) -> None:

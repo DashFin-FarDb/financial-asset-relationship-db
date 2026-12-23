@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi import HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from api.auth import User
@@ -51,6 +52,15 @@ def _dummy_settings(db_url: str) -> GraphLifecycleSettings:
         rebuild_lock_ttl_seconds=60,
         database_url=db_url,
     )
+
+
+async def _wait_for_thread_event(event: threading.Event, *, timeout: float = 5.0) -> None:
+    """Wait for a threading.Event with a bounded monotonic deadline."""
+    loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + timeout
+    remaining = max(0.01, deadline - time.monotonic())
+    signaled = await asyncio.wait_for(loop.run_in_executor(None, event.wait, remaining), timeout=remaining + 1.0)
+    assert signaled, f"Timed out after {timeout}s waiting for worker synchronization event"
 
 
 def test_publication_race_with_cancel_requested_finalizes_cancelled_and_maps_409(
@@ -209,7 +219,10 @@ def test_finalize_cancellation_safe_emits_metrics_only_after_commit(
 
     monkeypatch.setattr(graph_admin, "session_scope", failing_commit_scope)
     with patch.object(graph_admin, "AssetGraphRepository") as mock_repo_cls:
-        graph_admin._finalize_cancellation_safe(MagicMock(), "job-1", "exec-1")  # pylint: disable=protected-access
+        finalized = graph_admin._finalize_cancellation_safe(  # pylint: disable=protected-access
+            MagicMock(), "job-1", "exec-1"
+        )
+        assert finalized is False
         mock_repo_cls.return_value.mark_rebuild_job_cancelled.assert_called_once_with("job-1", execution_id="exec-1")
 
     transition_mock.assert_not_called()
@@ -222,7 +235,10 @@ def test_finalize_cancellation_safe_emits_metrics_only_after_commit(
 
     monkeypatch.setattr(graph_admin, "session_scope", succeeding_commit_scope)
     with patch.object(graph_admin, "AssetGraphRepository"):
-        graph_admin._finalize_cancellation_safe(MagicMock(), "job-1", "exec-1")  # pylint: disable=protected-access
+        finalized = graph_admin._finalize_cancellation_safe(  # pylint: disable=protected-access
+            MagicMock(), "job-1", "exec-1"
+        )
+        assert finalized is True
 
     transition_mock.assert_called_once_with("cancel_requested", "cancelled")
     cancelled_mock.assert_called_once_with()
@@ -333,7 +349,7 @@ async def test_execute_rebuild_propagates_asyncio_cancelled_error_without_corrup
                     tracking_state={"audit_logged": False},
                 )
             )
-            await loop.run_in_executor(None, thread_reached.wait)
+            await _wait_for_thread_event(thread_reached)
             task.cancel()
 
             with pytest.raises(asyncio.CancelledError):
@@ -407,7 +423,7 @@ async def test_rebuild_graph_preserves_idempotency_ownership_on_task_cancel_and_
                 idempotency_key=idem_key,
             )
         )
-        await loop.run_in_executor(None, thread_reached.wait)
+        await _wait_for_thread_event(thread_reached)
         assert worker_calls == 1
 
         # Cancel Request 1's HTTP task while the shielded worker is still running.
@@ -500,7 +516,7 @@ async def test_rebuild_graph_aborts_idempotency_key_when_shielded_worker_fails_a
                 idempotency_key=idem_key,
             )
         )
-        await loop.run_in_executor(None, thread_reached.wait)
+        await _wait_for_thread_event(thread_reached)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -584,4 +600,304 @@ async def test_rebuild_graph_aborts_idempotency_key_when_cancelled_before_worker
         graph_admin.rebuild_idempotency_store.abort(scope="/api/graph/rebuild", actor="tenant-a:admin", key=idem_key)
     finally:
         graph_admin.rebuild_idempotency_store.clear()
+        reset_graph()
+
+
+async def test_rebuild_graph_normal_success_completes_idempotency_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normal shielded-worker success must invoke rebuild_idempotency_store.complete() exactly once."""
+    expected_response = graph_admin.GraphRebuildResponse(
+        status="persisted",
+        source="cache",
+        asset_count=4,
+        relationship_count=3,
+        regulatory_event_count=0,
+    )
+    worker_calls = 0
+
+    def sync_rebuild(*_args, **_kwargs):
+        nonlocal worker_calls
+        worker_calls += 1
+        return expected_response
+
+    monkeypatch.setattr(graph_admin, "_perform_rebuild_and_persist_sync", sync_rebuild)
+
+    orig_complete = graph_admin.rebuild_idempotency_store.complete
+    complete_calls = 0
+
+    def counting_complete(*args, **kwargs):
+        nonlocal complete_calls
+        complete_calls += 1
+        return orig_complete(*args, **kwargs)
+
+    monkeypatch.setattr(graph_admin.rebuild_idempotency_store, "complete", counting_complete)
+    graph_admin.rebuild_idempotency_store.clear()
+    reset_graph()
+    set_graph(create_sample_database())
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+    idem_key = "single-owner-success-key-1"
+
+    try:
+        response = await graph_admin.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key=idem_key,
+        )
+        assert response == expected_response
+        assert worker_calls == 1
+        assert complete_calls == 1
+        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+        assert get_runtime_lifecycle_state() == GraphRuntimeLifecycleState.READY
+
+        replayed = await graph_admin.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key=idem_key,
+        )
+        assert replayed == expected_response
+        assert worker_calls == 1
+        assert complete_calls == 1
+    finally:
+        graph_admin.rebuild_idempotency_store.clear()
+        graph_admin.shutdown_rebuild_executor_sync()
+        reset_graph()
+
+
+async def test_rebuild_graph_complete_callback_failure_does_not_strand_rebuilding_or_lose_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A RuntimeError in idempotency complete_cb must log, preserve the durable response, and transition to READY."""
+    expected_response = graph_admin.GraphRebuildResponse(
+        status="persisted",
+        source="cache",
+        asset_count=6,
+        relationship_count=5,
+        regulatory_event_count=2,
+    )
+
+    monkeypatch.setattr(graph_admin, "_perform_rebuild_and_persist_sync", lambda *_a, **_kw: expected_response)
+    monkeypatch.setattr(
+        graph_admin.rebuild_idempotency_store,
+        "complete",
+        MagicMock(side_effect=RuntimeError("idempotency store complete failed")),
+    )
+    graph_admin.rebuild_idempotency_store.clear()
+    reset_graph()
+    set_graph(create_sample_database())
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="api.routers.graph_admin"):
+            response = await graph_admin.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key="complete-cb-failure-key-1",
+            )
+
+        assert response == expected_response
+        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+        assert get_runtime_lifecycle_state() == GraphRuntimeLifecycleState.READY
+        assert any("Idempotency complete callback failed" in rec.getMessage() for rec in caplog.records)
+    finally:
+        graph_admin.rebuild_idempotency_store.clear()
+        graph_admin.shutdown_rebuild_executor_sync()
+        reset_graph()
+
+
+async def test_rebuild_graph_abort_callback_failure_does_not_strand_rebuilding_or_mask_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A RuntimeError in idempotency abort_cb must log, preserve the rebuild error, and transition out of REBUILDING."""
+
+    def failing_sync_rebuild(*_args, **_kwargs):
+        raise RebuildCancelledError("worker cancelled durably")
+
+    monkeypatch.setattr(graph_admin, "_perform_rebuild_and_persist_sync", failing_sync_rebuild)
+    monkeypatch.setattr(
+        graph_admin.rebuild_idempotency_store,
+        "abort",
+        MagicMock(side_effect=RuntimeError("idempotency store abort failed")),
+    )
+    graph_admin.rebuild_idempotency_store.clear()
+    reset_graph()
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="api.routers.graph_admin"):
+            with pytest.raises(HTTPException) as exc_info:
+                await graph_admin.rebuild_graph(
+                    current_user=user,
+                    tenant_ctx=tenant,
+                    idempotency_key="abort-cb-failure-key-1",
+                )
+
+        assert exc_info.value.status_code == status.HTTP_409_CONFLICT
+        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+        assert get_runtime_lifecycle_state() != GraphRuntimeLifecycleState.REBUILDING
+        assert any("Idempotency abort callback failed" in rec.getMessage() for rec in caplog.records)
+    finally:
+        graph_admin.rebuild_idempotency_store.clear()
+        graph_admin.shutdown_rebuild_executor_sync()
+        reset_graph()
+
+
+def test_is_job_cancel_requested_db_read_failure_does_not_infer_cancellation_or_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed DB status read must return False, log the error, and never infer cancellation or ownership."""
+
+    def failing_session_factory():
+        raise OperationalError("SELECT rebuild_jobs", {}, Exception("database locked"))
+
+    with caplog.at_level(logging.WARNING, logger="api.routers.graph_admin"):
+        result = graph_admin._is_job_cancel_requested(  # pylint: disable=protected-access
+            failing_session_factory,
+            "job-read-fail-1",
+            "exec-read-fail-1",
+        )
+
+    assert result is False
+    assert any(getattr(rec, "event", None) == "rebuild_cancellation_status_check_failed" for rec in caplog.records)
+
+    # Checkpoint callback must also not set cancel_event when status check fails.
+    monkeypatch.setattr(
+        graph_admin,
+        "_update_job_checkpoint_safe",
+        MagicMock(side_effect=RuntimeError("checkpoint write failed")),
+    )
+    lock_lost = threading.Event()
+    cancel_event = threading.Event()
+    on_checkpoint = graph_admin._create_on_checkpoint_callback(  # pylint: disable=protected-access
+        failing_session_factory,
+        "job-read-fail-1",
+        "exec-read-fail-1",
+        lock_lost,
+        cancel_event,
+    )
+    before_failures = graph_admin.REBUILD_CHECKPOINTS_TOTAL.labels(status="failure")._value.get()
+    on_checkpoint({"processed_count": 10})
+    after_failures = graph_admin.REBUILD_CHECKPOINTS_TOTAL.labels(status="failure")._value.get()
+
+    assert not cancel_event.is_set()
+    assert after_failures == before_failures + 1
+
+    # _handle_rebuild_failure must not call _finalize_cancellation_safe when status read fails.
+    finalize_cancel_mock = MagicMock()
+    finalize_failure_mock = MagicMock()
+    monkeypatch.setattr(graph_admin, "_finalize_cancellation_safe", finalize_cancel_mock)
+    monkeypatch.setattr(graph_admin, "_finalize_rebuild_failure", finalize_failure_mock)
+
+    with pytest.raises(RuntimeError, match="ordinary worker error"):
+        graph_admin._handle_rebuild_failure(  # pylint: disable=protected-access
+            session_factory=failing_session_factory,
+            job_id="job-read-fail-1",
+            execution_id="exec-read-fail-1",
+            exc=RuntimeError("ordinary worker error"),
+            job_started_at=time.perf_counter(),
+            success_persisted=False,
+            source=None,
+            cancel_event=threading.Event(),
+        )
+
+    finalize_cancel_mock.assert_not_called()
+    finalize_failure_mock.assert_called_once()
+
+
+async def test_failed_cancellation_finalization_does_not_falsely_report_cancelled_or_strand_rebuilding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When durable CANCEL_REQUESTED -> CANCELLED fails, do not increment cancel metrics, return 409, or strand."""
+    db_url, session_factory = _make_session_factory(tmp_path, "cancel_finalize_fail.db")
+    execution_id = "exec-cancel-fin-fail-1"
+
+    with session_scope(session_factory) as session:
+        repo = AssetGraphRepository(session)
+        job_id = repo.create_rebuild_job(requested_by="admin")
+        repo.mark_rebuild_job_running(job_id, execution_id=execution_id)
+
+    transition_mock = MagicMock()
+    cancelled_mock = MagicMock()
+    state_metric_mock = MagicMock()
+    monkeypatch.setattr(graph_admin, "record_rebuild_state_transition", transition_mock)
+    monkeypatch.setattr(graph_admin, "record_rebuild_cancelled", cancelled_mock)
+    monkeypatch.setattr(graph_admin, "update_rebuild_state_metric", state_metric_mock)
+
+    def cancel_then_raise(*_args, **_kwargs):
+        with session_scope(session_factory) as cancel_session:
+            AssetGraphRepository(cancel_session).mark_rebuild_job_cancel_requested(
+                job_id,
+                expected_execution_id=execution_id,
+            )
+        raise RebuildCancelledError("cooperative cancel observed")
+
+    monkeypatch.setattr(graph_admin, "build_rebuild_graph", cancel_then_raise)
+    monkeypatch.setattr(
+        AssetGraphRepository,
+        "mark_rebuild_job_cancelled",
+        MagicMock(side_effect=OperationalError("UPDATE rebuild_jobs", {}, Exception("disk io error"))),
+    )
+
+    def sync_rebuild_via_pipeline(*_args, **_kwargs):
+        return graph_admin._run_rebuild_pipeline(  # pylint: disable=protected-access
+            session_factory=session_factory,
+            settings=_dummy_settings(db_url),
+            _resolved_url=db_url,
+            job_id=job_id,
+            execution_id=execution_id,
+            job_started_at=time.perf_counter(),
+            lock_lost=threading.Event(),
+            cancel_event=threading.Event(),
+        )
+
+    monkeypatch.setattr(graph_admin, "_perform_rebuild_and_persist_sync", sync_rebuild_via_pipeline)
+    graph_admin.rebuild_idempotency_store.clear()
+    reset_graph()
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+
+    try:
+        with caplog.at_level(logging.ERROR, logger="api.routers.graph_admin"):
+            with pytest.raises(HTTPException) as exc_info:
+                await graph_admin.rebuild_graph(
+                    current_user=user,
+                    tenant_ctx=tenant,
+                    idempotency_key="cancel-finalize-fail-key-1",
+                )
+
+        # Must NOT falsely report 409 durable cancellation.
+        assert exc_info.value.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        assert "Failed to persist durable cancellation" in str(exc_info.value.detail)
+
+        # Cancellation metrics must NOT be falsely incremented.
+        transition_mock.assert_not_called()
+        cancelled_mock.assert_not_called()
+        state_metric_mock.assert_not_called()
+
+        # Failure must be logged clearly and runtime must NOT strand in REBUILDING.
+        assert any(getattr(rec, "event", None) == "rebuild_cancellation_finalization_failed" for rec in caplog.records)
+        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+        assert get_runtime_lifecycle_state() != GraphRuntimeLifecycleState.REBUILDING
+
+        # Durable DB row remains in CANCEL_REQUESTED so recovery can finalize it.
+        with session_factory() as verify_session:
+            job = AssetGraphRepository(verify_session).get_rebuild_job(job_id)
+            assert job is not None
+            assert job.status == RebuildJobStatus.CANCEL_REQUESTED
+            assert job.completed_at is None
+    finally:
+        graph_admin.rebuild_idempotency_store.clear()
+        graph_admin.shutdown_rebuild_executor_sync()
         reset_graph()
