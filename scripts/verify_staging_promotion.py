@@ -38,8 +38,8 @@ _TARGET_BASE_URL_PATTERN = re.compile(
     r"(?:\*\*Target base URL:\*\*|target_base_url\s*:)\s*`?([^\s`|]+)`?",
     re.IGNORECASE,
 )
-_GITHUB_RUN_OR_ARTIFACT_URL_PATTERN = re.compile(
-    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:actions/runs/\d+|suites/\d+/artifacts/\d+|actions/runs/\d+/artifacts/\d+)",
+_GITHUB_RUN_URL_WITH_ID_PATTERN = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/actions/runs/(\d+)",
     re.IGNORECASE,
 )
 
@@ -563,10 +563,11 @@ def _check_target_url_and_repo(
     url_val: str | None,
     expected_base_url: str | None,
     expected_repository: str | None,
+    expected_run_id: str | None,
     need_url: bool,
     missing: List[str],
 ) -> str | None:
-    """Validate canonical target_base_url and repository-scoped workflow/artifact URLs."""
+    """Validate canonical target_base_url and controller-expected repository/run provenance."""
     normalized_url = _normalize_target_base_url(url_val) if url_val is not None else None
     normalized_expected = _normalize_target_base_url(expected_base_url) if expected_base_url is not None else None
     if expected_base_url is not None and normalized_expected is None:
@@ -583,17 +584,26 @@ def _check_target_url_and_repo(
             f"Target identity: target_base_url {normalized_url} does not match expected {normalized_expected}"
         )
 
+    run_matches = list(_GITHUB_RUN_URL_WITH_ID_PATTERN.finditer(content_raw))
     if expected_repository is not None:
         expected_repo_lower = expected_repository.strip().lower()
-        found_repos = {m.group(1).lower() for m in _GITHUB_RUN_OR_ARTIFACT_URL_PATTERN.finditer(content_raw)}
+        found_repos = {m.group(1).lower() for m in run_matches}
         if not found_repos:
-            missing.append(
-                f"Target identity: no GitHub workflow run/artifact URL found for repository {expected_repository}"
-            )
+            missing.append(f"Target identity: no GitHub workflow run URL found for repository {expected_repository}")
         elif found_repos != {expected_repo_lower}:
             missing.append(
                 f"Target identity: workflow/artifact URLs must reference only repository {expected_repository}"
             )
+    if expected_run_id is not None:
+        clean_run_id = expected_run_id.strip()
+        if not clean_run_id.isdigit():
+            missing.append("Target identity: expected_run_id must be numeric")
+        else:
+            found_run_ids = {m.group(2) for m in run_matches}
+            if clean_run_id not in found_run_ids:
+                missing.append(
+                    f"Target identity: workflow run URL does not match controller-expected run id {clean_run_id}"
+                )
     return normalized_url
 
 
@@ -629,9 +639,24 @@ def check_target_identity(
     expected_environment: str | None = None,
     expected_base_url: str | None = None,
     expected_repository: str | None = None,
+    expected_run_id: str | None = None,
     require_explicit: bool = False,
 ) -> None:
-    """Verify release-evidence target identity (commit SHA, environment, base URL, repository)."""
+    """Verify claimed report identity against controller-supplied expected target provenance.
+
+    When ``require_explicit=True``, independent controller-supplied ``expected_commit``,
+    ``expected_environment``, and ``expected_base_url`` are mandatory so the verifier
+    never accepts merely self-consistent strings inside the evidence file. Static Markdown
+    verification proves provenance consistency against controller-supplied expectations;
+    live artifact/runtime cryptographic authenticity remains separately controlled.
+    """
+    if require_explicit and (expected_commit is None or expected_environment is None or expected_base_url is None):
+        missing.append(
+            "Target identity: controller-supplied expected_commit, expected_environment, and "
+            "expected_base_url are required when require_target_identity is enabled"
+        )
+        return
+
     commit_val = _extract_single_marker(content_raw, _TARGET_COMMIT_PATTERN, "target_commit_sha", missing)
     env_val = _extract_single_marker(content_raw, _TARGET_ENV_PATTERN, "target_environment", missing)
     url_val = _extract_single_marker(content_raw, _TARGET_BASE_URL_PATTERN, "target_base_url", missing)
@@ -650,6 +675,7 @@ def check_target_identity(
         url_val,
         expected_base_url,
         expected_repository,
+        expected_run_id,
         require_explicit or expected_base_url is not None,
         missing,
     )
@@ -673,6 +699,7 @@ def verify_staging_promotion(
     expected_environment: str | None = None,
     expected_base_url: str | None = None,
     expected_repository: str | None = None,
+    expected_run_id: str | None = None,
     require_target_identity: bool = False,
 ) -> None:
     """Verify baseline items in a staging promotion evidence file."""
@@ -714,6 +741,7 @@ def verify_staging_promotion(
         expected_environment=expected_environment,
         expected_base_url=expected_base_url,
         expected_repository=expected_repository,
+        expected_run_id=expected_run_id,
         require_explicit=require_target_identity,
     )
 
@@ -753,10 +781,11 @@ if __name__ == "__main__":
     parser.add_argument("--expected-environment", default=None, help="Expected target environment name.")
     parser.add_argument("--expected-base-url", default=None, help="Expected canonical target base URL.")
     parser.add_argument("--expected-repository", default=None, help="Expected GitHub owner/repo for run URLs.")
+    parser.add_argument("--expected-run-id", default=None, help="Controller-supplied expected GitHub Actions run id.")
     parser.add_argument(
         "--require-target-identity",
         action="store_true",
-        help="Require explicit target_commit_sha, target_environment, and target_base_url markers.",
+        help="Require controller-supplied expected_commit/environment/base_url matching the evidence packet.",
     )
     args = parser.parse_args()
 
@@ -769,5 +798,6 @@ if __name__ == "__main__":
         expected_environment=args.expected_environment,
         expected_base_url=args.expected_base_url,
         expected_repository=args.expected_repository,
+        expected_run_id=args.expected_run_id,
         require_target_identity=args.require_target_identity,
     )

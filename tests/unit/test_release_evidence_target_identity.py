@@ -83,9 +83,30 @@ def test_target_identity_matches_exact_commit_env_url_and_repo(tmp_path: Path) -
                 expected_environment="staging",
                 expected_base_url="https://staging.example.test:443",
                 expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+                expected_run_id="12345678",
                 require_target_identity=True,
             )
     assert exc.value.code == 0
+
+
+def test_require_target_identity_rejects_self_consistent_report_without_controller_expectations() -> None:
+    """Self-consistent claims inside a report must fail when controller expectations are omitted."""
+    missing: list[str] = []
+    check_target_identity(_build_evidence(), missing, require_explicit=True)
+    assert any("controller-supplied expected_commit" in item for item in missing)
+
+    missing_run: list[str] = []
+    check_target_identity(
+        _build_evidence(),
+        missing_run,
+        expected_commit=_VALID_SHA,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="99999999",
+        require_explicit=True,
+    )
+    assert any("controller-expected run id 99999999" in item for item in missing_run)
 
 
 def test_target_identity_rejects_short_sha_mismatches_and_foreign_repo() -> None:
