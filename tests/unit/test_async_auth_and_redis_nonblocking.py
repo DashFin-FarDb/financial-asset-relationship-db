@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Coroutine
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock
 
+import anyio
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException, Request, status
@@ -438,3 +440,121 @@ async def test_ingestion_batch_and_stream_offload_tenant_authority_resolution(mo
     assert stream_status == status.HTTP_403_FORBIDDEN
     assert stream_ticks >= _MIN_EXPECTED_TICKS
     assert stream_gap < _MAX_ALLOWED_GAP_SECONDS
+
+
+async def _wait_for_thread_event(event: threading.Event, timeout_s: float = 2.0) -> None:
+    """Poll a ``threading.Event`` without blocking the event loop."""
+    deadline = time.monotonic() + timeout_s
+    while not event.is_set():
+        assert time.monotonic() < deadline, "Timed out waiting for worker thread to enter blocking section"
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_cancellation_during_offloaded_lookup_keeps_loop_live(monkeypatch) -> None:
+    """Cancelling ``get_current_user`` during offloaded DB I/O must not hang the event loop."""
+    auth._TOKEN_REVOCATION_STORE.clear()
+    token = auth.create_access_token({"sub": "alice", "tenant_id": _TENANT_ID})
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_get_user(username: str) -> UserInDB:
+        entered.set()
+        release.wait(timeout=2.0)
+        return _make_user(username)
+
+    monkeypatch.setattr(auth, "get_user", _blocking_get_user)
+
+    task = asyncio.create_task(auth.get_current_user(token=token, request=None))
+    try:
+        await _wait_for_thread_event(entered)
+        task.cancel()
+
+        # Event loop must stay responsive for concurrent coroutines while the cancelled worker finishes.
+        concurrent_result, ticks, max_gap = await _measure_event_loop_liveness(asyncio.sleep(0.06, result="alive"))
+        assert concurrent_result == "alive"
+        assert ticks >= 2
+        assert max_gap < _MAX_ALLOWED_GAP_SECONDS
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_tenant_quota_middleware_cancellation_releases_slots_and_preserves_liveness(monkeypatch) -> None:
+    """Cancelling an in-flight quota check must release Semaphore slots and keep the event loop live."""
+    auth._TOKEN_REVOCATION_STORE.clear()
+    entered = threading.Event()
+    release = threading.Event()
+    should_block = True
+
+    class _CancellableQuotaStore:
+        def check(self, _tenant: str, _limit: int) -> QuotaDecision:
+            if should_block:
+                entered.set()
+                release.wait(timeout=2.0)
+            return QuotaDecision(True, 0)
+
+        def admit(self, _tenant: str, _limit: int) -> QuotaDecision:
+            return QuotaDecision(True, 0)
+
+        def rejected_account(self, _tenant: str, _actor: str) -> int | None:
+            return None
+
+        def reject_account(self, _tenant: str, _actor: str, _status: int) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(
+        tenant_quota_module,
+        "resolve_institutional_identity",
+        lambda _req, _limits: InstitutionalIdentity(actor="alice", tenant=_TENANT_ID, jti="jti-cancel"),
+    )
+    monkeypatch.setattr(auth, "get_user", lambda username: _make_user(username))
+
+    settings = Settings(
+        tenant_quota_enabled=True,
+        tenant_quota_redis_url="redis://127.0.0.1:6379/15",
+        tenant_quota_limits={_TENANT_ID: 50},
+    )
+
+    async def _noop_app(_scope, _receive, _send) -> None:
+        return None
+
+    middleware = TenantQuotaMiddleware(_noop_app, settings=settings, store=_CancellableQuotaStore())
+    # Bound both semaphores to 1 so any slot leak deterministically causes HTTP 503 on the next request.
+    middleware.account_slots = anyio.Semaphore(1)
+    middleware.quota_slots = anyio.Semaphore(1)
+
+    req_one = _make_request("/api/assets", headers=[(b"authorization", b"Bearer dummy-token")])
+    task = asyncio.create_task(middleware._admission_response(req_one))
+    try:
+        await _wait_for_thread_event(entered)
+        assert middleware.quota_slots.value == 0
+        task.cancel()
+
+        # Event loop remains responsive while the cancelled worker thread unwinds.
+        concurrent_result, ticks, max_gap = await _measure_event_loop_liveness(asyncio.sleep(0.06, result="alive"))
+        assert concurrent_result == "alive"
+        assert ticks >= 2
+        assert max_gap < _MAX_ALLOWED_GAP_SECONDS
+    finally:
+        release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert middleware.account_slots.value == 1
+    assert middleware.quota_slots.value == 1
+
+    # Subsequent admission request must succeed without hitting 503 capacity exhaustion.
+    should_block = False
+    req_two = _make_request("/api/assets", headers=[(b"authorization", b"Bearer dummy-token")])
+    response = await middleware._admission_response(req_two)
+    assert response is None
+    assert middleware.account_slots.value == 1
+    assert middleware.quota_slots.value == 1
