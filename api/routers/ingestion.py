@@ -607,7 +607,8 @@ async def ingest_json_batch(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope = await asyncio.to_thread(
+        resolve_tenant_private_authority,
         principal,
         classification_source=f"api:ingestion:batch:{safe_source}",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
@@ -723,7 +724,8 @@ async def ingest_ndjson_packet_stream(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    authority_scope = resolve_tenant_private_authority(
+    authority_scope = await asyncio.to_thread(
+        resolve_tenant_private_authority,
         principal,
         classification_source=f"api:ingestion:stream:{safe_source}",
         x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
@@ -891,7 +893,12 @@ async def ingest_websocket_packets(
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 
-    initial_scope = _authenticate_websocket_proposer(websocket, settings, source_id=safe_source)
+    initial_scope = await asyncio.to_thread(
+        _authenticate_websocket_proposer,
+        websocket,
+        settings,
+        source_id=safe_source,
+    )
     if initial_scope is None:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return

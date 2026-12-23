@@ -92,12 +92,14 @@ class InstitutionalIPLimitMiddleware(SlowAPIMiddleware):
         handler = _route_handler(request)
         if _should_exempt(limiter, handler):
             return await call_next(request)
-        error_response, inject_headers = sync_check_limits(limiter, request, handler, request.app)
+        error_response, inject_headers = await to_thread.run_sync(
+            sync_check_limits, limiter, request, handler, request.app
+        )
         if error_response is not None:
             return error_response
         response = await call_next(request)
         if inject_headers:
-            response = limiter._inject_headers(response, request.state.view_rate_limit)
+            response = await to_thread.run_sync(limiter._inject_headers, response, request.state.view_rate_limit)
         return response
 
 
@@ -139,14 +141,14 @@ class TenantQuotaMiddleware:
         except HTTPException as exc:
             response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
         if response is not None:
-            response = self._limit_failure(request, response)
+            response = await self._limit_failure(request, response)
             response.headers["Cache-Control"] = "no-store"
             await response(scope, receive, send)
             return
         await self.app(scope, receive, send)
 
     @staticmethod
-    def _limit_failure(request: Request, response: Response) -> Response:
+    async def _limit_failure(request: Request, response: Response) -> Response:
         """Charge early failures to the IP budget while preserving tenant exhaustion."""
         if response.status_code == 429:
             return response
@@ -154,11 +156,11 @@ class TenantQuotaMiddleware:
         limiter = request.app.state.limiter
         if not limiter.enabled or _should_exempt(limiter, handler):
             return response
-        limited, inject_headers = sync_check_limits(limiter, request, handler, request.app)
+        limited, inject_headers = await to_thread.run_sync(sync_check_limits, limiter, request, handler, request.app)
         if limited is not None:
             return limited
         if inject_headers:
-            response = limiter._inject_headers(response, request.state.view_rate_limit)
+            response = await to_thread.run_sync(limiter._inject_headers, response, request.state.view_rate_limit)
         return response
 
     async def _run_isolated(self, slots: Semaphore, threads: CapacityLimiter, function, *args):
@@ -225,7 +227,11 @@ class TenantQuotaMiddleware:
 
     async def _admission_response(self, request: Request) -> Response | None:
         """Reject exhausted capacity early and charge only an active verified account."""
-        identity = resolve_institutional_identity(request, self.limits)
+        if not request.headers.getlist("authorization"):
+            return None
+        identity = await self._run_isolated(
+            self.account_slots, self.account_threads, resolve_institutional_identity, request, self.limits
+        )
         if identity is None:
             return None
         rejected = await self._store_operation("rejected_account", identity.tenant, identity.actor)

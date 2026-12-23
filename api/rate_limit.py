@@ -9,12 +9,17 @@ Provides:
 
 from __future__ import annotations
 
+import functools
+import inspect
 import ipaddress
 import logging
 import os
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import Request
+from anyio import to_thread
+from fastapi import Request, Response
 
 # pylint: disable=import-error
 from slowapi import Limiter  # type: ignore[import-not-found]
@@ -156,6 +161,68 @@ def resolve_default_rate_limits() -> list[str]:
     return [limit.strip() for limit in raw.split(";") if limit.strip()]
 
 
+class NonBlockingLimiter(Limiter):
+    """SlowAPI Limiter that offloads storage I/O on async routes to a worker thread."""
+
+    def limit(
+        self,
+        limit_value: Any,
+        key_func: Callable[..., str] | None = None,
+        per_method: bool = False,
+        methods: list[str] | None = None,
+        error_message: str | None = None,
+        exempt_when: Callable[..., bool] | None = None,
+        cost: int | Callable[..., int] = 1,
+        override_defaults: bool = True,
+    ) -> Callable[..., Any]:
+        """Wrap async route handlers so Redis/storage limit checks never block the event loop."""
+        base_decorator = super().limit(
+            limit_value,
+            key_func=key_func,
+            per_method=per_method,
+            methods=methods,
+            error_message=error_message,
+            exempt_when=exempt_when,
+            cost=cost,
+            override_defaults=override_defaults,
+        )
+
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            wrapped = base_decorator(func)
+            if not inspect.iscoroutinefunction(func):
+                return wrapped
+
+            sig = inspect.signature(func)
+            request_idx = 0
+            for idx, parameter in enumerate(sig.parameters.values()):
+                if parameter.name in {"request", "websocket"}:
+                    request_idx = idx
+                    break
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                request = kwargs.get("request", args[request_idx] if len(args) > request_idx else None)
+                if self.enabled:
+                    if not isinstance(request, Request):
+                        raise Exception("parameter `request` must be an instance of starlette.requests.Request")
+                    if self._auto_check and not getattr(request.state, "_rate_limiting_complete", False):
+                        await to_thread.run_sync(self._check_request_limit, request, func, False)
+                        request.state._rate_limiting_complete = True
+                response = await func(*args, **kwargs)
+                if self.enabled and isinstance(request, Request):
+                    target_response = response if isinstance(response, Response) else kwargs.get("response")
+                    view_rate_limit = getattr(request.state, "view_rate_limit", None)
+                    if self._headers_enabled:
+                        await to_thread.run_sync(self._inject_headers, target_response, view_rate_limit)
+                    else:
+                        self._inject_headers(target_response, view_rate_limit)
+                return response
+
+            return async_wrapper
+
+        return decorator
+
+
 def build_limiter(
     *,
     default_limits: list[str] | None = None,
@@ -178,7 +245,7 @@ def build_limiter(
                 "Rate limiter is running with in-memory storage in production; "
                 "configure RATE_LIMIT_STORAGE_URI or UPSTASH_REDIS_URL for multi-instance enforcement."
             )
-    return Limiter(
+    return NonBlockingLimiter(
         key_func=get_client_ip,
         default_limits=limits,  # type: ignore[arg-type]
         storage_uri=resolved_storage,
