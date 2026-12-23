@@ -20,7 +20,7 @@ def _validate_record(record: object) -> None:
         or type(record["applies"]) not in (bool, type(None))
     ):
         raise ValueError("Assertion artifact has invalid field values")
-    if record["outcome"] not in set(State) or not all(
+    if not isinstance(record["outcome"], State) or not all(
         isinstance(record[key], str) and record[key].strip()
         for key in ("obligation_id", "rule_version", "assessed_at", "scope_ref", "reason")
     ):

@@ -71,28 +71,40 @@ def test_assertion_artifact_failed_write_can_retry(tmp_path: Path, monkeypatch: 
 
 def test_artifact_parent_sync_failure_is_retryable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A published artifact remains confirmable after a transient directory sync failure."""
+    from src.regulatory_audit import r1_artifact
+
     path = tmp_path / "notice.json"
-    original = os.fsync
+    original = r1_artifact._sync_parent
     calls = 0
 
-    def fail_parent_once(descriptor: int) -> None:
+    def fail_parent_once(target: Path) -> None:
+        """Fail the first post-link parent sync, then delegate to real sync on retry."""
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == 1:
             raise OSError("directory sync failed")
-        original(descriptor)
+        original(target)
 
     with monkeypatch.context() as patch:
-        patch.setattr(os, "fsync", fail_parent_once)
+        patch.setattr(r1_artifact, "_sync_parent", fail_parent_once)
         with pytest.raises(OSError, match="directory sync failed"):
             write_assertion_artifact(RECORD, path)
-    assert path.read_bytes() == CONTENTS
-    assert write_assertion_artifact(RECORD, path) == hashlib.sha256(CONTENTS).hexdigest()
+        assert path.read_bytes() == CONTENTS
+        assert write_assertion_artifact(RECORD, path) == hashlib.sha256(CONTENTS).hexdigest()
+    assert calls == 2
 
 
 @pytest.mark.parametrize(
     "field,value",
-    [("schema_version", 2), ("schema_version", True), ("evidence_refs", "notice"), ("scope_ref", ""), ("applies", 1)],
+    [
+        ("schema_version", 2),
+        ("schema_version", True),
+        ("evidence_refs", "notice"),
+        ("scope_ref", ""),
+        ("applies", 1),
+        ("outcome", []),
+        ("outcome", "invalid"),
+    ],
 )
 def test_artifact_rejects_invalid_values(tmp_path: Path, field: str, value: object) -> None:
     """TypedDict field declarations are checked before publication."""
