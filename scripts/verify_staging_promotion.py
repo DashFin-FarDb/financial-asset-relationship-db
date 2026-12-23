@@ -472,6 +472,11 @@ def check_separation_of_duties(
             )
 
 
+def _is_date_only_iso(raw: str) -> bool:
+    """Return True when ``raw`` is a YYYY-MM-DD date without a time component."""
+    return len(raw.strip()) == 10 and "T" not in raw and " " not in raw
+
+
 def check_evidence_expiry(
     content_raw: str,
     missing: List[str],
@@ -480,7 +485,7 @@ def check_evidence_expiry(
     max_age_days: int = DEFAULT_MAX_EVIDENCE_AGE_DAYS,
     now: datetime | None = None,
 ) -> None:
-    """Enforce evidence packet expiry, future-date rejection, and maximum capture age (H-P3-05)."""
+    """Enforce evidence packet expiry, accurate future-date rejection, and maximum capture age (H-P3-05)."""
     current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
 
     expiry_match = _EXPIRY_DATE_PATTERN.search(content_raw)
@@ -496,18 +501,21 @@ def check_evidence_expiry(
             missing.append(f"Evidence expiry (H-P3-05): evidence packet expired on {expiry_match.group(1)}")
 
     if capture_match is not None:
-        capture_dt = _parse_iso_utc(capture_match.group(1))
+        raw_capture = capture_match.group(1).strip()
+        capture_dt = _parse_iso_utc(raw_capture)
         if capture_dt is None:
             missing.append("Evidence expiry (H-P3-05): unparseable Evidence capture date")
-        elif capture_dt > current_time + timedelta(days=1):
-            missing.append(
-                f"Evidence expiry (H-P3-05): evidence capture date {capture_match.group(1)} is in the future"
+        else:
+            is_future = (
+                capture_dt.date() > current_time.date() if _is_date_only_iso(raw_capture) else capture_dt > current_time
             )
-        elif current_time - capture_dt > timedelta(days=max_age_days):
-            missing.append(
-                f"Evidence expiry (H-P3-05): evidence capture date {capture_match.group(1)} "
-                f"exceeds maximum age of {max_age_days} days"
-            )
+            if is_future:
+                missing.append(f"Evidence expiry (H-P3-05): evidence capture date {raw_capture} is in the future")
+            elif current_time - capture_dt > timedelta(days=max_age_days):
+                missing.append(
+                    f"Evidence expiry (H-P3-05): evidence capture date {raw_capture} "
+                    f"exceeds maximum age of {max_age_days} days"
+                )
 
     if expiry_dt is not None and capture_dt is not None:
         if expiry_dt < capture_dt:
@@ -515,8 +523,11 @@ def check_evidence_expiry(
         elif require_explicit and (expiry_dt - capture_dt) > timedelta(days=max_age_days):
             missing.append(f"Evidence expiry (H-P3-05): expiry window exceeds maximum allowed {max_age_days} days")
 
-    if require_explicit and expiry_match is None and capture_match is None:
-        missing.append("Evidence expiry (H-P3-05): Evidence capture date or evidence_expires_at is required")
+    if require_explicit:
+        if capture_match is None:
+            missing.append("Evidence expiry (H-P3-05): Evidence capture date is required")
+        if expiry_match is None:
+            missing.append("Evidence expiry (H-P3-05): evidence_expires_at / Evidence expiry date is required")
 
 
 def _parse_json_block_unique_keys(block: str) -> tuple[dict[str, object] | None, bool]:

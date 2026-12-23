@@ -25,18 +25,61 @@ on:
         default: ""
 
 jobs:
+  # Secret-free trust-boundary gate: verifies refs/heads/main, pinned
+  # candidate_sha == GITHUB_SHA, and safe subsequent evidence_file before
+  # any production environment secrets are exposed.
   require-main:
-    permissions: {}
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Require main branch
+      - name: Require main branch and validate inputs
         env:
           REF: ${{ github.ref }}
+          CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
+          EVIDENCE_RUN_ID: ${{ github.event.inputs.evidence_run_id }}
+          EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
         run: |
           if [ "$REF" != "refs/heads/main" ]; then
             echo "Error: dispatch from refs/heads/main only."
             echo "Got: $REF"
+            exit 1
+          fi
+          if ! [[ "$CANDIDATE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Error: candidate_sha must be a full 40-character hexadecimal Git commit SHA."
+            exit 1
+          fi
+          if [ "$CANDIDATE_SHA" != "$GITHUB_SHA" ]; then
+            echo "Error: candidate_sha must match the pinned main commit ($GITHUB_SHA)."
+            exit 1
+          fi
+          if ! [[ "$EVIDENCE_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Error: evidence_run_id must be a positive numeric GitHub Actions run ID."
+            exit 1
+          fi
+          if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]; then
+            echo "Error: evidence_run_id must be the evidence-producing run, not this promotion run."
+            exit 1
+          fi
+          if [ -z "$EVIDENCE_FILE" ] || [[ "$EVIDENCE_FILE" = /* ]] || [[ "$EVIDENCE_FILE" == *".."* ]] || [[ "$EVIDENCE_FILE" == *":"* ]] || ! [[ "$EVIDENCE_FILE" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+            echo "Error: evidence_file must be a clean repository-relative path."
+            exit 1
+          fi
+
+      - name: Checkout trusted promotion controller
+        # v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify evidence record exists on trusted main checkout
+        env:
+          EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
+        run: |
+          if [ ! -f "$EVIDENCE_FILE" ]; then
+            echo "Error: evidence_file does not exist on the trusted main checkout."
             exit 1
           fi
 
@@ -76,30 +119,18 @@ jobs:
             --only-binary ":all:" \
             "psycopg2-binary==2.9.12"
 
-      - name: Verify Production Baseline and Database Authorization
-        id: db_authz
+      # Credential segregation: evidence verification accesses only the
+      # protected target origin secret (no database credentials).
+      # Note: authenticated GitHub actor SoD and live artifact/run authenticity
+      # remain hosted operational gates.
+      - name: Verify Production Evidence Target Identity, SoD, and Expiry
+        id: evidence_verify
         env:
           EVIDENCE_FILE: ${{ github.event.inputs.evidence_file }}
           CANDIDATE_SHA: ${{ github.event.inputs.candidate_sha }}
           EVIDENCE_RUN_ID: ${{ github.event.inputs.evidence_run_id }}
           HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
           BASE_URL_INPUT: ${{ github.event.inputs.base_url }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          ASSET_GRAPH_DATABASE_URL: ${{ secrets.ASSET_GRAPH_DATABASE_URL }}
-          COORDINATION_DATABASE_URL: ${{ secrets.COORDINATION_DATABASE_URL }}
-          POSTGRES_URL: ${{ secrets.POSTGRES_URL }}
-          FARDB_UNTRUSTED_DATABASE_ROLES: >-
-            ${{ secrets.FARDB_UNTRUSTED_DATABASE_ROLES }}
-          FARDB_EXPOSED_DATABASE_SCHEMAS: >-
-            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS }}
-          FARDB_EXPOSED_DATABASE_SCHEMAS_DATABASE: >-
-            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_DATABASE }}
-          FARDB_EXPOSED_DATABASE_SCHEMAS_ASSET_GRAPH: >-
-            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_ASSET_GRAPH }}
-          FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION: >-
-            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION }}
-          FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES: >-
-            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES }}
         run: |
           if [ -z "$HOSTED_READINESS_BASE_URL" ] || [ -z "$CANDIDATE_SHA" ] || [ -z "$EVIDENCE_RUN_ID" ]; then
             echo "Error: candidate_sha, evidence_run_id, and HOSTED_READINESS_BASE_URL are required."
@@ -127,6 +158,27 @@ jobs:
             --expected-base-url "$HOSTED_READINESS_BASE_URL" \
             --expected-repository "$GITHUB_REPOSITORY" \
             --expected-run-id "$EVIDENCE_RUN_ID"
+
+      - name: Verify Database Authorization
+        id: db_authz
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          ASSET_GRAPH_DATABASE_URL: ${{ secrets.ASSET_GRAPH_DATABASE_URL }}
+          COORDINATION_DATABASE_URL: ${{ secrets.COORDINATION_DATABASE_URL }}
+          POSTGRES_URL: ${{ secrets.POSTGRES_URL }}
+          FARDB_UNTRUSTED_DATABASE_ROLES: >-
+            ${{ secrets.FARDB_UNTRUSTED_DATABASE_ROLES }}
+          FARDB_EXPOSED_DATABASE_SCHEMAS: >-
+            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS }}
+          FARDB_EXPOSED_DATABASE_SCHEMAS_DATABASE: >-
+            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_DATABASE }}
+          FARDB_EXPOSED_DATABASE_SCHEMAS_ASSET_GRAPH: >-
+            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_ASSET_GRAPH }}
+          FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION: >-
+            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION }}
+          FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES: >-
+            ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES }}
+        run: |
 
           # Fail closed on missing required boundaries before authz runs.
           # The checker only validates URLs that are present, so an app-only
