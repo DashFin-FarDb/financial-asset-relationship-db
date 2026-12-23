@@ -31,7 +31,7 @@ from api.auth import (
     get_current_active_user,
 )
 from api.graph_lifecycle import reset_graph, set_graph
-from api.tenant_context import DEFAULT_TENANT_ID, TenantContext
+from api.tenant_context import TenantContext, get_tenant_context
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, create_session_factory, init_db
 from src.data.repository import AssetGraphRepository, RebuildFailureDetails, session_scope
@@ -39,7 +39,7 @@ from src.data.sample_data import create_sample_database
 
 pytestmark = pytest.mark.integration
 
-ADMIN_TENANT_CONTEXT = TenantContext(tenant_id=DEFAULT_TENANT_ID, actor_id="admin", isolation_enforced=False)
+ADMIN_TENANT_CONTEXT = TenantContext(tenant_id="tenant-admin-test", actor_id="admin", isolation_enforced=False)
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import sessionmaker
@@ -71,6 +71,11 @@ def _client_with_active_user(
         return User(username=username, disabled=False)
 
     app.dependency_overrides[get_current_active_user] = active_user
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        tenant_id=ADMIN_TENANT_CONTEXT.tenant_id,
+        actor_id=username,
+        isolation_enforced=False,
+    )
 
     set_graph(create_sample_database())
     try:
@@ -139,6 +144,7 @@ def _create_rebuild_jobs(
         job_id = repo.create_rebuild_job(
             requested_by="operator",
             source=source,
+            tenant_id=ADMIN_TENANT_CONTEXT.tenant_id,
         )
         job_ids.append(job_id)
     return job_ids
@@ -296,6 +302,7 @@ def test_rebuild_returns_503_when_operator_authorization_not_configured(
         return User(username="admin", disabled=False)
 
     app.dependency_overrides[get_current_active_user] = active_user
+    app.dependency_overrides[get_tenant_context] = lambda: ADMIN_TENANT_CONTEXT
 
     set_graph(create_sample_database())
     try:
@@ -367,7 +374,7 @@ def test_rebuild_transition_emitters_cover_job_lifecycle(
         )
 
     cancel_job_id, _ = graph_admin._create_and_start_rebuild_job(  # pylint: disable=protected-access
-        session_factory, "admin", "worker", "exec-cancel"
+        session_factory, "admin", "worker", "exec-cancel", tenant_id=ADMIN_TENANT_CONTEXT.tenant_id
     )
 
     @contextlib.contextmanager
