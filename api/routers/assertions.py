@@ -666,7 +666,12 @@ def supersede_assertion(
         settings=settings,
         request=request,
     )
-    enforce_assertion_proposer_rbac(proposer_principal.user, settings, request=request)
+    enforce_assertion_proposer_rbac(
+        proposer_principal.user,
+        settings,
+        request=request,
+        strict=True,
+    )
     determination_scope, proposal_scope = _resolve_supersession_scopes(
         payload,
         determiner_principal=determiner_principal,

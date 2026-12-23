@@ -321,7 +321,7 @@ class TestAssertionCommandTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """All three authenticated assertion command routes fail closed with 403 on cross-tenant requests."""
-        _ = monkeypatch
+        monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a,proposer_b")
         proposer_alpha = _tenant_token("proposer_a", TENANT_ALPHA)
         proposer_beta = _tenant_token("proposer_b", TENANT_BETA)
         reviewer_alpha = _tenant_token("admin", TENANT_ALPHA)
