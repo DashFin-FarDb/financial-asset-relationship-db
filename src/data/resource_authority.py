@@ -262,17 +262,23 @@ def _open_verified_auth_snapshot(config: TenantAuthorityConfig) -> Iterator[tupl
                 elif conn.dialect.name == "sqlite":
                     conn.exec_driver_sql("BEGIN")
                 head = read_latest()
+
+                def _verified_head() -> CustodyHead:
+                    return head
+
                 if config.checkpoint_override is not None:
                     checkpoint, signature = config.checkpoint_override
+                    head_reader = read_latest
                 else:
                     checkpoint, signature = _load_checkpoint_pair(config.custody_journal_dir, head.sequence)
+                    head_reader = _verified_head
                 verify_current_state(
                     conn,
                     checkpoint,
                     signature,
                     public_key=config.custody_public_key,
                     openssl=config.custody_openssl,
-                    read_latest=read_latest,
+                    read_latest=head_reader,
                 )
                 yield conn, head
     except (ResourceAccessDeniedError, TenantAuthorityUnavailableError):

@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import subprocess
-import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
@@ -101,42 +102,41 @@ def state_digest(connection: Connection) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def verify_signature(checkpoint: Checkpoint, signature: bytes, public_key: Path, openssl: Path) -> None:
-    """Verify an Ed25519 signature with an independently pinned public key.
+def _load_ed25519_public_key(public_key: Path) -> Ed25519PublicKey:
+    """Load an Ed25519 PEM public key from a trusted absolute path without caching across changes."""
+    if not public_key.is_absolute() or public_key.is_symlink() or not public_key.is_file():
+        raise TenantIdentityError("checkpoint verification unavailable")
+    try:
+        key_bytes = public_key.read_bytes()
+        loaded = load_pem_public_key(key_bytes)
+    except (OSError, ValueError, TypeError) as exc:
+        raise TenantIdentityError("checkpoint verification unavailable") from exc
+    if not isinstance(loaded, Ed25519PublicKey):
+        raise TenantIdentityError("checkpoint verification unavailable")
+    return loaded
 
-    The executable and key paths must be supplied by the trusted operator
-    boundary. Neither is discovered from a database or request.
+
+def verify_signature(
+    checkpoint: Checkpoint,
+    signature: bytes,
+    public_key: Path,
+    openssl: Path,
+    *,
+    _loaded_key: Ed25519PublicKey | None = None,
+) -> None:
+    """Verify an Ed25519 signature in-process with an independently pinned public key.
+
+    The key path must be supplied by the trusted operator boundary and is never
+    discovered from a database or request. ``openssl`` is retained for call-site
+    compatibility and validated as an absolute path.
     """
     if not public_key.is_absolute() or not openssl.is_absolute() or len(signature) != 64:
         raise TenantIdentityError("invalid checkpoint verifier configuration")
+    key = _loaded_key if _loaded_key is not None else _load_ed25519_public_key(public_key)
     try:
-        with tempfile.TemporaryDirectory(prefix="fardb-checkpoint-") as directory:
-            message = Path(directory) / "message"
-            signed = Path(directory) / "signature"
-            message.write_bytes(checkpoint.bytes())
-            signed.write_bytes(signature)
-            result = subprocess.run(  # nosec B603 - trusted absolute executable, fixed arguments
-                [
-                    str(openssl),
-                    "pkeyutl",
-                    "-verify",
-                    "-pubin",
-                    "-inkey",
-                    str(public_key),
-                    "-rawin",
-                    "-in",
-                    str(message),
-                    "-sigfile",
-                    str(signed),
-                ],
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise TenantIdentityError("checkpoint verification unavailable") from exc
-    if result.returncode != 0:
-        raise TenantIdentityError("invalid checkpoint signature")
+        key.verify(signature, checkpoint.bytes())
+    except InvalidSignature as exc:
+        raise TenantIdentityError("invalid checkpoint signature") from exc
 
 
 def verify_transition(previous: Checkpoint, following: Checkpoint) -> None:
@@ -214,6 +214,9 @@ def read_custody_head(directory: Path, public_key: Path, openssl: Path) -> Custo
     records = sorted(directory.glob("*.checkpoint"))
     if not records:
         raise TenantIdentityError("custody journal empty")
+    if not openssl.is_absolute():
+        raise TenantIdentityError("invalid checkpoint verifier configuration")
+    loaded_key = _load_ed25519_public_key(public_key)
     previous = None
     for sequence, path in enumerate(records, 1):
         signature_path = directory / f"{sequence:020d}.signature"
@@ -239,7 +242,7 @@ def read_custody_head(directory: Path, public_key: Path, openssl: Path) -> Custo
                 raise TenantIdentityError("invalid custody journal")
             if previous is not None:
                 verify_transition(previous, checkpoint)
-            verify_signature(checkpoint, signature, public_key, openssl)
+            verify_signature(checkpoint, signature, public_key, openssl, _loaded_key=loaded_key)
             previous = checkpoint
         except (OSError, ValueError, TypeError) as exc:
             raise TenantIdentityError("invalid custody journal") from exc
