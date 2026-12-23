@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from fastapi import status
+from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -357,14 +357,15 @@ async def test_execute_rebuild_propagates_asyncio_cancelled_error_without_corrup
         reset_graph()
 
 
-async def test_rebuild_graph_aborts_idempotency_key_and_preserves_busy_state_on_task_cancel(
+async def test_rebuild_graph_preserves_idempotency_ownership_on_task_cancel_and_replays_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """POST /api/graph/rebuild task cancellation must abort in-flight idempotency key and keep busy until done."""
+    """Cancelling the HTTP task while the shielded worker runs must retain idempotency ownership and replay result."""
     loop = asyncio.get_running_loop()
     thread_reached = threading.Event()
     release_thread = threading.Event()
     done_logged = asyncio.Event()
+    worker_calls = 0
 
     orig_log_succeeded = graph_admin._log_rebuild_succeeded  # pylint: disable=protected-access
 
@@ -374,16 +375,20 @@ async def test_rebuild_graph_aborts_idempotency_key_and_preserves_busy_state_on_
 
     monkeypatch.setattr(graph_admin, "_log_rebuild_succeeded", track_succeeded)
 
+    expected_response = graph_admin.GraphRebuildResponse(
+        status="persisted",
+        source="cache",
+        asset_count=2,
+        relationship_count=1,
+        regulatory_event_count=0,
+    )
+
     def blocking_sync_rebuild(*_args, **_kwargs):
+        nonlocal worker_calls
+        worker_calls += 1
         thread_reached.set()
         release_thread.wait(timeout=5.0)
-        return graph_admin.GraphRebuildResponse(
-            status="persisted",
-            source="cache",
-            asset_count=2,
-            relationship_count=1,
-            regulatory_event_count=0,
-        )
+        return expected_response
 
     monkeypatch.setattr(graph_admin, "_perform_rebuild_and_persist_sync", blocking_sync_rebuild)
     graph_admin.rebuild_idempotency_store.clear()
@@ -392,6 +397,100 @@ async def test_rebuild_graph_aborts_idempotency_key_and_preserves_busy_state_on_
     user = User(username="admin", disabled=False)
     tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
     idem_key = "cancel-hardening-idem-key-1"
+
+    try:
+        # Request 1 starts the rebuild and enters the shielded worker.
+        task = asyncio.create_task(
+            graph_admin.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key=idem_key,
+            )
+        )
+        await loop.run_in_executor(None, thread_reached.wait)
+        assert worker_calls == 1
+
+        # Cancel Request 1's HTTP task while the shielded worker is still running.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Shielded worker is still active -> runtime remains busy and idempotency key remains in progress.
+        assert graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+
+        # Request 2 with the same Idempotency-Key while worker is still running gets 409 and does NOT start a rebuild.
+        with pytest.raises(HTTPException) as conflict_exc:
+            await graph_admin.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key=idem_key,
+            )
+        assert conflict_exc.value.status_code == status.HTTP_409_CONFLICT
+        assert "already in progress" in str(conflict_exc.value.detail)
+        assert worker_calls == 1
+
+        # Allow the shielded worker to finish.
+        release_thread.set()
+        await asyncio.wait_for(done_logged.wait(), timeout=3.0)
+        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+
+        # Request 3 with the same Idempotency-Key after worker finishes receives Request 1's eventual result.
+        replayed = await graph_admin.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key=idem_key,
+        )
+        assert replayed == expected_response
+        assert worker_calls == 1
+    finally:
+        release_thread.set()
+        graph_admin.rebuild_idempotency_store.clear()
+        graph_admin.shutdown_rebuild_executor_sync()
+        reset_graph()
+
+
+async def test_rebuild_graph_aborts_idempotency_key_when_shielded_worker_fails_after_task_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the shielded worker fails/cancels after HTTP task cancellation, the key is aborted so retries can proceed."""
+    loop = asyncio.get_running_loop()
+    thread_reached = threading.Event()
+    release_thread = threading.Event()
+    failed_logged = asyncio.Event()
+    worker_calls = 0
+
+    orig_log_failed = graph_admin._log_rebuild_failed  # pylint: disable=protected-access
+
+    def track_failed(**kwargs):
+        orig_log_failed(**kwargs)
+        loop.call_soon_threadsafe(failed_logged.set)
+
+    monkeypatch.setattr(graph_admin, "_log_rebuild_failed", track_failed)
+
+    retry_response = graph_admin.GraphRebuildResponse(
+        status="persisted",
+        source="cache",
+        asset_count=5,
+        relationship_count=4,
+        regulatory_event_count=1,
+    )
+
+    def fail_then_succeed(*_args, **_kwargs):
+        nonlocal worker_calls
+        worker_calls += 1
+        if worker_calls == 1:
+            thread_reached.set()
+            release_thread.wait(timeout=5.0)
+            raise RebuildCancelledError("worker cancelled after HTTP client disconnected")
+        return retry_response
+
+    monkeypatch.setattr(graph_admin, "_perform_rebuild_and_persist_sync", fail_then_succeed)
+    graph_admin.rebuild_idempotency_store.clear()
+    reset_graph()
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+    idem_key = "cancel-hardening-idem-key-fail-1"
 
     try:
         task = asyncio.create_task(
@@ -403,14 +502,75 @@ async def test_rebuild_graph_aborts_idempotency_key_and_preserves_busy_state_on_
         )
         await loop.run_in_executor(None, thread_reached.wait)
         task.cancel()
-
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        # Shielded worker is still active -> runtime remains busy (rejecting concurrent rebuilds).
-        assert graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+        # Still in-flight -> retry returns 409.
+        with pytest.raises(HTTPException) as conflict_exc:
+            await graph_admin.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key=idem_key,
+            )
+        assert conflict_exc.value.status_code == status.HTTP_409_CONFLICT
+        assert worker_calls == 1
 
-        # In-flight idempotency entry was aborted cleanly (no stuck in-flight conflict).
+        # Release worker to fail with RebuildCancelledError -> on_done aborts idempotency key.
+        release_thread.set()
+        await asyncio.wait_for(failed_logged.wait(), timeout=3.0)
+        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
+
+        # Retry with the same key can now proceed and succeed.
+        result = await graph_admin.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key=idem_key,
+        )
+        assert result == retry_response
+        assert worker_calls == 2
+    finally:
+        release_thread.set()
+        graph_admin.rebuild_idempotency_store.clear()
+        graph_admin.shutdown_rebuild_executor_sync()
+        reset_graph()
+
+
+async def test_rebuild_graph_aborts_idempotency_key_when_cancelled_before_worker_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation before the shielded worker is launched must abort the idempotency key immediately."""
+    lock_waiting = asyncio.Event()
+
+    class _BlockingLock:
+        async def acquire(self) -> None:
+            lock_waiting.set()
+            await asyncio.Future()
+
+        def release(self) -> None:
+            return None
+
+    monkeypatch.setattr(graph_admin, "_claim_rebuild_or_raise", lambda: _BlockingLock())
+    graph_admin.rebuild_idempotency_store.clear()
+    reset_graph()
+
+    user = User(username="admin", disabled=False)
+    tenant = TenantContext(tenant_id="tenant-a", actor_id="admin", isolation_enforced=True)
+    idem_key = "cancel-before-worker-key-1"
+
+    try:
+        task = asyncio.create_task(
+            graph_admin.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key=idem_key,
+            )
+        )
+        await asyncio.wait_for(lock_waiting.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Key was aborted immediately because no worker was ever launched.
         is_replay, cached = graph_admin.rebuild_idempotency_store.begin(
             scope="/api/graph/rebuild",
             actor="tenant-a:admin",
@@ -422,12 +582,6 @@ async def test_rebuild_graph_aborts_idempotency_key_and_preserves_busy_state_on_
         assert is_replay is False
         assert cached is None
         graph_admin.rebuild_idempotency_store.abort(scope="/api/graph/rebuild", actor="tenant-a:admin", key=idem_key)
-
-        release_thread.set()
-        await asyncio.wait_for(done_logged.wait(), timeout=3.0)
-        assert not graph_admin._REBUILD_RUNTIME.is_busy()  # pylint: disable=protected-access
     finally:
-        release_thread.set()
         graph_admin.rebuild_idempotency_store.clear()
-        graph_admin.shutdown_rebuild_executor_sync()
         reset_graph()

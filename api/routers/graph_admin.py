@@ -624,6 +624,8 @@ async def _execute_rebuild_with_error_handling(
     user_ref: str,
     started_at: float,
     tracking_state: dict[str, bool],
+    on_complete: Callable[[GraphRebuildResponse], None] | None = None,
+    on_abort: Callable[[], None] | None = None,
 ) -> GraphRebuildResponse:
     """Execute rebuild within the worker executor and map expected and unexpected failures."""
     try:
@@ -633,6 +635,8 @@ async def _execute_rebuild_with_error_handling(
             user_ref=user_ref,
             started_at=started_at,
             tracking_state=tracking_state,
+            on_complete=on_complete,
+            on_abort=on_abort,
         )
     except asyncio.CancelledError:
         # The background rebuild future is shielded; its done callback owns mark_idle()
@@ -686,6 +690,43 @@ async def _execute_rebuild_with_error_handling(
         raise _map_rebuild_error(exc) from None
 
 
+def _noop_complete(_response: GraphRebuildResponse) -> None:
+    """No-op idempotency completion callback used when no key is active."""
+
+
+def _noop_abort() -> None:
+    """No-op idempotency abort callback used when no key is active."""
+
+
+def _build_idempotency_callbacks(
+    *,
+    normalized_key: str | None,
+    actor: str,
+    fingerprint: str,
+) -> tuple[Callable[[GraphRebuildResponse], None], Callable[[], None]]:
+    """Build idempotency complete/abort callbacks bound to the active request key."""
+    if normalized_key is None:
+        return _noop_complete, _noop_abort
+
+    def _complete(rebuild_response: GraphRebuildResponse) -> None:
+        rebuild_idempotency_store.complete(
+            scope=_REBUILD_PATH,
+            actor=actor,
+            key=normalized_key,
+            fingerprint=fingerprint,
+            response=rebuild_response,
+        )
+
+    def _abort() -> None:
+        rebuild_idempotency_store.abort(
+            scope=_REBUILD_PATH,
+            actor=actor,
+            key=normalized_key,
+        )
+
+    return _complete, _abort
+
+
 @router.post(_REBUILD_PATH)
 async def rebuild_graph(
     current_user: Annotated[User, Depends(get_current_rebuild_operator_user)],
@@ -718,19 +759,24 @@ async def rebuild_graph(
         if is_replay:
             return cast(GraphRebuildResponse, cached_response)
 
+    complete_idempotency, abort_idempotency = _build_idempotency_callbacks(
+        normalized_key=normalized_key,
+        actor=idempotency_actor,
+        fingerprint=request_fp,
+    )
+
     _log_rebuild_requested(user_ref=user_ref)
 
     try:
         rebuild_lock = _claim_rebuild_or_raise()
     except HTTPException as exc:
-        if normalized_key is not None:
-            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
+        abort_idempotency()
         if exc.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
             _log_rebuild_rejected(user_ref=user_ref)
         raise
 
-    # A mutable reference container to share logging states across async frames
-    tracking_state = {"audit_logged": False}
+    # A mutable reference container to share execution and logging states across async frames
+    tracking_state = {"audit_logged": False, "worker_launched": False}
     lock_acquired = False
 
     try:
@@ -744,19 +790,17 @@ async def rebuild_graph(
                 user_ref=user_ref,
                 started_at=started_at,
                 tracking_state=tracking_state,
+                on_complete=complete_idempotency,
+                on_abort=abort_idempotency,
             )
-        if normalized_key is not None:
-            rebuild_idempotency_store.complete(
-                scope=_REBUILD_PATH,
-                actor=idempotency_actor,
-                key=normalized_key,
-                fingerprint=request_fp,
-                response=response,
-            )
+        complete_idempotency(response)
         return response
     except BaseException:
-        if normalized_key is not None:
-            rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
+        # Only abort immediately if the shielded worker was never launched; once in flight,
+        # the worker's done callback owns idempotency completion/abort so retries cannot
+        # start a duplicate rebuild or lose the eventual result.
+        if not tracking_state["worker_launched"]:
+            abort_idempotency()
         raise
     finally:
         if lock_acquired:
@@ -772,6 +816,8 @@ async def _run_rebuild_in_executor(
     user_ref: str,
     started_at: float,
     tracking_state: dict[str, bool],
+    on_complete: Callable[[GraphRebuildResponse], None] | None = None,
+    on_abort: Callable[[], None] | None = None,
 ) -> GraphRebuildResponse:
     """Run rebuild work in the dedicated executor."""
     from uuid import uuid4
@@ -804,8 +850,11 @@ async def _run_rebuild_in_executor(
         tracking_state["audit_logged"] = True
         raise
 
+    complete_cb = on_complete or _noop_complete
+    abort_cb = on_abort or _noop_abort
+
     def on_done(done_future: asyncio.Future[GraphRebuildResponse]) -> None:
-        """Finalize rebuild state and emit outcome audit logs."""
+        """Finalize rebuild state, idempotency ownership, and outcome audit logs."""
         try:
             response = done_future.result()
         except (
@@ -821,6 +870,7 @@ async def _run_rebuild_in_executor(
             RebuildCancelledError,
             asyncio.CancelledError,
         ) as exc:
+            abort_cb()
             if isinstance(_unwrap_rebuild_error(exc), _DistributedLockAcquisitionError):
                 _REBUILD_RUNTIME.clear_busy_after_contention()
                 _log_rebuild_rejected(user_ref=user_ref)
@@ -836,6 +886,7 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except _DistributedLockLostError as exc:
+            abort_cb()
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             _log_rebuild_failed(
                 user_ref=user_ref,
@@ -847,6 +898,7 @@ async def _run_rebuild_in_executor(
             tracking_state["audit_logged"] = True
             return
         except Exception as exc:
+            abort_cb()
             _log_unexpected_rebuild_exception(user_ref=user_ref, exc=exc)
             _REBUILD_RUNTIME.mark_idle(succeeded=False)
             _log_rebuild_failed(
@@ -858,7 +910,12 @@ async def _run_rebuild_in_executor(
             )
             tracking_state["audit_logged"] = True
             return
+        except BaseException:
+            abort_cb()
+            _REBUILD_RUNTIME.mark_idle(succeeded=False)
+            raise
 
+        complete_cb(response)
         _REBUILD_RUNTIME.mark_idle(succeeded=True)
         _log_rebuild_succeeded(
             user_ref=user_ref,
@@ -869,6 +926,7 @@ async def _run_rebuild_in_executor(
         tracking_state["audit_logged"] = True
 
     future.add_done_callback(on_done)
+    tracking_state["worker_launched"] = True
     return await asyncio.shield(future)
 
 
