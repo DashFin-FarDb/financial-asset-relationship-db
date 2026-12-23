@@ -634,6 +634,10 @@ async def _execute_rebuild_with_error_handling(
             started_at=started_at,
             tracking_state=tracking_state,
         )
+    except asyncio.CancelledError:
+        # The background rebuild future is shielded; its done callback owns mark_idle()
+        # and outcome audit logging once the worker thread finishes.
+        raise
     except (
         HTTPException,
         _RebuildExecutionError,
@@ -646,7 +650,6 @@ async def _execute_rebuild_with_error_handling(
         AuthoritativeGraphUnavailableError,
         ExecutionBlockedError,
         RebuildCancelledError,
-        asyncio.CancelledError,
     ) as exc:
         root_exc = _unwrap_rebuild_error(exc)
 
@@ -751,7 +754,7 @@ async def rebuild_graph(
                 response=response,
             )
         return response
-    except Exception:
+    except BaseException:
         if normalized_key is not None:
             rebuild_idempotency_store.abort(scope=_REBUILD_PATH, actor=idempotency_actor, key=normalized_key)
         raise
@@ -980,6 +983,31 @@ def _heartbeat_keeper(
             return
 
 
+def _is_job_cancel_requested(
+    session_factory: Callable[[], Session],
+    job_id: str,
+    execution_id: str,
+) -> bool:
+    """Return True if durable state shows this execution has a pending cancellation request."""
+    try:
+        with session_factory() as session:
+            job = AssetGraphRepository(session).get_rebuild_job(job_id)
+            return (
+                job is not None and job.status == RebuildJobStatus.CANCEL_REQUESTED and job.execution_id == execution_id
+            )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="rebuild_cancellation_status_check_failed",
+                message=f"Failed to check cancellation status for job {job_id}: {type(exc).__name__}",
+                metadata={"job_id": job_id, "error": type(exc).__name__},
+            ),
+        )
+        return False
+
+
 def _handle_rebuild_failure(
     session_factory: Callable[[], Session],
     job_id: str,
@@ -988,11 +1016,21 @@ def _handle_rebuild_failure(
     job_started_at: float,
     success_persisted: bool,
     source: GraphRebuildSource | None,
+    cancel_event: threading.Event | None = None,
 ) -> NoReturn:
-    """Mark a rebuild failed after the publication transaction rolls back."""
+    """Mark a rebuild failed or cancelled after the publication transaction rolls back."""
     if not success_persisted:
-        if isinstance(exc, RebuildCancelledError):
+        is_cancelled = (
+            isinstance(exc, RebuildCancelledError)
+            or (cancel_event is not None and cancel_event.is_set())
+            or _is_job_cancel_requested(session_factory, job_id, execution_id)
+        )
+        if is_cancelled:
+            if cancel_event is not None:
+                cancel_event.set()
             _finalize_cancellation_safe(session_factory, job_id, execution_id)
+            if not isinstance(exc, RebuildCancelledError):
+                raise RebuildCancelledError(f"Rebuild job {job_id} was cancelled before completion.") from exc
         else:
             _finalize_rebuild_failure(
                 session_factory=session_factory,
@@ -1011,9 +1049,9 @@ def _finalize_cancellation_safe(session_factory: Callable[[], Session], job_id: 
     try:
         with session_scope(session_factory) as session:
             AssetGraphRepository(session).mark_rebuild_job_cancelled(job_id, execution_id=execution_id)
-            record_rebuild_state_transition("cancel_requested", "cancelled")
-            record_rebuild_cancelled()
-            update_rebuild_state_metric("cancelled")
+        record_rebuild_state_transition("cancel_requested", "cancelled")
+        record_rebuild_cancelled()
+        update_rebuild_state_metric("cancelled")
     except Exception as final_exc:
         log_event(
             logger,
@@ -1071,6 +1109,18 @@ def _create_on_checkpoint_callback(
             _update_job_checkpoint_safe(session_factory, job_id, execution_id, json.dumps(data))
             REBUILD_CHECKPOINTS_TOTAL.labels(status="success").inc()
         except Exception as checkpoint_exc:
+            if _is_job_cancel_requested(session_factory, job_id, execution_id):
+                cancel_event.set()
+                log_event(
+                    logger,
+                    logging.INFO,
+                    ObservabilityEvent(
+                        event="rebuild_checkpoint_cancellation_detected",
+                        message=f"Checkpoint write detected cancellation request for job {job_id}.",
+                        metadata={"job_id": job_id},
+                    ),
+                )
+                return
             REBUILD_CHECKPOINTS_TOTAL.labels(status="failure").inc()
             log_event(
                 logger,
@@ -1198,6 +1248,7 @@ def _run_rebuild_pipeline(
             job_started_at=job_started_at,
             success_persisted=success_persisted,
             source=source,
+            cancel_event=cancel_event,
         )
 
 
