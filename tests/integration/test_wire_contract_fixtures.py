@@ -14,10 +14,7 @@ from fastapi.testclient import TestClient
 
 import api.graph_lifecycle_providers as providers
 import api.routers.graph_admin as graph_admin
-from api.graph_lifecycle import (
-    reset_graph,
-    synchronize_runtime_graph,
-)
+from api.graph_lifecycle import get_graph_with_startup_source, reset_graph
 from api.main import app
 from api.routers import assertions as assertions_router
 from api.services import relationship_index as relationship_index_service
@@ -31,11 +28,12 @@ from src.data.database import (
 from src.data.relationship_assertion_repository import (
     EvidenceRecord,
     RegisterEvidenceRequest,
-    RelationshipAssertionRepository,
     RepositoryTransitionRequest,
 )
 from src.data.repository import AssetGraphRepository, session_scope
+from src.data.resource_authority import ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
+from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext
 
 UTC = timezone.utc
@@ -118,7 +116,15 @@ def test_backend_contract_matches_frontend_fixtures(
         execution_id = "exec-wire-contract-001"
         graph_repo.mark_rebuild_job_running(job_id, execution_id)
 
-        assertion_repo = RelationshipAssertionRepository(session)
+        shared_proposer_scope = ResourceAuthorityScope.for_platform_shared(
+            principal_id="proposer-wire",
+            classification_source="test:wire_contract:propose",
+        )
+        shared_determiner_scope = ResourceAuthorityScope.for_platform_shared(
+            principal_id="determiner-wire",
+            classification_source="test:wire_contract:accept",
+        )
+        proposer_repo = ScopedAssertionRepository(session, shared_proposer_scope)
         proposal = AssertionProposal(
             assertion_id="as-wire-1",
             predicate_id=PREDICATE_ID,
@@ -138,7 +144,7 @@ def test_backend_contract_matches_frontend_fixtures(
             policy_version="grac.v1-policy",
             correlation_id="corr-wire-propose",
         )
-        assertion_repo.propose(proposal, proposer_ctx, event_id="ev-wire-propose")
+        proposer_repo.propose(proposal, proposer_ctx, event_id="ev-wire-propose")
 
         evidence_record = EvidenceRecord(
             evidence_id="evd-wire-1",
@@ -149,7 +155,7 @@ def test_backend_contract_matches_frontend_fixtures(
             custody_id="custody-wire-1",
             recorded_at=now - timedelta(hours=2),
         )
-        assertion_repo.register_evidence(
+        proposer_repo.register_evidence(
             RegisterEvidenceRequest(
                 assertion_id="as-wire-1",
                 evidence=evidence_record,
@@ -165,7 +171,7 @@ def test_backend_contract_matches_frontend_fixtures(
             policy_version="grac.v1-policy",
             correlation_id="corr-wire-accept",
         )
-        assertion_repo.transition(
+        ScopedAssertionRepository(session, shared_determiner_scope).transition(
             RepositoryTransitionRequest(
                 assertion_id="as-wire-1",
                 to_state="Accepted",
@@ -189,10 +195,11 @@ def test_backend_contract_matches_frontend_fixtures(
     )
     assert rebuild_response.status == "persisted"
 
-    with session_scope(factory) as session:
-        persisted_graph = AssetGraphRepository(session).load_graph()
-
-    synchronize_runtime_graph(persisted_graph, job_id=job_id)
+    reset_graph()
+    persisted_graph, startup = get_graph_with_startup_source()
+    assert startup is not None and startup.persistence_loaded
+    binding = providers.get_verified_binding_for_loaded_graph(persisted_graph)
+    assert binding is not None and binding.rebuild_job_id == job_id
 
     # 5. Verify GET /api/visualization (200)
     response_vis_200 = client.get("/api/visualization")
@@ -204,6 +211,7 @@ def test_backend_contract_matches_frontend_fixtures(
     revision_id = payload_vis_200["publication"]["revision_id"]
     assert publication_id
     assert revision_id
+    assert (publication_id, revision_id) == (binding.publication_id, binding.revision_id)
 
     governed_edges = [
         edge
@@ -287,3 +295,51 @@ def test_backend_contract_matches_frontend_fixtures(
         key: fixture_explanation["evidence"][0][key] for key in evidence_fields
     }
     assert payload_503 == fixture_503
+
+
+def test_published_edge_explanation_fails_closed_for_unknown_or_invalid_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reset_wire_runtime,
+    request: pytest.FixtureRequest,
+) -> None:
+    """C6: unknown/unqualified published-edge explanations fail closed with uniform 404 and strict optional auth."""
+    db_file = tmp_path / "wire_contract_interim_c4.db"
+    db_url = f"sqlite:///{db_file}"
+
+    engine = create_engine_from_url(db_url)
+    request.addfinalizer(engine.dispose)
+    configure_sqlite_engine(engine)
+    init_db(engine)
+    _reset_runtime_state(monkeypatch, db_url)
+
+    client = TestClient(app)
+    request.addfinalizer(client.close)
+
+    # 1. Anonymous request returns uniform 404 + no-store/Vary without probing graph state.
+    anon = client.get(
+        "/api/publications/pub-interim/edges/edge-interim/explanation",
+        headers={"Origin": "http://localhost:3000"},
+    )
+    assert anon.status_code == 404
+    assert anon.json() == {"detail": "unknown publication_id or projection_edge_id"}
+    assert anon.headers.get("cache-control") == "no-store"
+    vary_tokens = {tok.strip().lower() for tok in (anon.headers.get("vary") or "").split(",") if tok.strip()}
+    assert {"authorization", "x-tenant-id", "origin"} <= vary_tokens
+
+    # 2. Invalid Authorization header must NOT downgrade to anonymous 404.
+    invalid = client.get(
+        "/api/publications/pub-interim/edges/edge-interim/explanation",
+        headers={"Authorization": "Bearer invalid-token", "Origin": "http://localhost:3000"},
+    )
+    assert invalid.status_code == 401
+    assert invalid.headers.get("www-authenticate") == "Bearer"
+    assert invalid.headers.get("cache-control") == "no-store"
+
+    # 3. Syntactically valid X-Tenant-ID on anonymous request returns fixed 403.
+    anon_tenant = client.get(
+        "/api/publications/pub-interim/edges/edge-interim/explanation",
+        headers={"X-Tenant-ID": "tenant-alpha"},
+    )
+    assert anon_tenant.status_code == 403
+    assert anon_tenant.headers.get("cache-control") == "no-store"

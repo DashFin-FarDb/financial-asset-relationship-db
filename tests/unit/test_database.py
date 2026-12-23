@@ -107,13 +107,59 @@ def test_capability_bootstrap_rejects_create_on_any_database_schema() -> None:
 def test_graph_capability_preserves_grac_immutability_and_locking() -> None:
     """GRAC grants allow inserts and row locks without a usable update path."""
     from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES
+    from src.data.resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
     capabilities = (GRAPH_RUNTIME_CAPABILITY,)
     privileges = _runtime_table_privileges(capabilities)
     policies = _runtime_policy_specs(capabilities)
+    assert len(GRAC_TABLE_NAMES) == 7
+    assert set(RESOURCE_AUTHORITY_TABLE_NAMES).isdisjoint(GRAC_TABLE_NAMES)
     for table_name in GRAC_TABLE_NAMES:
         assert privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] == {"SELECT", "INSERT"}
         assert policies[(table_name, "fardb_graph_lock_v1")] == ("w", "true", "false")
+    for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
+        assert table_name in POSTGRESQL_MANAGED_TABLES
+        assert privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] == {"SELECT", "INSERT"}
+        assert policies[(table_name, "fardb_graph_select_v1")] == ("r", "true", None)
+        assert policies[(table_name, "fardb_graph_insert_v1")] == ("a", None, "true")
+        assert (table_name, "fardb_graph_lock_v1") not in policies
+        assert (table_name, "fardb_graph_update_v1") not in policies
+        assert (table_name, "fardb_graph_delete_v1") not in policies
+
+
+def _assert_registry_table_expectations(
+    table_name: str,
+    managed_tables: list[str],
+    expected_tables: dict[tuple[str | None, str, str], bool],
+    expected_columns: dict[tuple[str | None, str, str, str], bool],
+) -> None:
+    """Assert one registry table allows SELECT/INSERT only and has zero column UPDATE exceptions."""
+    assert table_name in managed_tables
+    assert expected_tables[(None, table_name, "SELECT")] is True
+    assert expected_tables[(None, table_name, "INSERT")] is True
+    assert all(
+        expected_tables[(None, table_name, denied)] is False
+        for denied in ("UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+    )
+    registry_column_entries = [
+        (privilege, allowed)
+        for (_role, col_table, _col_name, privilege), allowed in expected_columns.items()
+        if col_table == table_name
+    ]
+    assert registry_column_entries
+    assert all(allowed is (privilege in {"SELECT", "INSERT"}) for privilege, allowed in registry_column_entries)
+
+
+def test_resource_authority_registries_have_no_column_update_exception() -> None:
+    """Registry tables never inherit the GRAC UPDATE(id) column-level lock exception."""
+    from src.data.database import _runtime_login_relation_expectations
+    from src.data.resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
+
+    managed_tables, expected_tables, expected_columns = _runtime_login_relation_expectations(
+        (GRAPH_RUNTIME_CAPABILITY,)
+    )
+    for table_name in RESOURCE_AUTHORITY_TABLE_NAMES:
+        _assert_registry_table_expectations(table_name, managed_tables, expected_tables, expected_columns)
 
 
 def test_no_capability_login_checks_every_present_managed_relation() -> None:
@@ -132,7 +178,69 @@ def test_no_capability_login_checks_every_present_managed_relation() -> None:
     assert set(parameters["tables"]) == set(POSTGRESQL_MANAGED_TABLES)
 
 
-def test_runtime_capability_catalog_accepts_exact_graph_contract() -> None:  # noqa: C901
+def _assert_rls_table_count_query(sql: str, parameters: dict, managed_tables: set[str]) -> _CatalogResult:
+    """Verify forced-RLS catalog count query for graph capability and return expected count."""
+    assert "rel.relforcerowsecurity" in sql
+    assert set(parameters["forced_rls_tables"]) == {
+        "assertion_resource_authority",
+        "evidence_resource_authority",
+        "publication_asset_membership",
+    }
+    return _CatalogResult(scalar=len(managed_tables))
+
+
+def _table_privilege_mock_rows(parameters: dict, table_privileges: dict) -> list[tuple]:
+    """Build expected table-privilege rows for the mock catalog verifier."""
+    return [
+        (
+            requested_role,
+            table_name,
+            privilege,
+            privilege in table_privileges.get((GRAPH_RUNTIME_CAPABILITY, table_name), frozenset()),
+        )
+        for requested_role in parameters["role_names"]
+        for table_name in parameters["table_names"]
+        for privilege in parameters["privileges"]
+    ]
+
+
+def _column_privilege_mock_rows(parameters: dict, table_privileges: dict, grac_tables: frozenset[str]) -> list[tuple]:
+    """Build expected column-privilege rows, limiting UPDATE(id) strictly to GRAC tables."""
+    columns = list(zip(parameters["column_tables"], parameters["column_names"], strict=True))
+    return [
+        (
+            requested_role,
+            table_name,
+            column_name,
+            privilege,
+            privilege in table_privileges.get((GRAPH_RUNTIME_CAPABILITY, table_name), frozenset())
+            or (privilege == "UPDATE" and table_name in grac_tables and column_name == "id"),
+        )
+        for requested_role in parameters["role_names"]
+        for table_name, column_name in columns
+        for privilege in parameters["privileges"]
+    ]
+
+
+def _sequence_privilege_mock_rows(parameters: dict) -> list[tuple]:
+    """Build expected sequence-privilege rows for the mock catalog verifier."""
+    sequences = list(zip(parameters["table_names"], parameters["column_names"], strict=True))
+    return [
+        (
+            requested_role,
+            table_name,
+            column_name,
+            f"{table_name}_{column_name}_seq",
+            privilege,
+            privilege in {"USAGE", "SELECT"},
+        )
+        for requested_role in parameters["role_names"]
+        for table_name, column_name in sequences
+        for privilege in parameters["privileges"]
+    ]
+
+
+def test_runtime_capability_catalog_accepts_exact_graph_contract() -> None:
     """The catalog verifier accepts the complete graph role, RLS, and grant matrix."""
     from src.data import relationship_assertion_db_models  # noqa: F401
     from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES
@@ -149,97 +257,77 @@ def test_runtime_capability_catalog_accepts_exact_graph_contract() -> None:  # n
     ]
     grac_tables = frozenset(GRAC_TABLE_NAMES)
 
+    def _assert_role_membership_query(sql: str, parameters: dict) -> _CatalogResult:
+        """Verify the capability-role ownership and recursive membership catalog SQL."""
+        for expected_fragment in (
+            "has_schema_privilege(role.oid, namespace.oid, 'CREATE')",
+            "rel.relowner = role.oid",
+            "rel.relname IN",
+            "rel.relkind = 'S'",
+            "FROM pg_depend AS dependency",
+            "dependency.objid = rel.oid",
+            "dependency.deptype IN ('a', 'i')",
+            "owning_table.relname IN",
+            "membership.roleid = role.oid",
+            "membership.admin_option",
+            "membership.member <> (SELECT datdba FROM pg_database WHERE datname = current_database())",
+            "WITH RECURSIVE role_membership(member, roleid, member_is_superuser)",
+            "grantee.rolsuper",
+            "to_jsonb(membership) ->> 'inherit_option'",
+            "to_jsonb(membership) ->> 'set_option'",
+            "OR grantee.rolsuper",
+            "JOIN pg_roles AS member_role ON member_role.oid = role_membership.roleid",
+            "membership.member = role_membership.roleid",
+            "OR role_membership.member_is_superuser OR member_role.rolsuper",
+            "SELECT COUNT(*) FROM pg_roles AS grantee",
+            "grantee.oid <> (SELECT datdba FROM pg_database WHERE datname = current_database())",
+            "role_membership.member = grantee.oid",
+            "role_membership.roleid = role.oid",
+            ") >= 1",
+            "grantee.rolname IN (__[POSTCOMPILE_approved_logins])",
+        ):
+            assert expected_fragment in sql
+        assert parameters["auth_table"] == AUTH_RUNTIME_TABLE
+        assert set(parameters["tables"]) == managed_tables
+        assert set(parameters["sequence_tables"]) == set(parameters["tables"])
+        assert sql.count("::boolean, TRUE)") == 4
+        assert sql.rstrip().endswith(")))")
+        assert parameters["approved_logins"] == ["fardb_login_graph"]
+        return _CatalogResult(scalar=True)
+
+    def _assert_schema_create_query(sql: str, _params: dict) -> _CatalogResult:
+        """Verify schema CREATE privilege check query and return True."""
+        assert "has_schema_privilege(:role_name, namespace.oid, 'CREATE')" in sql
+        return _CatalogResult(scalar=True)
+
+    handlers = (
+        ("COUNT(*) = 1 FROM pg_roles", _assert_role_membership_query),
+        ("has_schema_privilege(:role_name", _assert_schema_create_query),
+        (
+            "SELECT COUNT(*) FROM pg_class",
+            lambda sql, params: _assert_rls_table_count_query(sql, params, managed_tables),
+        ),
+        ("FROM pg_policy AS policy", lambda _sql, _params: _CatalogResult(rows=policy_rows)),
+        (
+            "has_table_privilege",
+            lambda _sql, params: _CatalogResult(rows=_table_privilege_mock_rows(params, table_privileges)),
+        ),
+        (
+            "has_column_privilege",
+            lambda _sql, params: _CatalogResult(
+                rows=_column_privilege_mock_rows(params, table_privileges, grac_tables)
+            ),
+        ),
+        ("has_sequence_privilege", lambda _sql, params: _CatalogResult(rows=_sequence_privilege_mock_rows(params))),
+    )
+
     def _execute(statement, parameters=None) -> _CatalogResult:
         """Dispatch one expected catalog query to its configured result."""
         sql = str(statement)
-        parameters = parameters or {}
-        if "COUNT(*) = 1 FROM pg_roles" in sql:
-            assert "has_schema_privilege(role.oid, namespace.oid, 'CREATE')" in sql
-            assert "rel.relowner = role.oid" in sql
-            assert "rel.relname IN" in sql
-            assert "rel.relkind = 'S'" in sql
-            assert "FROM pg_depend AS dependency" in sql
-            assert "dependency.objid = rel.oid" in sql
-            assert "dependency.deptype IN ('a', 'i')" in sql
-            assert "owning_table.relname IN" in sql
-            assert parameters["auth_table"] == AUTH_RUNTIME_TABLE
-            assert set(parameters["tables"]) == managed_tables
-            assert set(parameters["sequence_tables"]) == set(parameters["tables"])
-            assert "membership.roleid = role.oid" in sql
-            assert "membership.admin_option" in sql
-            assert "membership.member <> (SELECT datdba FROM pg_database WHERE datname = current_database())" in sql
-            assert "WITH RECURSIVE role_membership(member, roleid, member_is_superuser)" in sql
-            assert "grantee.rolsuper" in sql
-            assert "to_jsonb(membership) ->> 'inherit_option'" in sql
-            assert "to_jsonb(membership) ->> 'set_option'" in sql
-            assert sql.count("::boolean, TRUE)") == 4
-            assert "OR grantee.rolsuper" in sql
-            assert "JOIN pg_roles AS member_role ON member_role.oid = role_membership.roleid" in sql
-            assert "membership.member = role_membership.roleid" in sql
-            assert "OR role_membership.member_is_superuser OR member_role.rolsuper" in sql
-            assert "SELECT COUNT(*) FROM pg_roles AS grantee" in sql
-            assert "grantee.oid <> (SELECT datdba FROM pg_database WHERE datname = current_database())" in sql
-            assert "role_membership.member = grantee.oid" in sql
-            assert "role_membership.roleid = role.oid" in sql
-            assert ") >= 1" in sql
-            assert "grantee.rolname IN (__[POSTCOMPILE_approved_logins])" in sql
-            assert sql.rstrip().endswith(")))")
-            assert parameters["approved_logins"] == ["fardb_login_graph"]
-            return _CatalogResult(scalar=True)
-        if "has_schema_privilege(:role_name" in sql:
-            assert "has_schema_privilege(:role_name, namespace.oid, 'CREATE')" in sql
-            return _CatalogResult(scalar=True)
-        if "SELECT COUNT(*) FROM pg_class" in sql:
-            return _CatalogResult(scalar=len(managed_tables))
-        if "FROM pg_policy AS policy" in sql:
-            return _CatalogResult(rows=policy_rows)
-        if "has_table_privilege" in sql:
-            rows: list[tuple] = []
-            for requested_role in parameters["role_names"]:
-                for table_name in parameters["table_names"]:
-                    expected = table_privileges.get((GRAPH_RUNTIME_CAPABILITY, table_name), frozenset())
-                    rows.extend(
-                        (requested_role, table_name, privilege, privilege in expected)
-                        for privilege in parameters["privileges"]
-                    )
-            return _CatalogResult(rows=rows)
-        if "has_column_privilege" in sql:
-            rows = []
-            columns = list(zip(parameters["column_tables"], parameters["column_names"], strict=True))
-            for requested_role in parameters["role_names"]:
-                for table_name, column_name in columns:
-                    expected = table_privileges.get((GRAPH_RUNTIME_CAPABILITY, table_name), frozenset())
-                    for privilege in parameters["privileges"]:
-                        lock_column_update = privilege == "UPDATE" and table_name in grac_tables and column_name == "id"
-                        rows.append(
-                            (
-                                requested_role,
-                                table_name,
-                                column_name,
-                                privilege,
-                                privilege in expected or lock_column_update,
-                            )
-                        )
-            return _CatalogResult(rows=rows)
-        if "has_sequence_privilege" in sql:
-            rows = []
-            sequences = list(zip(parameters["table_names"], parameters["column_names"], strict=True))
-            for requested_role in parameters["role_names"]:
-                for table_name, column_name in sequences:
-                    rows.extend(
-                        [
-                            (
-                                requested_role,
-                                table_name,
-                                column_name,
-                                f"{table_name}_{column_name}_seq",
-                                privilege,
-                                privilege in {"USAGE", "SELECT"},
-                            )
-                            for privilege in parameters["privileges"]
-                        ]
-                    )
-            return _CatalogResult(rows=rows)
+        params = parameters or {}
+        for marker, handler in handlers:
+            if marker in sql:
+                return handler(sql, params)
         raise AssertionError(f"unexpected catalog query: {sql}")
 
     connection = MagicMock()

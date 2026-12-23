@@ -19,8 +19,13 @@ from api.rate_limit import build_limiter
 from api.routers import assets, relationships
 from api.tenant_quota_store import QuotaDecision, QuotaUnavailable, RedisTenantQuota
 from src.config.settings import Settings
+from src.data.resource_authority import bind_tenant_identity_authority
+from src.data.tenant_identity_authority import insert_transition
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
 pytestmark = pytest.mark.unit
+INSTITUTION_TID = "tid_" + "1" * 32
+OTHER_TID = "tid_" + "2" * 32
 
 
 class FakeQuota:
@@ -67,14 +72,26 @@ class FakeQuota:
 
 
 @pytest.fixture
-def admission_app(monkeypatch, request):
-    """Use actual public graph routers and actual JWT validation with a fake account store."""
-    monkeypatch.setenv("TENANT_USER_BINDINGS", "alice:institution,bob:institution,carol:other")
+def admission_app(monkeypatch, request, tmp_path):
+    """Use actual public graph routers, JWT validation, and live T1 registry + custody."""
+    harness = T1CustodyHarness(tmp_path / "t1_quota")
+    with harness.engine.begin() as db:
+        insert_transition(
+            db, "tenant_identity_registry", {"tenant_id": INSTITUTION_TID, "registration_ref": "institution"}
+        )
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": OTHER_TID, "registration_ref": "other"})
+    _, p_alice = harness.register_human("alice")
+    _, p_bob = harness.register_human("bob")
+    _, p_carol = harness.register_human("carol")
+    g_alice = harness.grant(INSTITUTION_TID, p_alice, ref="g-alice")
+    harness.grant(INSTITUTION_TID, p_bob, ref="g-bob")
+    harness.grant(OTHER_TID, p_carol, ref="g-carol")
+    harness.publish_checkpoint()
     auth._TOKEN_REVOCATION_STORE.clear()
     settings = Settings(
         tenant_quota_enabled=getattr(request, "param", True),
         tenant_quota_redis_url="redis://127.0.0.1:6379/15",
-        tenant_quota_limits={"institution": 50, "other": 50},
+        tenant_quota_limits={INSTITUTION_TID: 50, OTHER_TID: 50},
     )
     store = FakeQuota()
     lookup = Mock(side_effect=lambda username: UserInDB(username=username, hashed_password="unused", disabled=False))
@@ -84,18 +101,22 @@ def admission_app(monkeypatch, request):
     monkeypatch.setattr(relationships, "get_graph", graph)
     monkeypatch.setattr(relationships, "load_governed_relationship_index", lambda g: {})
     app = FastAPI()
+    app.state.t1_harness = harness
+    app.state.t1_alice_grant = g_alice
     app.state.limiter = build_limiter(default_limits=["2/minute"], storage_uri="memory://")
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.add_middleware(InstitutionalIPLimitMiddleware)
     app.add_middleware(TenantQuotaMiddleware, settings=settings, store=store)
     app.include_router(assets.router)
     app.include_router(relationships.router)
-    yield app, store, lookup, graph
+    with bind_tenant_identity_authority(harness.config()):
+        yield app, store, lookup, graph
     app.state.limiter.reset()
     auth._TOKEN_REVOCATION_STORE.clear()
+    harness.close()
 
 
-def bearer(actor="alice", tenant="institution"):
+def bearer(actor="alice", tenant=INSTITUTION_TID):
     """Create an issuer-signed credential using the existing auth implementation."""
     return {"Authorization": "Bearer " + auth.create_access_token({"sub": actor, "tenant_id": tenant})}
 
@@ -106,7 +127,7 @@ def test_signed_null_exp_uses_public_ip_limit(admission_app):
 
     app, store, lookup, _ = admission_app
     token = jwt.encode(
-        {"sub": "alice", "tenant_id": "institution", "jti": "null-exp", "exp": None},
+        {"sub": "alice", "tenant_id": INSTITUTION_TID, "jti": "null-exp", "exp": None},
         auth.SECRET_KEY,
         algorithm=auth.ALGORITHM,
     )
@@ -122,7 +143,7 @@ def test_issuer_normalized_username_binding(admission_app):
     app, store, lookup, _ = admission_app
     with TestClient(app) as client:
         assert client.get("/api/assets", headers=bearer(" alice ")).status_code == 200
-    assert store.counts["institution"] == 1
+    assert store.counts[INSTITUTION_TID] == 1
     lookup.assert_called_once_with(" alice ")
 
 
@@ -161,7 +182,7 @@ def test_institutional_budget_shared_by_accounts_and_routes(admission_app):
         assert response.headers["Cache-Control"] == "no-store"
         lookup.assert_not_called()
         graph.assert_not_called()
-        assert client.get("/api/assets", headers=bearer("carol", "other")).status_code == 200
+        assert client.get("/api/assets", headers=bearer("carol", OTHER_TID)).status_code == 200
     assert store.closed is True
 
 
@@ -169,7 +190,7 @@ def test_anonymous_header_cannot_bypass_ip_limits(admission_app):
     """An unverified tenant header remains public traffic on the original IP gate."""
     app, store, _, _ = admission_app
     with TestClient(app) as client:
-        headers = {"X-Tenant-ID": "institution"}
+        headers = {"X-Tenant-ID": INSTITUTION_TID}
         assert client.get("/api/assets", headers=headers).status_code == 200
         assert client.get("/api/assets", headers=headers).status_code == 200
         assert client.get("/api/assets", headers=headers).status_code == 429
@@ -179,7 +200,7 @@ def test_anonymous_header_cannot_bypass_ip_limits(admission_app):
 def test_duplicate_authorization_cannot_bypass_tenant_quota(admission_app):
     """An enrolled token plus a second header cannot fall back to the public gate."""
     app, store, lookup, graph = admission_app
-    store.counts["institution"] = 50
+    store.counts[INSTITUTION_TID] = 50
     headers = [("Authorization", bearer()["Authorization"]), ("Authorization", "Bearer another-token")]
     with TestClient(app) as client:
         for expected in (400, 400, 429):
@@ -200,14 +221,15 @@ def test_quota_failure_is_503_without_lookup_or_graph_work(admission_app):
 
 
 @pytest.mark.parametrize("kind,status", [("stale", 403), ("header", 403)])
-def test_invalid_identity_never_charges_another_tenant(admission_app, monkeypatch, kind, status):
-    """Only current issuer-verified identities can select a shared quota key."""
+def test_invalid_identity_never_charges_another_tenant(admission_app, kind, status):
+    """Only current T1-verified identities can select a shared quota key."""
     app, store, lookup, graph = admission_app
     headers = bearer()
     if kind == "stale":
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "alice:other")
+        app.state.t1_harness.revoke(app.state.t1_alice_grant, ref="revoke-alice-quota")
+        app.state.t1_harness.publish_checkpoint()
     else:
-        headers["X-Tenant-ID"] = "other"
+        headers["X-Tenant-ID"] = OTHER_TID
     with TestClient(app) as client:
         assert client.get("/api/assets", headers=headers).status_code == status
     assert not store.counts
@@ -289,14 +311,14 @@ def test_explicit_route_limit_survives_institutional_admission(admission_app):
     with TestClient(app) as client:
         assert client.get("/explicit", headers=bearer()).status_code == 200
         assert client.get("/explicit", headers=bearer()).status_code == 429
-    assert store.counts["institution"] == 2
+    assert store.counts[INSTITUTION_TID] == 2
 
 
 @pytest.mark.asyncio
 async def test_rejected_post_does_not_consume_body(admission_app):
     """Exhaustion rejects before downstream request parsing or graph execution."""
     app, store, _, _ = admission_app
-    store.counts["institution"] = 50
+    store.counts[INSTITUTION_TID] = 50
 
     async def endpoint(request: Request):
         """Fail if the rejected write reaches application work."""
@@ -335,7 +357,7 @@ async def test_rejected_post_does_not_consume_body(admission_app):
         Settings(
             tenant_quota_enabled=True,
             tenant_quota_redis_url="redis://127.0.0.1:6379",
-            tenant_quota_limits={"institution": 50},
+            tenant_quota_limits={INSTITUTION_TID: 50},
         ),
         store,
     )
@@ -394,13 +416,13 @@ async def test_admission_independent_of_default_thread_capacity(admission_app):
     from anyio import fail_after, to_thread
 
     app, store, lookup, _ = admission_app
-    store.counts["institution"] = 50
+    store.counts[INSTITUTION_TID] = 50
     gate = TenantQuotaMiddleware(
         app,
         Settings(
             tenant_quota_enabled=True,
             tenant_quota_redis_url="redis://127.0.0.1:6379",
-            tenant_quota_limits={"institution": 50},
+            tenant_quota_limits={INSTITUTION_TID: 50},
         ),
         store,
     )
@@ -428,7 +450,7 @@ def test_rejections_keep_cors_and_correlation_headers(admission_app, failure):
 
     app, store, _, _ = admission_app
     if failure == 429:
-        store.counts["institution"] = 50
+        store.counts[INSTITUTION_TID] = 50
     else:
         store.unavailable = True
     app.add_middleware(CORSMiddleware, allow_origins=["https://client.example"])

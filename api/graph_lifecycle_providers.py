@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, cast
+from weakref import WeakKeyDictionary
 
 from sqlalchemy import select  # pylint: disable=import-error
 from sqlalchemy.engine import Engine, make_url  # pylint: disable=import-error
@@ -22,6 +23,9 @@ from src.data.db_models import AssetORM, RebuildJobORM
 from src.data.real_data_fetcher import DataAcquisitionIncompleteError
 from src.data.relationship_assertion_db_models import RelationshipProjectionPublicationORM
 from src.data.repository import AssetGraphRepository
+from src.data.resource_authority import ResourceAuthorityIntegrityError
+from src.data.scoped_assertion_repository import ScopedSharedPublicationRepository
+from src.governance.relationship_assertion import ValidationError
 from src.logic.asset_graph import AssetRelationshipGraph
 from src.logic.reconciliation_engine import RebuildCancelledError
 from src.logic.snapshot_attestation import CanonicalizationValidationError
@@ -37,6 +41,7 @@ class SnapshotProvenanceClassification(str, Enum):
     CLEAN_INSTALLATION = "clean_installation"
     MISSING_PROVENANCE = "missing_provenance"
     INCONSISTENT_ATTESTATION = "inconsistent_attestation"
+    UNQUALIFIED_PUBLICATION = "unqualified_publication"
     CONTAMINATION = "contamination"
     DATABASE_UNAVAILABLE = "database_unavailable"
 
@@ -46,6 +51,54 @@ _GRAPH_PERSISTENCE_SAVE_ERROR_MESSAGE = "Failed to persist rebuilt graph."
 HOSTED_FALLBACK_ENVIRONMENTS: frozenset[DeploymentEnvironment] = frozenset(
     {DeploymentEnvironment.PREVIEW, DeploymentEnvironment.STAGING}
 )
+EXPLICIT_DEV_TEST_ENVIRONMENTS: frozenset[DeploymentEnvironment] = frozenset(
+    {DeploymentEnvironment.DEVELOPMENT, DeploymentEnvironment.TEST}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedPublicationBinding:
+    """Atomic verified publication/revision/job identity captured alongside a loaded graph."""
+
+    rebuild_job_id: str
+    publication_id: str
+    revision_id: str
+    execution_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedVerifiedGraphSnapshot:
+    """Verified persisted graph paired with its exact atomically captured publication binding."""
+
+    graph: AssetRelationshipGraph
+    binding: VerifiedPublicationBinding
+
+
+_verified_loaded_bindings_lock = threading.Lock()
+_verified_loaded_bindings: WeakKeyDictionary[AssetRelationshipGraph, VerifiedPublicationBinding] = WeakKeyDictionary()
+
+
+def record_verified_binding_for_graph(
+    graph: AssetRelationshipGraph,
+    binding: VerifiedPublicationBinding,
+) -> None:
+    """Associate a freshly verified/published graph object with its exact publication binding."""
+    with _verified_loaded_bindings_lock:
+        try:
+            _verified_loaded_bindings[graph] = binding
+        except TypeError:
+            return
+
+
+def get_verified_binding_for_loaded_graph(
+    graph: AssetRelationshipGraph,
+) -> VerifiedPublicationBinding | None:
+    """Return the verified publication binding atomically captured with ``graph``, if any."""
+    with _verified_loaded_bindings_lock:
+        try:
+            return _verified_loaded_bindings.get(graph)
+        except TypeError:
+            return None
 
 
 @dataclass(frozen=True)
@@ -85,6 +138,10 @@ class AuthoritativeGraphUnavailableError(RuntimeError):
 
 class LegacyPublicationNeedsRebuild(AuthoritativeGraphUnavailableError):
     """An identified pre-attestation publication requires an authorized rebuild."""
+
+
+class UnqualifiedPublicationNeedsRebuild(AuthoritativeGraphUnavailableError):
+    """An attested historical publication failed shared resource authority qualification."""
 
 
 class GraphRebuildSourceError(RuntimeError):
@@ -146,6 +203,22 @@ def _is_hosted_fallback_environment(settings: object) -> bool:
     return _settings_environment(settings, "vercel_env") in HOSTED_FALLBACK_ENVIRONMENTS
 
 
+def is_explicit_dev_or_test_environment(settings: object) -> bool:
+    """Return True iff settings explicitly declare development or test (excluding preview/staging/production).
+
+    For legacy test doubles that omit the ``env`` attribute altogether, consult
+    the active root ``Settings`` so production/staging/preview runtimes never
+    acquire an unattested fallback path.
+    """
+    env_name = _settings_environment(settings, "env") if hasattr(settings, "env") else get_settings().env
+    vercel_env = (
+        _settings_environment(settings, "vercel_env") if hasattr(settings, "vercel_env") else get_settings().vercel_env
+    )
+    if env_name not in EXPLICIT_DEV_TEST_ENVIRONMENTS:
+        return False
+    return vercel_env is None or vercel_env in EXPLICIT_DEV_TEST_ENVIRONMENTS
+
+
 def resolve_hosted_graph_database_url(settings: object) -> str | None:
     """Resolve the hosted graph database URL, allowing a shared Supabase boundary in hosted environments.
 
@@ -204,7 +277,7 @@ def load_persisted_graph_if_available(
 
     try:
         return _load_persisted_graph_from_configured_store(resolved_url)
-    except LegacyPublicationNeedsRebuild:
+    except (LegacyPublicationNeedsRebuild, UnqualifiedPublicationNeedsRebuild):
         raise
     except Exception as exc:
         log_event(
@@ -815,6 +888,42 @@ def _load_verified_snapshot(
         )
         return None
 
+    try:
+        qualified = ScopedSharedPublicationRepository.qualify_shared_publication(
+            session,
+            publication.id,
+            persisted_graph=graph,
+            fail_on_corrupt_metadata=True,
+        )
+    except (ResourceAuthorityIntegrityError, ValidationError):
+        qualified = None
+
+    if qualified is None:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event="graph_provenance_evaluation",
+                message="Persisted publication failed shared resource authority qualification; rebuild required",
+                metadata={
+                    "classification": SnapshotProvenanceClassification.UNQUALIFIED_PUBLICATION.value,
+                    "publication_id": publication.id,
+                    "job_id": job.job_id,
+                },
+            ),
+        )
+        raise UnqualifiedPublicationNeedsRebuild(
+            "Persisted publication failed shared resource authority qualification; rebuild required."
+        )
+
+    binding = VerifiedPublicationBinding(
+        rebuild_job_id=job.job_id,
+        publication_id=publication.id,
+        revision_id=publication.revision_id,
+        execution_id=qualified.published.execution_id,
+    )
+    record_verified_binding_for_graph(graph, binding)
+
     log_event(
         logger,
         logging.INFO,
@@ -873,7 +982,7 @@ def _load_persisted_graph_from_configured_store(
             return _load_verified_snapshot(session, *selected)
         finally:
             session.close()
-    except LegacyPublicationNeedsRebuild:
+    except (LegacyPublicationNeedsRebuild, UnqualifiedPublicationNeedsRebuild):
         raise
     except Exception as exc:
         log_event(
@@ -889,6 +998,35 @@ def _load_persisted_graph_from_configured_store(
             ),
         )
         raise
+    finally:
+        raw_engine.dispose()
+
+
+def is_publication_qualified_in_store(database_url: str, publication_id: str) -> bool:
+    """Return True iff ``publication_id`` still passes full shared qualification in ``database_url``."""
+    raw_engine = create_engine_from_url(database_url)
+    engine: Engine = (
+        raw_engine.execution_options(isolation_level="REPEATABLE READ")
+        if raw_engine.dialect.name == "postgresql"
+        else raw_engine
+    )
+    try:
+        session_factory = create_session_factory(engine)
+        session = session_factory()
+        if engine.dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN")
+        try:
+            qualified = ScopedSharedPublicationRepository.qualify_shared_publication(
+                session,
+                publication_id,
+                persisted_graph=None,
+                fail_on_corrupt_metadata=True,
+            )
+            return qualified is not None
+        finally:
+            session.close()
+    except Exception:  # pylint: disable=broad-exception-caught
+        return False
     finally:
         raw_engine.dispose()
 

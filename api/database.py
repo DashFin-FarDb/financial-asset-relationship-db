@@ -58,9 +58,12 @@ from src.data.runtime_role_membership import (
     get_approved_login_principals,
     login_membership_sql,
 )
+from src.data.tenant_identity_db_models import TENANT_IDENTITY_TABLES
 
 AUTH_RUNTIME_ROLE = "fardb_runtime_auth"
-_NON_AUTH_MANAGED_TABLES = tuple(table for table in POSTGRESQL_MANAGED_TABLES if table != "user_credentials")
+_NON_AUTH_MANAGED_TABLES = tuple(
+    table for table in POSTGRESQL_MANAGED_TABLES if table not in ("user_credentials", *TENANT_IDENTITY_TABLES)
+)
 _POSTGRES_CONNECT_TIMEOUT_SECONDS = 10
 _POSTGRES_STATEMENT_TIMEOUT_MILLISECONDS = 15_000
 
@@ -1150,9 +1153,55 @@ def verify_runtime_access_catalog(require_login_principals: bool = True, *, veri
         "JOIN pg_class AS rel ON rel.oid = trigger.tgrelid "
         "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
         "WHERE namespace.nspname = current_schema() AND rel.relname = 'user_credentials' "
-        "AND NOT trigger.tgisinternal)",
+        "AND NOT trigger.tgisinternal AND NOT ("
+        "trigger.tgname = 'tenant_bound_account_immutable' AND trigger.tgtype = 27 "
+        "AND COALESCE(trigger.tgfoid = to_regprocedure('public.fardb_bound_account_guard()'), FALSE)))",
     )
-    if not all((safe_role, exact_access, exact_policy, exact_table_posture, auth_routines_absent)):
+    account_guard_present = _verification_fetch_value(
+        verification_connection,
+        "SELECT COUNT(*) = 1 FROM pg_trigger t JOIN pg_class r ON r.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = r.relnamespace "
+        "WHERE n.nspname = 'public' AND r.relname = 'user_credentials' "
+        "AND t.tgname = 'tenant_bound_account_immutable' AND t.tgtype = 27 AND t.tgenabled = 'O' "
+        "AND t.tgfoid = to_regprocedure('public.fardb_bound_account_guard()')",
+    )
+    registry_posture = _verification_fetch_value(
+        verification_connection,
+        "SELECT COUNT(*) = %s AND bool_and("
+        "r.relrowsecurity AND r.relowner <> (SELECT oid FROM pg_roles WHERE rolname = %s) "
+        "AND has_table_privilege(%s, r.oid, 'SELECT') "
+        "AND NOT has_table_privilege(%s, r.oid, 'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER') "
+        "AND NOT has_any_column_privilege(%s, r.oid, 'INSERT,UPDATE,REFERENCES') "
+        "AND NOT EXISTS (SELECT 1 FROM aclexplode(COALESCE(r.relacl, acldefault('r', r.relowner))) a "
+        "WHERE a.grantee NOT IN (r.relowner, (SELECT oid FROM pg_roles WHERE rolname = 'fardb_runtime_auth')) "
+        "OR (a.grantee <> r.relowner AND (a.privilege_type <> 'SELECT' OR a.is_grantable))) "
+        "AND (SELECT count(*) FROM pg_policy p WHERE p.polrelid = r.oid) = 1 "
+        "AND EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = r.oid "
+        "AND p.polname = 'fardb_tenant_read_v1' AND p.polcmd = 'r' "
+        "AND cardinality(p.polroles) = 1 AND pg_get_userbyid(p.polroles[1]) = %s "
+        "AND pg_get_expr(p.polqual, p.polrelid) = 'true' AND p.polwithcheck IS NULL) "
+        "AND (SELECT count(*) FROM pg_trigger t WHERE t.tgrelid = r.oid AND NOT t.tgisinternal) = 2 "
+        "AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = r.oid "
+        "AND t.tgname = 'tenant_identity_immutable' AND t.tgtype = 31 AND t.tgenabled = 'O' "
+        "AND t.tgfoid = to_regprocedure('public.fardb_tenant_identity_guard()')) "
+        "AND EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = r.oid "
+        "AND t.tgname = 'tenant_identity_no_truncate' AND t.tgtype = 34 AND t.tgenabled = 'O' "
+        "AND t.tgfoid = to_regprocedure('public.fardb_tenant_identity_guard()'))) "
+        "FROM pg_class r JOIN pg_namespace n ON n.oid = r.relnamespace "
+        "WHERE n.nspname = 'public' AND r.relkind = 'r' AND r.relname = ANY(%s)",
+        (len(TENANT_IDENTITY_TABLES),) + (AUTH_RUNTIME_ROLE,) * 5 + (list(TENANT_IDENTITY_TABLES),),
+    )
+    if not all(
+        (
+            safe_role,
+            exact_access,
+            exact_policy,
+            exact_table_posture,
+            auth_routines_absent,
+            account_guard_present,
+            registry_posture,
+        )
+    ):
         raise SchemaCompatibilityError("API runtime capability contract is incompatible")
 
 

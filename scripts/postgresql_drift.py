@@ -42,11 +42,31 @@ _CATEGORY_ORDER = (
     PROVIDER_SCHEMA_DRIFT,
     RUNTIME_COMPATIBILITY_MISMATCH,
 )
+_AIRLOCK_STAGE_ITEM_ARGS = (
+    "p_tenant_id character varying, p_staging_id character varying, p_delivery_key character varying, "
+    "p_state character varying, p_envelope_digest_sha256 character varying, p_raw_packet_sha256 character varying, "
+    "p_source_id character varying, p_actor_id character varying, p_payload_metadata_json text, "
+    "p_created_at timestamp with time zone, p_updated_at timestamp with time zone, "
+    "p_registry_principal_id character varying, p_grant_id character varying, "
+    "p_custody_sequence integer, p_custody_digest character varying"
+)
 _PUBLIC_FUNCTIONS: Mapping[str, tuple[tuple[str, str], ...]] = {
-    "auth": (),
-    "graph": (("grac_v1_reject_mutation", ""),),
-    "coordination": (),
-    "combined": (("grac_v1_reject_mutation", ""),),
+    "auth": (("fardb_tenant_identity_guard", ""), ("fardb_bound_account_guard", "")),
+    "graph": (("grac_v1_reject_mutation", ""), ("fardb_verify_membership_v1", "")),
+    "coordination": (
+        ("fardb_airlock_staging_guard", ""),
+        ("fardb_airlock_authority_guard", ""),
+        ("fardb_airlock_stage_item_v1", _AIRLOCK_STAGE_ITEM_ARGS),
+    ),
+    "combined": (
+        ("grac_v1_reject_mutation", ""),
+        ("fardb_verify_membership_v1", ""),
+        ("fardb_tenant_identity_guard", ""),
+        ("fardb_bound_account_guard", ""),
+        ("fardb_airlock_staging_guard", ""),
+        ("fardb_airlock_authority_guard", ""),
+        ("fardb_airlock_stage_item_v1", _AIRLOCK_STAGE_ITEM_ARGS),
+    ),
 }
 _PROVIDER_SCHEMAS = frozenset(
     {

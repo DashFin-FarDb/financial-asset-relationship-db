@@ -59,17 +59,18 @@ def test_relationship_index_persistence_sqlalchemy_errors_are_bounded(
         yield session
 
     class FailingRepository:
-        """Repository double that raises a low-level persistence failure."""
+        """Scoped shared repository double that raises a low-level persistence failure."""
 
-        def __init__(self, repository_session: Session) -> None:
-            """Retain the supplied session so the double matches production construction."""
-            self.session = repository_session
-
-        def latest_published_projection_record(self, _purpose: str) -> PersistedProjectionRevision | None:
+        @classmethod
+        def latest_qualified_shared_publication_record(
+            cls,
+            _session: Session,
+            _purpose: str,
+        ) -> PersistedProjectionRevision | None:
             """Raise the simulated SQLAlchemy outage under test."""
             raise SQLAlchemyError("connection refused with internal host details")
 
-    monkeypatch.setattr(relationship_index, "RelationshipAssertionRepository", FailingRepository)
+    monkeypatch.setattr(relationship_index, "ScopedSharedPublicationRepository", FailingRepository)
     monkeypatch.setattr(relationship_index, "session_scope", fake_session_scope)
     monkeypatch.setattr(relationship_index, "_governance_session_factory", object)
 

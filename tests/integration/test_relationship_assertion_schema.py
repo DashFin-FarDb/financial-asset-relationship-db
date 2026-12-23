@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from datetime import datetime, timezone
 
@@ -34,6 +33,11 @@ from src.data.relationship_assertion_schema import (
     verify_relationship_assertion_schema,
 )
 from tests.conftest import enable_sqlite_foreign_keys
+from tests.integration.test_postgres_snapshot_attestation_recovery import (
+    apply_verified_profile,
+    postgres_runtime,
+    postgres_test_database,
+)
 
 UTC = timezone.utc
 DIGEST = "c" * 64
@@ -177,35 +181,57 @@ EXPECTED_INDEX_NAMES = {
 }
 
 
-def _postgres_url() -> str | None:
-    """Return a PostgreSQL URL when CI/local opt-in provides one."""
-    url = os.getenv("ASSET_GRAPH_DATABASE_URL") or os.getenv("GRAC_SCHEMA_DATABASE_URL")
-    if url and url.startswith("postgresql"):
-        return url
-    return None
+@pytest.fixture
+def schema_postgres_database():
+    """Share the isolated operator target with catalog probes in the same test."""
+    with postgres_test_database() as database:
+        yield database
+
+
+@pytest.fixture
+def sqlite_schema_engine(tmp_path) -> Iterator[Engine]:
+    """Provide an isolated SQLite database with foreign keys enabled."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'grac_schema.db'}")
+    try:
+        enable_sqlite_foreign_keys(engine)
+        yield engine
+    finally:
+        engine.dispose()
 
 
 @pytest.fixture(params=["sqlite", "postgresql"])
-def schema_engine(request, tmp_path) -> Iterator[Engine]:
-    """Provide SQLite always; PostgreSQL when an ephemeral URL is configured."""
-    dialect = request.param
-    if dialect == "sqlite":
-        engine = create_engine(f"sqlite:///{tmp_path / 'grac_schema.db'}")
-        enable_sqlite_foreign_keys(engine)
-        yield engine
-        engine.dispose()
+def schema_engine(request) -> Iterator[Engine]:
+    """Provide SQLite or the restricted runtime on an attested graph database."""
+    if request.param == "sqlite":
+        yield request.getfixturevalue("sqlite_schema_engine")
         return
 
-    pg_url = _postgres_url()
-    if not pg_url:
-        pytest.skip("PostgreSQL URL not set (ASSET_GRAPH_DATABASE_URL / GRAC_SCHEMA_DATABASE_URL)")
-    pytest.importorskip("psycopg2")
-    engine = create_engine(pg_url, future=True)
-    # Isolate CI runs by dropping GRAC + legacy tables owned by these tests.
-    Base.metadata.drop_all(engine)
-    yield engine
-    Base.metadata.drop_all(engine)
-    engine.dispose()
+    if request.param == "combined":
+        with postgres_test_database("combined") as (target, _manifest, _operator):
+            with postgres_runtime(target) as (_url, engine):
+                yield engine
+        return
+    target, _manifest, _operator = request.getfixturevalue("schema_postgres_database")
+    with postgres_runtime(target) as (_url, engine):
+        yield engine
+
+
+def _initialize_schema(engine: Engine) -> None:
+    """Initialize SQLite and verify the frozen PostgreSQL ledger without repair."""
+    if engine.dialect.name == "sqlite":
+        init_db(engine)
+    else:
+        verify_relationship_assertion_schema(engine)
+
+
+def _probe_missing_postgres_schema_object(request, schema_engine: Engine, ddl: str, diagnostic: str) -> None:
+    """Verify from the runtime that committed operator tampering stays unrepaired."""
+    _target, _manifest, operator = request.getfixturevalue("schema_postgres_database")
+    verify_database_schema(schema_engine, required_capabilities={"graph"})
+    with operator.begin() as connection:
+        connection.execute(text(ddl))
+    with pytest.raises(RuntimeError, match=diagnostic):
+        verify_database_schema(schema_engine, required_capabilities={"graph"})
 
 
 def _table_names(engine: Engine) -> set[str]:
@@ -309,16 +335,41 @@ class TestRelationshipAssertionSchemaBootstrap:
     """Fresh create, upgrade, and idempotent re-init."""
 
     @staticmethod
+    @pytest.mark.parametrize("schema_engine", ["sqlite", "combined"], ids=["sqlite", "postgresql"], indirect=True)
     def test_fresh_creation(schema_engine: Engine):
-        """Fresh init_db creates all seven GRAC tables plus legacy tables."""
-        init_db(schema_engine)
+        """Fresh SQLite or combined PostgreSQL contains GRAC and all legacy tables."""
+        _initialize_schema(schema_engine)
         names = _table_names(schema_engine)
         assert set(GRAC_TABLE_NAMES).issubset(names)
         assert set(LEGACY_TABLES).issubset(names)
 
     @staticmethod
-    def test_upgrade_over_existing_legacy_database(schema_engine: Engine):
-        """init_db adds GRAC tables without removing pre-existing legacy data."""
+    @pytest.mark.parametrize("dialect", ["sqlite", "postgresql"])
+    def test_upgrade_over_existing_legacy_database(dialect: str, request):
+        """Upgrade the dialect's legacy schema without removing pre-existing data."""
+        if dialect == "postgresql":
+            with postgres_test_database(prefix_before="20261220000100") as (target, manifest, operator):
+                with operator.begin() as connection:
+                    assert not inspect(connection).has_table("publication_asset_membership", schema="public")
+                    connection.execute(
+                        AssetORM.__table__.insert().values(
+                            id="LEGACY",
+                            symbol="LEG",
+                            name="Legacy",
+                            asset_class="equity",
+                            sector="Tech",
+                            price=1.0,
+                            currency="USD",
+                        )
+                    )
+                    before = connection.execute(AssetORM.__table__.select()).one()
+                apply_verified_profile(target, manifest)
+                with postgres_runtime(target) as (_url, runtime), runtime.connect() as connection:
+                    assert inspect(connection).has_table("publication_asset_membership", schema="public")
+                    assert connection.execute(AssetORM.__table__.select()).one() == before
+            return
+
+        schema_engine = request.getfixturevalue("sqlite_schema_engine")
         # Create only legacy ORM tables first (simulate pre-GRAC database).
         for table_name in LEGACY_TABLES:
             Base.metadata.tables[table_name].create(schema_engine, checkfirst=True)
@@ -333,7 +384,7 @@ class TestRelationshipAssertionSchemaBootstrap:
 
         assert "relationship_assertions" not in _table_names(schema_engine)
 
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
 
         names = _table_names(schema_engine)
         assert set(GRAC_TABLE_NAMES).issubset(names)
@@ -343,20 +394,42 @@ class TestRelationshipAssertionSchemaBootstrap:
         assert count == 1
 
     @staticmethod
-    def test_repeated_initialization_is_idempotent(schema_engine: Engine):
+    def test_repeated_initialization_is_idempotent(schema_engine: Engine, request):
         """Calling init_db twice does not error and keeps tables/triggers."""
-        init_db(schema_engine)
-        init_db(schema_engine)
-        ensure_relationship_assertion_schema(schema_engine)
+        _initialize_schema(schema_engine)
+        if schema_engine.dialect.name == "postgresql":
+            target, manifest, _operator = request.getfixturevalue("schema_postgres_database")
+            apply_verified_profile(target, manifest)
+            _initialize_schema(schema_engine)
+        else:
+            _initialize_schema(schema_engine)
+            ensure_relationship_assertion_schema(schema_engine)
         assert set(GRAC_TABLE_NAMES).issubset(_table_names(schema_engine))
 
     @staticmethod
-    def test_verifier_rejects_missing_guard_without_repair(schema_engine: Engine):
+    def test_verifier_rejects_missing_guard_without_repair(schema_engine: Engine, request):
         """Read-only verification must report, not reinstall, a missing SQLite trigger."""
-        if schema_engine.dialect.name != "sqlite":
-            pytest.skip("SQLite-specific no-repair proof")
-        init_db(schema_engine)
         update_trigger, _delete_trigger, _truncate_trigger = list_immutability_trigger_names("relationship_assertions")
+        if schema_engine.dialect.name == "postgresql":
+            _probe_missing_postgres_schema_object(
+                request,
+                schema_engine,
+                f"DROP TRIGGER {update_trigger} ON public.relationship_assertions",
+                "immutability guards",
+            )
+            with schema_engine.connect() as connection:
+                assert (
+                    connection.scalar(
+                        text(
+                            "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public.relationship_assertions'::regclass "
+                            "AND tgname = :name"
+                        ),
+                        {"name": update_trigger},
+                    )
+                    == 0
+                )
+            return
+        _initialize_schema(schema_engine)
         with schema_engine.begin() as connection:
             connection.execute(text(f"DROP TRIGGER {update_trigger}"))
 
@@ -371,8 +444,19 @@ class TestRelationshipAssertionSchemaBootstrap:
         assert remaining == 0
 
     @staticmethod
-    def test_upgrade_backfills_legacy_projection_scopes(schema_engine: Engine):
-        """Adding governed_scopes preserves canonical metadata and restores guards."""
+    def test_upgrade_backfills_legacy_projection_scopes(schema_engine: Engine, request):
+        """SQLite backfills legacy scopes and PostgreSQL rejects missing scope metadata."""
+        if schema_engine.dialect.name == "postgresql":
+            _probe_missing_postgres_schema_object(
+                request,
+                schema_engine,
+                "ALTER TABLE public.relationship_projection_revisions DROP COLUMN governed_scopes",
+                r"^database table relationship_projection_revisions missing required columns: governed_scopes$",
+            )
+            columns = inspect(schema_engine).get_columns("relationship_projection_revisions", schema="public")
+            assert "governed_scopes" not in {column["name"] for column in columns}
+            return
+
         now = datetime.now(tz=UTC)
         Base.metadata.create_all(schema_engine)
         with schema_engine.begin() as conn:
@@ -495,7 +579,7 @@ class TestRelationshipAssertionSchemaParity:
     @staticmethod
     def test_check_and_index_parity(schema_engine: Engine):
         """Named checks and indexes exist for each GRAC table."""
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
         for table, expected in EXPECTED_CHECK_NAMES.items():
             actual = _check_names(schema_engine, table)
             missing = expected - actual
@@ -509,7 +593,7 @@ class TestRelationshipAssertionSchemaParity:
     @staticmethod
     def test_foreign_key_targets(schema_engine: Engine):
         """Core foreign keys point at the expected parent tables."""
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
         expected = {
             ("relationship_assertion_evidence.assertion_id", "relationship_assertions.id"),
             ("relationship_assertion_evidence.evidence_id", "relationship_evidence.id"),
@@ -530,11 +614,11 @@ class TestRelationshipAssertionSchemaParity:
         """PostgreSQL GRAC tables are RLS-protected with no public policies or grants."""
         if schema_engine.dialect.name != "postgresql":
             pytest.skip("PostgreSQL-only RLS catalog assertion")
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
         with schema_engine.connect() as conn:
             rows = conn.execute(
                 text(
-                    "SELECT c.relname, c.relrowsecurity, count(p.oid), bool_or(acl.grantee = 0) "
+                    "SELECT c.relname, c.relrowsecurity, bool_or(0 = ANY(p.polroles)), bool_or(acl.grantee = 0) "
                     "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
                     "LEFT JOIN pg_policy p ON p.polrelid = c.oid "
                     "LEFT JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) acl ON true "
@@ -550,7 +634,7 @@ class TestRelationshipAssertionSchemaParity:
                 )
             ).scalar_one()
         assert {row[0] for row in rows} == set(GRAC_TABLE_NAMES)
-        assert all(row[1] and row[2] == 0 and not row[3] for row in rows)
+        assert all(row[1] and not row[2] and not row[3] for row in rows)
         assert "search_path=pg_catalog" in (function_config or [])
 
     @staticmethod
@@ -558,9 +642,8 @@ class TestRelationshipAssertionSchemaParity:
         """PostgreSQL compatibility verification must succeed with writes disabled."""
         if schema_engine.dialect.name != "postgresql":
             pytest.skip("PostgreSQL-only read-only transaction proof")
-        init_db(schema_engine)
-        pg_url = _postgres_url()
-        assert pg_url is not None
+        _initialize_schema(schema_engine)
+        pg_url = schema_engine.url
 
         for _restart in range(2):
             runtime_engine = create_engine(
@@ -569,7 +652,11 @@ class TestRelationshipAssertionSchemaParity:
                 connect_args={"options": "-c default_transaction_read_only=on"},
             )
             try:
-                verify_database_schema(runtime_engine)
+                with runtime_engine.connect() as connection:
+                    assert connection.scalar(text("SHOW transaction_read_only")) == "on"
+                    verify_database_schema(
+                        runtime_engine, required_capabilities={"graph"}, verification_connection=connection
+                    )
             finally:
                 runtime_engine.dispose()
 
@@ -602,9 +689,9 @@ class TestRelationshipAssertionImmutability:
             "delete-evidence-link",
         ],
     )
-    def test_update_and_delete_rejected(schema_engine: Engine, statement: str):
+    def test_update_and_delete_rejected(schema_engine: Engine, statement: str, request):
         """Immutability triggers reject every source-of-truth row mutation."""
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
         _seed_immutability_rows(schema_engine, datetime.now(tz=UTC))
 
         def _execute(statement: str) -> None:
@@ -612,8 +699,32 @@ class TestRelationshipAssertionImmutability:
             with schema_engine.begin() as conn:
                 conn.execute(text(statement))
 
-        with pytest.raises((IntegrityError, DBAPIError)):
+        if schema_engine.dialect.name == "postgresql":
+            operation, table = (
+                ("UPDATE", statement.split()[1]) if statement.startswith("UPDATE") else ("DELETE", statement.split()[2])
+            )
+            _target, _manifest, operator = request.getfixturevalue("schema_postgres_database")
+            rows_query = text(f"SELECT CAST(t AS text) FROM public.{table} AS t ORDER BY 1")
+
+            def _rows():
+                with operator.connect() as conn:
+                    return conn.execute(rows_query).scalars().all()
+
+            original_rows = _rows()
+            assert len(original_rows) == 1
+
+        with pytest.raises((IntegrityError, DBAPIError)) as rejected:
             _execute(statement)
+        if schema_engine.dialect.name == "postgresql":
+            assert getattr(rejected.value.orig, "pgcode", None) == "42501"
+            assert f"permission denied for table {table}" in str(rejected.value.orig)
+            assert _rows() == original_rows
+            with pytest.raises(IntegrityError) as trigger_rejected:
+                with operator.begin() as conn:
+                    conn.execute(text(statement))
+            assert getattr(trigger_rejected.value.orig, "pgcode", None) == "23000"
+            assert f"GRAC v1 immutability: {operation} forbidden on {table}" in str(trigger_rejected.value.orig)
+            assert _rows() == original_rows
 
         # Rows remain after failed mutations.
         count_queries = {
@@ -634,7 +745,7 @@ class TestRelationshipAssertionImmutability:
     @staticmethod
     def test_trigger_names_stable(schema_engine: Engine):
         """Trigger naming helper stays aligned with installed guards."""
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
         for table in GRAC_TABLE_NAMES:
             update_name, delete_name, truncate_name = list_immutability_trigger_names(table)
             assert update_name.endswith("_u")
@@ -653,7 +764,7 @@ class TestRelationshipAssertionOrmRoundTrip:
     @staticmethod
     def test_orm_insert_after_init(schema_engine: Engine):
         """Mapped inserts succeed on a fully initialized engine."""
-        init_db(schema_engine)
+        _initialize_schema(schema_engine)
         now = datetime.now(tz=UTC)
         with schema_engine.begin() as conn:
             conn.execute(

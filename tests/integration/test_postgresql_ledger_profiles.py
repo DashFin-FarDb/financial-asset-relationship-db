@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, Lock, Thread
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -142,8 +144,7 @@ def _drop_database(base_url: str, database_name: str) -> None:
     try:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
-                "WHERE datname = %s AND pid <> pg_backend_pid()",
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
                 (database_name,),
             )
             cursor.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database_name)))
@@ -168,7 +169,7 @@ def _create_runtime_login(base_url: str, login_name: str, capability_roles: tupl
         with connection.cursor() as cursor:
             cursor.execute(
                 sql.SQL(
-                    "CREATE ROLE {} LOGIN PASSWORD %s NOSUPERUSER NOCREATEDB " "NOCREATEROLE NOBYPASSRLS NOREPLICATION"
+                    "CREATE ROLE {} LOGIN PASSWORD %s NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION"
                 ).format(sql.Identifier(login_name)),
                 (password,),
             )
@@ -642,6 +643,10 @@ def _verify_capability_runtime(
             _set_runtime_table_select(target_url, login_name, "user_credentials", enabled=False)
         verify_runtime_database_authority(engine, required_capabilities=capabilities)
 
+    if "graph" in capabilities:
+        _verify_resource_authority_runtime_and_immutability(engine, target_url, login_name, password)
+        _verify_resource_authority_negative_probes(engine, target_url, capabilities)
+
 
 def _verify_zero_capability_runtime(
     base_url: str,
@@ -746,6 +751,8 @@ def test_clean_profile_build_and_history(profile: str) -> None:
     try:
         with ContainerCliRunner(target_url) as runner:
             apply_profile_to_database(target, manifest, runner=runner)
+            if profile in ("graph", "combined"):
+                _capture_membership_catalog(target_url, profile)
             verify_applied_profile(target_url, manifest, profile)
             # A second projection must be an exact no-op, not a second history identity.
             apply_profile_to_database(target, manifest, runner=runner)
@@ -995,3 +1002,772 @@ def test_collection_only_runner_rejects_disposable_owner_on_hosted_scope(tmp_pat
         finally:
             for runtime_login in runtime_logins:
                 _drop_runtime_login(base_url, runtime_login)
+
+
+def _execute_runtime_tx(runtime_engine: sqlalchemy.Engine, stmt: str) -> None:
+    """Execute one SQL statement in a dedicated runtime transaction."""
+    with runtime_engine.begin() as conn:
+        conn.execute(sqlalchemy.text(stmt))
+
+
+def _verify_resource_authority_valid_inserts(runtime_engine: sqlalchemy.Engine) -> None:
+    """Seed parents and verify committed assertion and evidence bindings through the restricted runtime role."""
+    with runtime_engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO relationship_assertions "
+                "(id, predicate_id, subject_id, object_id, method_id, proposition, "
+                "confidence_status, effective_from, recorded_at) VALUES "
+                "('ra-shared', 'p@1', 'RAW_A', 'RAW_B', 'm@1', 'Shared prop', 'not_assessed', now(), now()), "
+                "('ra-priv', 'p@1', 'RAW_A', 'RAW_B', 'm@1', 'Private prop', 'not_assessed', now(), now()), "
+                "('ra-race', 'p@1', 'RAW_A', 'RAW_B', 'm@1', 'Race prop', 'not_assessed', now(), now())"
+            )
+        )
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO assertion_resource_authority "
+                "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) VALUES "
+                "('ra-shared', 'shared', NULL, 'platform-op', 'c2:shared'), "
+                "('ra-priv', 'tenant_private', 'tenant-alpha', 'alpha-op', 'c2:private')"
+            )
+        )
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO evidence_resource_authority "
+                "(evidence_id, resource_class, owner_tenant_id, classified_by, classification_source) VALUES "
+                "('RAW_EVIDENCE', 'tenant_private', 'tenant-alpha', 'alpha-op', 'c2:evidence')"
+            )
+        )
+
+    # Read back committed assertion and evidence bindings in a fresh runtime transaction.
+    with runtime_engine.connect() as conn:
+        assertion_rows = conn.execute(
+            sqlalchemy.text(
+                "SELECT assertion_id, resource_class, owner_tenant_id, classified_by, "
+                "classification_source, created_at "
+                "FROM assertion_resource_authority ORDER BY assertion_id"
+            )
+        ).all()
+        assert [(row[0], row[1], row[2], row[3], row[4]) for row in assertion_rows] == [
+            ("ra-priv", "tenant_private", "tenant-alpha", "alpha-op", "c2:private"),
+            ("ra-shared", "shared", None, "platform-op", "c2:shared"),
+        ]
+        assert all(row[5] is not None for row in assertion_rows)
+
+        evidence_rows = conn.execute(
+            sqlalchemy.text(
+                "SELECT evidence_id, resource_class, owner_tenant_id, classified_by, "
+                "classification_source, created_at "
+                "FROM evidence_resource_authority ORDER BY evidence_id"
+            )
+        ).all()
+        assert [(row[0], row[1], row[2], row[3], row[4]) for row in evidence_rows] == [
+            ("RAW_EVIDENCE", "tenant_private", "tenant-alpha", "alpha-op", "c2:evidence"),
+        ]
+        assert all(row[5] is not None for row in evidence_rows)
+
+
+def _verify_resource_authority_rollbacks(runtime_engine: sqlalchemy.Engine) -> None:
+    """Verify rolled-back assertion and evidence parent+binding transactions persist zero rows."""
+    with runtime_engine.connect() as conn:
+        tx = conn.begin()
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO relationship_assertions "
+                "(id, predicate_id, subject_id, object_id, method_id, proposition, "
+                "confidence_status, effective_from, recorded_at) VALUES "
+                "('ra-rb', 'p@1', 'RAW_A', 'RAW_B', 'm@1', 'Rollback', 'not_assessed', now(), now())"
+            )
+        )
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO assertion_resource_authority "
+                "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES ('ra-rb', 'shared', NULL, 'op', 'rb')"
+            )
+        )
+        tx.rollback()
+        assert (
+            conn.execute(
+                sqlalchemy.text("SELECT COUNT(*) FROM relationship_assertions WHERE id = 'ra-rb'")
+            ).scalar_one()
+            == 0
+        )
+        assert (
+            conn.execute(
+                sqlalchemy.text("SELECT COUNT(*) FROM assertion_resource_authority WHERE assertion_id = 'ra-rb'")
+            ).scalar_one()
+            == 0
+        )
+
+    with runtime_engine.connect() as conn:
+        ev_tx = conn.begin()
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO relationship_evidence "
+                "(id, source_ref, content_sha256, media_type, visibility, custody_id, recorded_at) "
+                "VALUES ('ev-rb', 'rb', :digest, 'text/plain', 'internal', 'rb', now())"
+            ),
+            {"digest": "c" * 64},
+        )
+        conn.execute(
+            sqlalchemy.text(
+                "INSERT INTO evidence_resource_authority "
+                "(evidence_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES ('ev-rb', 'tenant_private', 'tenant-alpha', 'op', 'rb')"
+            )
+        )
+        ev_tx.rollback()
+        assert (
+            conn.execute(sqlalchemy.text("SELECT COUNT(*) FROM relationship_evidence WHERE id = 'ev-rb'")).scalar_one()
+            == 0
+        )
+        assert (
+            conn.execute(
+                sqlalchemy.text("SELECT COUNT(*) FROM evidence_resource_authority WHERE evidence_id = 'ev-rb'")
+            ).scalar_one()
+            == 0
+        )
+
+
+def _verify_resource_authority_denied_mutations(runtime_engine: sqlalchemy.Engine, target_url: str) -> None:
+    """Verify restricted runtime mutations, unauthorized GRANTs, and privileged owner mutations fail."""
+    denied_runtime_sql = (
+        (
+            "INSERT INTO assertion_resource_authority "
+            "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES ('ra-race', 'tenant_private', 'BadTenant', 'op', 'src')"
+        ),
+        (
+            "INSERT INTO assertion_resource_authority "
+            "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES ('missing-parent', 'shared', NULL, 'op', 'src')"
+        ),
+        (
+            "INSERT INTO assertion_resource_authority "
+            "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+            "VALUES ('ra-priv', 'shared', NULL, 'attacker', 'src') "
+            "ON CONFLICT (assertion_id) DO UPDATE SET resource_class = 'shared', owner_tenant_id = NULL"
+        ),
+        "UPDATE assertion_resource_authority SET owner_tenant_id = 'tenant-beta' WHERE assertion_id = 'ra-priv'",
+        "UPDATE assertion_resource_authority SET assertion_id = 'ra-priv' WHERE assertion_id = 'ra-priv'",
+        "DELETE FROM assertion_resource_authority WHERE assertion_id = 'ra-priv'",
+        "TRUNCATE TABLE assertion_resource_authority",
+        "SELECT assertion_id FROM assertion_resource_authority WHERE assertion_id = 'ra-priv' FOR UPDATE",
+    )
+    for stmt in denied_runtime_sql:
+        with pytest.raises(sqlalchemy.exc.DBAPIError):
+            _execute_runtime_tx(runtime_engine, stmt)
+
+    with runtime_engine.begin() as conn:
+        for table_name in ("assertion_resource_authority", "evidence_resource_authority"):
+            conn.execute(sqlalchemy.text(f"GRANT SELECT ON TABLE public.{table_name} TO PUBLIC"))
+            assert (
+                conn.execute(
+                    sqlalchemy.text("SELECT has_table_privilege('public', :rel, 'SELECT')"),
+                    {"rel": f"public.{table_name}"},
+                ).scalar_one()
+                is False
+            )
+
+    for owner_stmt in (
+        "UPDATE assertion_resource_authority SET owner_tenant_id = 'tenant-beta' WHERE assertion_id = 'ra-priv'",
+        "DELETE FROM assertion_resource_authority WHERE assertion_id = 'ra-priv'",
+        "TRUNCATE TABLE assertion_resource_authority",
+        "UPDATE evidence_resource_authority SET owner_tenant_id = 'tenant-beta' WHERE evidence_id = 'RAW_EVIDENCE'",
+        "DELETE FROM evidence_resource_authority WHERE evidence_id = 'RAW_EVIDENCE'",
+        "TRUNCATE TABLE evidence_resource_authority",
+    ):
+        with pytest.raises(psycopg2.Error):
+            _execute_operator_sql(target_url, owner_stmt)
+
+
+def _wait_for_pg_lock_contention(target_url: str, holder_pid: int, contender_pid: int, timeout_s: float = 5.0) -> bool:
+    """Poll pg_stat_activity until PostgreSQL reports contender_pid waiting on holder_pid's lock."""
+    deadline = time.monotonic() + timeout_s
+    observer = connect_owned_attested(target_url)
+    observer.autocommit = True
+    try:
+        while time.monotonic() < deadline:
+            with observer.cursor() as cur:
+                cur.execute(
+                    "SELECT wait_event_type, wait_event, %s = ANY(pg_blocking_pids(pid)) "
+                    "FROM pg_stat_activity WHERE pid = %s",
+                    (holder_pid, contender_pid),
+                )
+                row = cur.fetchone()
+            if row is not None and row[0] == "Lock" and bool(row[2]):
+                return True
+            time.sleep(0.025)
+        return False
+    finally:
+        observer.close()
+
+
+def _verify_resource_authority_concurrent_insert(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    login_name: str,
+    password: str,
+) -> None:
+    """Verify overlapping inserts to the same PK contend on PostgreSQL locks and commit exactly one binding."""
+    runtime_url = _runtime_url(target_url, login_name, password)
+    bounded_options = "-c statement_timeout=15000 -c lock_timeout=10000"
+    contender_ready = Event()
+    state_lock = Lock()
+    worker_state: dict[str, object] = {"conn": None, "pid": None, "outcome": None, "error": None}
+
+    def _contender_insert() -> None:
+        """Attempt conflicting insert on a bounded connection while holder's transaction stays open."""
+        conn_b = None
+        try:
+            conn_b = psycopg2.connect(runtime_url, connect_timeout=5, options=bounded_options)
+            with conn_b.cursor() as cur:
+                cur.execute("SELECT pg_backend_pid()")
+                pid_b = int(cur.fetchone()[0])
+            with state_lock:
+                worker_state["conn"] = conn_b
+                worker_state["pid"] = pid_b
+            contender_ready.set()
+            with conn_b.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO assertion_resource_authority "
+                    "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+                    "VALUES (%s, 'tenant_private', %s, %s, 'race-test')",
+                    ("ra-race", "tenant-beta", "actor-tenant-beta"),
+                )
+            conn_b.commit()
+            with state_lock:
+                worker_state["outcome"] = "tenant-beta"
+        except psycopg2.errors.UniqueViolation:
+            if conn_b is not None and not conn_b.closed:
+                conn_b.rollback()
+            with state_lock:
+                worker_state["outcome"] = "conflict"
+        except Exception as exc:  # noqa: BLE001 - propagate unexpected worker error to test thread
+            if conn_b is not None and not conn_b.closed:
+                try:
+                    conn_b.rollback()
+                except psycopg2.Error:
+                    pass
+            with state_lock:
+                worker_state["error"] = exc
+            contender_ready.set()
+        finally:
+            with state_lock:
+                worker_state["conn"] = None
+            if conn_b is not None and not conn_b.closed:
+                conn_b.close()
+
+    conn_a = psycopg2.connect(runtime_url, connect_timeout=5, options=bounded_options)
+    worker = Thread(target=_contender_insert, name="c2-race-contender")
+    committed = False
+    try:
+        with conn_a.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid()")
+            holder_pid = int(cur.fetchone()[0])
+            cur.execute(
+                "INSERT INTO assertion_resource_authority "
+                "(assertion_id, resource_class, owner_tenant_id, classified_by, classification_source) "
+                "VALUES (%s, 'tenant_private', %s, %s, 'race-test')",
+                ("ra-race", "tenant-alpha", "actor-tenant-alpha"),
+            )
+
+        worker.start()
+        assert contender_ready.wait(timeout=10), "contender worker did not connect before deadline"
+        with state_lock:
+            contender_pid = worker_state["pid"]
+            early_error = worker_state["error"]
+        assert early_error is None, f"contender failed before insert: {early_error!r}"
+        assert isinstance(contender_pid, int)
+
+        # Hold transaction A open until PostgreSQL confirms transaction B is blocked on A's PK lock.
+        assert _wait_for_pg_lock_contention(target_url, holder_pid, contender_pid), (
+            "expected PostgreSQL lock contention between overlapping PK inserts"
+        )
+
+        conn_a.commit()
+        committed = True
+
+        worker.join(timeout=15)
+        assert not worker.is_alive(), "contender worker exceeded deadline after holder commit"
+        with state_lock:
+            assert worker_state["error"] is None, f"unexpected contender error: {worker_state['error']!r}"
+            assert worker_state["outcome"] == "conflict"
+    finally:
+        if not committed and not conn_a.closed:
+            try:
+                conn_a.rollback()
+            except psycopg2.Error:
+                pass
+        if not conn_a.closed:
+            conn_a.close()
+        if worker.is_alive():
+            with state_lock:
+                live_conn_b = worker_state["conn"]
+            if live_conn_b is not None:
+                try:
+                    live_conn_b.cancel()  # type: ignore[attr-defined]
+                except psycopg2.Error:
+                    pass
+            worker.join(timeout=5)
+            assert not worker.is_alive(), "contender worker remained alive after cancellation"
+
+    with runtime_engine.connect() as conn:
+        bound_row = conn.execute(
+            sqlalchemy.text(
+                "SELECT resource_class, owner_tenant_id, classified_by, classification_source "
+                "FROM assertion_resource_authority WHERE assertion_id = 'ra-race'"
+            )
+        ).one()
+        assert tuple(bound_row) == ("tenant_private", "tenant-alpha", "actor-tenant-alpha", "race-test")
+
+
+def _verify_resource_authority_runtime_and_immutability(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    login_name: str,
+    password: str,
+) -> None:
+    """Exercise restricted runtime SELECT/INSERT, immutability, rollback, and concurrency on PG."""
+    _verify_resource_authority_valid_inserts(runtime_engine)
+    _verify_resource_authority_rollbacks(runtime_engine)
+    _verify_resource_authority_denied_mutations(runtime_engine, target_url)
+    _verify_resource_authority_concurrent_insert(runtime_engine, target_url, login_name, password)
+
+
+def _execute_operator_sequence(target_url: str, statements: tuple[str, ...]) -> None:
+    """Execute an ordered tuple of operator SQL statements."""
+    for statement in statements:
+        _execute_operator_sql(target_url, statement)
+
+
+def _verify_unrelated_column_acl_probe(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    capabilities: set[str],
+) -> None:
+    """Verify any unexpected column ACL (even for an unrelated role) fails closed."""
+    probe_role = f"fdbt_{invocation_id()}_colacl_{uuid4().hex[:8]}"
+    _execute_operator_sql(target_url, sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(probe_role)))
+    try:
+        _execute_operator_sql(
+            target_url,
+            sql.SQL("GRANT SELECT (assertion_id) ON TABLE public.assertion_resource_authority TO {}").format(
+                sql.Identifier(probe_role)
+            ),
+        )
+        with pytest.raises(SchemaCompatibilityError, match="runtime privileges exceed SELECT/INSERT"):
+            verify_database_schema(runtime_engine, required_capabilities=capabilities)
+    finally:
+        try:
+            _execute_operator_sql(
+                target_url,
+                sql.SQL("REVOKE ALL PRIVILEGES ON TABLE public.assertion_resource_authority FROM {}").format(
+                    sql.Identifier(probe_role)
+                ),
+            )
+        finally:
+            _execute_operator_sql(target_url, sql.SQL("DROP ROLE {}").format(sql.Identifier(probe_role)))
+
+
+_CANONICAL_ASSERT_U_TRIGGER = (
+    "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+    "BEFORE UPDATE ON public.assertion_resource_authority "
+    "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()"
+)
+_CANONICAL_EVID_U_TRIGGER = (
+    "CREATE TRIGGER fardb_imm_evidence_resource_authority_u "
+    "BEFORE UPDATE ON public.evidence_resource_authority "
+    "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()"
+)
+_CANONICAL_EVID_D_TRIGGER = (
+    "CREATE TRIGGER fardb_imm_evidence_resource_authority_d "
+    "BEFORE DELETE ON public.evidence_resource_authority "
+    "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()"
+)
+_RESOURCE_AUTHORITY_PG_NEGATIVE_PROBES: tuple[tuple[tuple[str, ...], tuple[str, ...], str], ...] = (
+    (
+        ("ALTER TABLE public.assertion_resource_authority NO FORCE ROW LEVEL SECURITY",),
+        ("ALTER TABLE public.assertion_resource_authority FORCE ROW LEVEL SECURITY",),
+        "do not have forced RLS enabled",
+    ),
+    (
+        ("GRANT UPDATE ON TABLE public.assertion_resource_authority TO fardb_runtime_graph",),
+        ("REVOKE UPDATE ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",),
+        "runtime privileges exceed SELECT/INSERT",
+    ),
+    (
+        ("GRANT UPDATE (assertion_id) ON TABLE public.assertion_resource_authority TO fardb_runtime_graph",),
+        ("REVOKE UPDATE (assertion_id) ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",),
+        "runtime privileges exceed SELECT/INSERT",
+    ),
+    (
+        ("GRANT SELECT ON TABLE public.assertion_resource_authority TO fardb_runtime_graph WITH GRANT OPTION",),
+        ("REVOKE GRANT OPTION FOR SELECT ON TABLE public.assertion_resource_authority FROM fardb_runtime_graph",),
+        "runtime privileges exceed SELECT/INSERT",
+    ),
+    (
+        ("ALTER TABLE public.assertion_resource_authority DISABLE TRIGGER fardb_imm_assertion_resource_authority_u",),
+        ("ALTER TABLE public.assertion_resource_authority ENABLE TRIGGER fardb_imm_assertion_resource_authority_u",),
+        "immutability guards are incomplete",
+    ),
+    (
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+            "BEFORE UPDATE ON public.assertion_resource_authority "
+            "FOR EACH ROW WHEN (false) EXECUTE FUNCTION public.grac_v1_reject_mutation()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            _CANONICAL_ASSERT_U_TRIGGER,
+        ),
+        "immutability guards are incomplete",
+    ),
+    (
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            "CREATE TRIGGER fardb_imm_assertion_resource_authority_u "
+            "BEFORE UPDATE OF classified_by ON public.assertion_resource_authority "
+            "FOR EACH ROW EXECUTE FUNCTION public.grac_v1_reject_mutation()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_assertion_resource_authority_u ON public.assertion_resource_authority",
+            _CANONICAL_ASSERT_U_TRIGGER,
+        ),
+        "immutability guards are incomplete",
+    ),
+    (
+        (
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_d ON public.evidence_resource_authority",
+            "CREATE TRIGGER fardb_imm_evidence_resource_authority_d "
+            "BEFORE DELETE ON public.evidence_resource_authority "
+            "FOR EACH ROW WHEN (false) EXECUTE FUNCTION public.grac_v1_reject_mutation()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_d ON public.evidence_resource_authority",
+            _CANONICAL_EVID_D_TRIGGER,
+        ),
+        "immutability guards are incomplete",
+    ),
+    (
+        (
+            "CREATE FUNCTION public.c2_probe_noop_trigger() RETURNS trigger "
+            "LANGUAGE plpgsql SET search_path TO pg_catalog AS 'BEGIN RETURN NEW; END;'",
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_u ON public.evidence_resource_authority",
+            "CREATE TRIGGER fardb_imm_evidence_resource_authority_u "
+            "BEFORE UPDATE ON public.evidence_resource_authority "
+            "FOR EACH ROW EXECUTE FUNCTION public.c2_probe_noop_trigger()",
+        ),
+        (
+            "DROP TRIGGER fardb_imm_evidence_resource_authority_u ON public.evidence_resource_authority",
+            _CANONICAL_EVID_U_TRIGGER,
+            "DROP FUNCTION public.c2_probe_noop_trigger()",
+        ),
+        "immutability guards are incomplete",
+    ),
+    (
+        ("DROP POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority",),
+        (
+            "CREATE POLICY fardb_graph_insert_v1 ON public.evidence_resource_authority "
+            "FOR INSERT TO fardb_runtime_graph WITH CHECK (true)",
+        ),
+        "runtime RLS policy catalog does not match the capability contract",
+    ),
+    (
+        ("ALTER TABLE public.assertion_resource_authority ALTER COLUMN resource_class SET DEFAULT 'shared'",),
+        ("ALTER TABLE public.assertion_resource_authority ALTER COLUMN resource_class DROP DEFAULT",),
+        "resource_class must not define a default",
+    ),
+    (
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "DROP CONSTRAINT fk_assertion_resource_authority_assertion_id",
+            "ALTER TABLE public.assertion_resource_authority "
+            "ADD CONSTRAINT fk_assertion_resource_authority_assertion_id "
+            "FOREIGN KEY (assertion_id) REFERENCES public.relationship_assertions (id) ON DELETE CASCADE",
+        ),
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "DROP CONSTRAINT fk_assertion_resource_authority_assertion_id",
+            "ALTER TABLE public.assertion_resource_authority "
+            "ADD CONSTRAINT fk_assertion_resource_authority_assertion_id "
+            "FOREIGN KEY (assertion_id) REFERENCES public.relationship_assertions (id) ON DELETE RESTRICT",
+        ),
+        "missing validated ON DELETE RESTRICT FK",
+    ),
+    (
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "DROP CONSTRAINT ck_assertion_resource_authority_classified_by",
+            "ALTER TABLE public.assertion_resource_authority "
+            "ADD CONSTRAINT ck_assertion_resource_authority_classified_by "
+            "CHECK (length(classified_by) >= 1 AND length(classified_by) <= 128 "
+            "AND classified_by = ltrim(rtrim(classified_by))) NOT VALID",
+        ),
+        (
+            "ALTER TABLE public.assertion_resource_authority "
+            "VALIDATE CONSTRAINT ck_assertion_resource_authority_classified_by",
+        ),
+        "ck_assertion_resource_authority_classified_by missing or unvalidated",
+    ),
+)
+
+
+def _verify_resource_authority_negative_probes(
+    runtime_engine: sqlalchemy.Engine,
+    target_url: str,
+    capabilities: set[str],
+) -> None:
+    """Verify FORCE RLS, grants, column ACLs, policies, triggers, FK, CHECK, and defaults fail closed."""
+    for break_sqls, restore_sqls, expected_match in _RESOURCE_AUTHORITY_PG_NEGATIVE_PROBES:
+        _execute_operator_sequence(target_url, break_sqls)
+        try:
+            with pytest.raises(SchemaCompatibilityError, match=expected_match):
+                verify_database_schema(runtime_engine, required_capabilities=capabilities)
+        finally:
+            _execute_operator_sequence(target_url, restore_sqls)
+    for change, restore, expected_match in (
+        (
+            "ALTER TABLE publication_asset_membership DISABLE TRIGGER fardb_membership_seal_v1",
+            "ALTER TABLE publication_asset_membership ENABLE TRIGGER fardb_membership_seal_v1",
+            "^invalid publication membership trigger catalog$",
+        ),
+        (
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SECURITY DEFINER",
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SECURITY INVOKER",
+            "^invalid publication membership verifier$",
+        ),
+        (
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SET search_path TO public",
+            "ALTER FUNCTION public.fardb_verify_membership_v1() SET search_path TO pg_catalog",
+            "^invalid publication membership verifier$",
+        ),
+        (
+            "GRANT EXECUTE ON FUNCTION public.fardb_verify_membership_v1() TO PUBLIC",
+            "REVOKE EXECUTE ON FUNCTION public.fardb_verify_membership_v1() FROM PUBLIC",
+            "^invalid publication membership verifier$",
+        ),
+        (
+            "GRANT TRUNCATE ON publication_asset_membership TO fardb_runtime_graph",
+            "REVOKE TRUNCATE ON publication_asset_membership FROM fardb_runtime_graph",
+            "^runtime grants do not match graph capability on publication_asset_membership$",
+        ),
+    ):
+        _execute_operator_sql(target_url, change)
+        try:
+            with pytest.raises(SchemaCompatibilityError, match=expected_match):
+                verify_database_schema(runtime_engine, required_capabilities=capabilities)
+        finally:
+            _execute_operator_sql(target_url, restore)
+    _verify_membership_table_drift(runtime_engine, target_url, capabilities)
+    _verify_unrelated_column_acl_probe(runtime_engine, target_url, capabilities)
+    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+
+
+def _verify_membership_table_drift(runtime_engine, target_url: str, capabilities: set[str]) -> None:
+    """Check fail-closed startup and complete restoration on a disposable target."""
+    from scripts.postgresql_drift import catalog_digest, normalized_managed_catalog
+
+    profile = "combined" if "coordination" in capabilities else "graph"
+    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+    with attested_connection(target_url) as conn, conn.cursor() as cursor:
+        original_digest = catalog_digest(normalized_managed_catalog(cursor, profile))
+        cursor.execute("""
+            SELECT conname, pg_catalog.pg_get_constraintdef(oid, false)
+            FROM pg_catalog.pg_constraint
+            WHERE conrelid='public.publication_asset_membership'::regclass AND contype='c'
+        """)
+        definitions = dict(cursor.fetchall())
+    original_history = _migration_history(target_url)
+    table = sql.SQL("ALTER TABLE public.publication_asset_membership")
+    for name in ("ck_pam_identity", "ck_pam_inventory", "ck_pam_shape"):
+        drop = table + sql.SQL(" DROP CONSTRAINT {}").format(sql.Identifier(name))
+        add = table + sql.SQL(" ADD CONSTRAINT {} ").format(sql.Identifier(name))
+        original = add + sql.SQL(definitions[name])
+        # Restore from the independent, attested clean catalog, not verifier constants.
+        for replacement in (None, add + sql.SQL("CHECK (true)"), original + sql.SQL(" NOT VALID")):
+            _execute_operator_sql(target_url, drop)
+            replaced = False
+            try:
+                if replacement is not None:
+                    _execute_operator_sql(target_url, replacement)
+                    replaced = True
+                with pytest.raises(SchemaCompatibilityError, match=f"^invalid publication membership CHECK: {name}$"):
+                    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+            finally:
+                if replaced:
+                    _execute_operator_sql(target_url, drop)
+                _execute_operator_sql(target_url, original)
+            verify_database_schema(runtime_engine, required_capabilities=capabilities)
+
+    for change, restore in (
+        ("ALTER COLUMN purpose DROP NOT NULL", "ALTER COLUMN purpose SET NOT NULL"),
+        ("ALTER COLUMN purpose SET DEFAULT 'fixture'", "ALTER COLUMN purpose DROP DEFAULT"),
+        ("ALTER COLUMN purpose TYPE VARCHAR(129)", "ALTER COLUMN purpose TYPE VARCHAR(128)"),
+    ):
+        _execute_operator_sql(target_url, table + sql.SQL(" " + change))
+        try:
+            with pytest.raises(SchemaCompatibilityError, match="^invalid publication membership column catalog$"):
+                verify_database_schema(runtime_engine, required_capabilities=capabilities)
+        finally:
+            _execute_operator_sql(target_url, table + sql.SQL(" " + restore))
+    verify_database_schema(runtime_engine, required_capabilities=capabilities)
+    with attested_connection(target_url) as conn, conn.cursor() as cursor:
+        assert catalog_digest(normalized_managed_catalog(cursor, profile)) == original_digest
+    assert _migration_history(target_url) == original_history
+
+
+def _snapshot_pg_legacy_grac_rows(target_url: str) -> tuple[list[tuple], list[tuple]]:
+    """Return complete legacy GRAC assertion and evidence rows ordered by id."""
+    conn = connect_owned_attested(target_url)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, predicate_id, subject_id, object_id, method_id, proposition, "
+                "confidence_bp, confidence_type, confidence_method, confidence_status, "
+                "effective_from, effective_to, recorded_at "
+                "FROM relationship_assertions ORDER BY id"
+            )
+            assertions = [tuple(row) for row in cur.fetchall()]
+            cur.execute(
+                "SELECT id, source_ref, content_sha256, media_type, visibility, custody_id, recorded_at "
+                "FROM relationship_evidence ORDER BY id"
+            )
+            evidence = [tuple(row) for row in cur.fetchall()]
+        return assertions, evidence
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("profile", ["graph", "combined"])
+def test_resource_authority_upgrade_matches_fresh_catalog(profile: str) -> None:
+    """Upgrading from the exact pre-C2 prefix produces the identical catalog digest without backfilling legacy rows."""
+    base_url = _ephemeral_postgres_url()
+    database_name = f"c2_upgrade_{profile}_{uuid4().hex[:12]}"
+    target_url = _database_url(base_url, database_name)
+    full_manifest = load_and_validate_manifest()
+    prefix_migrations = tuple(entry for entry in full_manifest.migrations if entry.timestamp < "20261215235900")
+    assert len(prefix_migrations) == len(full_manifest.migrations) - 4
+    prefix_manifest = replace(full_manifest, migrations=prefix_migrations)
+
+    logical_targets = LOGICAL_TARGET_ORDER if profile == "combined" else (profile,)
+    target = PlannedTarget(
+        logical_targets=logical_targets,
+        profile=profile,
+        lineage="fresh-v1",
+        execution_class="loopback",
+        fingerprint="0" * 64,
+        database_url=target_url,
+    )
+
+    _bootstrap_roles_and_create_database(base_url, database_name)
+    operator_engine = None
+    try:
+        with ContainerCliRunner(target_url) as runner:
+            apply_profile_to_database(target, prefix_manifest, runner=runner)
+            prefix_selected = prefix_manifest.migrations_for_profile(profile)
+            assert _migration_history(target_url) == tuple(
+                (entry.timestamp, entry.filename[15:-4]) for entry in prefix_selected
+            )
+
+            # Seed pre-C2 legacy GRAC rows that MUST remain untouched and unbound after upgrade.
+            _execute_operator_sql(
+                target_url,
+                "INSERT INTO relationship_assertions "
+                "(id, predicate_id, subject_id, object_id, method_id, proposition, "
+                "confidence_status, effective_from, recorded_at) VALUES "
+                "('legacy-a1', 'p@1', 'A', 'B', 'm@1', 'Legacy assertion', 'not_assessed', now(), now())",
+            )
+            _execute_operator_sql(
+                target_url,
+                "INSERT INTO relationship_evidence "
+                "(id, source_ref, content_sha256, media_type, visibility, custody_id, recorded_at) VALUES "
+                "('legacy-e1', 'src', %s, 'text/plain', 'internal', 'c1', now())",
+                ("b" * 64,),
+            )
+
+            # Capture complete seeded legacy rows before applying C2 so upgrade proves exact preservation.
+            assertions_before, evidence_before = _snapshot_pg_legacy_grac_rows(target_url)
+            assert len(assertions_before) == 1
+            assert assertions_before[0][0] == "legacy-a1"
+            assert assertions_before[0][5] == "Legacy assertion"
+            assert len(evidence_before) == 1
+            assert evidence_before[0][0] == "legacy-e1"
+            assert evidence_before[0][2] == "b" * 64
+
+            # Stop at the exact pre-membership prefix before seeding nonempty historical evidence.
+            pre_f2 = replace(
+                full_manifest, migrations=tuple(m for m in full_manifest.migrations if m.timestamp < "20261220000100")
+            )
+            apply_profile_to_database(target, pre_f2, runner=runner)
+            assert _migration_history(target_url) == tuple(
+                (m.timestamp, m.filename[15:-4]) for m in pre_f2.migrations_for_profile(profile)
+            )
+            # Retain the owned cursor's single-statement guard and commit the seed as one unit.
+            with closing(connect_owned_attested(target_url)) as seed, seed, seed.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO rebuild_jobs (job_id,requested_by,status,created_at,updated_at,execution_id,snapshot_sha256)
+                VALUES ('original-job','operator','succeeded',now(),now(),'original-exec',repeat('a',64))"""
+                )
+                cursor.execute(
+                    """INSERT INTO relationship_projection_revisions
+                    (id,purpose,effective_at,known_at,contract_version,projector_version,edge_set_hash,projection_hash,created_at)
+                VALUES ('original-rev','financial_graph_current_view',now(),now(),'v1','v1',repeat('b',64),repeat('c',64),now())"""
+                )
+                cursor.execute("""INSERT INTO relationship_projection_publications
+                    (id,revision_id,rebuild_job_id,published_at,execution_id,snapshot_sha256)
+                VALUES ('original-pub','original-rev','original-job',now(),'original-exec',repeat('a',64))""")
+            with attested_connection(target_url) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM relationship_projection_publications")
+                publications_before = cursor.fetchall()
+
+            apply_profile_to_database(target, full_manifest, runner=runner)
+            verify_applied_profile(target_url, full_manifest, profile)
+            with attested_connection(target_url) as connection, connection.cursor() as cursor:
+                cursor.execute("SELECT * FROM relationship_projection_publications")
+                assert cursor.fetchall() == publications_before
+                cursor.execute(
+                    "SELECT publication_id,record_kind,snapshot_sha256,asset_ids_json,asset_count,manifest_sha256 FROM publication_asset_membership"
+                )
+                assert cursor.fetchall() == [("original-pub", "legacy_marker", "a" * 64, None, None, None)]
+            apply_profile_to_database(target, full_manifest, runner=runner)
+            verify_applied_profile(target_url, full_manifest, profile)
+
+        operator_engine = create_attested_engine(target_url, future=True)
+        _assert_profile_catalog(operator_engine, full_manifest, profile)
+        _verify_operator_contract(operator_engine, target_url, profile)
+        assertions_after, evidence_after = _snapshot_pg_legacy_grac_rows(target_url)
+        assert assertions_after == assertions_before
+        assert evidence_after == evidence_before
+        with operator_engine.connect() as conn:
+            assert conn.execute(sqlalchemy.text("SELECT COUNT(*) FROM assertion_resource_authority")).scalar_one() == 0
+            assert conn.execute(sqlalchemy.text("SELECT COUNT(*) FROM evidence_resource_authority")).scalar_one() == 0
+    finally:
+        if operator_engine is not None:
+            operator_engine.dispose()
+        _drop_database(base_url, database_name)
+
+
+def _capture_membership_catalog(target_url, profile):
+    from scripts.postgresql_drift import catalog_digest, normalized_managed_catalog
+
+    with attested_connection(target_url) as connection, connection.cursor() as cursor:
+        doc = normalized_managed_catalog(cursor, profile)
+        evidence = os.environ.get("FARDB_POSTGRES_EVIDENCE_DIR")
+        if evidence:
+            Path(evidence, f"membership-{profile}.json").write_text(
+                json.dumps({"catalog": doc, "sha256": catalog_digest(doc)}, sort_keys=True)
+            )
+        functions = [r for r in doc["functions"] if r["function_name"] == "fardb_verify_membership_v1"]
+        assert len(functions) == 1
+        function = functions[0]
+        assert function["owner_role"] == "managed-owner"
+        assert function["identity_arguments"] == ""
+        assert "SET search_path TO 'pg_catalog'" in function["definition"]
+        cursor.execute(
+            "SELECT proowner,prosecdef,proconfig,proacl FROM pg_catalog.pg_proc WHERE oid='public.fardb_verify_membership_v1()'::regprocedure"
+        )
+        owner, elevated, settings, acl = cursor.fetchone()
+        assert owner and not elevated and settings == ["search_path=pg_catalog"] and acl

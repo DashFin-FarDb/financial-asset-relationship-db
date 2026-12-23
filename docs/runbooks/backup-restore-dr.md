@@ -269,6 +269,17 @@ pg_restore \
 
 If Auth DB, Coordination DB, and Asset Graph DB are separate, restore each dump to its corresponding target database. Do not restore the graph dump over the auth or coordination database, or the auth/coordination dump over the graph database.
 
+#### Disposable physical restore qualification
+
+The physical restore rehearsal on PostgreSQL 15 and 16 verified exact managed-catalog and migration-history parity for the graph, coordination, and combined profiles. It also verified the restricted runtime principals and reloaded the sealed graph snapshots. This evidence applies to independently attested, disposable Docker targets.
+
+1. Use the same PostgreSQL image and server version on source and scratch. Capture a physical backup with its manifest and all required WAL. Record the source container, volume, published endpoint, and database identities.
+2. Verify the backup and WAL with matching-version `pg_verifybackup` in an isolated verifier before copying the verified files into the empty scratch volume. Record the archive and manifest checksums.
+3. Start scratch as a standalone instance with its own container, volume, and loopback endpoint. The physical cluster system identifier is expected to match the source. Attest the scratch resources and endpoint independently, and reject the source endpoint under that attestation. Confirm no standby configuration, WAL receiver, upstream connection, or restore command is active.
+4. Before application startup, verify exact catalog and migration-history parity and exercise both permitted and denied operations with the existing restricted runtime roles. Verify preserved sealed snapshots and record cleanup for the scratch container, volume, and verification resources separately from the source.
+
+Logical portable restore compatibility and hosted-provider recovery qualification remain open. Use the existing approval and evidence gates for any hosted restore.
+
 ### 3. Post-restore, pre-restart table-scoped cleanup
 
 Run this step after PITR/`pg_restore` has completed and before any application process is allowed to start against the restored database. Cleanup is **table-scoped**, not URL-label-scoped:
@@ -575,3 +586,36 @@ Observed RTO:
 Decision: Passed / Failed / Blocked
 Follow-up issues:
 ```
+
+## T1 tenant identity custody and restoration
+
+Tenant identity checkpoint freshness is independent of database backup
+integrity. Retain the signed append-only checkpoint journal under a separate
+custodian and storage authority. Protect the public-key pin and the journal
+endpoint independently of the application configuration and database backup.
+The latest retained head must not be rolled back with either.
+
+The checkpoint covers registrations, principals, grants, revocations,
+retirements and the security state of bound accounts. A valid signature on an
+older checkpoint is insufficient. Every future protected admission must
+verify the current independent head and matching database state. Missing or
+unavailable custody denies admission. Do not cache a successful check across
+admissions, replicas, workers or non-HTTP consumers.
+
+For the initial maintenance-window model, stop protected admission and drain
+all workers before changing identity state. Record a pending transition in
+independent custody before the database transaction. Verify the resulting
+state, sign and retain the next chained checkpoint, then resume only after
+all replicas verify the current head. An interrupted update keeps admission
+blocked until the custodian reconciles the exact transition. Do not roll back
+the custody sequence.
+
+Restore into an isolated target and verify the latest independently retained
+head before permitting protected access. An older but internally consistent
+database and configuration pair must remain blocked. Never infer ownership
+from restored configuration or rewrite historical resource identities.
+
+This procedure has an availability cost during maintenance. Emergency
+revocation and production provisioning authority remain outstanding approval
+gates. Synthetic custody rehearsals do not establish deployed custody,
+replica coordination or hosted recovery readiness.

@@ -19,7 +19,10 @@ from src.data.database import POSTGRESQL_MANAGED_TABLES
 pytestmark = pytest.mark.unit
 
 EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
-    "auth": (("auth", "20260817153547_cq_03b_r2_auth_forward_baseline.sql"),),
+    "auth": (
+        ("auth", "20260817153547_cq_03b_r2_auth_forward_baseline.sql"),
+        ("auth", "20261222000100_add_tenant_identity_registry.sql"),
+    ),
     "graph": (
         ("graph", "20260817153555_cq_03b_r2_graph_forward_baseline.sql"),
         ("graph", "20260822164127_add_graph_foreign_key_indexes.sql"),
@@ -27,8 +30,13 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261119070000_add_equity_valuation_metrics.sql"),
         ("graph", "20261127030000_enforce_single_running_rebuild_job.sql"),
         ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
+        ("graph", "20261215235900_add_resource_authority_registries.sql"),
+        ("graph", "20261220000100_add_publication_asset_membership.sql"),
     ),
-    "coordination": (("coordination", "20260817153557_cq_03b_r2_coordination_forward_baseline.sql"),),
+    "coordination": (
+        ("coordination", "20260817153557_cq_03b_r2_coordination_forward_baseline.sql"),
+        ("coordination", "20261222000200_add_airlock_staging_and_authority.sql"),
+    ),
     "combined": (
         ("auth", "20260817153547_cq_03b_r2_auth_forward_baseline.sql"),
         ("graph", "20260817153555_cq_03b_r2_graph_forward_baseline.sql"),
@@ -38,6 +46,10 @@ EXPECTED_PROFILE_MIGRATION_IDENTITIES = {
         ("graph", "20261119070000_add_equity_valuation_metrics.sql"),
         ("graph", "20261127030000_enforce_single_running_rebuild_job.sql"),
         ("graph", "20261210150000_add_rebuild_job_tenant_id.sql"),
+        ("graph", "20261215235900_add_resource_authority_registries.sql"),
+        ("graph", "20261220000100_add_publication_asset_membership.sql"),
+        ("auth", "20261222000100_add_tenant_identity_registry.sql"),
+        ("coordination", "20261222000200_add_airlock_staging_and_authority.sql"),
     ),
 }
 
@@ -141,7 +153,26 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
     """The committed manifest must resolve exact, timestamp-ordered component unions."""
     manifest = ledger.load_and_validate_manifest()
 
-    assert manifest.sha256 == "80434c03f2b910a050ddd3fd87e1d06d804a8d094c6454f0b59eead6db2c1a69"
+    assert manifest.sha256 == "ae3339c15d59ba2726f6981e996818b106f707c76dc60035af4b153fddafe3df"
+    assert len(ledger.EXPECTED_MANAGED_TABLES["graph"]) == 15
+    assert ledger.EXPECTED_MANAGED_TABLES["graph"][-3:] == (
+        "assertion_resource_authority",
+        "evidence_resource_authority",
+        "publication_asset_membership",
+    )
+    assert ledger.EXPECTED_MANAGED_TABLES["auth"] == (
+        "user_credentials",
+        "tenant_identity_registry",
+        "tenant_identity_retirements",
+        "tenant_identity_principals",
+        "tenant_membership_grants",
+        "tenant_membership_revocations",
+    )
+    assert ledger.EXPECTED_MANAGED_TABLES["coordination"] == (
+        "distributed_locks",
+        "airlock_staging_items",
+        "airlock_staging_authority",
+    )
     assert (
         tuple(
             table_name
@@ -891,8 +922,7 @@ def test_profile_application_reports_only_bounded_cli_failure_identifiers(monkey
             "error": {
                 "code": "LegacyDbPushApplyError",
                 "message": (
-                    "protected statement failed against operator:protected@localhost/private_database "
-                    "(SQLSTATE 25P01)"
+                    "protected statement failed against operator:protected@localhost/private_database (SQLSTATE 25P01)"
                 ),
             }
         }

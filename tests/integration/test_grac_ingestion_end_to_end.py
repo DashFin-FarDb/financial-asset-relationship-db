@@ -10,13 +10,27 @@ from collections.abc import Iterator
 from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
 from api.routers.assertions import _assertion_repository_session
-from api.routers.ingestion import reset_ingestion_runtime_state
-from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from api.routers.ingestion import (
+    get_shared_quarantine_ledger,
+    ingestion_idempotency_store,
+    reset_ingestion_runtime_state,
+)
+from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES, RelationshipAssertionORM
+from src.data.relationship_assertion_repository import RegisterEvidenceRequest, RelationshipAssertionRepository
+from src.data.resource_authority_db_models import AssertionResourceAuthorityORM, EvidenceResourceAuthorityORM
+from src.governance.relationship_assertion import AssertionProposal, EvidenceRecord
 from src.governance.relationship_assertion_contract import load_contract_bundle
-from src.ingestion.security import compute_packet_hmac_sha256
+from src.ingestion.entity_resolver import CONFIDENCE_TYPE_RESOLUTION, METHOD_EXACT
+from src.ingestion.pipeline import (
+    build_proposer_authority_context,
+    derive_deterministic_assertion_id,
+    derive_deterministic_evidence_id,
+)
+from src.ingestion.security import compute_packet_hmac_sha256, compute_raw_sha256
 from src.logic.relationship_projection import ProjectRequest, project
 
 # Import fixtures locally so their autouse scope does not extend to the entire test suite.
@@ -130,8 +144,14 @@ class TestGRACIngestionAirlockEndToEnd:
         assert dedup_resp.json()["idempotent_reuse_count"] == 1
 
         # Verify GRAC state is strictly "Proposed" (never self-accepted!) and evidence digest is linked
-        read_resp = client.get(f"/api/assertions/{assertion_id}")
+        anon_read = client.get(f"/api/assertions/{assertion_id}")
+        assert anon_read.status_code == 404
+        read_resp = client.get(f"/api/assertions/{assertion_id}", headers=_headers(proposer_token))
         assert read_resp.status_code == 200
+        assert resp.headers.get("cache-control") == "no-store"
+        assert "Authorization" in (resp.headers.get("vary") or "")
+        assert read_resp.headers.get("cache-control") == "no-store"
+        assert "Authorization" in (read_resp.headers.get("vary") or "")
         read_body = read_resp.json()
         assert read_body["state"] == "Proposed"
         assert read_body["confidence_status"] == "assessed"
@@ -203,9 +223,12 @@ class TestGRACIngestionAirlockEndToEnd:
 
         # Public evidence record on the proposed assertion carries exact pre-normalization SHA-256
         a_id = ndjson_data["items"][0]["assertion_id"]
-        assert client.get(f"/api/assertions/{a_id}").json()["evidence"][0]["content_sha256"] == expected_line1_sha256
+        assert client.get(f"/api/assertions/{a_id}").status_code == 404
+        owner_read = client.get(f"/api/assertions/{a_id}", headers=_headers(proposer_token))
+        assert owner_read.status_code == 200
+        assert owner_read.json()["evidence"][0]["content_sha256"] == expected_line1_sha256
 
-        # 2. HMAC-SHA256 Signed Webhook + Replay Refusal
+        # 2. HMAC-SHA256 Signed Webhook: fail closed (403) without trusted tenant mapping; replay refused (401)
         wh_secret = "0123456789abcdef0123456789abcdef_webhook_key"
         wh_payload = b'{"subj":"AAPL_BOND_2030","issr":"AAPL","pred":"bond_issuer","as_of":"2026-10-01T00:00:00Z"}'
         wh_ts = int(time.time())
@@ -217,13 +240,18 @@ class TestGRACIngestionAirlockEndToEnd:
             "X-Ingestion-Nonce": wh_nonce,
             "Content-Type": "application/json",
         }
-        wh_ok = client.post("/api/ingestion/webhooks/bloomberg_sim", content=wh_payload, headers=wh_headers)
-        assert wh_ok.status_code == 200
-        assert wh_ok.json()["proposed_count"] == 1
+        before_wh = _ten_table_snapshot()
+        before_q_seq = get_shared_quarantine_ledger().total_sequence
+        wh_denied = client.post("/api/ingestion/webhooks/bloomberg_sim", content=wh_payload, headers=wh_headers)
+        assert wh_denied.status_code == 403
+        assert wh_denied.json()["detail"] == "Webhook source lacks a trusted tenant authority mapping."
+        assert _ten_table_snapshot() == before_wh
+        assert get_shared_quarantine_ledger().total_sequence == before_q_seq
 
         wh_replay = client.post("/api/ingestion/webhooks/bloomberg_sim", content=wh_payload, headers=wh_headers)
         assert wh_replay.status_code == 401
         assert wh_replay.json()["detail"] == "Webhook signature verification failed"
+        assert _ten_table_snapshot() == before_wh
 
         # 3. WebSocket Real-Time Packet Stream (query-string token refused; Bearer header accepted)
         with pytest.raises(WebSocketDisconnect):
@@ -247,7 +275,296 @@ class TestGRACIngestionAirlockEndToEnd:
 
         op_q = client.get("/api/ingestion/quarantine", headers=_headers(operator_token))
         assert op_q.status_code == 200
+        assert op_q.headers.get("cache-control") == "no-store"
         q_payload = op_q.json()
         assert q_payload["chain_valid"] is True
         assert q_payload["total_sequence"] >= 1
         assert "leaked_secret_value_should_never_persist" not in json.dumps(q_payload)
+
+    @staticmethod
+    def test_cross_tenant_v2_isolation_stale_idempotency_pre_c5_cache_and_dry_run_safety(
+        client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Prove V2 cross-tenant ID isolation, idempotency authority revalidation, and zero-mutation dry-run."""
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-beta,admin:tenant-alpha")
+        alpha_token = _token("proposer_a", tenant_id="tenant-alpha")
+        beta_token = _token("proposer_b", tenant_id="tenant-beta")
+        shared_payload = [
+            {
+                "subject": "AAPL_BOND_2030",
+                "object": "AAPL",
+                "predicate": "bond_issuer",
+                "effective_from": "2026-12-05T00:00:00Z",
+            }
+        ]
+
+        # 1. Dry-run (valid + invalid records) causes ZERO durable DB or shared quarantine mutations.
+        before_dry_db = _ten_table_snapshot()
+        before_dry_q = get_shared_quarantine_ledger().total_sequence
+        dry_resp = client.post(
+            "/api/ingestion/batches?source_id=dry_check&dry_run=true",
+            json=[*shared_payload, {"subject": "UNKNOWN_XYZ", "object": "AAPL", "predicate": "bond_issuer"}],
+            headers=_headers(alpha_token),
+        )
+        assert dry_resp.status_code == 200
+        assert dry_resp.json()["dry_run_valid_count"] == 1
+        assert dry_resp.json()["quarantined_count"] == 1
+        assert _ten_table_snapshot() == before_dry_db
+        assert get_shared_quarantine_ledger().total_sequence == before_dry_q
+
+        # 2. Same payload ingested by distinct tenants gets distinct V2 assertion & evidence IDs and strict isolation.
+        idem_headers_a = {**_headers(alpha_token), "Idempotency-Key": "c5-idem-001"}
+        idem_headers_b = {**_headers(beta_token), "Idempotency-Key": "c5-idem-001"}
+        resp_a = client.post("/api/ingestion/batches?source_id=v2_feed", json=shared_payload, headers=idem_headers_a)
+        resp_b = client.post("/api/ingestion/batches?source_id=v2_feed", json=shared_payload, headers=idem_headers_b)
+        assert resp_a.status_code == 200
+        assert resp_b.status_code == 200
+        item_a = resp_a.json()["items"][0]
+        item_b = resp_b.json()["items"][0]
+        assert item_a["assertion_id"] != item_b["assertion_id"]
+        assert item_a["evidence_id"] != item_b["evidence_id"]
+        assert client.get(f"/api/assertions/{item_a['assertion_id']}", headers=_headers(alpha_token)).status_code == 200
+        assert client.get(f"/api/assertions/{item_a['assertion_id']}", headers=_headers(beta_token)).status_code == 404
+        assert client.get(f"/api/assertions/{item_b['assertion_id']}", headers=_headers(beta_token)).status_code == 200
+        assert client.get(f"/api/assertions/{item_b['assertion_id']}", headers=_headers(alpha_token)).status_code == 404
+
+        # 3. Pre-C5 cached response under legacy scope ("grac_ingest_batch") cannot bypass C5 authority.
+        ingestion_idempotency_store.complete(
+            scope="grac_ingest_batch",
+            actor="tenant-alpha:proposer_a",
+            key="legacy-cache-key",
+            fingerprint="irrelevant",
+            response=resp_a.json(),
+        )
+        # Rebinding proposer_a away from tenant-alpha must deny replay of BOTH new and legacy keys with 403!
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-gamma,proposer_b:tenant-beta,admin:tenant-alpha")
+        before_stale = _ten_table_snapshot()
+        stale_replay = client.post(
+            "/api/ingestion/batches?source_id=v2_feed",
+            json=shared_payload,
+            headers=idem_headers_a,
+        )
+        assert stale_replay.status_code == 403
+        legacy_replay = client.post(
+            "/api/ingestion/batches?source_id=v2_feed",
+            json=shared_payload,
+            headers={**_headers(alpha_token), "Idempotency-Key": "legacy-cache-key"},
+        )
+        assert legacy_replay.status_code == 403
+        assert _ten_table_snapshot() == before_stale
+
+    @staticmethod
+    def test_v1_historical_retry_reuses_authorized_ids_and_blocks_unresolved_or_foreign(
+        client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Authorized historical V1 assertions/evidence return actual V1 IDs; unresolved V1 fails closed."""
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-beta")
+        alpha_token = _token("proposer_a", tenant_id="tenant-alpha")
+        effective_from = datetime(2026, 11, 15, 0, 0, 0, tzinfo=UTC)
+        record_auth = {
+            "subject": "AAPL_BOND_2030",
+            "object": "AAPL",
+            "predicate": "bond_issuer",
+            "effective_from": effective_from.isoformat().replace("+00:00", "Z"),
+            "proposition": "Historical V1 authorized bond link",
+            "source_ref": "filing://v1-authorized-001",
+            "visibility": "public",
+        }
+        raw_bytes_auth = json.dumps(record_auth, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        v1_assertion_id = derive_deterministic_assertion_id(
+            "proposer_a",
+            {
+                "confidence_bp": 10000,
+                "confidence_method": METHOD_EXACT,
+                "confidence_status": "assessed",
+                "confidence_type": CONFIDENCE_TYPE_RESOLUTION,
+                "effective_from": effective_from.isoformat(),
+                "effective_to": None,
+                "method_id": "bond.issuer_id.resolution@1",
+                "object_id": "AAPL",
+                "predicate_id": "financial.bond.issuer_reference@1",
+                "proposition": "Historical V1 authorized bond link",
+                "subject_id": "AAPL_BOND_2030",
+            },
+        )
+        v1_evidence_id = derive_deterministic_evidence_id(
+            {
+                "content_sha256": compute_raw_sha256(raw_bytes_auth),
+                "custody_id": "airlock:v1_compat",
+                "issued_at": None,
+                "licensing": None,
+                "media_type": "application/json",
+                "observed_at": None,
+                "reuse_policy": None,
+                "source_ref": "filing://v1-authorized-001",
+                "visibility": "public",
+            }
+        )
+
+        # Seed an explicitly authorized historical V1 assertion + V1 evidence record.
+        with _assertion_repository_session() as session:
+            raw_repo = RelationshipAssertionRepository(session)
+            ctx = build_proposer_authority_context("proposer_a")
+            raw_repo.propose(
+                AssertionProposal(
+                    assertion_id=v1_assertion_id,
+                    predicate_id="financial.bond.issuer_reference@1",
+                    subject_id="AAPL_BOND_2030",
+                    object_id="AAPL",
+                    method_id="bond.issuer_id.resolution@1",
+                    proposition="Historical V1 authorized bond link",
+                    effective_from=effective_from,
+                    confidence_status="assessed",
+                    confidence_bp=10000,
+                    confidence_type=CONFIDENCE_TYPE_RESOLUTION,
+                    confidence_method=METHOD_EXACT,
+                ),
+                ctx,
+            )
+            session.add(
+                AssertionResourceAuthorityORM(
+                    assertion_id=v1_assertion_id,
+                    resource_class="tenant_private",
+                    owner_tenant_id="tenant-alpha",
+                    classified_by="custodian",
+                    classification_source="audit:v1-classification",
+                )
+            )
+            raw_repo.register_evidence(
+                RegisterEvidenceRequest(
+                    assertion_id=v1_assertion_id,
+                    evidence=EvidenceRecord(
+                        evidence_id=v1_evidence_id,
+                        source_ref="filing://v1-authorized-001",
+                        content_sha256=compute_raw_sha256(raw_bytes_auth),
+                        media_type="application/json",
+                        visibility="public",
+                        custody_id="airlock:v1_compat",
+                        recorded_at=datetime.now(tz=UTC),
+                    ),
+                    polarity="supporting",
+                    ctx=ctx,
+                )
+            )
+            session.add(
+                EvidenceResourceAuthorityORM(
+                    evidence_id=v1_evidence_id,
+                    resource_class="tenant_private",
+                    owner_tenant_id="tenant-alpha",
+                    classified_by="custodian",
+                    classification_source="audit:v1-classification",
+                )
+            )
+            session.commit()
+
+        before_v1_reuse = _ten_table_snapshot()
+        reuse_resp = client.post(
+            "/api/ingestion/batches?source_id=v1_compat",
+            content=b"[" + raw_bytes_auth + b"]",
+            headers={**_headers(alpha_token), "Content-Type": "application/json", "Idempotency-Key": "v1-reuse-idem"},
+        )
+        assert reuse_resp.status_code == 200
+        reused_item = reuse_resp.json()["items"][0]
+        assert reused_item["outcome"] == "idempotent_reuse"
+        assert reused_item["assertion_id"] == v1_assertion_id
+        assert reused_item["evidence_id"] == v1_evidence_id
+        assert _ten_table_snapshot() == before_v1_reuse
+        # Returned V1 identifiers resolve via authenticated GET.
+        resolved = client.get(f"/api/assertions/{v1_assertion_id}", headers=_headers(alpha_token))
+        assert resolved.status_code == 200
+        assert resolved.json()["evidence"][0]["evidence_id"] == v1_evidence_id
+
+        # Unresolved historical V1 assertion must fail closed with ZERO duplicate V2 assertion created.
+        record_unres = {
+            "subject": "AAPL_BOND_2030",
+            "object": "AAPL",
+            "predicate": "bond_issuer",
+            "effective_from": effective_from.isoformat().replace("+00:00", "Z"),
+            "proposition": "Historical V1 unresolved bond link",
+            "source_ref": "filing://v1-unresolved-001",
+        }
+        raw_bytes_unres = json.dumps(record_unres, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        v1_unres_id = derive_deterministic_assertion_id(
+            "proposer_a",
+            {
+                "confidence_bp": 10000,
+                "confidence_method": METHOD_EXACT,
+                "confidence_status": "assessed",
+                "confidence_type": CONFIDENCE_TYPE_RESOLUTION,
+                "effective_from": effective_from.isoformat(),
+                "effective_to": None,
+                "method_id": "bond.issuer_id.resolution@1",
+                "object_id": "AAPL",
+                "predicate_id": "financial.bond.issuer_reference@1",
+                "proposition": "Historical V1 unresolved bond link",
+                "subject_id": "AAPL_BOND_2030",
+            },
+        )
+        with _assertion_repository_session() as session:
+            RelationshipAssertionRepository(session).propose(
+                AssertionProposal(
+                    assertion_id=v1_unres_id,
+                    predicate_id="financial.bond.issuer_reference@1",
+                    subject_id="AAPL_BOND_2030",
+                    object_id="AAPL",
+                    method_id="bond.issuer_id.resolution@1",
+                    proposition="Historical V1 unresolved bond link",
+                    effective_from=effective_from,
+                    confidence_status="assessed",
+                    confidence_bp=10000,
+                    confidence_type=CONFIDENCE_TYPE_RESOLUTION,
+                    confidence_method=METHOD_EXACT,
+                ),
+                build_proposer_authority_context("proposer_a"),
+            )
+            session.commit()
+
+        before_unres_retry = _ten_table_snapshot()
+        unres_resp = client.post(
+            "/api/ingestion/batches?source_id=v1_compat",
+            content=b"[" + raw_bytes_unres + b"]",
+            headers={**_headers(alpha_token), "Content-Type": "application/json"},
+        )
+        assert unres_resp.status_code == 200
+        assert unres_resp.json()["quarantined_count"] == 1
+        assert unres_resp.json()["items"][0]["quarantine_reason"] == "resource_authority_conflict"
+        assert _ten_table_snapshot() == before_unres_retry
+
+    @staticmethod
+    def test_websocket_closes_immediately_on_mid_session_tenant_reassignment(
+        client,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Changing TENANT_USER_BINDINGS mid-session terminates WebSocket with 1008 and zero DB writes."""
+        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha")
+        alpha_token = _token("proposer_a", tenant_id="tenant-alpha")
+        with client.websocket_connect(
+            "/api/ingestion/ws/packets?source_id=ws_rebind",
+            headers=_headers(alpha_token),
+        ) as ws:
+            monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-beta")
+            before_ws = _ten_table_snapshot()
+            ws.send_text('{"subj":"AAPL_BOND_2030","issr":"AAPL","pred":"bond_issuer","as_of":"2026-09-02T00:00:00Z"}')
+            with pytest.raises(WebSocketDisconnect) as closed_exc:
+                ws.receive_json()
+            assert closed_exc.value.code == 1008
+            assert _ten_table_snapshot() == before_ws
+
+
+def _ten_table_snapshot() -> dict[str, list[tuple[object, ...]]]:
+    """Read complete 10-table GRAC + authority registry + graph-edge state."""
+    metadata = RelationshipAssertionORM.metadata
+    with _assertion_repository_session() as session:
+        snap: dict[str, list[tuple[object, ...]]] = {}
+        for name in (*GRAC_TABLE_NAMES, "asset_relationships"):
+            tbl = metadata.tables[name]
+            snap[name] = [tuple(row) for row in session.execute(select(tbl).order_by(tbl.c.id))]
+        for name, pk_col in (
+            ("assertion_resource_authority", "assertion_id"),
+            ("evidence_resource_authority", "evidence_id"),
+        ):
+            tbl = metadata.tables[name]
+            snap[name] = [tuple(row) for row in session.execute(select(tbl).order_by(tbl.c[pk_col]))]
+        return snap

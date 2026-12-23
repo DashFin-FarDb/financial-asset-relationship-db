@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from collections.abc import Callable
@@ -176,6 +177,7 @@ def _apply_postgresql_plan(
 def migrate_configured_databases(
     settings: Settings | None = None,
     *,
+    upgrade_membership: bool = False,
     engine_factory: Callable[[str], Engine] = create_engine_from_url,
 ) -> tuple[str, ...]:
     """Apply configured graph/coordination/auth setup through operator authority.
@@ -190,6 +192,10 @@ def migrate_configured_databases(
     auth_url = database_urls["auth"]
 
     # This protected gate must complete before engine_factory or the CLI is called.
+    if upgrade_membership and (
+        "graph" not in database_urls or any(_is_postgresql_url(url) for url in database_urls.values())
+    ):
+        raise ValueError("publication membership upgrade requires local SQLite only")
     manifest, postgresql_plan = _resolve_postgresql_plan(database_urls)
     _apply_postgresql_plan(manifest, postgresql_plan)
 
@@ -198,7 +204,11 @@ def migrate_configured_databases(
     try:
         for _url, (engine, capabilities) in engines.items():
             if not _is_postgresql_url(str(engine.url)):
-                init_db(engine)
+                if upgrade_membership and _url == _graph_url:
+                    count = init_db(engine, upgrade_membership=True)
+                    print(f"publication_asset_membership/v1 legacy_markers={count}")
+                else:
+                    init_db(engine)
             verify_database_schema(engine, required_capabilities=capabilities)
 
         with bind_database_url(_auth_binding_url(auth_url)):
@@ -225,10 +235,16 @@ def migrate_configured_databases(
             engine.dispose()
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     """Run configured migrations and emit only non-sensitive component names."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--upgrade-sqlite-publication-membership", action="store_true")
+    options = parser.parse_args(argv)
     try:
-        migrated = migrate_configured_databases()
+        if options.upgrade_sqlite_publication_membership:
+            migrated = migrate_configured_databases(upgrade_membership=True)
+        else:
+            migrated = migrate_configured_databases()
     except TargetIdentityError:
         print(f"Database migration failed: {TARGET_IDENTITY_INDETERMINATE}", file=sys.stderr)
         return 1

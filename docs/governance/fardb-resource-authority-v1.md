@@ -41,6 +41,7 @@ not evidence of remediation.
 | C1-D08 | New registry permissions are limited to necessary SELECT and INSERT.                         |
 | C1-D09 | Qualify existing publications before continued shared serving; preserve attestation history. |
 | C1-D10 | Scope new ingestion identities and verify resource authority on replay.                      |
+| C1-D11 | Seal exact publication-time asset eligibility atomically in an immutable FarDb registry. |
 
 ## 3. Resource classification and principal authority
 
@@ -98,6 +99,24 @@ repository/service paths, not arbitrary privileged direct SQL. Guard all serving
 entry points; architecture tests MUST reject raw repository write bypasses. Unbound rows fail closed;
 qualification MUST reconcile orphans without silent repair. Stronger database-enforced zero-orphan or
 classification-role separation requires a separately reviewed decision, not ad hoc grants.
+
+The separate FarDb registry `publication_asset_membership` records one immutable row per
+publication. It conveys neither ownership nor authorization. Its only foreign key references the
+publication, never mutable asset rows. Only the graph capability may SELECT and INSERT. PostgreSQL
+requires forced RLS, mutation guards and a restricted invoker trigger with a fixed pg_catalog
+search path. A fixed snapshot (REPEATABLE READ or SERIALIZABLE) is mandatory at insertion and
+deferred verification. The parent must be absent on insert and visible with the complete matching
+binding at the deferred check under that same snapshot. No transaction ID is a durable identity.
+SQLite requires foreign keys, serialized writes and insert, replacement, update and delete guards.
+
+The trusted writer seals the complete projection input, including isolated vertices, after comparing
+it with the staged graph and V2 attestation in the existing fenced transaction. Encode unique
+nonempty Unicode IDs in unsigned UTF-8 order as compact JSON with no normalization, ASCII escaping
+of non-ASCII text or trailing newline. SHA-256 covers ASCII `FarDb/publication-asset-membership/v1`,
+one NUL byte and the UTF-8 JSON array `[1,publication_id,revision_id,rebuild_job_id,execution_id,
+snapshot_attestation_version,snapshot_sha256,purpose,asset_count,asset_ids]`. The digest detects
+inconsistency. Original inclusion depends on trusted atomic publication and immutable storage.
+Historical attestation bytes and the seven GRAC tables remain frozen.
 
 ## 5. Read and mutation disclosure
 
@@ -179,6 +198,14 @@ It changes neither operating roles, lease/fencing, cancellation, job transitions
 nor publication transaction authority. If implementing it requires a change to canonical operational
 semantics, update the canonical operating-authority document in the reviewed implementation PR.
 
+Require a valid `sealed_v1` inventory for each new target, including affirmative empty `[]`.
+Reject absent, substituted, malformed or inconsistent evidence before replay. Only the forward
+upgrade may classify existing publications as `legacy_marker`, with no inventory. A marked payload
+requires a verified original snapshot or the complete current snapshot matching the original
+attestation in one coherent read. Otherwise withhold it. Never infer eligibility from edges,
+current IDs or checkpoints. Independent historical scope witnesses still count in their chronological
+prefix. Missing payload evidence never permits scope retirement or retrospective justification.
+
 ## 9. AGC and cross-repository boundary
 
 Production AGC integration MUST use a dedicated scope-bound FarDb adapter, not raw repository access
@@ -193,6 +220,11 @@ Do not silently substitute arguments, ignore a time bound, rewrite historical ev
 protocol signatures without reviewed compatibility evidence. Write-capable harnesses are not verifier authority.
 
 ## 10. Bounded implementation sequence and release gate
+
+Gate release on clean and nonempty upgrade parity, tamper rejection, two restricted concurrent
+writers on PostgreSQL 15 and 16, verified recovery with unavailable historical payloads, and one
+qualified runtime publication. Require exact graph and combined catalog validation and independent
+review before release.
 
 | Stage | Required output                                                                    |
 | ----- | ---------------------------------------------------------------------------------- |

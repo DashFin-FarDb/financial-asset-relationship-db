@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 import socket
 from pathlib import Path
 
@@ -80,9 +81,8 @@ class TestPacketFramingAndSecretGuard:
         assert exc_key.value.reason_code == "suspected_secret_in_payload"
         assert "super_sensitive_token_value_12345" not in repr(exc_key.value.diagnostics)
 
-        jwt_like = (
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJyb290In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
-        )
+        segments = (b'{"alg":"none"}', b'{"sub":"test-marker"}', b"invalid-fixture-signature")
+        jwt_like = ".".join(base64.urlsafe_b64encode(segment).decode().rstrip("=") for segment in segments)
         raw_jwt = f'{{"subject": "AAPL_BOND_2030", "proposition": "Leak {jwt_like}"}}'.encode()
         with pytest.raises(SecretLeakDetectedError) as exc_val:
             parse_untrusted_json_packet(raw_jwt)
@@ -266,3 +266,47 @@ class TestSSRFAndPathConfinement:
         with pytest.raises(PathConfinementError) as sym_exc:
             validate_confined_file_path(escape_link, allowed_root=allowed_dir)
         assert sym_exc.value.reason_code == "batch_file_escapes_allowed_root"
+
+
+def test_public_nonce_reservation_excludes_replay_and_counts_toward_capacity():
+    """An aborted reservation permits retry and a committed one remains exclusive."""
+    cache = NonceReplayCache(max_entries=1)
+    with cache.reserve("feed", "nonce") as commit:
+        assert commit is not None
+        assert not cache.check_and_record("feed", "nonce")
+        with pytest.raises(SignatureVerificationError) as error:
+            cache.check_and_record("feed", "other")
+        assert error.value.reason_code == "replay_cache_capacity_exhausted"
+    with cache.reserve("feed", "nonce") as retry:
+        assert retry is not None
+        retry()
+    assert not cache.check_and_record("feed", "nonce")
+
+
+def test_authenticated_nonce_reservation_rechecks_signature_expiry(monkeypatch):
+    """Acquisition time cannot extend the original signed timestamp window."""
+    from src.ingestion import security
+
+    now = [1_000]
+    monkeypatch.setattr(security.time, "time", lambda: now[0])
+    secret = "test-" + "x" * 32
+    req = SignedPacketVerificationRequest(
+        source_id="feed",
+        nonce="expiry-test-nonce",
+        timestamp_raw=1_000,
+        payload_bytes=b"{}",
+        secrets_by_id={"feed": secret},
+        replay_cache=NonceReplayCache(),
+        replay_window_seconds=5,
+        signature_header=compute_packet_hmac_sha256(
+            secret, timestamp=1_000, nonce="expiry-test-nonce", payload_bytes=b"{}"
+        ),
+    )
+    with security.reserve_hmac_envelope(req) as commit:
+        now[0] = 1_006
+        with pytest.raises(SignatureVerificationError) as error:
+            commit()
+        assert error.value.reason_code == "packet_timestamp_outside_replay_window"
+    with pytest.raises(SignatureVerificationError) as error:
+        verify_hmac_envelope(req)
+    assert error.value.reason_code == "packet_timestamp_outside_replay_window"

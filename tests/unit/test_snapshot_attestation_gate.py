@@ -25,14 +25,16 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from api.graph_lifecycle_providers import (
     SnapshotProvenanceClassification,
     _load_persisted_graph_from_configured_store,
+    get_verified_binding_for_loaded_graph,
     load_persisted_graph_if_available,
     stage_graph_snapshot,
 )
+from src.data.database import init_db
 from src.data.db_models import AssetORM, AssetRelationshipORM, RebuildJobORM, RegulatoryEventORM
 from src.data.relationship_assertion_db_models import (
     RelationshipProjectionPublicationORM,
@@ -44,8 +46,9 @@ from src.data.relationship_assertion_repository import (
 )
 from src.data.relationship_projection_persistence import PersistProjectionRequest
 from src.data.repository import AssetGraphRepository
+from src.governance.relationship_assertion_contract import load_contract_bundle
 from src.logic.asset_graph import AssetRelationshipGraph
-from src.logic.relationship_projection import ProjectionRevision
+from src.logic.relationship_projection import ProjectRequest, project
 from src.logic.snapshot_attestation import (
     ATTESTATION_VERSION_V2,
     CanonicalizationValidationError,
@@ -85,10 +88,10 @@ def _publish_sample_graph(
     execution_id: str = "exec-001",
     publication_execution_id: Any = _UNSET,
     custom_snapshot_sha256: Any = _UNSET,
-    attestation_version: str = "v1",
+    attestation_version: str = "v2",
 ) -> str:
     """Helper to atomically persist a graph, rebuild job, and projection publication."""
-    if publication_execution_id is _UNSET and custom_snapshot_sha256 is _UNSET and attestation_version == "v1":
+    if publication_execution_id is _UNSET and custom_snapshot_sha256 is _UNSET and attestation_version == "v2":
         with session_factory() as session:
             digest = publish_test_graph_snapshot(
                 session,
@@ -124,22 +127,23 @@ def _publish_sample_graph(
         )
         effective_sha = computed_sha if custom_snapshot_sha256 is _UNSET else custom_snapshot_sha256
 
-        revision = ProjectionRevision(
-            purpose="test-current",
-            effective_at=now,
-            known_at=now,
-            contract_version="grac-v1",
-            projector_version="projector-v1",
-            edge_set_hash="0" * 64,
-            projection_hash="0" * 64,
-            edges=(),
-            governed_scopes=(),
+        revision = project(
+            ProjectRequest(
+                assertions=(),
+                events=(),
+                evidence=(),
+                evidence_links=(),
+                predicate_registry=load_contract_bundle()[1],
+                purpose="financial_graph_current_view",
+                effective_at=now,
+                known_at=now,
+            )
         )
-
         assertion_repo = RelationshipAssertionRepository(session)
         if publication_execution_id is _UNSET:
             assertion_repo.finalize_projection_publication(
                 FinalizeProjectionPublicationRequest(
+                    asset_ids=tuple(sorted(graph.assets)),
                     projection=PersistProjectionRequest(
                         revision=revision,
                         revision_id=f"rev-{uuid4().hex[:8]}",
@@ -244,12 +248,54 @@ def test_v2_valuation_attestation_survives_startup_validation(tmp_path: Path) ->
     assert loaded.assets["AAPL"].eps_growth_next_5_years == pytest.approx(0.09)
 
 
+def test_authenticated_v1_legacy_publication_reloads(tmp_path: Path) -> None:
+    """Upgrade a v1-attested publication and serve its verified original graph."""
+    db_url, factory = _setup_disposable_db(tmp_path)
+    with factory.begin() as session:
+        engine = session.get_bind()
+        session.execute(text("DROP TABLE publication_asset_membership"))
+    digest = _publish_sample_graph(
+        factory, _create_sample_test_graph(), publication_execution_id="exec-001", attestation_version="v1"
+    )
+    with factory() as session:
+        publication = session.scalars(select(RelationshipProjectionPublicationORM)).one()
+        original_binding = (
+            publication.id,
+            publication.revision_id,
+            publication.rebuild_job_id,
+            publication.execution_id,
+        )
+        assert publication.snapshot_attestation_version == "v1"
+        assert publication.snapshot_sha256 == digest
+
+    assert init_db(engine, upgrade_membership=True) == 1
+
+    loaded = load_persisted_graph_if_available(db_url)
+    assert loaded is not None
+    assert compute_graph_snapshot_hash(loaded, attestation_version="v1") == digest
+    binding = get_verified_binding_for_loaded_graph(loaded)
+    assert binding is not None
+    assert (
+        binding.publication_id,
+        binding.revision_id,
+        binding.rebuild_job_id,
+        binding.execution_id,
+    ) == original_binding
+    with factory() as session:
+        assert session.execute(
+            text(
+                "SELECT record_kind, snapshot_attestation_version, snapshot_sha256, asset_ids_json "
+                "FROM publication_asset_membership"
+            )
+        ).one() == ("legacy_marker", "v1", digest, None)
+
+
 def test_mismatched_publication_attestation_version_fails_closed(tmp_path: Path) -> None:
     """Publication and rebuild job must bind the same canonicalization version."""
     db_url, session_factory = _setup_disposable_db(tmp_path)
     _publish_sample_graph(session_factory, _create_sample_test_graph())
     with session_factory() as session:
-        session.execute(update(RebuildJobORM).values(snapshot_attestation_version="v2"))
+        session.execute(update(RebuildJobORM).values(snapshot_attestation_version="v1"))
         session.commit()
 
     assert _load_persisted_graph_from_configured_store(db_url) is None
@@ -266,12 +312,12 @@ def test_successful_publication_and_verified_startup(tmp_path: Path) -> None:
     assert len(loaded.assets) == 2
     assert "AAPL" in loaded.assets
     assert "MSFT" in loaded.assets
-    assert compute_graph_snapshot_hash(loaded) == digest
+    assert compute_graph_snapshot_hash(loaded, attestation_version="v2") == digest
 
     # Also test through public boundary load_persisted_graph_if_available
     available = load_persisted_graph_if_available(db_url)
     assert available is not None
-    assert compute_graph_snapshot_hash(available) == digest
+    assert compute_graph_snapshot_hash(available, attestation_version="v2") == digest
 
 
 def test_tampered_asset_rejected(tmp_path: Path) -> None:
@@ -427,7 +473,9 @@ def test_legacy_publication_allows_rebuild_without_serving_old_graph(tmp_path: P
         _publish_sample_graph(sessions, graph, job_id="new-job", execution_id="new-execution")
         restored = load_persisted_graph_if_available(url)
         assert restored is not None
-        assert compute_graph_snapshot_hash(restored) == compute_graph_snapshot_hash(graph)
+        assert compute_graph_snapshot_hash(restored, attestation_version="v2") == compute_graph_snapshot_hash(
+            graph, attestation_version="v2"
+        )
     finally:
         graph_lifecycle.reset_graph()
 
@@ -581,7 +629,7 @@ def test_coordination_finalization_failure_resilience(tmp_path: Path) -> None:
 
     loaded = _load_persisted_graph_from_configured_store(db_url)
     assert loaded is not None
-    assert compute_graph_snapshot_hash(loaded) == digest
+    assert compute_graph_snapshot_hash(loaded, attestation_version="v2") == digest
 
 
 def test_interleaved_publication_rollover_preserves_consistent_snapshot(tmp_path: Path) -> None:
@@ -620,7 +668,7 @@ def test_interleaved_publication_rollover_preserves_consistent_snapshot(tmp_path
 
     assert interleaved_publish_executed is True
     assert loaded is not None
-    assert compute_graph_snapshot_hash(loaded) == digest_1
+    assert compute_graph_snapshot_hash(loaded, attestation_version="v2") == digest_1
     assert "AAPL" in loaded.assets
     assert "GOOGL" not in loaded.assets
 
@@ -663,7 +711,7 @@ def test_publication_rollover_after_verification_cannot_alter_returned_graph(tmp
 
     assert interleaved_after_verify is True
     assert loaded is not None
-    assert compute_graph_snapshot_hash(loaded) == digest_1
+    assert compute_graph_snapshot_hash(loaded, attestation_version="v2") == digest_1
     assert "AAPL" in loaded.assets
     assert "NVDA" not in loaded.assets
 
@@ -686,7 +734,7 @@ def test_no_mixed_generation_graph_under_concurrency(tmp_path: Path) -> None:
         currency="USD",
     )
     g2.add_asset(e2)
-    d2 = compute_graph_snapshot_hash(g2)
+    d2 = compute_graph_snapshot_hash(g2, attestation_version="v2")
 
     stop_event = threading.Event()
     observed_graphs: list[AssetRelationshipGraph] = []
@@ -711,7 +759,7 @@ def test_no_mixed_generation_graph_under_concurrency(tmp_path: Path) -> None:
 
     assert len(observed_graphs) > 0
     for g in observed_graphs:
-        h = compute_graph_snapshot_hash(g)
+        h = compute_graph_snapshot_hash(g, attestation_version="v2")
         if h == d1:
             assert "AAPL" in g.assets
             assert "AMZN" not in g.assets
@@ -738,9 +786,11 @@ def test_staged_repository_digest_matches_loader_digest(tmp_path: Path) -> None:
     )
 
     with session_factory() as session:
-        _loaded_graph, loaded_digest = AssetGraphRepository(session).load_graph_with_attestation_hash()
+        _loaded_graph, loaded_digest = AssetGraphRepository(session).load_graph_with_attestation_hash(
+            attestation_version="v2"
+        )
         assert loaded_digest == staged_digest
 
     store_loaded = _load_persisted_graph_from_configured_store(db_url)
     assert store_loaded is not None
-    assert compute_graph_snapshot_hash(store_loaded) == staged_digest
+    assert compute_graph_snapshot_hash(store_loaded, attestation_version="v2") == staged_digest

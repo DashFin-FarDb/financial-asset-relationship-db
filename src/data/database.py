@@ -23,6 +23,7 @@ from sqlalchemy.pool import StaticPool
 
 from src.config.settings import get_settings
 
+from . import publication_asset_membership_schema as membership
 from .base import Base
 from .check_constraint_normalization import normalize_check_definition as _normalize_check_definition
 from .relationship_assertion_schema import SchemaCompatibilityError
@@ -31,6 +32,7 @@ from .relationship_assertion_schema import SchemaCompatibilityError
 # Re-export here for backward compatibility with older imports.
 from .repository import session_scope  # noqa: F401, E402
 from .runtime_role_membership import get_approved_login_principals, login_membership_sql
+from .tenant_identity_db_models import TENANT_IDENTITY_TABLES
 
 DEFAULT_DATABASE_URL = "sqlite:///./asset_graph.db"
 ASSET_GRAPH_DATABASE_URL_ENV_VAR = "ASSET_GRAPH_DATABASE_URL"
@@ -54,10 +56,18 @@ GRAPH_RUNTIME_TABLES = (
     "relationship_projection_revisions",
     "relationship_projection_edges",
     "relationship_projection_publications",
+    "assertion_resource_authority",
+    "evidence_resource_authority",
+    membership.NAME,
 )
-COORDINATION_RUNTIME_TABLES = ("distributed_locks",)
+COORDINATION_RUNTIME_TABLES = (
+    "distributed_locks",
+    "airlock_staging_items",
+    "airlock_staging_authority",
+)
 POSTGRESQL_MANAGED_TABLES = (
     AUTH_RUNTIME_TABLE,
+    *TENANT_IDENTITY_TABLES,
     *GRAPH_RUNTIME_TABLES,
     *COORDINATION_RUNTIME_TABLES,
 )
@@ -74,6 +84,25 @@ _GRAPH_MUTABLE_TABLES = (
 )
 _GRAPH_JOB_TABLE = "rebuild_jobs"
 _COORDINATION_TABLE = "distributed_locks"
+_AIRLOCK_STAGING_TABLE = "airlock_staging_items"
+_AIRLOCK_AUTHORITY_TABLE = "airlock_staging_authority"
+_AIRLOCK_TABLES = (_AIRLOCK_STAGING_TABLE, _AIRLOCK_AUTHORITY_TABLE)
+_AIRLOCK_LIFECYCLE_UPDATE_COLUMNS = frozenset(
+    {
+        "state",
+        "reviewer_id",
+        "decision_rationale",
+        "emitted_assertion_id",
+        "emitted_event_id",
+        "updated_at",
+        "emitted_at",
+    }
+)
+_GUARD_FUNCTION_NAMES = (
+    "grac_v1_reject_mutation",
+    "fardb_airlock_staging_guard",
+    "fardb_airlock_authority_guard",
+)
 _GRAPH_SEQUENCE_TABLE_COLUMNS = (
     ("asset_relationships", "id"),
     ("regulatory_event_assets", "id"),
@@ -305,13 +334,13 @@ def _initialize_sqlite_tables(engine: Engine) -> None:
     if backend == "sqlite":
         configure_sqlite_engine(engine)
 
-    Base.metadata.create_all(engine)
+    Base.metadata.create_all(engine, tables=[t for t in Base.metadata.sorted_tables if t.name != membership.NAME])
 
     if backend == "sqlite" and url.database and not is_sqlite_memory:
         apply_migrations(url.database)
 
 
-def init_db(engine: Engine) -> None:
+def init_db(engine: Engine, *, upgrade_membership: bool = False) -> int:
     """
     Create database tables for all ORM models declared on Base.metadata.
 
@@ -321,17 +350,25 @@ def init_db(engine: Engine) -> None:
 
     Parameters:
         engine (Engine): SQLAlchemy Engine connected to the target database where tables will be created.
+        upgrade_membership: Authorize marking preexisting SQLite publications after schema preparation.
+
+    Returns:
+        The number of publications present during membership installation.
     """
     backend = make_url(engine.url).get_backend_name()
     if backend == "postgresql":
         raise SchemaCompatibilityError("PostgreSQL schema mutation is owned by the profile-scoped Supabase ledger")
 
-    # Register GRAC ORM tables on Base.metadata before SQLite create_all.
+    # Register GRAC and resource authority ORM tables on Base.metadata before SQLite create_all.
     from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
     from .relationship_assertion_schema import ensure_relationship_assertion_schema
+    from .resource_authority_schema import ensure_resource_authority_schema
 
     _initialize_sqlite_tables(engine)
     ensure_relationship_assertion_schema(engine)
+    ensure_resource_authority_schema(engine)
+    return membership.install_sqlite(engine, upgrade=upgrade_membership)
 
 
 def _verify_table_constraints(inspector, table_name: str, expected_table) -> None:
@@ -435,9 +472,20 @@ def _verify_table_indexes(inspector, table_name: str, expected_table) -> None:
         )
 
 
+def _expected_orm_table(table_name: str):
+    """Resolve one managed ORM table across ``Base`` and isolated ``AirlockBase``."""
+    if table_name in Base.metadata.tables:
+        return Base.metadata.tables[table_name]
+    from src.ingestion.staging_models import AirlockBase
+
+    if table_name in AirlockBase.metadata.tables:
+        return AirlockBase.metadata.tables[table_name]
+    raise SchemaCompatibilityError(f"unknown managed database table: {table_name}")
+
+
 def _verify_table_schema(inspector, table_name: str) -> None:
     """Verify columns and named schema invariants for one ORM table."""
-    expected_table = Base.metadata.tables[table_name]
+    expected_table = _expected_orm_table(table_name)
     actual_columns = {column["name"] for column in inspector.get_columns(table_name)}
     missing_columns = sorted(set(expected_table.columns.keys()) - actual_columns)
     if missing_columns:
@@ -471,6 +519,7 @@ def _managed_table_names(capabilities: tuple[str, ...]) -> list[str]:
 def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, str], frozenset[str]]:
     """Return exact table privileges keyed by capability and table."""
     from .relationship_assertion_db_models import GRAC_TABLE_NAMES
+    from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 
     privileges: dict[tuple[str, str], frozenset[str]] = {}
     if GRAPH_RUNTIME_CAPABILITY in capabilities:
@@ -479,8 +528,12 @@ def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, 
         privileges[(GRAPH_RUNTIME_CAPABILITY, _GRAPH_JOB_TABLE)] = frozenset({"SELECT", "INSERT", "UPDATE"})
         for table_name in GRAC_TABLE_NAMES:
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
+        for table_name in (*RESOURCE_AUTHORITY_TABLE_NAMES, membership.NAME):
+            privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
     if COORDINATION_RUNTIME_CAPABILITY in capabilities:
         privileges[(COORDINATION_RUNTIME_CAPABILITY, _COORDINATION_TABLE)] = frozenset(_RLS_COMMANDS)
+        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_STAGING_TABLE)] = frozenset({"SELECT"})
+        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_AUTHORITY_TABLE)] = frozenset({"SELECT"})
     return privileges
 
 
@@ -499,7 +552,11 @@ def _runtime_policy_specs(
             if command == "SELECT":
                 specs[(table_name, policy_name)] = (_RLS_COMMANDS[command], "true", None)
             elif command == "INSERT":
-                specs[(table_name, policy_name)] = (_RLS_COMMANDS[command], None, "true")
+                specs[(table_name, policy_name)] = (
+                    _RLS_COMMANDS[command],
+                    None,
+                    membership.INSERT_CHECK if table_name == membership.NAME else "true",
+                )
             elif command == "UPDATE":
                 specs[(table_name, policy_name)] = (_RLS_COMMANDS[command], "true", "true")
             else:
@@ -509,6 +566,10 @@ def _runtime_policy_specs(
             # SELECT ... FOR UPDATE. Only the immutable primary-key column is
             # granted, while WITH CHECK (false) makes actual writes unusable.
             specs[(table_name, "fardb_graph_lock_v1")] = ("w", "true", "false")
+        if capability == COORDINATION_RUNTIME_CAPABILITY and table_name == _AIRLOCK_STAGING_TABLE:
+            # Lifecycle state updates are restricted to explicit column-level UPDATE
+            # grants; envelope fields remain immutable via column grants + trigger.
+            specs[(table_name, "fardb_coordination_update_v1")] = ("w", "true", "true")
     return specs
 
 
@@ -559,7 +620,7 @@ def _verify_runtime_capability_roles(
                         "JOIN pg_namespace AS auth_namespace ON auth_namespace.oid = auth_rel.relnamespace "
                         "WHERE auth_namespace.nspname = current_schema() "
                         "AND auth_rel.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                        "AND auth_rel.relname = :auth_table AND (auth_rel.relowner = role.oid "
+                        "AND auth_rel.relname = ANY(:auth_tables) AND (auth_rel.relowner = role.oid "
                         "OR has_table_privilege(role.oid, auth_rel.oid, 'SELECT') "
                         "OR has_table_privilege(role.oid, auth_rel.oid, 'INSERT') "
                         "OR has_table_privilege(role.oid, auth_rel.oid, 'UPDATE') "
@@ -584,7 +645,7 @@ def _verify_runtime_capability_roles(
                         "WHERE auth_sequence.relkind = 'S' "
                         "AND auth_sequence_namespace.nspname = current_schema() "
                         "AND auth_table_namespace.nspname = current_schema() "
-                        "AND auth_table.relname = :auth_table AND (auth_sequence.relowner = role.oid "
+                        "AND auth_table.relname = ANY(:auth_tables) AND (auth_sequence.relowner = role.oid "
                         "OR has_sequence_privilege(role.oid, auth_sequence.oid, 'USAGE') "
                         "OR has_sequence_privilege(role.oid, auth_sequence.oid, 'SELECT') "
                         "OR has_sequence_privilege(role.oid, auth_sequence.oid, 'UPDATE'))) "
@@ -605,7 +666,7 @@ def _verify_runtime_capability_roles(
                         "AND NOT EXISTS (SELECT 1 FROM pg_proc AS proc "
                         "JOIN pg_namespace AS namespace ON namespace.oid = proc.pronamespace "
                         "WHERE namespace.nspname = current_schema() "
-                        "AND proc.proname = 'grac_v1_reject_mutation' AND proc.pronargs = 0 "
+                        "AND proc.proname = ANY(:guard_functions) AND proc.pronargs = 0 "
                         "AND (proc.proowner = role.oid "
                         "OR has_function_privilege(role.oid, proc.oid, 'EXECUTE'))) "
                         "AND NOT EXISTS (SELECT 1 FROM pg_auth_members AS membership "
@@ -626,8 +687,10 @@ def _verify_runtime_capability_roles(
             {
                 "role_name": role_name,
                 "auth_table": AUTH_RUNTIME_TABLE,
+                "auth_tables": [AUTH_RUNTIME_TABLE, *TENANT_IDENTITY_TABLES],
                 "tables": managed_tables,
                 "sequence_tables": managed_tables,
+                "guard_functions": list(_GUARD_FUNCTION_NAMES),
                 "approved_logins": list(get_approved_login_principals(role_name, combined_topology=is_combined)),
             },
         ).scalar_one()
@@ -645,18 +708,47 @@ def _verify_runtime_capability_roles(
             raise SchemaCompatibilityError(f"runtime schema grants do not match {capability} capability")
 
 
-def _verify_runtime_rls_catalog(connection, managed_tables: list[str], policy_specs: dict) -> None:
-    """Verify RLS enablement and the exact policy catalog."""
-    rls_table_count = connection.execute(
-        text(
-            "SELECT COUNT(*) FROM pg_class AS rel "
-            "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
-            "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
-            "AND rel.relrowsecurity"
-        ).bindparams(bindparam("tables", expanding=True)),
-        {"tables": managed_tables},
-    ).scalar_one()
-    if rls_table_count != len(managed_tables):
+def _count_rls_enabled_tables(connection: Connection, managed_tables: list[str]) -> int:
+    """Count managed tables satisfying ENABLE RLS (and FORCE RLS on authority registries)."""
+    from .resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
+
+    forced_rls_tables = [
+        table
+        for table in managed_tables
+        if table in (*RESOURCE_AUTHORITY_TABLE_NAMES, membership.NAME, *_AIRLOCK_TABLES)
+    ]
+    if forced_rls_tables:
+        return int(
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_class AS rel "
+                    "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
+                    "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
+                    "AND rel.relrowsecurity "
+                    "AND (rel.relname NOT IN :forced_rls_tables OR rel.relforcerowsecurity)"
+                ).bindparams(
+                    bindparam("tables", expanding=True),
+                    bindparam("forced_rls_tables", expanding=True),
+                ),
+                {"tables": managed_tables, "forced_rls_tables": forced_rls_tables},
+            ).scalar_one()
+        )
+    return int(
+        connection.execute(
+            text(
+                "SELECT COUNT(*) FROM pg_class AS rel "
+                "JOIN pg_namespace AS namespace ON namespace.oid = rel.relnamespace "
+                "WHERE namespace.nspname = current_schema() AND rel.relname IN :tables "
+                "AND rel.relrowsecurity"
+            ).bindparams(bindparam("tables", expanding=True)),
+            {"tables": managed_tables},
+        ).scalar_one()
+    )
+
+
+def _verify_runtime_rls_catalog(connection: Connection, managed_tables: list[str], policy_specs: dict) -> None:
+    """Verify RLS enablement, registry FORCE RLS, and the exact policy catalog."""
+    if _count_rls_enabled_tables(connection, managed_tables) != len(managed_tables):
         raise SchemaCompatibilityError("managed tables do not all have row-level security enabled")
 
     rows = connection.execute(
@@ -711,7 +803,7 @@ def _column_privilege_rows(connection, role_names: Sequence[str | None], table_n
     column_tables: list[str] = []
     column_names: list[str] = []
     for table_name in table_names:
-        for column_name in Base.metadata.tables[table_name].columns.keys():
+        for column_name in _expected_orm_table(table_name).columns.keys():
             column_tables.append(table_name)
             column_names.append(column_name)
     return connection.execute(
@@ -796,9 +888,15 @@ def _expected_capability_column_grants(
                 and table_name in grac_tables
                 and column_name == "id"
             )
+            or (
+                privilege == "UPDATE"
+                and capability == COORDINATION_RUNTIME_CAPABILITY
+                and table_name == _AIRLOCK_STAGING_TABLE
+                and column_name in _AIRLOCK_LIFECYCLE_UPDATE_COLUMNS
+            )
         )
         for table_name in managed_tables
-        for column_name in Base.metadata.tables[table_name].columns.keys()
+        for column_name in _expected_orm_table(table_name).columns.keys()
         for privilege in _COLUMN_PRIVILEGES
     }
 
@@ -869,6 +967,90 @@ def _verify_runtime_capability_grants(
             )
 
 
+def _verify_coordination_airlock_stage_function(connection: Connection) -> None:
+    """Verify the atomic SECURITY DEFINER staging helper's posture and narrow EXECUTE grants."""
+    rows = connection.execute(
+        text(
+            "SELECT proc.oid, proc.prosecdef, proc.proconfig, pg_get_userbyid(proc.proowner), "
+            "has_function_privilege('public', proc.oid, 'EXECUTE'), "
+            "has_function_privilege('fardb_runtime_auth', proc.oid, 'EXECUTE'), "
+            "has_function_privilege('fardb_runtime_graph', proc.oid, 'EXECUTE'), "
+            "has_function_privilege('fardb_runtime_coordination', proc.oid, 'EXECUTE') "
+            "FROM pg_proc AS proc "
+            "JOIN pg_namespace AS ns ON ns.oid = proc.pronamespace "
+            "WHERE ns.nspname = current_schema() "
+            "AND proc.proname = 'fardb_airlock_stage_item_v1' AND proc.pronargs = 15"
+        )
+    ).all()
+    if len(rows) != 1:
+        raise SchemaCompatibilityError("coordination airlock atomic staging function is missing or ambiguous")
+    _oid, secdef, proconfig, owner_name, pub_exec, auth_exec, graph_exec, coord_exec = rows[0]
+    if (
+        not bool(secdef)
+        or list(proconfig or ()) != ["search_path=pg_catalog"]
+        or owner_name in {"fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"}
+        or bool(pub_exec)
+        or bool(auth_exec)
+        or bool(graph_exec)
+        or not bool(coord_exec)
+    ):
+        raise SchemaCompatibilityError(
+            "coordination airlock atomic staging function posture or grants are incompatible"
+        )
+
+
+def _verify_coordination_airlock_triggers(connection: Connection) -> None:
+    """Verify exact immutability triggers, event bitmasks, and guard functions on airlock tables."""
+    # pg_trigger.tgtype bitmasks: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16, TRUNCATE=32
+    expected_triggers = {
+        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_row", "fardb_airlock_staging_guard", 27),
+        (_AIRLOCK_STAGING_TABLE, "airlock_staging_guard_truncate", "fardb_airlock_staging_guard", 34),
+        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_row", "fardb_airlock_authority_guard", 31),
+        (_AIRLOCK_AUTHORITY_TABLE, "airlock_authority_guard_truncate", "fardb_airlock_authority_guard", 34),
+    }
+    rows = connection.execute(
+        text(
+            "SELECT rel.relname, trg.tgname, proc.proname, trg.tgenabled, trg.tgtype, "
+            "trg.tgqual IS NOT NULL AS has_when_clause, "
+            "COALESCE(array_length(trg.tgattr::int2[], 1), 0) AS col_filter_count, "
+            "proc.prosecdef, proc.proconfig "
+            "FROM pg_trigger AS trg "
+            "JOIN pg_class AS rel ON rel.oid = trg.tgrelid "
+            "JOIN pg_namespace AS ns ON ns.oid = rel.relnamespace "
+            "JOIN pg_proc AS proc ON proc.oid = trg.tgfoid "
+            "JOIN pg_namespace AS pns ON pns.oid = proc.pronamespace "
+            "WHERE ns.nspname = current_schema() AND pns.nspname = current_schema() "
+            "AND NOT trg.tgisinternal AND rel.relname = ANY(:airlock_tables)"
+        ),
+        {"airlock_tables": list(_AIRLOCK_TABLES)},
+    ).all()
+    actual_triggers: set[tuple[str, str, str, int]] = set()
+    for (
+        table_name,
+        trigger_name,
+        func_name,
+        enabled,
+        tgtype,
+        has_when_clause,
+        col_filter_count,
+        secdef,
+        proconfig,
+    ) in rows:
+        if (
+            enabled != "O"
+            or bool(has_when_clause)
+            or int(col_filter_count or 0) != 0
+            or bool(secdef)
+            or list(proconfig or ()) != ["search_path=pg_catalog"]
+        ):
+            raise SchemaCompatibilityError(
+                f"coordination airlock trigger posture is incompatible on {table_name}.{trigger_name}"
+            )
+        actual_triggers.add((str(table_name), str(trigger_name), str(func_name), int(tgtype)))
+    if actual_triggers != expected_triggers:
+        raise SchemaCompatibilityError("coordination airlock immutability triggers do not match the contract")
+
+
 # The catalog verifier intentionally exposes each privilege edge in one auditable matrix.
 def _verify_runtime_capability_catalog(
     connection,
@@ -878,6 +1060,7 @@ def _verify_runtime_capability_catalog(
     require_login_principals: bool = True,
 ) -> None:
     """Verify exact role attributes, table grants, and named RLS policies."""
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
     from .relationship_assertion_db_models import GRAC_TABLE_NAMES
 
     managed_tables = _managed_table_names(capabilities)
@@ -898,6 +1081,9 @@ def _verify_runtime_capability_catalog(
         table_privileges,
         frozenset(GRAC_TABLE_NAMES),
     )
+    if COORDINATION_RUNTIME_CAPABILITY in capabilities:
+        _verify_coordination_airlock_triggers(connection)
+        _verify_coordination_airlock_stage_function(connection)
 
 
 def _zero_capability_privileged_relation(connection) -> str | None:
@@ -945,6 +1131,7 @@ def _runtime_login_relation_expectations(
     capabilities: tuple[str, ...],
 ) -> tuple[list[str], dict[tuple, bool], dict[tuple, bool]]:
     """Build the expected effective login table and column privilege matrices."""
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
     from .relationship_assertion_db_models import GRAC_TABLE_NAMES
 
     effective_privileges = _runtime_table_privileges(capabilities)
@@ -952,6 +1139,11 @@ def _runtime_login_relation_expectations(
     graph_lock_columns = (
         frozenset((table_name, "id") for table_name in grac_tables)
         if GRAPH_RUNTIME_CAPABILITY in capabilities
+        else frozenset()
+    )
+    airlock_update_columns = (
+        frozenset((_AIRLOCK_STAGING_TABLE, column_name) for column_name in _AIRLOCK_LIFECYCLE_UPDATE_COLUMNS)
+        if COORDINATION_RUNTIME_CAPABILITY in capabilities
         else frozenset()
     )
     managed_tables = _managed_table_names(capabilities)
@@ -969,8 +1161,14 @@ def _runtime_login_relation_expectations(
         expected_columns.update(
             {
                 (None, table_name, column_name, privilege): privilege in expected
-                or (privilege == "UPDATE" and (table_name, column_name) in graph_lock_columns)
-                for column_name in Base.metadata.tables[table_name].columns.keys()
+                or (
+                    privilege == "UPDATE"
+                    and (
+                        (table_name, column_name) in graph_lock_columns
+                        or (table_name, column_name) in airlock_update_columns
+                    )
+                )
+                for column_name in _expected_orm_table(table_name).columns.keys()
                 for privilege in _COLUMN_PRIVILEGES
             }
         )
@@ -1042,6 +1240,7 @@ def _verify_profile_specific_schema(
     """Verify graph-only invariants and the PostgreSQL authority catalog."""
     from .migrations import postgresql_heartbeat_schema_gaps
     from .relationship_assertion_schema import verify_relationship_assertion_schema
+    from .resource_authority_schema import verify_resource_authority_schema
 
     graph_selected = GRAPH_RUNTIME_CAPABILITY in capabilities
     if backend == "postgresql" and graph_selected:
@@ -1052,6 +1251,8 @@ def _verify_profile_specific_schema(
             )
     if graph_selected or (backend == "sqlite" and not capabilities):
         verify_relationship_assertion_schema(engine)
+        verify_resource_authority_schema(engine)
+        membership.verify_membership(engine)
     if backend == "postgresql":
         with engine.connect() as connection:
             _verify_runtime_capability_catalog(
@@ -1118,6 +1319,7 @@ def verify_database_schema(
     """
     # Register every ORM table on Base.metadata before selecting the profile scope.
     from . import relationship_assertion_db_models as _relationship_assertion_db_models  # noqa: F401
+    from . import resource_authority_db_models as _resource_authority_db_models  # noqa: F401
 
     backend, normalized_capabilities = _schema_verification_profile(engine, required_capabilities)
 
@@ -1187,7 +1389,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "JOIN pg_namespace AS auth_namespace ON auth_namespace.oid = auth_rel.relnamespace "
                     "WHERE auth_namespace.nspname = current_schema() "
                     "AND auth_rel.relkind IN ('r', 'p', 'v', 'm', 'f') "
-                    "AND auth_rel.relname = :auth_table AND (auth_rel.relowner = assumable.oid "
+                    "AND auth_rel.relname = ANY(:auth_tables) AND (auth_rel.relowner = assumable.oid "
                     "OR has_table_privilege(assumable.oid, auth_rel.oid, 'SELECT') "
                     "OR has_table_privilege(assumable.oid, auth_rel.oid, 'INSERT') "
                     "OR has_table_privilege(assumable.oid, auth_rel.oid, 'UPDATE') "
@@ -1212,7 +1414,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "WHERE auth_sequence.relkind = 'S' "
                     "AND auth_sequence_namespace.nspname = current_schema() "
                     "AND auth_table_namespace.nspname = current_schema() "
-                    "AND auth_table.relname = :auth_table "
+                    "AND auth_table.relname = ANY(:auth_tables) "
                     "AND (auth_sequence.relowner = assumable.oid "
                     "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'USAGE') "
                     "OR has_sequence_privilege(assumable.oid, auth_sequence.oid, 'SELECT') "
@@ -1240,7 +1442,7 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                     "OR EXISTS (SELECT 1 FROM pg_proc AS proc "
                     "JOIN pg_namespace AS namespace ON namespace.oid = proc.pronamespace "
                     "WHERE namespace.nspname = current_schema() "
-                    "AND proc.proname = 'grac_v1_reject_mutation' "
+                    "AND proc.proname = ANY(:guard_functions) "
                     "AND proc.pronargs = 0 AND (proc.proowner = assumable.oid "
                     "OR has_function_privilege(assumable.oid, proc.oid, 'EXECUTE'))))) "
                     "FROM pg_roles AS login WHERE login.rolname = session_user"
@@ -1250,8 +1452,10 @@ def verify_runtime_database_authority(  # skipcq: PY-R1000
                 ),
                 {
                     "auth_table": AUTH_RUNTIME_TABLE,
+                    "auth_tables": [AUTH_RUNTIME_TABLE, *TENANT_IDENTITY_TABLES],
                     "tables": managed_tables,
                     "sequence_tables": managed_tables,
+                    "guard_functions": list(_GUARD_FUNCTION_NAMES),
                 },
             ).scalar_one()
             if not restricted:

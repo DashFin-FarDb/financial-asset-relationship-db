@@ -19,8 +19,9 @@ from api.routers import graph_admin
 from api.routers import relationships as relationships_router
 from api.routers import visualization as visualization_router
 from api.services import relationship_index as relationship_index_service
-from src.data.relationship_assertion_repository import RelationshipAssertionRepository
+from src.data.relationship_assertion_repository import PublishedProjectionRevision
 from src.data.relationship_projection_persistence import PersistedProjectionRevision
+from src.data.scoped_assertion_repository import QualifiedSharedPublication, ScopedSharedPublicationRepository
 from src.governance.relationship_assertion_contract import (
     ContractDocument,
     PredicatesDocument,
@@ -100,7 +101,7 @@ def test_governance_contract_failure_propagates_from_loader(monkeypatch: pytest.
         execution_id="exec-test",
         published_at=now,
     )
-    legacy_settings = SimpleNamespace(database_url="unused")
+    legacy_settings = SimpleNamespace(database_url="unused", env="development", vercel_env=None)
     monkeypatch.setattr(relationship_index_service, "get_graph_lifecycle_settings", lambda: legacy_settings)
     monkeypatch.setattr(relationship_index_service, "resolve_hosted_graph_database_url", lambda _settings: None)
     monkeypatch.setattr(
@@ -108,10 +109,14 @@ def test_governance_contract_failure_propagates_from_loader(monkeypatch: pytest.
         "resolve_durable_graph_persistence_url",
         lambda _url: "sqlite:///:memory:",
     )
+    qualified = QualifiedSharedPublication(
+        published=cast(PublishedProjectionRevision, published),
+        assertion_predicates={},
+    )
     monkeypatch.setattr(
-        relationship_index_service.RelationshipAssertionRepository,
-        "latest_published_projection_record",
-        lambda _repository, _purpose: published,
+        ScopedSharedPublicationRepository,
+        "latest_qualified_shared_publication_record",
+        classmethod(lambda _cls, _session, _purpose: qualified),
     )
 
     def fail_contract_load() -> None:
@@ -149,7 +154,7 @@ def test_runtime_graph_replacement_invalidates_index_while_contract_stays_cached
             ),
         ),
     )
-    settings = SimpleNamespace(asset_graph_database_url="unused", database_url=None)
+    settings = SimpleNamespace(asset_graph_database_url="unused", database_url=None, env="development", vercel_env=None)
     monkeypatch.setattr(relationship_index_service, "get_graph_lifecycle_settings", lambda: settings)
     monkeypatch.setattr(
         relationship_index_service,
@@ -163,10 +168,9 @@ def test_runtime_graph_replacement_invalidates_index_while_contract_stays_cached
         execution_id="exec-test",
         published_at=now,
     )
-    monkeypatch.setattr(
-        relationship_index_service.RelationshipAssertionRepository,
-        "latest_published_projection_record",
-        lambda _repository, _purpose: published,
+    qualified = QualifiedSharedPublication(
+        published=cast(PublishedProjectionRevision, published),
+        assertion_predicates={},
     )
     bundle = relationship_index_service.load_contract_bundle()
     contract_loads = 0
@@ -179,19 +183,20 @@ def test_runtime_graph_replacement_invalidates_index_while_contract_stays_cached
         return bundle
 
     def load_projection_record(
-        _repository: RelationshipAssertionRepository,
+        _cls: object,
+        _session: object,
         _purpose: str,
-    ) -> SimpleNamespace:
+    ) -> QualifiedSharedPublication:
         """Count published projection loads while returning the bounded test revision."""
         nonlocal projection_loads
         projection_loads += 1
-        return published
+        return qualified
 
     monkeypatch.setattr(relationship_index_service, "load_contract_bundle", recording_load)
     monkeypatch.setattr(
-        relationship_index_service.RelationshipAssertionRepository,
-        "latest_published_projection_record",
-        load_projection_record,
+        ScopedSharedPublicationRepository,
+        "latest_qualified_shared_publication_record",
+        classmethod(load_projection_record),
     )
     first_graph = AssetRelationshipGraph()
     replacement_graph = AssetRelationshipGraph()
@@ -280,22 +285,22 @@ def test_cache_primed_read_is_refreshed_after_admin_publication(
         yield session_mock, None
 
     class _FakeAssertionRepository:
-        """Minimal publication repository double for finalize flow tests."""
+        """Minimal scoped shared publication repository double for finalize flow tests."""
 
-        def __init__(self, _session: object) -> None:
-            """Accept the session dependency used by the production repository."""
+        def __init__(self, _session: object, _authority: object) -> None:
+            """Accept the session and shared scope dependencies used by the production facade."""
 
         def next_publication_time(self, _purpose: str) -> datetime:
             """Return the publication timestamp for this test double."""
             return datetime.now(tz=timezone.utc)
 
-        def finalize_projection_publication(self, *_args: object, **_kwargs: object) -> None:
+        def finalize_projection_publication(self, *_args: object, **_kwargs: object) -> SimpleNamespace:
             """Simulate successful projection publication."""
-            return None
-
-        def published_projection_binding_for_rebuild_job(self, _job_id: str) -> tuple[str, str] | None:
-            """Return publication binding for test rebuild job."""
-            return "revision-v2", "publication-v2"
+            return SimpleNamespace(
+                publication_id="publication-v2",
+                execution_id="exec-test",
+                persisted=SimpleNamespace(revision_id="revision-v2"),
+            )
 
     publication_graph = AssetRelationshipGraph()
     publication_graph.relationships = graph.relationships
@@ -303,7 +308,7 @@ def test_cache_primed_read_is_refreshed_after_admin_publication(
     monkeypatch.setattr(graph_admin, "_verify_execution_state", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(graph_admin, "_publication_transactions", fake_publication_transactions)
     monkeypatch.setattr(graph_admin, "_guard_publication_lock", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(graph_admin, "RelationshipAssertionRepository", _FakeAssertionRepository)
+    monkeypatch.setattr(graph_admin, "ScopedSharedPublicationRepository", _FakeAssertionRepository)
     monkeypatch.setattr(graph_admin, "stage_graph_snapshot", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(graph_admin, "compute_repository_snapshot_hash", lambda *_args, **_kwargs: "0" * 64)
     monkeypatch.setattr(
@@ -313,6 +318,7 @@ def test_cache_primed_read_is_refreshed_after_admin_publication(
             SimpleNamespace(),
             publication_graph,
             SimpleNamespace(asset_count=1, relationship_count=1),
+            tuple(sorted(publication_graph.assets)),
         ),
     )
 
@@ -586,7 +592,12 @@ def test_validation_error_in_governance_persistence_returns_503(
     """A ValidationError during governance load fails closed with a 503."""
     from src.governance.relationship_assertion import ValidationError
 
-    settings = SimpleNamespace(asset_graph_database_url="sqlite:///durable_test.db", database_url=None)
+    settings = SimpleNamespace(
+        asset_graph_database_url="sqlite:///durable_test.db",
+        database_url=None,
+        env="development",
+        vercel_env=None,
+    )
     monkeypatch.setattr(relationship_index_service, "get_graph_lifecycle_settings", lambda: settings)
     monkeypatch.setattr(
         relationship_index_service,
@@ -599,9 +610,9 @@ def test_validation_error_in_governance_persistence_returns_503(
         raise ValidationError("inconsistent publication data")
 
     monkeypatch.setattr(
-        RelationshipAssertionRepository,
-        "latest_published_projection_record",
-        mock_latest_published_projection_record,
+        ScopedSharedPublicationRepository,
+        "latest_qualified_shared_publication_record",
+        classmethod(mock_latest_published_projection_record),
     )
     relationship_index_service.invalidate_governed_relationship_index_cache()
 
@@ -623,7 +634,12 @@ def test_pydantic_validation_error_in_governance_persistence_returns_503(
     from pydantic import BaseModel
     from pydantic import ValidationError as PydanticValidationError
 
-    settings = SimpleNamespace(asset_graph_database_url="sqlite:///durable_test.db", database_url=None)
+    settings = SimpleNamespace(
+        asset_graph_database_url="sqlite:///durable_test.db",
+        database_url=None,
+        env="development",
+        vercel_env=None,
+    )
     monkeypatch.setattr(relationship_index_service, "get_graph_lifecycle_settings", lambda: settings)
     monkeypatch.setattr(
         relationship_index_service,
@@ -651,9 +667,9 @@ def test_pydantic_validation_error_in_governance_persistence_returns_503(
         raise captured_err
 
     monkeypatch.setattr(
-        RelationshipAssertionRepository,
-        "latest_published_projection_record",
-        mock_latest_published_projection_record,
+        ScopedSharedPublicationRepository,
+        "latest_qualified_shared_publication_record",
+        classmethod(mock_latest_published_projection_record),
     )
     relationship_index_service.invalidate_governed_relationship_index_cache()
 

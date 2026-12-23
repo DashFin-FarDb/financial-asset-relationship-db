@@ -466,7 +466,7 @@ class TestPublicUserEndpoint:
             "email": "test@example.com",
             "full_name": "Test User",
             "disabled": False,
-            "tenant_id": "default",
+            "tenant_id": None,
         }
         assert "hashed_password" not in dumped
         assert isinstance(response, UserPublic)

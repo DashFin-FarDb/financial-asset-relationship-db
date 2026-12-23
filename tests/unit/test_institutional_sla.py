@@ -16,25 +16,47 @@ from api.sla_models import MonthlySLAReport, SLAInventory, SLAWindow, proposed_c
 from api.sla_store import read_inventory, read_report
 from api.tenant_context import TenantContext, get_tenant_context
 from src.config.settings import Settings, get_settings
+from src.data.resource_authority import bind_tenant_identity_authority
+from src.data.tenant_identity_authority import insert_transition
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
 pytestmark = pytest.mark.unit
 NOW = datetime(2026, 12, 1, tzinfo=timezone.utc)
+TID_INST = "tid_" + "1" * 32
+TID_OTHER = "tid_" + "2" * 32
+TID_ANOTHER = "tid_" + "3" * 32
 
 
 @pytest.fixture(autouse=True)
-def _isolated_sla_authority(monkeypatch):
-    """Bind test accounts explicitly and avoid limiter state shared with other tests."""
-    monkeypatch.setenv("TENANT_USER_BINDINGS", "viewer:institution,reader:institution,other-user:other")
+def _isolated_sla_authority():
+    """Avoid limiter state shared with other tests."""
     limiter.reset()
     yield
     limiter.reset()
 
 
-def report_data():
+def _sla_t1_harness(tmp_path):
+    """Create a T1 registry + custody harness with verified viewer/reader/other-user grants."""
+    harness = T1CustodyHarness(tmp_path / "t1_sla")
+    with harness.engine.begin() as db:
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TID_INST, "registration_ref": "inst"})
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TID_OTHER, "registration_ref": "other"})
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TID_ANOTHER, "registration_ref": "another"})
+    _, p_viewer = harness.register_human("viewer")
+    _, p_reader = harness.register_human("reader")
+    _, p_other = harness.register_human("other-user")
+    g_viewer = harness.grant(TID_INST, p_viewer, ref="g-viewer")
+    harness.grant(TID_INST, p_reader, ref="g-reader")
+    harness.grant(TID_OTHER, p_other, ref="g-other")
+    harness.publish_checkpoint()
+    return harness, p_viewer, g_viewer
+
+
+def report_data(tenant: str = "institution"):
     """Return a closed-month aggregate with all required scope variables."""
     return dict(
         schema_version=1,
-        tenant="institution",
+        tenant=tenant,
         deployment="staging",
         month="2026-11",
         observed_through="2026-12-01T00:00:00Z",
@@ -50,18 +72,18 @@ def report_data():
     )
 
 
-def evidence(tmp_path):
+def evidence(tmp_path, tenant: str = "institution"):
     """Write a content-addressed record and independent enrollment inventory."""
-    content = json.dumps(report_data()).encode()
+    content = json.dumps(report_data(tenant=tenant)).encode()
     digest = hashlib.sha256(content).hexdigest()
-    directory = tmp_path / "institution"
+    directory = tmp_path / tenant
     directory.mkdir()
     path = directory / f"2026-11-{digest}.json"
     path.write_bytes(content)
     inventory = SLAInventory(
         schema_version=1,
         deployment="staging",
-        windows=[SLAWindow(tenant="institution", month="2026-11", sha256=digest)],
+        windows=[SLAWindow(tenant=tenant, month="2026-11", sha256=digest)],
     )
     inventory_path = tmp_path / "inventory.json"
     inventory_path.write_text(inventory.model_dump_json(), encoding="utf-8")
@@ -174,7 +196,7 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path, monkeypatch)
     """Tenant summaries and cross-tenant metric exports use separate credentials."""
     import secrets
 
-    _, inventory_path, _ = evidence(tmp_path)
+    _, inventory_path, _ = evidence(tmp_path, tenant=TID_INST)
     token = secrets.token_urlsafe(32)
     settings = Settings(
         sla_inventory_path=str(inventory_path), sla_reports_directory=str(tmp_path), sla_metrics_token=token
@@ -187,24 +209,34 @@ def test_authenticated_summary_and_dedicated_scrape_token(tmp_path, monkeypatch)
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: settings
     client = TestClient(app)
-    assert client.get("/api/sla/summary?month=2026-11").status_code == 401
-    app.dependency_overrides[get_tenant_context] = lambda: TenantContext("other", "other-user", True)
-    assert client.get("/api/sla/summary?month=2026-11").status_code == 404
-    app.dependency_overrides[get_tenant_context] = lambda: TenantContext("institution", "viewer", True)
-    result = client.get("/api/sla/summary?month=2026-11")
-    assert result.status_code == 200
-    assert result.headers["Cache-Control"] == "no-store"
-    assert result.headers["Vary"] == "Authorization"
-    assert result.json()["proposed_credit_percent"] == 10
-    monkeypatch.setenv("TENANT_USER_BINDINGS", "viewer:another")
-    assert client.get("/api/sla/summary?month=2026-11").status_code == 403
-    monkeypatch.delenv("TENANT_USER_BINDINGS")
-    assert client.get("/api/sla/summary?month=2026-11").status_code == 403
-    challenge = client.get("/api/sla/metrics")
-    assert challenge.status_code == 401
-    assert challenge.headers["WWW-Authenticate"] == 'Bearer realm="sla-monitoring"'
-    assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer user-jwt"}).status_code == 401
-    assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer " + token}).status_code == 200
+    harness, p_viewer, g_viewer = _sla_t1_harness(tmp_path)
+    try:
+        with bind_tenant_identity_authority(harness.config()):
+            assert client.get("/api/sla/summary?month=2026-11").status_code == 401
+            app.dependency_overrides[get_tenant_context] = lambda: TenantContext(TID_OTHER, "other-user", True)
+            assert client.get("/api/sla/summary?month=2026-11").status_code == 404
+            app.dependency_overrides[get_tenant_context] = lambda: TenantContext(TID_INST, "viewer", True)
+            result = client.get("/api/sla/summary?month=2026-11")
+            assert result.status_code == 200
+            assert result.headers["Cache-Control"] == "no-store"
+            assert result.headers["Vary"] == "Authorization"
+            assert result.json()["proposed_credit_percent"] == 10
+            # Reassign viewer from TID_INST to TID_ANOTHER -> 403 on stale context
+            harness.revoke(g_viewer, ref="revoke-viewer")
+            g_viewer_other = harness.grant(TID_ANOTHER, p_viewer, ref="grant-viewer-another")
+            harness.publish_checkpoint()
+            assert client.get("/api/sla/summary?month=2026-11").status_code == 403
+            # Revoke all grants for viewer -> 403
+            harness.revoke(g_viewer_other, ref="revoke-viewer-all")
+            harness.publish_checkpoint()
+            assert client.get("/api/sla/summary?month=2026-11").status_code == 403
+            challenge = client.get("/api/sla/metrics")
+            assert challenge.status_code == 401
+            assert challenge.headers["WWW-Authenticate"] == 'Bearer realm="sla-monitoring"'
+            assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer user-jwt"}).status_code == 401
+            assert client.get("/api/sla/metrics", headers={"Authorization": "Bearer " + token}).status_code == 200
+    finally:
+        harness.close()
 
 
 def test_report_symlink_cannot_escape_configured_directory(tmp_path):
@@ -232,7 +264,7 @@ def test_real_tenant_header_guard_cannot_select_another_report(tmp_path, monkeyp
 
     from api.auth import get_current_active_user
 
-    _, path, _ = evidence(tmp_path)
+    _, path, _ = evidence(tmp_path, tenant=TID_INST)
     settings = Settings(
         sla_inventory_path=str(path), sla_reports_directory=str(tmp_path), tenant_isolation_enforced=True
     )
@@ -243,13 +275,16 @@ def test_real_tenant_header_guard_cannot_select_another_report(tmp_path, monkeyp
     app.state.limiter = limiter
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: settings
-    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(
-        username="reader", tenant_id="institution"
-    )
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(username="reader", tenant_id=TID_INST)
     client = TestClient(app)
-    assert client.get("/api/sla/summary?month=2026-11", headers={"X-Tenant-ID": "other"}).status_code == 403
-    assert client.get("/api/sla/summary?month=2026-11").status_code == 200
-    assert client.get("/api/sla/summary?month=9999-12").status_code == 422
+    harness, _, _ = _sla_t1_harness(tmp_path)
+    try:
+        with bind_tenant_identity_authority(harness.config()):
+            assert client.get("/api/sla/summary?month=2026-11", headers={"X-Tenant-ID": TID_OTHER}).status_code == 403
+            assert client.get("/api/sla/summary?month=2026-11").status_code == 200
+            assert client.get("/api/sla/summary?month=9999-12").status_code == 422
+    finally:
+        harness.close()
 
 
 def test_report_and_inventory_read_budget(tmp_path):

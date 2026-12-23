@@ -2,31 +2,44 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from threading import Lock
-from typing import Annotated, NoReturn, cast
+from typing import Annotated, Any, NoReturn, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import ValidationError as PydanticValidationError
-from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.config.settings import get_settings
+from src.config.settings import Settings, get_settings
 from src.data.database import create_engine_from_url, create_session_factory
-from src.data.relationship_assertion_db_models import RelationshipAssertionORM, RelationshipEvidenceORM
 from src.data.relationship_assertion_repository import (
-    RelationshipAssertionRepository,
     RepositoryTransitionRequest,
     SupersedeAtomicRequest,
 )
 from src.data.repository import session_scope
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    ResourceAuthorityConflictError,
+    ResourceAuthorityIntegrityError,
+    ResourceAuthorityScope,
+    TenantAuthorityUnavailableError,
+    admitted_operation_boundary,
+)
+from src.data.scoped_assertion_repository import (
+    ScopedAssertionRepository,
+    ScopedSharedPublicationRepository,
+)
 from src.governance.relationship_assertion import (
     AssertionAsOf,
     AssertionEvent,
@@ -35,6 +48,7 @@ from src.governance.relationship_assertion import (
     AuthorityRole,
     ConcurrencyConflict,
     EvidenceLink,
+    EvidenceRecord,
     IllegalTransition,
     SupersessionCycle,
     UnauthorizedTransition,
@@ -52,6 +66,7 @@ from ..assertion_models import (
     AssertionProposalRequest,
     AssertionPublicEventResponse,
     AssertionReadResponse,
+    AssertionSuccessorProposalRequest,
     AssertionSupersessionRequest,
     PublishedAssertionBundleResponse,
     PublishedEdgeExplanationResponse,
@@ -59,14 +74,8 @@ from ..assertion_models import (
     PublishedProjectionEdgeResponse,
 )
 from ..auth import (
-    User,
-    _build_credentials_exception,
-    _build_expired_exception,
-    _decode_token_claims,
     enforce_assertion_proposer_rbac,
-    get_current_active_user,
     get_current_rebuild_operator_user,
-    get_user,
 )
 from ..graph_lifecycle_providers import (
     GraphPersistenceInvalidUrlError,
@@ -77,15 +86,139 @@ from ..graph_lifecycle_providers import (
     resolve_hosted_graph_database_url,
 )
 from ..metrics import record_auth_access_denied
-from ..tenant_context import TenantContext, get_tenant_context, require_tenant_access
+from ..resource_authority import (
+    AuthenticatedCommandPrincipal,
+    CommandAuthorityRequest,
+    get_optional_read_principal,
+    get_primary_command_principal,
+    get_proposal_command_principal,
+    resolve_command_resource_authority,
+    resolve_read_authority,
+)
 
-router = APIRouter()
+logger = logging.getLogger(__name__)
+_READ_CACHE_CONTROL = "no-store"
+_READ_VARY_TOKENS = ("Authorization", "X-Tenant-ID")
+_SAFE_LOG_CORRELATION_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$", flags=re.ASCII)
+_NEUTRAL_CORRELATION_ID = "none"
+# FastAPI appends openapi_extra["security"] onto Depends(_PRIMARY_OAUTH2_SCHEME),
+# yielding [{"OAuth2PasswordBearer": []}, {}] without duplicating the bearer scheme.
+_OPTIONAL_BEARER_OPENAPI_EXTRA: dict[str, Any] = {
+    "security": [{}],
+}
+
+
+def _merge_vary_header(existing: str | None) -> str:
+    """Append required Vary tokens without overwriting existing tokens (e.g. Origin) or duplicating."""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    if existing:
+        for raw_token in existing.split(","):
+            token = raw_token.strip()
+            if not token:
+                continue
+            key = token.lower()
+            if key not in seen:
+                seen.add(key)
+                tokens.append(token)
+    for required in _READ_VARY_TOKENS:
+        key = required.lower()
+        if key not in seen:
+            seen.add(key)
+            tokens.append(required)
+    return ", ".join(tokens)
+
+
+def _apply_read_cache_headers_to_mapping(headers: dict[str, str]) -> dict[str, str]:
+    """Return a header dict with no-store and merged Vary while preserving existing headers (e.g. WWW-Authenticate)."""
+    merged = dict(headers)
+    existing_vary_key = next((key for key in merged if key.lower() == "vary"), None)
+    existing_vary = merged.pop(existing_vary_key) if existing_vary_key is not None else None
+    existing_cc_key = next((key for key in merged if key.lower() == "cache-control"), None)
+    if existing_cc_key is not None:
+        merged.pop(existing_cc_key)
+    merged["Cache-Control"] = _READ_CACHE_CONTROL
+    merged["Vary"] = _merge_vary_header(existing_vary)
+    return merged
+
+
+def _apply_read_cache_headers_to_response(response: Response) -> Response:
+    """Apply no-store and merged Vary headers directly to a Starlette/FastAPI response."""
+    existing_vary = response.headers.get("vary")
+    response.headers["Cache-Control"] = _READ_CACHE_CONTROL
+    response.headers["Vary"] = _merge_vary_header(existing_vary)
+    return response
+
+
+def _sanitize_log_correlation_id(raw_value: object) -> str:
+    """Validate an entire client-supplied correlation ID against a bounded safe ASCII charset."""
+    if (
+        isinstance(raw_value, str)
+        and raw_value.isascii()
+        and _SAFE_LOG_CORRELATION_ID_PATTERN.fullmatch(raw_value) is not None
+    ):
+        return raw_value
+    return _NEUTRAL_CORRELATION_ID
+
+
+def _log_unexpected_read_failure(*, operation: str, exc: Exception, request: Request | None = None) -> None:
+    """Emit sanitized structural observability for unexpected GET failures without leaking secrets or payloads."""
+    raw_corr = request.headers.get("x-correlation-id") if request is not None else None
+    correlation_id = _sanitize_log_correlation_id(raw_corr)
+    route_obj = request.scope.get("route") if request is not None else None
+    route_template = getattr(route_obj, "path", None) or "unknown"
+    logger.error(
+        "Unexpected governed assertion %s failure: error_type=%s route=%s correlation_id=%s",
+        operation,
+        type(exc).__name__,
+        route_template,
+        correlation_id,
+    )
+
+
+class _AssertionReadCacheRoute(APIRoute):
+    """Apply bounded no-store/Vary cache isolation to ALL outcomes on GET assertion routes only."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        """Wrap GET route handlers with cache-isolation headers while leaving non-GET routes untouched."""
+        original_route_handler = super().get_route_handler()
+        if not self.methods or "GET" not in self.methods:
+            return original_route_handler
+
+        async def cache_isolated_get_handler(request: Request) -> Response:
+            try:
+                response = await original_route_handler(request)
+                return _apply_read_cache_headers_to_response(response)
+            except HTTPException as exc:
+                merged_headers = _apply_read_cache_headers_to_mapping(dict(exc.headers or {}))
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=exc.detail,
+                    headers=merged_headers,
+                ) from exc
+            except RequestValidationError as exc:
+                validation_response = await request_validation_exception_handler(request, exc)
+                return _apply_read_cache_headers_to_response(validation_response)
+            except Exception as exc:
+                _log_unexpected_read_failure(operation="get_route", exc=exc, request=request)
+                return _apply_read_cache_headers_to_response(
+                    JSONResponse(
+                        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                        content={"detail": _INTERNAL_ERROR_DETAIL},
+                    )
+                )
+
+        return cache_isolated_get_handler
+
+
+router = APIRouter(route_class=_AssertionReadCacheRoute)
 _UTC = timezone.utc
 _INTERNAL_ERROR_DETAIL = "An internal error occurred. Please try again later."
+_ACCESS_DENIED_DETAIL = "Access denied."
+_ASSERTION_NOT_FOUND_DETAIL = "Assertion not found."
+_RESOURCE_AUTHORITY_INTEGRITY_DETAIL = "Resource authority verification failed."
 _PUBLICATION_EDGE_NOT_FOUND_DETAIL = "unknown publication_id or projection_edge_id"
 _PUBLICATION_INCONSISTENT_DETAIL = "Graph publication metadata is inconsistent"
-_PROPOSAL_AUTHORIZATION_HEADER = "X-Proposal-Authorization"
-_PROPOSAL_BEARER_PATTERN = re.compile(r"Bearer (?P<token>\S+)", flags=re.IGNORECASE)
 _DOMAIN_ERROR_STATUSES: dict[type[Exception], int] = {
     ConcurrencyConflict: status.HTTP_409_CONFLICT,
     SupersessionCycle: status.HTTP_409_CONFLICT,
@@ -106,14 +239,6 @@ class _AssertionPersistenceRuntime:
 
 
 _assertion_persistence_runtime = _AssertionPersistenceRuntime()
-
-
-@dataclass(frozen=True)
-class SupersessionAuthorityContexts:
-    """Separately authenticated proposal and determination authority contexts."""
-
-    proposal: AuthorityContext
-    determination: AuthorityContext
 
 
 def _authority_context(actor_id: str, role: AuthorityRole, request: Request) -> AuthorityContext:
@@ -161,6 +286,17 @@ def _public_event_response(event: AssertionEvent) -> AssertionPublicEventRespons
 
 def _raise_domain_error(exc: Exception) -> NoReturn:
     """Raise the bounded HTTP error corresponding to a repository command failure."""
+    if isinstance(exc, (ResourceAccessDeniedError, ResourceAuthorityConflictError)):
+        record_auth_access_denied("resource_authority")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_ACCESS_DENIED_DETAIL,
+        ) from exc
+    if isinstance(exc, (ResourceAuthorityIntegrityError, TenantAuthorityUnavailableError)):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+        ) from exc
     status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
     for exc_type, code in _DOMAIN_ERROR_STATUSES.items():
         if isinstance(exc, exc_type):
@@ -171,23 +307,6 @@ def _raise_domain_error(exc: Exception) -> NoReturn:
         status_code=status_code,
         detail=detail,
     ) from exc
-
-
-def _proposal_bearer_token(
-    proposal_authorization: Annotated[
-        str | None,
-        Header(alias=_PROPOSAL_AUTHORIZATION_HEADER),
-    ] = None,
-) -> str:
-    """Extract a strict bearer token from the secondary proposal authorization header."""
-    match = _PROPOSAL_BEARER_PATTERN.fullmatch(proposal_authorization or "")
-    if match is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Could not validate proposal credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    return match.group("token")
 
 
 def _resolve_assertion_persistence_url() -> str:
@@ -231,7 +350,11 @@ def _assertion_session_factory_for_url(persistence_url: str) -> sessionmaker[Ses
 
 
 @contextmanager
-def _assertion_repository_session() -> Iterator[Session]:
+def _assertion_repository_session(
+    *,
+    operation: str = "persistence",
+    request: Request | None = None,
+) -> Iterator[Session]:
     """Yield a repository session bound only to durable graph persistence."""
     try:
         persistence_url = _resolve_assertion_persistence_url()
@@ -246,42 +369,25 @@ def _assertion_repository_session() -> Iterator[Session]:
             detail="Graph persistence database is unavailable",
         ) from exc
     except Exception as exc:
+        _log_unexpected_read_failure(operation=operation, exc=exc, request=request)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=_INTERNAL_ERROR_DETAIL,
         ) from exc
 
 
-def _load_evidence_by_id(
-    evidence_ids: set[str],
-    session: Session,
-) -> dict[str, RelationshipEvidenceORM]:
-    """Load the bounded evidence subset linked to one assertion view."""
-    if not evidence_ids:
-        return {}
-    evidence_rows = session.execute(
-        select(RelationshipEvidenceORM).where(RelationshipEvidenceORM.id.in_(sorted(evidence_ids)))
-    ).scalars()
-    return {item.id: item for item in evidence_rows}
-
-
 def _evidence_response(
     link: EvidenceLink,
-    evidence_by_id: Mapping[str, RelationshipEvidenceORM],
+    evidence_by_id: Mapping[str, EvidenceRecord],
 ) -> AssertionEvidenceMetadataResponse:
-    """Return one public evidence row, redacting missing or non-public metadata."""
+    """Return one authorized evidence row, preserving visibility redaction without fabricating missing stubs."""
     evidence = evidence_by_id.get(link.evidence_id)
     if evidence is None:
-        return AssertionEvidenceMetadataResponse(
-            evidence_id=link.evidence_id,
-            polarity=link.polarity,
-            visibility="restricted",
-            redacted=True,
-        )
+        raise ResourceAuthorityIntegrityError("Resource authority verification failed")
     visibility = cast(Visibility, evidence.visibility)
     is_public = visibility == "public"
     return AssertionEvidenceMetadataResponse(
-        evidence_id=evidence.id,
+        evidence_id=evidence.evidence_id,
         polarity=link.polarity,
         visibility=visibility,
         redacted=not is_public,
@@ -298,11 +404,9 @@ def _evidence_response(
 
 def _assertion_evidence(
     as_of: AssertionAsOf,
-    session: Session,
+    evidence_by_id: Mapping[str, EvidenceRecord],
 ) -> list[AssertionEvidenceMetadataResponse]:
-    """Load and redact only evidence linked to the requested assertion view."""
-    evidence_ids = {link.evidence_id for link in as_of.evidence_links}
-    evidence_by_id = _load_evidence_by_id(evidence_ids, session)
+    """Map authorized linked evidence records to visibility-redacted API response models."""
     return [_evidence_response(link, evidence_by_id) for link in as_of.evidence_links]
 
 
@@ -313,17 +417,11 @@ def _require_assertion_events(as_of: AssertionAsOf) -> tuple[AssertionEvent, ...
     return as_of.events
 
 
-def _require_assertion_exists(session: Session, assertion_id: str) -> None:
-    """Raise the public not-found response before executing a repository command."""
-    if session.get(RelationshipAssertionORM, assertion_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown assertion_id: {assertion_id}")
-
-
 def _assertion_read_response(
     as_of: AssertionAsOf,
-    session: Session,
+    evidence_by_id: Mapping[str, EvidenceRecord],
 ) -> AssertionReadResponse:
-    """Build a public explanation from a validated non-empty event view."""
+    """Build a disclosure-safe explanation from an authority-verified non-empty event view."""
     events = _require_assertion_events(as_of)
     return AssertionReadResponse(
         assertion_id=as_of.assertion.assertion_id,
@@ -343,7 +441,7 @@ def _assertion_read_response(
         known_at=as_of.known_at,
         effective_at=as_of.effective_at,
         sequence=events[-1].sequence,
-        evidence=_assertion_evidence(as_of, session),
+        evidence=_assertion_evidence(as_of, evidence_by_id),
     )
 
 
@@ -370,69 +468,11 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value.astimezone(_UTC)
 
 
-def _resolve_proposer_user_from_token(token: str, request: Request) -> User:
-    """Resolve and validate the separately authenticated supersession proposer."""
-    username, token_payload = _decode_token_claims(
-        token=token,
-        credentials_exception=_build_credentials_exception(),
-        expired_exception=_build_expired_exception(),
-        request=request,
-    )
-    user = get_user(username)
-    if user is None or user.disabled:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid proposal bearer token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    token_tenant = token_payload.get("tenant_id")
-    if token_tenant is not None:
-        if not isinstance(token_tenant, str) or not token_tenant.strip():
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid proposal bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        return user.model_copy(update={"tenant_id": token_tenant.strip().lower()})
-    if get_settings().tenant_isolation_enforced:
-        record_auth_access_denied("tenant_boundary")
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Tenant context is required when tenant isolation is enforced.",
-        )
-    return user
-
-
-def _supersession_authority_contexts(
-    request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
-    proposal_bearer_token: Annotated[str, Depends(_proposal_bearer_token)],
-) -> SupersessionAuthorityContexts:
-    """Authenticate and build the two authority contexts required by supersession."""
-    reviewer = get_current_rebuild_operator_user(
-        current_user=current_user,
-        settings=get_settings(),
-        request=request,
-    )
-    proposer_user = _resolve_proposer_user_from_token(proposal_bearer_token, request)
-    require_tenant_access(proposer_user.tenant_id, tenant_ctx)
-    return SupersessionAuthorityContexts(
-        proposal=_authority_context(proposer_user.username, "proposer", request),
-        determination=_authority_context(reviewer.username, "acceptor", request),
-    )
-
-
-@router.post("/api/assertions")
-def create_assertion(
-    payload: AssertionProposalRequest,
-    request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
-) -> AssertionCommandResponse:
-    """Create an assertion proposal or idempotently reuse the same proposer's prior proposal."""
-    enforce_assertion_proposer_rbac(current_user, get_settings(), request=request)
-    proposal = AssertionProposal(
+def _build_assertion_proposal(
+    payload: AssertionProposalRequest | AssertionSuccessorProposalRequest,
+) -> AssertionProposal:
+    """Convert an API proposal payload into the canonical GRAC ``AssertionProposal``."""
+    return AssertionProposal(
         assertion_id=payload.assertion_id,
         predicate_id=payload.predicate_id,
         subject_id=payload.subject_id,
@@ -446,17 +486,95 @@ def create_assertion(
         effective_from=payload.effective_from,
         effective_to=payload.effective_to,
     )
-    ctx = _authority_context(current_user.username, "proposer", request)
+
+
+def _resolve_supersession_scopes(
+    payload: AssertionSupersessionRequest,
+    *,
+    determiner_principal: AuthenticatedCommandPrincipal,
+    proposer_principal: AuthenticatedCommandPrincipal,
+    request: Request,
+    settings: Settings,
+) -> tuple[ResourceAuthorityScope, ResourceAuthorityScope]:
+    """Resolve and cross-check dual-principal authority scopes for one supersession command."""
+    command_id = str(uuid4())
+    determination_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=determiner_principal,
+            resource_class=payload.resource_class,
+            operation="supersede",
+            command_id=command_id,
+            check_tenant_header=True,
+        ),
+        request=request,
+        settings=settings,
+    )
+    proposal_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=proposer_principal,
+            resource_class=payload.resource_class,
+            operation="supersede",
+            command_id=command_id,
+            check_tenant_header=False,
+        ),
+        request=request,
+        settings=settings,
+    )
+    if not determination_scope.same_resource_boundary(proposal_scope):
+        record_auth_access_denied("tenant_boundary")
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-tenant access denied.",
+        )
+    return determination_scope, proposal_scope
+
+
+@router.post("/api/assertions")
+def create_assertion(
+    payload: AssertionProposalRequest,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
+) -> AssertionCommandResponse:
+    """Create an assertion proposal + authority binding or reuse the same proposer's prior proposal."""
+    settings = get_settings()
+    enforce_assertion_proposer_rbac(principal.user, settings, request=request)
+    proposed_event_id = str(uuid4())
+    authority_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=principal,
+            resource_class=payload.resource_class,
+            operation="propose",
+            command_id=proposed_event_id,
+        ),
+        request=request,
+        settings=settings,
+    )
+    proposal = _build_assertion_proposal(payload)
+    ctx = _authority_context(principal.user.username, "proposer", request)
     with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
+        repo = ScopedAssertionRepository(session, authority_scope)
         try:
-            proposed_event_id = str(uuid4())
             _assertion, event = repo.propose(proposal, ctx, event_id=proposed_event_id)
+            idempotent_reuse = event.event_id != proposed_event_id
+            if idempotent_reuse:
+                read_scope = resolve_command_resource_authority(
+                    CommandAuthorityRequest(
+                        principal=principal,
+                        resource_class=payload.resource_class,
+                        operation="read",
+                        command_id=proposed_event_id,
+                    ),
+                    request=request,
+                    settings=settings,
+                )
+                current_state = ScopedAssertionRepository(session, read_scope).current_state(payload.assertion_id)
+            else:
+                current_state = event.to_state
             return AssertionCommandResponse(
                 assertion_id=payload.assertion_id,
                 event=_event_response(event),
-                state=repo.current_state(payload.assertion_id),
-                idempotent_reuse=event.event_id != proposed_event_id,
+                state=current_state,
+                idempotent_reuse=idempotent_reuse,
             )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)
@@ -467,16 +585,16 @@ def decide_assertion(
     assertion_id: str,
     payload: AssertionDecisionRequest,
     request: Request,
-    current_user: Annotated[User, Depends(get_current_active_user)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
 ) -> AssertionCommandResponse:
-    """Apply a governed lifecycle decision against an existing assertion."""
+    """Apply a governed lifecycle decision against an authorized existing assertion."""
+    settings = get_settings()
     if payload.to_state == "Withdrawn":
-        ctx = _authority_context(current_user.username, "proposer", request)
+        ctx = _authority_context(principal.user.username, "proposer", request)
     else:
         reviewer = get_current_rebuild_operator_user(
-            current_user=current_user,
-            settings=get_settings(),
+            current_user=principal.user,
+            settings=settings,
             request=request,
         )
         role_by_state: dict[str, AuthorityRole] = {
@@ -487,6 +605,16 @@ def decide_assertion(
         }
         ctx = _authority_context(reviewer.username, role_by_state[payload.to_state], request)
 
+    authority_scope = resolve_command_resource_authority(
+        CommandAuthorityRequest(
+            principal=principal,
+            resource_class=payload.resource_class,
+            operation="transition",
+            command_id=str(uuid4()),
+        ),
+        request=request,
+        settings=settings,
+    )
     transition = RepositoryTransitionRequest(
         assertion_id=assertion_id,
         to_state=payload.to_state,
@@ -495,133 +623,206 @@ def decide_assertion(
         rationale=payload.rationale,
     )
     with _assertion_repository_session() as session:
-        _require_assertion_exists(session, assertion_id)
-        repo = RelationshipAssertionRepository(session)
+        repo = ScopedAssertionRepository(session, authority_scope)
         try:
-            event = repo.transition(transition)
-            return AssertionCommandResponse(
-                assertion_id=assertion_id,
-                event=_event_response(event),
-                state=repo.current_state(assertion_id),
-            )
+            with admitted_operation_boundary(
+                authority_scope, operation="transition", command_id=authority_scope.command_id
+            ):
+                event = repo.transition(transition)
+                return AssertionCommandResponse(
+                    assertion_id=assertion_id,
+                    event=_event_response(event),
+                    state=event.to_state,
+                )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)
 
 
-@router.post("/api/assertions/{assertion_id}/supersessions")
+@router.post(
+    "/api/assertions/{assertion_id}/supersessions",
+    openapi_extra={
+        "parameters": [
+            {
+                "name": "X-Proposal-Authorization",
+                "in": "header",
+                "required": True,
+                "description": "Bearer JWT of the distinct proposing principal.",
+                "schema": {"type": "string"},
+            }
+        ]
+    },
+)
 def supersede_assertion(
     assertion_id: str,
     payload: AssertionSupersessionRequest,
-    authority: Annotated[SupersessionAuthorityContexts, Depends(_supersession_authority_contexts)],
-    _tenant_ctx: Annotated[TenantContext, Depends(get_tenant_context)],
+    request: Request,
+    determiner_principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_primary_command_principal)],
+    proposer_principal: Annotated[AuthenticatedCommandPrincipal, Depends(get_proposal_command_principal)],
 ) -> AssertionCommandResponse:
-    """Atomically create a successor assertion and supersede the predecessor."""
-    successor = AssertionProposal(
-        assertion_id=payload.successor_proposal.assertion_id,
-        predicate_id=payload.successor_proposal.predicate_id,
-        subject_id=payload.successor_proposal.subject_id,
-        object_id=payload.successor_proposal.object_id,
-        method_id=payload.successor_proposal.method_id,
-        proposition=payload.successor_proposal.proposition,
-        confidence_status=payload.successor_proposal.confidence_status,
-        confidence_bp=payload.successor_proposal.confidence_bp,
-        confidence_type=payload.successor_proposal.confidence_type,
-        confidence_method=payload.successor_proposal.confidence_method,
-        effective_from=payload.successor_proposal.effective_from,
-        effective_to=payload.successor_proposal.effective_to,
+    """Atomically create an authority-inheriting successor assertion and supersede the predecessor."""
+    settings = get_settings()
+    reviewer = get_current_rebuild_operator_user(
+        current_user=determiner_principal.user,
+        settings=settings,
+        request=request,
+    )
+    enforce_assertion_proposer_rbac(proposer_principal.user, settings, request=request)
+    determination_scope, proposal_scope = _resolve_supersession_scopes(
+        payload,
+        determiner_principal=determiner_principal,
+        proposer_principal=proposer_principal,
+        request=request,
+        settings=settings,
     )
     command = SupersedeAtomicRequest(
         predecessor_id=assertion_id,
-        successor_proposal=successor,
-        proposal_ctx=authority.proposal,
-        determination_ctx=authority.determination,
+        successor_proposal=_build_assertion_proposal(payload.successor_proposal),
+        proposal_ctx=_authority_context(proposer_principal.user.username, "proposer", request),
+        determination_ctx=_authority_context(reviewer.username, "acceptor", request),
         expected_sequence=payload.expected_sequence,
         rationale=payload.rationale,
         accept_rationale=payload.accept_rationale,
     )
     with _assertion_repository_session() as session:
-        _require_assertion_exists(session, assertion_id)
-        repo = RelationshipAssertionRepository(session)
+        repo = ScopedAssertionRepository(session, determination_scope)
         try:
-            _succ, _propose, _accept, supersede = repo.supersede_atomic(command)
+            _succ, _propose, _accept, supersede = repo.supersede_atomic(
+                command,
+                proposal_authority=proposal_scope,
+            )
             return AssertionCommandResponse(
                 assertion_id=assertion_id,
                 event=_event_response(supersede),
-                state=repo.current_state(assertion_id),
+                state=supersede.to_state,
             )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)
 
 
-@router.get("/api/assertions/{assertion_id}")
+@router.get("/api/assertions/{assertion_id}", openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA)
 def get_assertion(
     assertion_id: str,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
     known_at: Annotated[datetime | None, Query()] = None,
     effective_at: Annotated[datetime | None, Query()] = None,
 ) -> AssertionReadResponse:
-    """Return a redacted assertion explanation as-of the requested bitemporal bounds."""
-    with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
-        as_of = repo.get_as_of(
-            assertion_id,
-            known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
-            effective_at=_as_utc(effective_at),
-        )
-        if as_of is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown assertion_id: {assertion_id}")
-        return _assertion_read_response(as_of, session)
+    """Return an authority-verified, visibility-redacted assertion explanation as-of the requested bounds."""
+    read_ctx = resolve_read_authority(principal, request=request, settings=get_settings(), operation="read")
+    if not read_ctx.scopes:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+    with _assertion_repository_session(operation="read", request=request) as session:
+        try:
+            authorized = ScopedAssertionRepository.get_as_of_for_scopes(
+                session,
+                read_ctx.scopes,
+                assertion_id,
+                known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
+                effective_at=_as_utc(effective_at),
+                include_evidence_payloads=True,
+            )
+            if authorized is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+            return _assertion_read_response(authorized.as_of, authorized.evidence_by_id)
+        except HTTPException:
+            raise
+        except ResourceAccessDeniedError as exc:
+            record_auth_access_denied("resource_authority")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Resource access denied",
+            ) from exc
+        except TenantAuthorityUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
+        except ResourceAuthorityIntegrityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
 
 
-@router.get("/api/assertions/{assertion_id}/history")
+@router.get("/api/assertions/{assertion_id}/history", openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA)
 def get_assertion_history(
     assertion_id: str,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
     known_at: Annotated[datetime | None, Query()] = None,
     effective_at: Annotated[datetime | None, Query()] = None,
 ) -> AssertionHistoryResponse:
-    """Return immutable ordered lifecycle events with bitemporal bounds."""
-    with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
-        as_of = repo.get_as_of(
-            assertion_id,
-            known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
-            effective_at=_as_utc(effective_at),
-        )
-        if as_of is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"unknown assertion_id: {assertion_id}")
-        return _assertion_history_response(as_of)
+    """Return authority-verified immutable ordered lifecycle events with bitemporal bounds."""
+    read_ctx = resolve_read_authority(principal, request=request, settings=get_settings(), operation="history")
+    if not read_ctx.scopes:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+    with _assertion_repository_session(operation="history", request=request) as session:
+        try:
+            authorized = ScopedAssertionRepository.get_as_of_for_scopes(
+                session,
+                read_ctx.scopes,
+                assertion_id,
+                known_at=(_as_utc(known_at) or datetime.now(tz=_UTC)),
+                effective_at=_as_utc(effective_at),
+                include_evidence_payloads=False,
+            )
+            if authorized is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_ASSERTION_NOT_FOUND_DETAIL)
+            return _assertion_history_response(authorized.as_of)
+        except HTTPException:
+            raise
+        except ResourceAccessDeniedError as exc:
+            record_auth_access_denied("resource_authority")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Resource access denied",
+            ) from exc
+        except TenantAuthorityUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
+        except ResourceAuthorityIntegrityError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=_RESOURCE_AUTHORITY_INTEGRITY_DETAIL,
+            ) from exc
 
 
-@router.get("/api/publications/{publication_id}/edges/{projection_edge_id}/explanation")
+@router.get(
+    "/api/publications/{publication_id}/edges/{projection_edge_id}/explanation",
+    openapi_extra=_OPTIONAL_BEARER_OPENAPI_EXTRA,
+    responses={
+        404: {"description": "Publication or edge not found or not authorized for shared disclosure."},
+        503: {"description": "Qualified publication metadata is inconsistent or persistence is unavailable."},
+    },
+)
 def get_published_edge_explanation(
     publication_id: str,
     projection_edge_id: str,
+    request: Request,
+    principal: Annotated[AuthenticatedCommandPrincipal | None, Depends(get_optional_read_principal)],
 ) -> PublishedEdgeExplanationResponse:
-    """Return the public redacted explanation/history for one publication-owned projection edge."""
-    with _assertion_repository_session() as session:
-        repo = RelationshipAssertionRepository(session)
+    """Return the redacted public explanation/history for one qualified attested shared publication edge."""
+    resolve_read_authority(principal, request=request, settings=get_settings(), operation="publication_explanation")
+    with _assertion_repository_session(operation="publication_explanation", request=request) as session:
         try:
-            result = repo.get_published_edge(publication_id, projection_edge_id)
+            result = ScopedSharedPublicationRepository.get_qualified_shared_published_edge_explanation(
+                session,
+                publication_id,
+                projection_edge_id,
+            )
             if result is None:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail=_PUBLICATION_EDGE_NOT_FOUND_DETAIL,
                 )
-            published, published_edge = result
-
+            published = result.published
+            published_edge = result.edge
             if len(published.persisted.edge_ids) != len(published.persisted.revision.edges):
                 raise ValidationError("edge_ids length must match revision.edges")
 
-            as_of = repo.get_as_of(
-                published_edge.assertion_id,
-                known_at=published.persisted.revision.known_at,
-                effective_at=published.persisted.revision.effective_at,
-            )
-            if as_of is None:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=_PUBLICATION_INCONSISTENT_DETAIL,
-                )
-
+            authorized_assertion = result.authorized_assertion
             return PublishedEdgeExplanationResponse(
                 publication=PublishedProjectionContextResponse.from_source(published),
                 edge=PublishedProjectionEdgeResponse(
@@ -634,13 +835,16 @@ def get_published_edge_explanation(
                     assertion_id=published_edge.assertion_id,
                 ),
                 assertion=PublishedAssertionBundleResponse(
-                    explanation=_assertion_read_response(as_of, session),
-                    history=_assertion_history_response(as_of),
+                    explanation=_assertion_read_response(
+                        authorized_assertion.as_of,
+                        authorized_assertion.evidence_by_id,
+                    ),
+                    history=_assertion_history_response(authorized_assertion.as_of),
                 ),
             )
         except HTTPException:
             raise
-        except (ValidationError, PydanticValidationError, ValueError) as exc:
+        except (ValidationError, PydanticValidationError, ResourceAuthorityIntegrityError, ValueError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=_PUBLICATION_INCONSISTENT_DETAIL,

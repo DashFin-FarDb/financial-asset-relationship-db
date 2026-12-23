@@ -2,7 +2,6 @@
 
 import hmac
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -10,6 +9,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from prometheus_client import CONTENT_TYPE_LATEST
 
 from src.config.settings import Settings, get_settings
+from src.data.resource_authority import (
+    ResourceAccessDeniedError,
+    TenantAuthorityUnavailableError,
+    authorize_human_principal,
+)
 
 from ..rate_limit import limiter
 from ..sla_metrics import render_sla_metrics
@@ -53,12 +57,13 @@ def sla_summary(
     month: Annotated[str | None, Query(max_length=7)] = None,
 ) -> dict:
     """Return only the authenticated tenant's approved reporting fields."""
-    bindings = [
-        entry.strip().split(":", 1) for entry in os.getenv("TENANT_USER_BINDINGS", "").split(",") if ":" in entry
-    ]
-    actor_bindings = [value.strip().lower() for actor, value in bindings if actor.strip() == tenant.actor_id]
-    if actor_bindings != [tenant.tenant_id]:
-        raise HTTPException(status_code=403, detail="Explicit current tenant binding required for SLA reports")
+    try:
+        grant = authorize_human_principal(tenant.actor_id, expected_tenant_id=tenant.tenant_id)
+    except TenantAuthorityUnavailableError as exc:
+        raise HTTPException(status_code=503, detail="Tenant authority custody unavailable") from exc
+    except ResourceAccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail="Explicit current tenant binding required for SLA reports") from exc
+    verified_tenant = grant.tenant_id
     response.headers["Cache-Control"] = "no-store"
     response.headers["Vary"] = "Authorization"
     now = datetime.now(timezone.utc)
@@ -68,7 +73,7 @@ def sla_summary(
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid reporting month") from None
     inventory = _inventory(settings)
-    windows = [window for window in inventory.windows if (window.tenant, window.month) == (tenant.tenant_id, selected)]
+    windows = [window for window in inventory.windows if (window.tenant, window.month) == (verified_tenant, selected)]
     if not windows:
         raise HTTPException(status_code=404, detail="No enrolled SLA report for this window")
     try:

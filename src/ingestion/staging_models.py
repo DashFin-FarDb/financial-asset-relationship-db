@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, Index, String, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKeyConstraint, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from src.ingestion.outbox_emitter import (
@@ -33,7 +33,7 @@ from src.ingestion.outbox_emitter import (
     validate_sha256_hex,
 )
 
-AIRLOCK_TABLE_NAMES: tuple[str, ...] = ("airlock_staging_items",)
+AIRLOCK_TABLE_NAMES: tuple[str, ...] = ("airlock_staging_items", "airlock_staging_authority")
 
 MAX_STAGING_ID_LEN = 64
 MAX_TENANT_ID_LEN = 128
@@ -80,6 +80,11 @@ ALLOWED_PAYLOAD_METADATA_KEYS: frozenset[str] = frozenset(
 _STAGING_STATES_SQL = ", ".join(f"'{state}'" for state in AIRLOCK_STAGING_STATES)
 STAGING_STATE_CHECK = f"state IN ({_STAGING_STATES_SQL})"
 SHA256_HEX_CHECK = "length({column}) = 64 AND {column} = lower({column}) AND ltrim({column}, '0123456789abcdef') = ''"
+HEX32_CHECK = "length({column}) = 32 AND {column} = lower({column}) AND ltrim({column}, '0123456789abcdef') = ''"
+CANONICAL_TID_CHECK = (
+    "length(tenant_id) = 36 AND substr(tenant_id, 1, 4) = 'tid_' "
+    "AND ltrim(substr(tenant_id, 5), '0123456789abcdef') = ''"
+)
 REVIEWER_SEPARATION_CHECK = "reviewer_id IS NULL OR reviewer_id <> actor_id"
 EMITTED_ASSERTION_CHECK = (
     "(state <> 'EMITTED') OR ("
@@ -102,6 +107,7 @@ __all__ = [
     "AirlockBase",
     "AirlockConflictError",
     "AirlockNotFoundError",
+    "AirlockStagingAuthorityORM",
     "AirlockStagingCreate",
     "AirlockStagingError",
     "AirlockStagingItem",
@@ -183,6 +189,53 @@ class AirlockStagingItemORM(AirlockBase):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     emitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AirlockStagingAuthorityORM(AirlockBase):
+    """Immutable ownership receipt binding ``(tenant_id, staging_id)`` to T1/T2 authority provenance.
+
+    Written atomically with new ``airlock_staging_items`` rows; never backfilled
+    or attached retrospectively to historical rows.
+    """
+
+    __tablename__ = "airlock_staging_authority"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "staging_id"],
+            ["airlock_staging_items.tenant_id", "airlock_staging_items.staging_id"],
+            ondelete="RESTRICT",
+            name="fk_airlock_staging_authority_item",
+        ),
+        UniqueConstraint("tenant_id", "delivery_key", name="uq_airlock_staging_authority_tenant_delivery_key"),
+        CheckConstraint(CANONICAL_TID_CHECK, name="ck_airlock_staging_authority_tenant_id"),
+        CheckConstraint(
+            SHA256_HEX_CHECK.format(column="envelope_digest_sha256"),
+            name="ck_airlock_staging_authority_envelope_digest",
+        ),
+        CheckConstraint(
+            HEX32_CHECK.format(column="registry_principal_id"),
+            name="ck_airlock_staging_authority_principal_id",
+        ),
+        CheckConstraint(
+            HEX32_CHECK.format(column="grant_id"),
+            name="ck_airlock_staging_authority_grant_id",
+        ),
+        CheckConstraint("custody_sequence >= 1", name="ck_airlock_staging_authority_custody_sequence"),
+        CheckConstraint(
+            SHA256_HEX_CHECK.format(column="custody_digest"),
+            name="ck_airlock_staging_authority_custody_digest",
+        ),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    staging_id: Mapped[str] = mapped_column(String(MAX_STAGING_ID_LEN), primary_key=True)
+    delivery_key: Mapped[str] = mapped_column(String(MAX_DELIVERY_KEY_LEN), nullable=False)
+    envelope_digest_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    registry_principal_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    grant_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    custody_sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    custody_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 def validate_bounded_str(value: str, field_name: str, max_len: int) -> str:

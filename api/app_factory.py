@@ -42,6 +42,7 @@ from .graph_lifecycle import (
 from .graph_lifecycle_providers import (
     AuthoritativeGraphUnavailableError,
     LegacyPublicationNeedsRebuild,
+    UnqualifiedPublicationNeedsRebuild,
     resolve_hosted_graph_database_url,
     should_degrade_hosted_startup,
 )
@@ -407,8 +408,8 @@ def _initialize_startup_graph(is_clean_install: bool, hosted_startup_degradation
     # Required initialization for all environments to ensure state validity
     try:
         get_graph()
-    except LegacyPublicationNeedsRebuild:
-        logger.warning("Legacy graph withheld at startup pending an authorized rebuild.")
+    except (LegacyPublicationNeedsRebuild, UnqualifiedPublicationNeedsRebuild):
+        logger.warning("Legacy or unqualified graph withheld at startup pending an authorized rebuild.")
     except (SQLAlchemyError, OSError, AuthoritativeGraphUnavailableError) as exc:
         if not (hosted_startup_degradation_allowed or is_clean_install):
             raise
