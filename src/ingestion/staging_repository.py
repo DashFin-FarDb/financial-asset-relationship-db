@@ -260,7 +260,8 @@ class AirlockStagingRepository:
 
         AirlockBase.metadata.create_all(self._engine)
         with self._engine.begin() as conn:
-            conn.execute(text("""
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_immutable_envelope
                     BEFORE UPDATE ON airlock_staging_items
                     WHEN
@@ -276,15 +277,19 @@ class AirlockStagingRepository:
                     BEGIN
                         SELECT RAISE(ABORT, 'airlock_staging_items envelope fields are immutable');
                     END
-                    """))
-            conn.execute(text("""
+                    """)
+            )
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_no_delete
                     BEFORE DELETE ON airlock_staging_items
                     BEGIN
                         SELECT RAISE(ABORT, 'airlock_staging_items rows cannot be deleted');
                     END
-                    """))
-            conn.execute(text("""
+                    """)
+            )
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_authority_no_replace
                     BEFORE INSERT ON airlock_staging_authority
                     WHEN EXISTS (
@@ -295,8 +300,10 @@ class AirlockStagingRepository:
                     BEGIN
                         SELECT RAISE(ABORT, 'airlock_staging_authority receipts are immutable');
                     END
-                    """))
-            conn.execute(text("""
+                    """)
+            )
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_authority_envelope_match
                     BEFORE INSERT ON airlock_staging_authority
                     WHEN NOT EXISTS (
@@ -309,21 +316,26 @@ class AirlockStagingRepository:
                     BEGIN
                         SELECT RAISE(ABORT, 'airlock_staging_authority receipt must match its staging item envelope');
                     END
-                    """))
-            conn.execute(text("""
+                    """)
+            )
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_authority_no_update
                     BEFORE UPDATE ON airlock_staging_authority
                     BEGIN
                         SELECT RAISE(ABORT, 'airlock_staging_authority receipts are immutable');
                     END
-                    """))
-            conn.execute(text("""
+                    """)
+            )
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_authority_no_delete
                     BEFORE DELETE ON airlock_staging_authority
                     BEGIN
                         SELECT RAISE(ABORT, 'airlock_staging_authority receipts cannot be deleted');
                     END
-                    """))
+                    """)
+            )
 
     @contextmanager
     def _write_session(self) -> Iterator[Session]:
