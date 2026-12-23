@@ -29,8 +29,15 @@ class ICoordinationLockRepository(Protocol):
         """Acquire or refresh a distributed lock in the database."""
         ...
 
-    def refresh_lock(self, *, lock_name: str, holder_id: str, ttl_seconds: int) -> LockWriteResult:
-        """Refresh a distributed lock in the database."""
+    def refresh_lock(
+        self,
+        *,
+        lock_name: str,
+        holder_id: str,
+        ttl_seconds: int,
+        expected_fencing_token: int | None = None,
+    ) -> LockWriteResult:
+        """Refresh an active distributed lock in the database."""
         ...
 
     def release_lock(self, *, lock_name: str, holder_id: str) -> bool:

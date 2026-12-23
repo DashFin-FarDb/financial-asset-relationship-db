@@ -146,6 +146,8 @@ class DistributedLock:
         if lock_name is None:
             raise TypeError("__init__() missing 1 required positional argument: 'lock_name'")
 
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be greater than 0")
         if ttl_seconds > MAX_TTL:
             raise ValueError(f"ttl_seconds ({ttl_seconds}) exceeds maximum allowed value of {MAX_TTL}")
 
@@ -512,13 +514,20 @@ class DistributedLock:
         self._metric("lock_refresh_latency_seconds", {"status": "error"}, value=time() - start_time)
         return False
 
-    def refresh(self, *, max_retries: int = 2, retry_delay_seconds: float = 0.5) -> LockLease | bool:
+    def refresh(
+        self,
+        *,
+        max_retries: int = 2,
+        retry_delay_seconds: float = 0.5,
+        expected_fencing_token: int | None = None,
+    ) -> LockLease | bool:
         """
         Extend the current lock's TTL by attempting to refresh the lease.
 
         Parameters:
             max_retries (int): Number of additional attempts to retry on transient errors (must be >= 0).
             retry_delay_seconds (float): Base delay in seconds used for retry backoff between attempts (must be >= 0).
+            expected_fencing_token (int | None): Optional monotonic fencing token for atomic CAS enforcement.
 
         Returns:
             LockLease: The renewed lease when the refresh succeeds.
@@ -534,11 +543,14 @@ class DistributedLock:
             try:
                 with session_scope(self.coordination_session_factory) as session:
                     repo = CoordinationLockRepository(session)
-                    res = repo.refresh_lock(
-                        lock_name=self.lock_name,
-                        holder_id=self.holder_id,
-                        ttl_seconds=self.ttl_seconds,
-                    )
+                    refresh_kwargs: dict[str, Any] = {
+                        "lock_name": self.lock_name,
+                        "holder_id": self.holder_id,
+                        "ttl_seconds": self.ttl_seconds,
+                    }
+                    if expected_fencing_token is not None:
+                        refresh_kwargs["expected_fencing_token"] = expected_fencing_token
+                    res = repo.refresh_lock(**refresh_kwargs)
                     if res.success:
                         self._fencing_token = res.fencing_token
                         self._set_state(LockLifecycleState.REFRESHED)

@@ -536,15 +536,24 @@ class RecoveryGate:
                 inconsistency_type=inconsistency,
             )
 
-        repo.mark_rebuild_job_failed(
-            active_job.job_id,
-            execution_id=active_job.execution_id,
-            details=RebuildFailureDetails(
-                failure_category="recovery_reset",
-                failure_message="Recovered from orphaned state by RecoveryGate",
-                duration_ms=0,
-            ),
-        )
+        from src.data.db_models import RebuildJobStatus
+
+        is_cancel_requested = getattr(active_job, "status", None) == RebuildJobStatus.CANCEL_REQUESTED
+        if is_cancel_requested:
+            repo.mark_rebuild_job_cancelled(
+                active_job.job_id,
+                execution_id=active_job.execution_id,
+            )
+        else:
+            repo.mark_rebuild_job_failed(
+                active_job.job_id,
+                execution_id=active_job.execution_id,
+                details=RebuildFailureDetails(
+                    failure_category="recovery_reset",
+                    failure_message="Recovered from orphaned state by RecoveryGate",
+                    duration_ms=0,
+                ),
+            )
         if (
             self.lock.check_state() != LockState.VALID
             or not self.lock.holder_id
@@ -567,7 +576,14 @@ class RecoveryGate:
             )
         session.commit()
         try:
-            self.record_state_transition("running", "failed")
+            if is_cancel_requested:
+                self.record_state_transition("cancel_requested", "cancelled")
+                from api.metrics import record_rebuild_cancelled, update_rebuild_state_metric
+
+                record_rebuild_cancelled()
+                update_rebuild_state_metric("cancelled")
+            else:
+                self.record_state_transition("running", "failed")
         except Exception as exc:  # Observability must not alter recovery behavior.
             log_event(
                 logger,
@@ -584,8 +600,8 @@ class RecoveryGate:
         cancellation_event: threading.Event | None = None,
         drift_type: str = InconsistencyType.ORPHANED_RUNNING.value,
     ) -> None:
-        """Reset an orphaned RUNNING rebuild job so a new execution can proceed."""
-        from src.data.db_models import RebuildJobStatus
+        """Reset orphaned RUNNING and stranded CANCEL_REQUESTED rebuild jobs under recovery authority."""
+        from src.data.db_models import ACTIVE_REBUILD_STATUSES
 
         if cancellation_event and cancellation_event.is_set():
             return
@@ -598,9 +614,30 @@ class RecoveryGate:
         try:
             with self.session_factory() as session:
                 repo = AssetGraphRepository(session)
+                # Recover each stranded CANCEL_REQUESTED job independently; protect any live worker.
+                for stranded_cancel in repo.list_cancel_requested_jobs():
+                    if cancellation_event and cancellation_event.is_set():
+                        return
+                    self._reset_active_job(stranded_cancel, repo, session, drift_type)
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        ObservabilityEvent(
+                            event="recovery_gate_orphaned_job_reset",
+                            message=(
+                                f"Recovered stranded CANCEL_REQUESTED rebuild job {stranded_cancel.job_id} "
+                                f"to CANCELLED (previous owner: {stranded_cancel.active_worker_id or 'unknown'})"
+                            ),
+                            metadata={
+                                "job_id": stranded_cancel.job_id,
+                                "previous_owner": stranded_cancel.active_worker_id or "unknown",
+                            },
+                        ),
+                    )
+
                 active_job = repo.get_active_rebuild_state()
 
-                if not active_job or active_job.status != RebuildJobStatus.RUNNING:
+                if not active_job or active_job.status not in ACTIVE_REBUILD_STATUSES:
                     return
 
                 if cancellation_event and cancellation_event.is_set():

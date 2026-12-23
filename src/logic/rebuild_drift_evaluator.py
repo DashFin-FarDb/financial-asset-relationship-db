@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from src.data.db_models import RebuildJobStatus
+from src.data.db_models import ACTIVE_REBUILD_STATUSES
 from src.data.distributed_lock import DistributedLock, LockState
 from src.data.repository import AssetGraphRepository
 from src.logic.rebuild_failure_detection import InconsistencyType, detect_rebuild_inconsistency
@@ -68,7 +68,7 @@ class RebuildDriftEvaluator:
         if self.runtime_has_active_executor is not None:
             return self.runtime_has_active_executor
 
-        if job is None or getattr(job, "status", None) != RebuildJobStatus.RUNNING:
+        if job is None or getattr(job, "status", None) not in ACTIVE_REBUILD_STATUSES:
             return False
 
         active_worker_id = getattr(job, "active_worker_id", None)

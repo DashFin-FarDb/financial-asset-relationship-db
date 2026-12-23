@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, NoReturn, TypeAlias, TypedDict
 from uuid import uuid4
 
-from sqlalchemy import and_, delete, func, insert, or_, select, update
+from sqlalchemy import and_, delete, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -88,6 +88,8 @@ class CoordinationLockRepository:
         """Initialize with an active database Session."""
         self.session = session
 
+    _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
     @staticmethod
     def _ensure_utc(ts: datetime) -> datetime:
         """Normalize naive timestamps to UTC."""
@@ -95,8 +97,14 @@ class CoordinationLockRepository:
 
     @classmethod
     def _fencing_token_from_timestamp(cls, ts: datetime) -> int:
-        """Compute microsecond fencing token from a timestamp."""
-        return int(cls._ensure_utc(ts).timestamp() * 1_000_000)
+        """Compute exact microsecond fencing token from a timestamp without float truncation."""
+        delta = cls._ensure_utc(ts) - cls._EPOCH_UTC
+        return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+    @classmethod
+    def _timestamp_from_fencing_token(cls, token: int) -> datetime:
+        """Reconstruct the exact UTC timestamp corresponding to a microsecond fencing token."""
+        return cls._EPOCH_UTC + timedelta(microseconds=token)
 
     @classmethod
     def _next_monotonic_updated_at(cls, now: datetime, previous: datetime | None) -> datetime:
@@ -234,23 +242,136 @@ class CoordinationLockRepository:
                 contention=True,
             )
 
+    def _is_postgresql(self) -> bool:
+        """Return True when the active session is bound to a PostgreSQL dialect."""
+        bind = self.session.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
+
+    def _post_lock_now(self) -> datetime:
+        """Return the authoritative post-lock timestamp (PostgreSQL clock_timestamp() or UTC now)."""
+        if self._is_postgresql():
+            db_now = self.session.execute(text("SELECT clock_timestamp()")).scalar_one()
+            return self._ensure_utc(db_now)
+        return datetime.now(timezone.utc)  # noqa: UP017
+
+    def _update_owned_lock(
+        self,
+        *,
+        lock_name: str,
+        holder_id: str,
+        ttl_seconds: int,
+        expected_fencing_token: int | None = None,
+    ) -> tuple[bool, datetime, datetime | None]:
+        """Serialize owned-lease refresh/renewal, evaluate expiry post-lock, and advance updated_at atomically.
+
+        Returns:
+            Tuple of ``(succeeded, evaluated_now, new_updated_at)``.
+        """
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be greater than 0")
+        if expected_fencing_token is not None and expected_fencing_token <= 0:
+            return False, datetime.now(timezone.utc), None  # noqa: UP017
+
+        is_pg = self._is_postgresql()
+        select_stmt = select(DistributedLockORM).where(DistributedLockORM.lock_name == lock_name)
+        if is_pg:
+            # Acquire row lock first so concurrent refreshes/renewals/takeovers serialize cleanly.
+            select_stmt = select_stmt.with_for_update()
+
+        record = self.session.execute(select_stmt).scalar_one_or_none()
+        now = self._post_lock_now()
+        if record is None or record.holder_id != holder_id or record.expires_at is None:
+            return False, now, None
+
+        existing_expires = self._ensure_utc(record.expires_at)
+        if existing_expires <= now:
+            return False, now, None
+
+        existing_updated = self._ensure_utc(record.updated_at) if record.updated_at is not None else None
+        if expected_fencing_token is not None:
+            if (
+                existing_updated is None
+                or self._fencing_token_from_timestamp(existing_updated) != expected_fencing_token
+            ):
+                return False, now, None
+
+        next_updated_at = self._next_monotonic_updated_at(now, existing_updated)
+        next_expires_at = now + timedelta(seconds=ttl_seconds)
+
+        where_clauses: list[Any] = [
+            DistributedLockORM.lock_name == lock_name,
+            DistributedLockORM.holder_id == holder_id,
+        ]
+        if not is_pg:
+            where_clauses.append(DistributedLockORM.expires_at > now)
+            if expected_fencing_token is not None and existing_updated is not None:
+                expected_naive = existing_updated.replace(tzinfo=None)
+                where_clauses.append(
+                    or_(
+                        DistributedLockORM.updated_at == existing_updated,
+                        DistributedLockORM.updated_at == expected_naive,
+                    )
+                )
+
+        result = self.session.execute(
+            update(DistributedLockORM)
+            .where(*where_clauses)
+            .values(expires_at=next_expires_at, updated_at=next_updated_at)
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount and result.rowcount > 0:  # type: ignore[attr-defined]
+            return True, now, next_updated_at
+        return False, now, None
+
     def refresh_lock(
         self,
         *,
         lock_name: str,
         holder_id: str,
         ttl_seconds: int,
+        expected_fencing_token: int | None = None,
     ) -> LockWriteResult:
         """
-        Refresh a distributed lock in the database.
+        Atomically refresh an active, unexpired distributed lock owned by ``holder_id``.
 
-        Delegates to acquire_lock, which uses atomic compare-and-set semantics
-        and guarantees that the fencing token is updated monotonically.
+        Unlike ``acquire_lock``, refresh never revives an expired lease, never takes over
+        another holder's expired lease, and never inserts a deleted/missing lock row.
+        On PostgreSQL, the row is locked ``FOR UPDATE`` before evaluating expiry against
+        ``clock_timestamp()`` and advancing ``updated_at`` strictly monotonically.
         """
-        return self.acquire_lock(
+        succeeded, now, next_updated_at = self._update_owned_lock(
             lock_name=lock_name,
             holder_id=holder_id,
             ttl_seconds=ttl_seconds,
+            expected_fencing_token=expected_fencing_token,
+        )
+        if succeeded and next_updated_at is not None:
+            return LockWriteResult(
+                success=True,
+                fencing_token=self._fencing_token_from_timestamp(next_updated_at),
+                updated_at=next_updated_at,
+                contention=False,
+            )
+        return self._contented_lock_result(lock_name=lock_name, now=now)
+
+    def _contented_lock_result(self, *, lock_name: str, now: datetime) -> LockWriteResult:
+        """Build a failed LockWriteResult reflecting the current persisted lock row, if any."""
+        record = self.session.execute(
+            select(DistributedLockORM).where(DistributedLockORM.lock_name == lock_name)
+        ).scalar_one_or_none()
+        if record is not None and record.updated_at is not None:
+            updated_at = self._ensure_utc(record.updated_at)
+            return LockWriteResult(
+                success=False,
+                fencing_token=self._fencing_token_from_timestamp(updated_at),
+                updated_at=updated_at,
+                contention=True,
+            )
+        return LockWriteResult(
+            success=False,
+            fencing_token=0,
+            updated_at=now,
+            contention=True,
         )
 
     def verify_fencing_token(self, *, lock_name: str, holder_id: str, expected_fencing_token: int) -> bool:
@@ -275,40 +396,17 @@ class CoordinationLockRepository:
     ) -> bool:
         """Atomically renew an unexpired lease owned by ``holder_id`` in the current transaction.
 
-        When ``expected_fencing_token`` is supplied, enforcement occurs inside the single
-        ``UPDATE ... WHERE`` CAS predicate (no separate SELECT/UPDATE race window) and
-        ``updated_at`` advances strictly monotonically.
+        Serializes via ``SELECT ... FOR UPDATE`` on PostgreSQL, evaluates expiry against
+        post-lock ``clock_timestamp()``, enforces optional ``expected_fencing_token`` CAS,
+        and advances ``updated_at`` strictly monotonically.
         """
-        if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be greater than 0")
-        if expected_fencing_token is not None and expected_fencing_token <= 0:
-            return False
-
-        now = datetime.now(timezone.utc)  # noqa: UP017
-        where_clauses: list[Any] = [
-            DistributedLockORM.lock_name == lock_name,
-            DistributedLockORM.holder_id == holder_id,
-            DistributedLockORM.expires_at > now,
-        ]
-        prev_ts: datetime | None = None
-        if expected_fencing_token is not None:
-            expected_utc = datetime.fromtimestamp(expected_fencing_token / 1_000_000, tz=UTC)
-            expected_naive = expected_utc.replace(tzinfo=None)
-            where_clauses.append(
-                or_(
-                    DistributedLockORM.updated_at == expected_utc,
-                    DistributedLockORM.updated_at == expected_naive,
-                )
-            )
-            prev_ts = expected_utc
-
-        next_updated_at = self._next_monotonic_updated_at(now, prev_ts)
-        result = self.session.execute(
-            update(DistributedLockORM)
-            .where(*where_clauses)
-            .values(expires_at=now + timedelta(seconds=ttl_seconds), updated_at=next_updated_at)
+        succeeded, _now, _next_updated_at = self._update_owned_lock(
+            lock_name=lock_name,
+            holder_id=holder_id,
+            ttl_seconds=ttl_seconds,
+            expected_fencing_token=expected_fencing_token,
         )
-        return bool(result.rowcount and result.rowcount > 0)  # type: ignore[attr-defined]
+        return succeeded
 
     def release_lock(self, *, lock_name: str, holder_id: str) -> bool:
         """Release a distributed lock if held by the specified holder."""
@@ -345,7 +443,7 @@ class CoordinationLockRepository:
             expires_at = expires_at.replace(tzinfo=timezone.utc)  # noqa: UP017
 
         valid = (record.holder_id == holder_id) and (expires_at is not None and now < expires_at)
-        fencing_token = int(updated_at.timestamp() * 1_000_000) if updated_at is not None else None
+        fencing_token = self._fencing_token_from_timestamp(updated_at) if updated_at is not None else None
 
         return LockStateSnapshot(
             exists=True,
@@ -1968,34 +2066,49 @@ class AssetGraphRepository:
             # but we raise a generic error just in case of concurrent deletion.
             raise ValueError(f"Failed to update checkpoint for job {job_id}")
 
+    def list_cancel_requested_jobs(self) -> list[RebuildJobORM]:
+        """Return all rebuild jobs currently in CANCEL_REQUESTED status, oldest first."""
+        stmt = (
+            select(RebuildJobORM)
+            .where(RebuildJobORM.status == RebuildJobStatus.CANCEL_REQUESTED)
+            .order_by(RebuildJobORM.created_at.asc(), RebuildJobORM.job_id.asc())
+        )
+        return list(self.session.execute(stmt).scalars())
+
     def get_active_rebuild_state(self) -> RebuildJobORM | None:
         """
         Get the current authoritative rebuild state from the database.
 
-        Returns the running job when exactly one is active, or None if no
-        rebuild is currently active.
+        Enforces the single-RUNNING invariant (raising ValueError if multiple RUNNING
+        jobs exist). When no RUNNING job exists, returns the oldest CANCEL_REQUESTED
+        job so RecoveryGate can recover multiple stranded cancellation rows one by one.
 
         Returns:
-            The active rebuild job, or None if no job is running.
+            The active rebuild job (RUNNING preferred, else oldest CANCEL_REQUESTED),
+            or None if no job is active.
 
         Raises:
-            ValueError: If multiple rebuild jobs are simultaneously in running
-                status.
+            ValueError: If multiple rebuild jobs are simultaneously in RUNNING state.
         """
-        stmt = (
+        running_stmt = (
             select(RebuildJobORM)
             .where(RebuildJobORM.status == RebuildJobStatus.RUNNING)
             .order_by(RebuildJobORM.created_at.desc())
-            # Fetch up to two rows to detect invalid multi-running state.
             .limit(2)
         )
-        result = self.session.execute(stmt)
-        running_jobs = list(result.scalars())
+        running_jobs = list(self.session.execute(running_stmt).scalars())
         if len(running_jobs) > 1:
             raise ValueError("Multiple rebuild jobs are in RUNNING state")
-        if not running_jobs:
-            return None
-        return running_jobs[0]
+        if running_jobs:
+            return running_jobs[0]
+
+        cancel_stmt = (
+            select(RebuildJobORM)
+            .where(RebuildJobORM.status == RebuildJobStatus.CANCEL_REQUESTED)
+            .order_by(RebuildJobORM.created_at.asc(), RebuildJobORM.job_id.asc())
+            .limit(1)
+        )
+        return self.session.execute(cancel_stmt).scalar_one_or_none()
 
     def get_last_successful_rebuild(self) -> RebuildJobORM | None:
         """
