@@ -438,6 +438,11 @@ def _parse_iso_utc(raw: str) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
+def _normalize_sod_identity(identity: str) -> str:
+    """Canonicalize an operator/approver handle so '@Alice' and 'alice' compare equal."""
+    return identity.strip().lstrip("@").lower()
+
+
 def check_separation_of_duties(
     content_raw: str,
     missing: List[str],
@@ -456,7 +461,11 @@ def check_separation_of_duties(
         if not deploy_operator or not promotion_approver:
             return
 
-    if deploy_operator and promotion_approver and deploy_operator.lower() == promotion_approver.lower():
+    if (
+        deploy_operator
+        and promotion_approver
+        and _normalize_sod_identity(deploy_operator) == _normalize_sod_identity(promotion_approver)
+    ):
         if require_explicit or _SOD_WAIVER_PATTERN.search(content_raw) is None:
             missing.append(
                 "Separation of duties (H-P3-05): Deploy operator and Promotion approver must be distinct individuals"
@@ -471,11 +480,13 @@ def check_evidence_expiry(
     max_age_days: int = DEFAULT_MAX_EVIDENCE_AGE_DAYS,
     now: datetime | None = None,
 ) -> None:
-    """Enforce evidence packet expiry and maximum capture age (H-P3-05)."""
+    """Enforce evidence packet expiry, future-date rejection, and maximum capture age (H-P3-05)."""
     current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
 
     expiry_match = _EXPIRY_DATE_PATTERN.search(content_raw)
     capture_match = _CAPTURE_DATE_PATTERN.search(content_raw)
+    expiry_dt: datetime | None = None
+    capture_dt: datetime | None = None
 
     if expiry_match is not None:
         expiry_dt = _parse_iso_utc(expiry_match.group(1))
@@ -488,11 +499,21 @@ def check_evidence_expiry(
         capture_dt = _parse_iso_utc(capture_match.group(1))
         if capture_dt is None:
             missing.append("Evidence expiry (H-P3-05): unparseable Evidence capture date")
+        elif capture_dt > current_time + timedelta(days=1):
+            missing.append(
+                f"Evidence expiry (H-P3-05): evidence capture date {capture_match.group(1)} is in the future"
+            )
         elif current_time - capture_dt > timedelta(days=max_age_days):
             missing.append(
                 f"Evidence expiry (H-P3-05): evidence capture date {capture_match.group(1)} "
                 f"exceeds maximum age of {max_age_days} days"
             )
+
+    if expiry_dt is not None and capture_dt is not None:
+        if expiry_dt < capture_dt:
+            missing.append("Evidence expiry (H-P3-05): expiry date precedes capture date")
+        elif require_explicit and (expiry_dt - capture_dt) > timedelta(days=max_age_days):
+            missing.append(f"Evidence expiry (H-P3-05): expiry window exceeds maximum allowed {max_age_days} days")
 
     if require_explicit and expiry_match is None and capture_match is None:
         missing.append("Evidence expiry (H-P3-05): Evidence capture date or evidence_expires_at is required")

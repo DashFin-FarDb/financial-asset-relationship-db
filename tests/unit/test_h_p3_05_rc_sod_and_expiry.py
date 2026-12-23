@@ -83,3 +83,35 @@ def test_evidence_expiry_enforces_explicit_expiry_and_max_age() -> None:
     missing_undated: list[str] = []
     check_evidence_expiry(undated_doc, missing_undated, require_explicit=True, max_age_days=14, now=now)
     assert any("is required" in item for item in missing_undated)
+
+
+def test_sod_rejects_at_prefix_bypass_and_expiry_rejects_future_or_unbounded_dates() -> None:
+    """SoD normalizes @-prefix/case; expiry rejects future capture dates and oversized expiry windows."""
+    from pathlib import Path
+
+    at_bypass_doc = """
+    | Role | Named owner | Sign-off status | Notes |
+    | --- | --- | --- | --- |
+    | Deploy operator | @Alice | Approved | |
+    | Promotion approver | alice | Approved | |
+    """
+    missing_sod: list[str] = []
+    check_separation_of_duties(at_bypass_doc, missing_sod, require_explicit=True)
+    assert any("distinct individuals" in item for item in missing_sod)
+
+    now = datetime(2026, 11, 27, 12, 0, 0, tzinfo=UTC)
+    future_doc = "**Evidence capture date:** 2099-01-01\n**Evidence expiry date (UTC):** 2099-01-10\n"
+    missing_future: list[str] = []
+    check_evidence_expiry(future_doc, missing_future, require_explicit=True, max_age_days=14, now=now)
+    assert any("in the future" in item for item in missing_future)
+
+    oversized_doc = "**Evidence capture date:** 2026-11-25\n**Evidence expiry date (UTC):** 2027-11-25\n"
+    missing_over: list[str] = []
+    check_evidence_expiry(oversized_doc, missing_over, require_explicit=True, max_age_days=14, now=now)
+    assert any("exceeds maximum allowed" in item for item in missing_over)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    for wf in (".github/workflows/staging-promotion.yml", ".github/workflows/production-promotion.yml"):
+        raw = (repo_root / wf).read_text(encoding="utf-8")
+        assert "--enforce-sod" in raw
+        assert "--enforce-expiry" in raw
