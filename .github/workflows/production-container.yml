@@ -40,7 +40,7 @@ jobs:
         run: |
           docker build \
             --build-arg VCS_REF="${{ github.sha }}" \
-            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --build-arg BUILD_DATE="$(git show -s --format=%cI HEAD)" \
             -t fardb-api -f Dockerfile.api .
 
       - name: Generate Production API Image SBOM

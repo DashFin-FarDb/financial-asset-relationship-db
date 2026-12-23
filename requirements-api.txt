@@ -13,7 +13,7 @@ pandas>=1.5.0
 dataclasses-json>=0.5.7
 yfinance>=0.2.51
 fastapi==0.162.5  # pinned for API compatibility and stability; 0.133+ allows Starlette 1.x
-anyio>=4.0.0,<5.0.0  # direct async worker-thread offload in api/rate_limit.py and routers
+anyio>=4.14.2,<5.0.0  # direct async worker-thread offload in api/rate_limit.py and routers; >=4.14.2 security floor
 python-multipart>=0.0.32,<1.0.0  # required by FastAPI OAuth2PasswordRequestForm (/token); matches api/requirements.txt floor
 uvicorn[standard]>=0.24.0
 pydantic==2.14.4  # pinned for FastAPI compatibility
