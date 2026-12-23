@@ -11,9 +11,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.routers.graph_admin import _heartbeat_keeper
+from api.tenant_context import TenantContext, get_tenant_context
+from src.config.settings import get_settings
 from src.data.db_models import RebuildJobStatus
 from src.data.repository import AssetGraphRepository, session_scope
 from tests.integration.test_graph_admin_router import _rebuild_jobs_db_context
+
+CANCEL_TEST_TENANT_ID = "tenant-cancel-test"
 
 
 @pytest.fixture
@@ -23,17 +27,24 @@ def operator_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generato
     monkeypatch.setattr("starlette.config.Config._read_file", lambda self, f, e: {})
 
     db_path = tmp_path / "test_graph.db"
-    monkeypatch.setenv("ASSET_GRAPH_DATABASE_URL", f"sqlite:///{db_path}")
-
-    from src.data.database import create_engine_from_url, init_db
-
-    engine = create_engine_from_url(f"sqlite:///{db_path}")
-    init_db(engine)
+    db_url = f"sqlite:///{db_path}"
+    monkeypatch.setenv("ASSET_GRAPH_DATABASE_URL", db_url)
+    monkeypatch.setenv("COORDINATION_DATABASE_URL", db_url)
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    get_settings.cache_clear()
 
     from api.app_factory import create_app
 
-    monkeypatch.setenv("ADMIN_USERNAME", "admin")
     app = create_app()
+
+    from src.data.database import create_engine_from_url, init_db
+    from src.ingestion.staging_repository import AirlockStagingRepository
+
+    engine = create_engine_from_url(db_url)
+    init_db(engine)
+    AirlockStagingRepository(engine).ensure_sqlite_schema()
+    engine.dispose()
+
     from api.auth import User, get_current_active_user
 
     def active_user() -> User:
@@ -41,6 +52,11 @@ def operator_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generato
         return User(username="admin", disabled=False)
 
     app.dependency_overrides[get_current_active_user] = active_user
+    app.dependency_overrides[get_tenant_context] = lambda: TenantContext(
+        tenant_id=CANCEL_TEST_TENANT_ID,
+        actor_id="admin",
+        isolation_enforced=False,
+    )
     from api.graph_lifecycle import reset_graph, set_graph
     from src.data.sample_data import create_sample_database
 
@@ -49,6 +65,7 @@ def operator_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Generato
         with TestClient(app) as client:
             yield client
     finally:
+        get_settings.cache_clear()
         reset_graph()
 
 
@@ -62,7 +79,7 @@ def test_cancel_rebuild_happy_path(
         # 1. Create a job
         with session_scope(session_factory) as session:
             repo = AssetGraphRepository(session)
-            job_id = repo.create_rebuild_job(requested_by="admin")
+            job_id = repo.create_rebuild_job(requested_by="admin", tenant_id=CANCEL_TEST_TENANT_ID)
             repo.mark_rebuild_job_running(job_id, execution_id="exec-1")
 
         # 2. Call cancel endpoint
@@ -95,7 +112,7 @@ def test_cancel_rebuild_invalid_status(
     with _rebuild_jobs_db_context(tmp_path, monkeypatch) as session_factory:
         with session_scope(session_factory) as session:
             repo = AssetGraphRepository(session)
-            job_id = repo.create_rebuild_job(requested_by="admin")
+            job_id = repo.create_rebuild_job(requested_by="admin", tenant_id=CANCEL_TEST_TENANT_ID)
             repo.mark_rebuild_job_running(job_id, execution_id="exec-1")
             repo.mark_rebuild_job_succeeded(job_id, execution_id="exec-1", node_count=1, edge_count=1, duration_ms=1)
 
