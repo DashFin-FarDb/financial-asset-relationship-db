@@ -555,11 +555,26 @@ def create_assertion(
         repo = ScopedAssertionRepository(session, authority_scope)
         try:
             _assertion, event = repo.propose(proposal, ctx, event_id=proposed_event_id)
+            idempotent_reuse = event.event_id != proposed_event_id
+            if idempotent_reuse:
+                read_scope = resolve_command_resource_authority(
+                    CommandAuthorityRequest(
+                        principal=principal,
+                        resource_class=payload.resource_class,
+                        operation="read",
+                        command_id=proposed_event_id,
+                    ),
+                    request=request,
+                    settings=settings,
+                )
+                current_state = ScopedAssertionRepository(session, read_scope).current_state(payload.assertion_id)
+            else:
+                current_state = event.to_state
             return AssertionCommandResponse(
                 assertion_id=payload.assertion_id,
                 event=_event_response(event),
-                state=repo.current_state(payload.assertion_id),
-                idempotent_reuse=event.event_id != proposed_event_id,
+                state=current_state,
+                idempotent_reuse=idempotent_reuse,
             )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)
@@ -594,7 +609,7 @@ def decide_assertion(
         CommandAuthorityRequest(
             principal=principal,
             resource_class=payload.resource_class,
-            operation="decide",
+            operation="transition",
             command_id=str(uuid4()),
         ),
         request=request,
@@ -617,7 +632,7 @@ def decide_assertion(
                 return AssertionCommandResponse(
                     assertion_id=assertion_id,
                     event=_event_response(event),
-                    state=repo.current_state(assertion_id),
+                    state=event.to_state,
                 )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)
@@ -678,7 +693,7 @@ def supersede_assertion(
             return AssertionCommandResponse(
                 assertion_id=assertion_id,
                 event=_event_response(supersede),
-                state=repo.current_state(assertion_id),
+                state=supersede.to_state,
             )
         except Exception as exc:  # pragma: no cover - defensive mapping
             _raise_domain_error(exc)

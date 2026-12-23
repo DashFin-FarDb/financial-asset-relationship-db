@@ -598,12 +598,6 @@ async def ingest_json_batch(
     _apply_private_cache_headers(response)
     settings = get_settings()
     enforce_assertion_proposer_rbac(principal.user, settings, request=request)
-    base_scope = resolve_tenant_private_authority(
-        principal,
-        classification_source="api:ingestion:batch",
-        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
-    )
-
     try:
         safe_source = validate_source_identifier(source_id)
     except Exception as exc:
@@ -613,12 +607,12 @@ async def ingest_json_batch(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    verified_tenant = _require_scope_tenant_id(base_scope)
-    authority_scope = ResourceAuthorityScope.for_tenant(
-        tenant_id=verified_tenant,
-        principal_id=base_scope.principal_id,
+    authority_scope = resolve_tenant_private_authority(
+        principal,
         classification_source=f"api:ingestion:batch:{safe_source}",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
     idempotency_actor = f"{authority_scope.resource_class}:{verified_tenant}:{authority_scope.principal_id}"
 
     try:
@@ -720,12 +714,6 @@ async def ingest_ndjson_packet_stream(
     _apply_private_cache_headers(response)
     settings = get_settings()
     enforce_assertion_proposer_rbac(principal.user, settings, request=request)
-    base_scope = resolve_tenant_private_authority(
-        principal,
-        classification_source="api:ingestion:stream",
-        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
-    )
-
     try:
         safe_source = validate_source_identifier(source_id)
     except Exception as exc:
@@ -735,12 +723,12 @@ async def ingest_ndjson_packet_stream(
             headers=_PRIVATE_INGESTION_HEADERS,
         ) from exc
 
-    verified_tenant = _require_scope_tenant_id(base_scope)
-    authority_scope = ResourceAuthorityScope.for_tenant(
-        tenant_id=verified_tenant,
-        principal_id=base_scope.principal_id,
+    authority_scope = resolve_tenant_private_authority(
+        principal,
         classification_source=f"api:ingestion:stream:{safe_source}",
+        x_tenant_id_headers=request.headers.getlist("x-tenant-id"),
     )
+    verified_tenant = _require_scope_tenant_id(authority_scope)
 
     raw_body = await _read_bounded_request_body(request, max_bytes=settings.grac_ingestion_max_batch_bytes)
     lines = raw_body.splitlines()

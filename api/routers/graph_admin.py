@@ -1188,7 +1188,6 @@ def _run_rebuild_pipeline(
         success_persisted = True
         update_rebuild_state_metric("succeeded")
         record_rebuild_state_transition("running", "succeeded")
-        synchronize_runtime_graph(graph, job_id=job_id)
         return response
     except Exception as exc:
         _handle_rebuild_failure(

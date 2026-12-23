@@ -925,6 +925,38 @@ class TestAirlockStagingRepositorySQLite:
                 },
             )
 
+        # Mismatched delivery_key / envelope_digest_sha256 receipt insert must abort via SQLite trigger.
+        seed_historical_staging_item(
+            repo,
+            AirlockStagingCreate(
+                tenant_id=TENANT_ALPHA,
+                staging_id="sid-mismatch-target",
+                delivery_key="dk-mismatch-real",
+                raw_packet_sha256=_sha256(b"mismatch"),
+                source_id="src-1",
+                actor_id="actor-1",
+                payload_metadata={},
+            ),
+            TENANT_ALPHA,
+        )
+        with pytest.raises(IntegrityError, match="must match its staging item envelope"), engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO airlock_staging_authority "
+                    "(tenant_id, staging_id, delivery_key, envelope_digest_sha256, registry_principal_id, grant_id, "
+                    "custody_sequence, custody_digest, created_at) "
+                    "VALUES (:tid, 'sid-mismatch-target', 'dk-mismatch-forged', :dig, :pid, :gid, 1, :cdig, :ts)"
+                ),
+                {
+                    "tid": TENANT_ALPHA,
+                    "dig": "f" * 64,
+                    "pid": "e" * 32,
+                    "gid": "d" * 32,
+                    "cdig": "c" * 64,
+                    "ts": datetime.now(UTC).isoformat(),
+                },
+            )
+
     @staticmethod
     def test_revoked_item_blocks_emission_and_load_for_update_requires_key(tmp_path: Path) -> None:
         """Verify revoked items cannot emit to grac.v1 and _load_for_update requires a lookup key."""

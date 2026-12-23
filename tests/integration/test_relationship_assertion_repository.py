@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from inspect import signature
@@ -15,7 +14,6 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.schema import CreateSchema, DropSchema
 
 from src.data.database import create_session_factory, init_db
 from src.data.relationship_assertion_db_models import (
@@ -42,6 +40,7 @@ from src.governance.relationship_assertion import (
     ValidationError,
 )
 from tests.conftest import enable_sqlite_foreign_keys
+from tests.integration.test_postgres_snapshot_attestation_recovery import postgres_runtime, postgres_test_database
 
 UTC = timezone.utc
 NOW = datetime(2026, 7, 25, 15, 0, 0, tzinfo=UTC)
@@ -51,39 +50,11 @@ SUPERSESSION_LOCK_RESOURCE = 0x47524143
 pytestmark = pytest.mark.integration
 
 
-def _postgres_url() -> str | None:
-    """Return the explicitly configured PostgreSQL integration-test URL."""
-    for variable in ("ASSET_GRAPH_DATABASE_URL", "GRAC_SCHEMA_DATABASE_URL"):
-        url = os.getenv(variable)
-        if url and url.startswith("postgresql"):
-            return url
-    return None
-
-
 @pytest.fixture
 def postgres_engine():
-    """Yield a disposable schema-isolated PostgreSQL engine."""
-    postgres_url = _postgres_url()
-    if postgres_url is None:
-        pytest.skip("PostgreSQL URL not set (ASSET_GRAPH_DATABASE_URL / GRAC_SCHEMA_DATABASE_URL)")
-
-    schema_name = f"grac_test_{uuid4().hex}"
-    admin_engine = create_engine(postgres_url, future=True)
-    with admin_engine.begin() as connection:
-        connection.execute(CreateSchema(schema_name))
-    isolated_engine = create_engine(
-        postgres_url,
-        future=True,
-        connect_args={"options": f"-csearch_path={schema_name}"},
-    )
-    try:
-        init_db(isolated_engine)
-        yield isolated_engine
-    finally:
-        isolated_engine.dispose()
-        with admin_engine.begin() as connection:
-            connection.execute(DropSchema(schema_name, cascade=True, if_exists=True))
-        admin_engine.dispose()
+    """Yield the restricted graph runtime on an independent attested database."""
+    with postgres_test_database() as (target, _manifest, _operator), postgres_runtime(target) as (_url, engine):
+        yield engine
 
 
 @pytest.fixture

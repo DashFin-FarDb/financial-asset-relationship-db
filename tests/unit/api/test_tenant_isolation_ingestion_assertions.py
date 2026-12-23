@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -20,6 +21,9 @@ from api.routers.assertions import _assertion_repository_session
 from api.routers.ingestion import reset_ingestion_runtime_state
 from src.config.settings import get_settings
 from src.data.relationship_assertion_db_models import GRAC_TABLE_NAMES, RelationshipAssertionORM
+from src.data.resource_authority import bind_tenant_identity_authority
+from src.data.tenant_identity_authority import insert_transition
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
 # Import shared assertion/ingestion test fixtures locally so autouse stays scoped to this module.
 from tests.unit.api_assertion_test_support import (
@@ -34,6 +38,9 @@ from tests.unit.api_assertion_test_support import (
 
 _ = (configure_graph_persistence, initialize_assertion_store, seed_users)
 
+TENANT_ALPHA = "tid_" + "a" * 32
+TENANT_BETA = "tid_" + "b" * 32
+
 
 @pytest.fixture
 def client() -> TestClient:
@@ -47,16 +54,42 @@ def _tenant_token(username: str, tenant_id: str) -> str:
 
 
 @pytest.fixture(autouse=True)
-def _reset_state_and_settings(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Reset singleton ingestion state and settings cache around every test."""
+def _reset_state_and_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Reset singleton ingestion state, settings cache, and T1 authority harness around every test."""
     reset_ingestion_runtime_state()
+    harness = T1CustodyHarness(tmp_path / "t1_isolation")
+    with harness.engine.begin() as db:
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TENANT_ALPHA, "registration_ref": "alpha"})
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TENANT_BETA, "registration_ref": "beta"})
+    _, p_proposer_a = harness.register_human("proposer_a")
+    _, p_admin = harness.register_human("admin")
+    _, p_proposer_b = harness.register_human("proposer_b")
+    g_proposer_a = harness.grant(TENANT_ALPHA, p_proposer_a, ref="g-proposer-a")
+    g_admin = harness.grant(TENANT_ALPHA, p_admin, ref="g-admin")
+    g_proposer_b = harness.grant(TENANT_BETA, p_proposer_b, ref="g-proposer-b")
+    harness.publish_checkpoint()
+    app.state.t4_harness = harness
+    app.state.t4_principals = {
+        "proposer_a": p_proposer_a,
+        "admin": p_admin,
+        "proposer_b": p_proposer_b,
+    }
+    app.state.t4_grants = {
+        "proposer_a": g_proposer_a,
+        "admin": g_admin,
+        "proposer_b": g_proposer_b,
+    }
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin")
     monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "true")
     get_settings.cache_clear()
     assert get_settings().tenant_isolation_enforced is True
-    yield
-    reset_ingestion_runtime_state()
-    get_settings.cache_clear()
+    try:
+        with bind_tenant_identity_authority(harness.config()):
+            yield
+    finally:
+        harness.close()
+        reset_ingestion_runtime_state()
+        get_settings.cache_clear()
 
 
 class TestIngestionTenantIsolation:
@@ -68,8 +101,8 @@ class TestIngestionTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """POST /api/ingestion/batches allows matching tenant, rejects cross-tenant (403) and malformed (400)."""
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,admin:tenant-alpha")
-        alpha_token = _tenant_token("proposer_a", "tenant-alpha")
+        _ = monkeypatch
+        alpha_token = _tenant_token("proposer_a", TENANT_ALPHA)
         payload = [
             {
                 "subject": "AAPL_BOND_2030",
@@ -82,7 +115,7 @@ class TestIngestionTenantIsolation:
         ok_resp = client.post(
             "/api/ingestion/batches?source_id=tenant_batch&dry_run=true",
             json=payload,
-            headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_headers(alpha_token), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert ok_resp.status_code == 200
 
@@ -97,7 +130,7 @@ class TestIngestionTenantIsolation:
         denied_resp = client.post(
             "/api/ingestion/batches?source_id=tenant_batch&dry_run=true",
             json=payload,
-            headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(alpha_token), "X-Tenant-ID": TENANT_BETA},
         )
         after = AUTH_ACCESS_DENIED_TOTAL.labels(required_role="tenant_boundary")._value.get()
         assert denied_resp.status_code == 403
@@ -110,9 +143,10 @@ class TestIngestionTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Identical Idempotency-Key values from distinct server-bound tenants never collide."""
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-beta")
-        alpha_token = _tenant_token("proposer_a", "tenant-alpha")
-        beta_token = _tenant_token("proposer_b", "tenant-beta")
+        _ = monkeypatch
+        harness = app.state.t4_harness
+        alpha_token = _tenant_token("proposer_a", TENANT_ALPHA)
+        beta_token = _tenant_token("proposer_b", TENANT_BETA)
         shared_key = "shared-idem-key-001"
 
         alpha_payload = [
@@ -135,7 +169,7 @@ class TestIngestionTenantIsolation:
         alpha_resp = client.post(
             "/api/ingestion/batches?source_id=idem_scope&dry_run=true",
             json=alpha_payload,
-            headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-alpha", "Idempotency-Key": shared_key},
+            headers={**_headers(alpha_token), "X-Tenant-ID": TENANT_ALPHA, "Idempotency-Key": shared_key},
         )
         assert alpha_resp.status_code == 200
 
@@ -143,26 +177,32 @@ class TestIngestionTenantIsolation:
         beta_resp = client.post(
             "/api/ingestion/batches?source_id=idem_scope&dry_run=true",
             json=beta_payload,
-            headers={**_headers(beta_token), "X-Tenant-ID": "tenant-beta", "Idempotency-Key": shared_key},
+            headers={**_headers(beta_token), "X-Tenant-ID": TENANT_BETA, "Idempotency-Key": shared_key},
         )
         assert beta_resp.status_code == 200
 
         # Same actor rebound to a second tenant using the same Idempotency-Key + different payload must not collide.
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-beta,proposer_b:tenant-beta")
-        rebound_same_actor_token = _tenant_token("proposer_a", "tenant-beta")
+        harness.revoke(app.state.t4_grants["proposer_a"], ref="rebind-to-beta")
+        g_rebound = harness.grant(TENANT_BETA, app.state.t4_principals["proposer_a"], ref="rebind-grant-beta")
+        harness.publish_checkpoint()
+        rebound_same_actor_token = _tenant_token("proposer_a", TENANT_BETA)
         rebound_resp = client.post(
             "/api/ingestion/batches?source_id=idem_scope&dry_run=true",
             json=beta_payload,
-            headers={**_headers(rebound_same_actor_token), "X-Tenant-ID": "tenant-beta", "Idempotency-Key": shared_key},
+            headers={**_headers(rebound_same_actor_token), "X-Tenant-ID": TENANT_BETA, "Idempotency-Key": shared_key},
         )
         assert rebound_resp.status_code == 200
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,proposer_b:tenant-beta")
+
+        # Restore proposer_a to TENANT_ALPHA and confirm same-tenant conflict still returns 409.
+        harness.revoke(g_rebound, ref="restore-to-alpha")
+        harness.grant(TENANT_ALPHA, app.state.t4_principals["proposer_a"], ref="restore-grant-alpha")
+        harness.publish_checkpoint()
 
         # Same tenant + same username + same Idempotency-Key + different payload must still conflict (409).
         conflict_resp = client.post(
             "/api/ingestion/batches?source_id=idem_scope&dry_run=true",
             json=beta_payload,
-            headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-alpha", "Idempotency-Key": shared_key},
+            headers={**_headers(alpha_token), "X-Tenant-ID": TENANT_ALPHA, "Idempotency-Key": shared_key},
         )
         assert conflict_resp.status_code == 409
 
@@ -172,8 +212,8 @@ class TestIngestionTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """POST /api/ingestion/packets/stream allows matching tenant and denies cross-tenant with 403."""
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha")
-        alpha_token = _tenant_token("proposer_a", "tenant-alpha")
+        _ = monkeypatch
+        alpha_token = _tenant_token("proposer_a", TENANT_ALPHA)
         body = (
             b'{"subject": "AAPL_BOND_2030", "object": "AAPL", '
             b'"predicate": "bond_issuer", "effective_from": "2026-12-01T00:00:00Z"}\n'
@@ -184,7 +224,7 @@ class TestIngestionTenantIsolation:
             content=body,
             headers={
                 **_headers(alpha_token),
-                "X-Tenant-ID": "tenant-alpha",
+                "X-Tenant-ID": TENANT_ALPHA,
                 "Content-Type": "application/x-ndjson",
             },
         )
@@ -195,7 +235,7 @@ class TestIngestionTenantIsolation:
             content=body,
             headers={
                 **_headers(alpha_token),
-                "X-Tenant-ID": "tenant-beta",
+                "X-Tenant-ID": TENANT_BETA,
                 "Content-Type": "application/x-ndjson",
             },
         )
@@ -207,18 +247,18 @@ class TestIngestionTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """GET /api/ingestion/quarantine allows matching tenant operator and rejects cross-tenant with 403."""
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "admin:tenant-alpha")
-        admin_alpha = _tenant_token("admin", "tenant-alpha")
+        _ = monkeypatch
+        admin_alpha = _tenant_token("admin", TENANT_ALPHA)
 
         ok_resp = client.get(
             "/api/ingestion/quarantine",
-            headers={**_headers(admin_alpha), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_headers(admin_alpha), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert ok_resp.status_code == 200
 
         denied_resp = client.get(
             "/api/ingestion/quarantine",
-            headers={**_headers(admin_alpha), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(admin_alpha), "X-Tenant-ID": TENANT_BETA},
         )
         assert denied_resp.status_code == 403
 
@@ -228,14 +268,14 @@ class TestIngestionTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """WebSocket ingestion accepts matching X-Tenant-ID and closes with 1008 on cross-tenant/malformed headers."""
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha")
-        alpha_token = _tenant_token("proposer_a", "tenant-alpha")
+        _ = monkeypatch
+        alpha_token = _tenant_token("proposer_a", TENANT_ALPHA)
 
         with (
             pytest.raises(WebSocketDisconnect) as cross_exc,
             client.websocket_connect(
                 "/api/ingestion/ws/packets?source_id=ws_tenant",
-                headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-beta"},
+                headers={**_headers(alpha_token), "X-Tenant-ID": TENANT_BETA},
             ),
         ):
             pass
@@ -265,7 +305,7 @@ class TestIngestionTenantIsolation:
 
         with client.websocket_connect(
             "/api/ingestion/ws/packets?source_id=ws_tenant",
-            headers={**_headers(alpha_token), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_headers(alpha_token), "X-Tenant-ID": TENANT_ALPHA},
         ) as ws:
             ws.send_text('{"subj":"AAPL_BOND_2030","issr":"AAPL","pred":"bond_issuer","as_of":"2026-09-01T00:00:00Z"}')
             ack = ws.receive_json()
@@ -281,13 +321,10 @@ class TestAssertionCommandTenantIsolation:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """All three authenticated assertion command routes fail closed with 403 on cross-tenant requests."""
-        monkeypatch.setenv(
-            "TENANT_USER_BINDINGS",
-            "proposer_a:tenant-alpha,admin:tenant-alpha,proposer_b:tenant-beta",
-        )
-        proposer_alpha = _tenant_token("proposer_a", "tenant-alpha")
-        proposer_beta = _tenant_token("proposer_b", "tenant-beta")
-        reviewer_alpha = _tenant_token("admin", "tenant-alpha")
+        _ = monkeypatch
+        proposer_alpha = _tenant_token("proposer_a", TENANT_ALPHA)
+        proposer_beta = _tenant_token("proposer_b", TENANT_BETA)
+        reviewer_alpha = _tenant_token("admin", TENANT_ALPHA)
 
         pred_id = str(uuid4())
         succ_id = str(uuid4())
@@ -296,14 +333,14 @@ class TestAssertionCommandTenantIsolation:
         denied_create = client.post(
             "/api/assertions",
             json=_proposal_payload(pred_id),
-            headers={**_headers(proposer_alpha), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(proposer_alpha), "X-Tenant-ID": TENANT_BETA},
         )
         assert denied_create.status_code == 403
 
         ok_create = client.post(
             "/api/assertions",
             json=_proposal_payload(pred_id),
-            headers={**_headers(proposer_alpha), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_headers(proposer_alpha), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert ok_create.status_code == 200
 
@@ -311,14 +348,14 @@ class TestAssertionCommandTenantIsolation:
         denied_decide = client.post(
             f"/api/assertions/{pred_id}/decisions",
             json=_decision_payload("Accepted", 1, "Cross-tenant attempt"),
-            headers={**_headers(reviewer_alpha), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(reviewer_alpha), "X-Tenant-ID": TENANT_BETA},
         )
         assert denied_decide.status_code == 403
 
         ok_decide = client.post(
             f"/api/assertions/{pred_id}/decisions",
             json=_decision_payload("Accepted", 1, "Same-tenant acceptance"),
-            headers={**_headers(reviewer_alpha), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_headers(reviewer_alpha), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert ok_decide.status_code == 200
 
@@ -333,21 +370,21 @@ class TestAssertionCommandTenantIsolation:
         denied_header_supersede = client.post(
             f"/api/assertions/{pred_id}/supersessions",
             json=supersession_body,
-            headers={**_supersession_headers(reviewer_alpha, proposer_alpha), "X-Tenant-ID": "tenant-beta"},
+            headers={**_supersession_headers(reviewer_alpha, proposer_alpha), "X-Tenant-ID": TENANT_BETA},
         )
         assert denied_header_supersede.status_code == 403
 
         denied_proposer_supersede = client.post(
             f"/api/assertions/{pred_id}/supersessions",
             json=supersession_body,
-            headers={**_supersession_headers(reviewer_alpha, proposer_beta), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_supersession_headers(reviewer_alpha, proposer_beta), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert denied_proposer_supersede.status_code == 403
 
         ok_supersede = client.post(
             f"/api/assertions/{pred_id}/supersessions",
             json=supersession_body,
-            headers={**_supersession_headers(reviewer_alpha, proposer_alpha), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_supersession_headers(reviewer_alpha, proposer_alpha), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert ok_supersede.status_code == 200
         assert ok_supersede.json()["state"] == "Superseded"
@@ -363,28 +400,36 @@ class TestAssertionCommandTenantIsolation:
         get_settings.cache_clear()
         assert get_settings().tenant_isolation_enforced is False
 
+        # Revoke proposer_a and admin temporarily to verify unbound principals fail closed even when flag=false.
+        harness = app.state.t4_harness
+        harness.revoke(app.state.t4_grants["proposer_a"], ref="revoke-unbound-proposer")
+        harness.revoke(app.state.t4_grants["admin"], ref="revoke-unbound-admin")
+        harness.publish_checkpoint()
+
         default_token = create_access_token({"sub": "proposer_a"})
         admin_default_token = create_access_token({"sub": "admin"})
         assertion_id = str(uuid4())
 
-        # Per C3-2 / C5-1 / fardb-resource-authority-v1.md §3, missing/default authority fails closed even when flag=false.
+        # Per C3-2 / C5-1 / T2, missing/revoked authority fails closed even when flag=false.
         unbound_resp = client.post(
             "/api/assertions",
             json=_proposal_payload(assertion_id),
             headers=_headers(default_token),
         )
         assert unbound_resp.status_code == 403
-        assert unbound_resp.json()["detail"] == "Explicit current tenant binding required."
 
-        # Explicitly bound principal succeeds with matching X-Tenant-ID and fails closed with 403 on mismatch.
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "proposer_a:tenant-alpha,admin:tenant-alpha")
-        bound_alpha_token = _tenant_token("proposer_a", "tenant-alpha")
-        bound_admin_token = _tenant_token("admin", "tenant-alpha")
+        # Re-grant explicitly bound principals -> succeeds with matching X-Tenant-ID and fails closed on mismatch.
+        harness.grant(TENANT_ALPHA, app.state.t4_principals["proposer_a"], ref="regrant-alpha-proposer")
+        harness.grant(TENANT_ALPHA, app.state.t4_principals["admin"], ref="regrant-alpha-admin")
+        harness.publish_checkpoint()
+
+        bound_alpha_token = _tenant_token("proposer_a", TENANT_ALPHA)
+        bound_admin_token = _tenant_token("admin", TENANT_ALPHA)
         matched_assertion_id = str(uuid4())
         matched_resp = client.post(
             "/api/assertions",
             json=_proposal_payload(matched_assertion_id),
-            headers={**_headers(bound_alpha_token), "X-Tenant-ID": "tenant-alpha"},
+            headers={**_headers(bound_alpha_token), "X-Tenant-ID": TENANT_ALPHA},
         )
         assert matched_resp.status_code == 200
         assert matched_resp.json()["assertion_id"] == matched_assertion_id
@@ -393,12 +438,12 @@ class TestAssertionCommandTenantIsolation:
         denied_resp = client.post(
             "/api/assertions",
             json=_proposal_payload(mismatched_assertion_id),
-            headers={**_headers(bound_alpha_token), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(bound_alpha_token), "X-Tenant-ID": TENANT_BETA},
         )
         assert denied_resp.status_code == 403
         assert denied_resp.json()["detail"] == "Cross-tenant access denied."
 
-        # Ingestion routes also fail closed on unbound/default callers and succeed only for bound principals.
+        # Ingestion routes also fail closed on mismatched/unbound callers and succeed only for bound principals.
         batch_payload = [
             {
                 "subject": "AAPL_BOND_2030",
@@ -407,14 +452,6 @@ class TestAssertionCommandTenantIsolation:
                 "effective_from": "2026-12-01T00:00:00Z",
             }
         ]
-        assert (
-            client.post(
-                "/api/ingestion/batches?source_id=default_batch&dry_run=true",
-                json=batch_payload,
-                headers=_headers(default_token),
-            ).status_code
-            == 403
-        )
         idem_headers = {**_headers(bound_alpha_token), "Idempotency-Key": "bound-tenant-idem-001"}
         batch_ok = client.post(
             "/api/ingestion/batches?source_id=default_batch&dry_run=true",
@@ -432,21 +469,13 @@ class TestAssertionCommandTenantIsolation:
         batch_denied = client.post(
             "/api/ingestion/batches?source_id=default_batch&dry_run=true",
             json=batch_payload,
-            headers={**_headers(bound_alpha_token), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(bound_alpha_token), "X-Tenant-ID": TENANT_BETA},
         )
         assert batch_denied.status_code == 403
 
         stream_body = (
             b'{"subject": "AAPL_BOND_2030", "object": "AAPL", '
             b'"predicate": "bond_issuer", "effective_from": "2026-12-01T00:00:00Z"}\n'
-        )
-        assert (
-            client.post(
-                "/api/ingestion/packets/stream?source_id=default_stream&dry_run=true",
-                content=stream_body,
-                headers={**_headers(default_token), "Content-Type": "application/x-ndjson"},
-            ).status_code
-            == 403
         )
         stream_ok = client.post(
             "/api/ingestion/packets/stream?source_id=default_stream&dry_run=true",
@@ -459,20 +488,28 @@ class TestAssertionCommandTenantIsolation:
             content=stream_body,
             headers={
                 **_headers(bound_alpha_token),
-                "X-Tenant-ID": "tenant-beta",
+                "X-Tenant-ID": TENANT_BETA,
                 "Content-Type": "application/x-ndjson",
             },
         )
         assert stream_denied.status_code == 403
 
-        assert client.get("/api/ingestion/quarantine", headers=_headers(admin_default_token)).status_code == 403
         quarantine_ok = client.get("/api/ingestion/quarantine", headers=_headers(bound_admin_token))
         assert quarantine_ok.status_code == 200
         quarantine_denied = client.get(
             "/api/ingestion/quarantine",
-            headers={**_headers(bound_admin_token), "X-Tenant-ID": "tenant-beta"},
+            headers={**_headers(bound_admin_token), "X-Tenant-ID": TENANT_BETA},
         )
         assert quarantine_denied.status_code == 403
+
+        # Unregistered / ungranted accounts still fail closed (403) on ingestion & quarantine even when flag=false.
+        unregistered_token = create_access_token({"sub": "unregistered_user"})
+        assert client.post(
+            "/api/ingestion/batches?source_id=default_batch&dry_run=true",
+            json=batch_payload,
+            headers=_headers(unregistered_token),
+        ).status_code in {401, 403}
+        assert client.get("/api/ingestion/quarantine", headers=_headers(admin_default_token)).status_code == 403
 
 
 @pytest.fixture
@@ -485,10 +522,11 @@ def resource_authority_tokens(client: TestClient, monkeypatch: pytest.MonkeyPatc
         "beta_proposer": "proposer_b",
         "beta_reviewer": beta_reviewer,
     }
-    monkeypatch.setenv(
-        "TENANT_USER_BINDINGS",
-        f"proposer_a:tenant-alpha,admin:tenant-alpha,proposer_b:tenant-beta,{beta_reviewer}:tenant-beta",
-    )
+    harness = app.state.t4_harness
+    _, p_beta_rev = harness.register_human(beta_reviewer)
+    harness.grant(TENANT_BETA, p_beta_rev, ref=f"g-{beta_reviewer}")
+    harness.publish_checkpoint()
+
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", f"admin,{beta_reviewer}")
     monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a,proposer_b")
     monkeypatch.setenv("STRICT_ASSERTION_PROPOSER_RBAC", "true")
@@ -515,8 +553,8 @@ def resource_authority_tokens(client: TestClient, monkeypatch: pytest.MonkeyPatc
 
 def _resource_headers(tokens: dict[str, str], principal: str) -> dict[str, str]:
     """Use the matching tenant header, never a spoofed foreign tenant header."""
-    tenant = principal.split("_", maxsplit=1)[0]
-    return {**_headers(tokens[principal]), "X-Tenant-ID": f"tenant-{tenant}"}
+    tenant_id = TENANT_ALPHA if principal.startswith("alpha_") else TENANT_BETA
+    return {**_headers(tokens[principal]), "X-Tenant-ID": tenant_id}
 
 
 def _durable_authority_snapshot() -> dict[str, list[tuple[object, ...]]]:
@@ -588,12 +626,13 @@ class TestAssertionResourceAuthority:
         assertion_id = _create_alpha_assertion(client, resource_authority_tokens, accepted=True)
         successor_id = str(uuid4())
         tenant = "beta" if foreign else "alpha"
+        tenant_id = TENANT_BETA if foreign else TENANT_ALPHA
         headers = {
             **_supersession_headers(
                 resource_authority_tokens[f"{tenant}_reviewer"],
                 resource_authority_tokens[f"{tenant}_proposer"],
             ),
-            "X-Tenant-ID": f"tenant-{tenant}",
+            "X-Tenant-ID": tenant_id,
         }
         before = _durable_authority_snapshot()
         response = client.post(

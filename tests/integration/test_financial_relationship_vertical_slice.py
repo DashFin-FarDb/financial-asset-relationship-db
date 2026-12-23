@@ -8,12 +8,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
+import api.main as api_main
 import api.routers.graph_admin as graph_admin
+from api import graph_lifecycle
+from api.graph_lifecycle_providers import GraphLifecycleSettings
 from api.main import reset_graph
 from src.data.database import create_engine_from_url, create_session_factory, init_db
 from src.data.db_models import RebuildJobORM, RebuildJobStatus
@@ -26,11 +30,11 @@ from src.data.relationship_assertion_repository import (
     RepositoryTransitionRequest,
 )
 from src.data.repository import AssetGraphRepository, CoordinationLockRepository, session_scope
-from src.data.resource_authority import ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext, ValidationError
 from src.logic.reconciliation_engine import RebuildCancelledError
+from src.logic.snapshot_attestation import ATTESTATION_VERSION_V2, compute_graph_snapshot_hash
 
 UTC = timezone.utc
 PURPOSE = "financial_graph_current_view"
@@ -355,45 +359,95 @@ def test_final_safety_gate_rolls_back_graph_candidate_success_and_publication(
         )
 
 
-def _accept_issuer_assertion(publication_session_factory: sessionmaker) -> None:
+def _vertical_slice_authority_harness(tmp_path: Path):
+    """Create a verified T1 registry + custody harness for vertical-slice shared/private scopes."""
+    from src.data.resource_authority import (
+        authorize_human_principal,
+        bind_tenant_identity_authority,
+        mint_platform_shared_authority_scope,
+        mint_tenant_authority_scope,
+    )
+    from src.data.tenant_identity_authority import insert_transition
+    from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
+    tid_shared = "tid_" + "0" * 32
+    tid_slice = "tid_" + "9" * 32
+    harness = T1CustodyHarness(tmp_path / "t4_vertical_slice")
+    with harness.engine.begin() as db:
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": tid_shared, "registration_ref": "shared"})
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": tid_slice, "registration_ref": "slice"})
+    for username, tid in (
+        ("actor-proposer", tid_shared),
+        ("actor-determiner", tid_shared),
+        ("airlock-proposer", tid_slice),
+        ("independent-reviewer", tid_slice),
+    ):
+        _, pid = harness.register_human(username)
+        harness.grant(tid, pid, ref=f"g-{username}")
+    harness.publish_checkpoint()
+    return (
+        harness,
+        tid_shared,
+        tid_slice,
+        bind_tenant_identity_authority,
+        authorize_human_principal,
+        mint_platform_shared_authority_scope,
+        mint_tenant_authority_scope,
+    )
+
+
+def _accept_issuer_assertion(publication_session_factory: sessionmaker, tmp_path: Path | None = None) -> None:
     """Create and independently accept an authorized shared canonical issuer assertion."""
-    with session_scope(publication_session_factory) as session:
-        proposer_repo = ScopedAssertionRepository(
-            session,
-            ResourceAuthorityScope.for_platform_shared(
+    import tempfile
+
+    ctx_dir = tmp_path if tmp_path is not None else Path(tempfile.mkdtemp(prefix="t4-vs-"))
+    (
+        harness,
+        tid_shared,
+        _tid_slice,
+        bind_auth,
+        auth_human,
+        mint_shared,
+        _mint_tenant,
+    ) = _vertical_slice_authority_harness(ctx_dir)
+    try:
+        with bind_auth(harness.config()), session_scope(publication_session_factory) as session:
+            proposer_scope = mint_shared(
+                auth_human("actor-proposer", expected_tenant_id=tid_shared),
                 principal_id="actor-proposer",
                 classification_source="test:vertical_slice:propose",
-            ),
-        )
-        proposer_repo.propose(
-            AssertionProposal(
-                assertion_id="assertion-issuer",
-                predicate_id=PREDICATE_ID,
-                subject_id="AAPL_BOND_2030",
-                object_id="AAPL",
-                method_id="bond.issuer_id.resolution@1",
-                proposition="AAPL is the issuer of AAPL_BOND_2030",
-                effective_from=datetime.now(tz=UTC) - timedelta(days=1),
-            ),
-            _authority("actor-proposer", "proposer"),
-            event_id="event-proposed",
-        )
-        ScopedAssertionRepository(
-            session,
-            ResourceAuthorityScope.for_platform_shared(
+            )
+            proposer_repo = ScopedAssertionRepository(session, proposer_scope)
+            proposer_repo.propose(
+                AssertionProposal(
+                    assertion_id="assertion-issuer",
+                    predicate_id=PREDICATE_ID,
+                    subject_id="AAPL_BOND_2030",
+                    object_id="AAPL",
+                    method_id="bond.issuer_id.resolution@1",
+                    proposition="AAPL is the issuer of AAPL_BOND_2030",
+                    effective_from=datetime.now(tz=UTC) - timedelta(days=1),
+                ),
+                _authority("actor-proposer", "proposer"),
+                event_id="event-proposed",
+            )
+            determiner_scope = mint_shared(
+                auth_human("actor-determiner", expected_tenant_id=tid_shared),
                 principal_id="actor-determiner",
                 classification_source="test:vertical_slice:accept",
-            ),
-        ).transition(
-            RepositoryTransitionRequest(
-                assertion_id="assertion-issuer",
-                to_state="Accepted",
-                ctx=_authority("actor-determiner", "acceptor"),
-                expected_sequence=1,
-                rationale="independent determination",
-                event_id="event-accepted",
             )
-        )
+            ScopedAssertionRepository(session, determiner_scope).transition(
+                RepositoryTransitionRequest(
+                    assertion_id="assertion-issuer",
+                    to_state="Accepted",
+                    ctx=_authority("actor-determiner", "acceptor"),
+                    expected_sequence=1,
+                    rationale="independent determination",
+                    event_id="event-accepted",
+                )
+            )
+    finally:
+        harness.close()
 
 
 def test_ambiguous_shared_scope_refuses_publication_without_mutation(
@@ -421,7 +475,7 @@ def test_ambiguous_shared_scope_refuses_publication_without_mutation(
 
 
 def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
-    publication_session_factory: sessionmaker, monkeypatch: pytest.MonkeyPatch
+    publication_session_factory: sessionmaker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Private airlock assertions are excluded from shared publications; authorized shared assertions roll back on incomplete scope and publish when complete."""
     import json
@@ -431,51 +485,62 @@ def test_airlock_ingested_proposal_shared_scope_rollback_and_publication(
     from src.logic.relationship_projection import ProjectionError
 
     private_job_id = _create_running_job(publication_session_factory, execution_id="exec-private-excluded")
-    with session_scope(publication_session_factory) as session:
-        persisted_graph = AssetGraphRepository(session).load_graph()
-        resolver = DeterministicEntityResolver.from_fardb_assets(persisted_graph.assets.values())
-        airlock = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-slice")
-        raw_dirty = json.dumps(
-            {
-                "subjekt": "AAPL_BND_2030",
-                "issr": "Apple, Incorporated",
-                "pred": "bond_issuer",
-                "efective_from": (datetime.now(tz=UTC) - timedelta(days=1)).isoformat(),
-            }
-        ).encode("utf-8")
-        ingested = airlock.ingest_raw_packet(
-            raw_dirty,
-            source_id="airlock_pub_test",
-            transport="rest_batch",
-            proposer_ctx=build_proposer_authority_context("airlock-proposer"),
-            session=session,
-            authority_scope=ResourceAuthorityScope.for_tenant(
-                tenant_id="tenant-slice",
+    (
+        harness,
+        _tid_shared,
+        tid_slice,
+        bind_auth,
+        auth_human,
+        _mint_shared,
+        mint_tenant,
+    ) = _vertical_slice_authority_harness(tmp_path)
+    try:
+        with bind_auth(harness.config()), session_scope(publication_session_factory) as session:
+            persisted_graph = AssetGraphRepository(session).load_graph()
+            resolver = DeterministicEntityResolver.from_fardb_assets(persisted_graph.assets.values())
+            airlock = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id=tid_slice)
+            raw_dirty = json.dumps(
+                {
+                    "subjekt": "AAPL_BND_2030",
+                    "issr": "Apple, Incorporated",
+                    "pred": "bond_issuer",
+                    "efective_from": (datetime.now(tz=UTC) - timedelta(days=1)).isoformat(),
+                }
+            ).encode("utf-8")
+            proposer_scope = mint_tenant(
+                auth_human("airlock-proposer", expected_tenant_id=tid_slice),
                 principal_id="airlock-proposer",
                 classification_source="test:vertical_slice:airlock_pub_test",
-            ),
-        )
-        assert ingested.outcome == "proposed"
-        assert ingested.assertion_id is not None
-        private_assertion_id = ingested.assertion_id
+            )
+            ingested = airlock.ingest_raw_packet(
+                raw_dirty,
+                source_id="airlock_pub_test",
+                transport="rest_batch",
+                proposer_ctx=build_proposer_authority_context("airlock-proposer"),
+                session=session,
+                authority_scope=proposer_scope,
+            )
+            assert ingested.outcome == "proposed"
+            assert ingested.assertion_id is not None
+            private_assertion_id = ingested.assertion_id
 
-        ScopedAssertionRepository(
-            session,
-            ResourceAuthorityScope.for_tenant(
-                tenant_id="tenant-slice",
+            reviewer_scope = mint_tenant(
+                auth_human("independent-reviewer", expected_tenant_id=tid_slice),
                 principal_id="independent-reviewer",
                 classification_source="test:vertical_slice:airlock_accept",
-            ),
-        ).transition(
-            RepositoryTransitionRequest(
-                assertion_id=private_assertion_id,
-                to_state="Accepted",
-                ctx=_authority("independent-reviewer", "acceptor"),
-                expected_sequence=1,
-                rationale="verified airlock evidence digest",
-                event_id="event-airlock-accepted",
             )
-        )
+            ScopedAssertionRepository(session, reviewer_scope).transition(
+                RepositoryTransitionRequest(
+                    assertion_id=private_assertion_id,
+                    to_state="Accepted",
+                    ctx=_authority("independent-reviewer", "acceptor"),
+                    expected_sequence=1,
+                    rationale="verified airlock evidence digest",
+                    event_id="event-airlock-accepted",
+                )
+            )
+    finally:
+        harness.close()
 
     # Tenant-private airlock assertions MUST NOT enter the shared publication.
     _finalize(publication_session_factory, private_job_id, execution_id="exec-private-excluded")
@@ -543,16 +608,71 @@ def _verify_first_publication_and_retract(publication_session_factory: sessionma
         )
 
 
+def _run_and_verify_publication(
+    factory: sessionmaker,
+    job_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a real rebuild publishes the attested governed graph exactly once."""
+    raw_graph = create_sample_database()
+    raw_digest = compute_graph_snapshot_hash(raw_graph, attestation_version=ATTESTATION_VERSION_V2)
+    with monkeypatch.context() as patch:
+        patch.setattr(graph_admin, "build_rebuild_graph", lambda *_args, **_kwargs: (raw_graph, "real_data"))
+        sync = MagicMock(wraps=graph_admin.synchronize_runtime_graph)
+        patch.setattr(graph_admin, "synchronize_runtime_graph", sync)
+        response = graph_admin._run_rebuild_pipeline(  # pylint: disable=protected-access
+            factory,
+            GraphLifecycleSettings(),
+            "sqlite:///unused",
+            job_id,
+            "exec-publication",
+            perf_counter(),
+            threading.Event(),
+            threading.Event(),
+        )
+
+    runtime = graph_lifecycle.get_graph()
+    with session_scope(factory) as session:
+        publication = session.execute(
+            select(RelationshipProjectionPublicationORM).where(
+                RelationshipProjectionPublicationORM.rebuild_job_id == job_id
+            )
+        ).scalar_one()
+        persisted = AssetGraphRepository(session).load_graph()
+        job = session.get(RebuildJobORM, job_id)
+        assert job is not None
+        assert job.status == RebuildJobStatus.SUCCEEDED
+        assert publication.execution_id == job.execution_id
+        assert publication.snapshot_attestation_version == ATTESTATION_VERSION_V2
+        assert job.snapshot_sha256 == publication.snapshot_sha256
+        assert compute_graph_snapshot_hash(persisted, attestation_version=ATTESTATION_VERSION_V2) == (
+            publication.snapshot_sha256
+        )
+        assert raw_digest != publication.snapshot_sha256
+        assert compute_graph_snapshot_hash(runtime, attestation_version=ATTESTATION_VERSION_V2) == (
+            publication.snapshot_sha256
+        )
+        assert _canonical_relationships(runtime.relationships) == _canonical_relationships(persisted.relationships)
+        assert response.asset_count == len(persisted.assets)
+        assert response.relationship_count == sum(len(items) for items in persisted.relationships.values())
+
+    assert api_main.graph is runtime
+    assert graph_lifecycle.graph_state.last_synced_job_id == job_id
+    assert compute_graph_snapshot_hash(raw_graph, attestation_version=ATTESTATION_VERSION_V2) == raw_digest
+    sync.assert_called_once_with(runtime, job_id=job_id)
+
+
 def test_governed_issuer_slice_survives_restart_and_empty_successor(
     publication_session_factory: sessionmaker,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Publish, reload, then retain governed scope after the edge is retracted."""
+    """Run the full pipeline, reload, then retain governed scope after retraction."""
     _accept_issuer_assertion(publication_session_factory)
     first_job_id = _create_running_job(publication_session_factory)
-    _finalize(publication_session_factory, first_job_id)
+    _run_and_verify_publication(publication_session_factory, first_job_id, monkeypatch)
     _verify_first_publication_and_retract(publication_session_factory)
     second_job_id = _create_running_job(publication_session_factory, persist_graph=False)
-    _finalize(publication_session_factory, second_job_id)
+    _run_and_verify_publication(publication_session_factory, second_job_id, monkeypatch)
 
     with session_scope(publication_session_factory) as session:
         repo = RelationshipAssertionRepository(session)

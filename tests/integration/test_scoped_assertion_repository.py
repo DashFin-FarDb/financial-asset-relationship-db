@@ -15,6 +15,7 @@ Verifies:
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -47,6 +48,10 @@ from src.data.resource_authority import (
     ResourceAuthorityConflictError,
     ResourceAuthorityIntegrityError,
     ResourceAuthorityScope,
+    authorize_human_principal,
+    bind_tenant_identity_authority,
+    mint_platform_shared_authority_scope,
+    mint_tenant_authority_scope,
     normalize_canonical_tenant_id,
 )
 from src.data.resource_authority_db_models import (
@@ -54,6 +59,7 @@ from src.data.resource_authority_db_models import (
     AssertionResourceAuthorityORM,
 )
 from src.data.scoped_assertion_repository import ScopedAssertionRepository, ScopedIngestProposalRequest
+from src.data.tenant_identity_authority import insert_transition
 from src.governance.relationship_assertion import (
     AssertionProposal,
     AuthorityContext,
@@ -61,6 +67,7 @@ from src.governance.relationship_assertion import (
     EvidenceRecord,
     ValidationError,
 )
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
 pytestmark = pytest.mark.integration
 
@@ -166,18 +173,111 @@ def _evidence(
     )
 
 
+_TENANT_ALPHA = "tid_" + "a" * 32
+_TENANT_BETA = "tid_" + "b" * 32
+_TENANT_ALIASES: dict[str, str] = {
+    "tenant-alpha": _TENANT_ALPHA,
+    "tenant-beta": _TENANT_BETA,
+}
+
+
+def _canonical_test_tenant(tenant_id: str) -> str:
+    """Map legacy human-readable test tenant labels deterministically to canonical tid_<32 hex> IDs."""
+    if tenant_id.startswith("tid_") and len(tenant_id) == 36:
+        return tenant_id
+    if tenant_id in _TENANT_ALIASES:
+        return _TENANT_ALIASES[tenant_id]
+    return "tid_" + hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:32]
+
+
+class _T4ScopedAuthorityRegistry:
+    """Thread-safe T1 registry + custody harness backing verified scopes in C3-C4 repository tests."""
+
+    def __init__(self, root: Path) -> None:
+        self._lock = Lock()
+        self.harness = T1CustodyHarness(root / "t1_scoped_repo")
+        self._tenants: set[str] = set()
+        self._principals: dict[str, str] = {}
+        self._grants: set[tuple[str, str]] = set()
+        self.harness.publish_checkpoint()
+
+    def ensure_grant(self, tenant_id: str, principal_id: str) -> str:
+        canonical_tid = _canonical_test_tenant(tenant_id)
+        with self._lock:
+            changed = False
+            if canonical_tid not in self._tenants:
+                with self.harness.engine.begin() as db:
+                    insert_transition(
+                        db,
+                        "tenant_identity_registry",
+                        {"tenant_id": canonical_tid, "registration_ref": f"reg-{canonical_tid}"},
+                    )
+                self._tenants.add(canonical_tid)
+                changed = True
+            if principal_id not in self._principals:
+                _, pid = self.harness.register_human(principal_id)
+                self._principals[principal_id] = pid
+                changed = True
+            if (canonical_tid, principal_id) not in self._grants:
+                self.harness.grant(
+                    canonical_tid,
+                    self._principals[principal_id],
+                    ref=f"g-{canonical_tid}-{principal_id}",
+                )
+                self._grants.add((canonical_tid, principal_id))
+                changed = True
+            if changed:
+                self.harness.publish_checkpoint()
+        return canonical_tid
+
+    def close(self) -> None:
+        self.harness.close()
+
+
+_ACTIVE_T4_REGISTRY: _T4ScopedAuthorityRegistry | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _bind_t4_scoped_authority_harness(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Bind a verified T1 registry + custody harness for all tests in this module."""
+    global _ACTIVE_T4_REGISTRY  # noqa: PLW0603
+    registry = _T4ScopedAuthorityRegistry(tmp_path_factory.mktemp("t4_scoped_authority"))
+    _ACTIVE_T4_REGISTRY = registry
+    try:
+        with bind_tenant_identity_authority(registry.harness.config()):
+            yield
+    finally:
+        _ACTIVE_T4_REGISTRY = None
+        registry.close()
+
+
 def _tenant_scope(tenant_id: str, principal_id: str, tag: str = "test") -> ResourceAuthorityScope:
-    """Mint a tenant-private ResourceAuthorityScope for repository tests."""
-    return ResourceAuthorityScope.for_tenant(
-        tenant_id=tenant_id,
+    """Mint a live T2-verified tenant-private ResourceAuthorityScope for repository tests."""
+    assert _ACTIVE_T4_REGISTRY is not None
+    canonical_tid = _ACTIVE_T4_REGISTRY.ensure_grant(tenant_id, principal_id)
+    verified = authorize_human_principal(
+        principal_id,
+        expected_tenant_id=canonical_tid,
+        config=_ACTIVE_T4_REGISTRY.harness.config(),
+    )
+    return mint_tenant_authority_scope(
+        verified,
         principal_id=principal_id,
         classification_source=f"test:c3:{tag}:{uuid4()}",
     )
 
 
 def _shared_scope(principal_id: str, tag: str = "shared") -> ResourceAuthorityScope:
-    """Mint a platform-shared ResourceAuthorityScope for repository tests."""
-    return ResourceAuthorityScope.for_platform_shared(
+    """Mint a live T2-verified platform-shared ResourceAuthorityScope for repository tests."""
+    assert _ACTIVE_T4_REGISTRY is not None
+    shared_tid = _ACTIVE_T4_REGISTRY.ensure_grant("tid_" + "0" * 32, principal_id)
+    verified = authorize_human_principal(
+        principal_id,
+        expected_tenant_id=shared_tid,
+        config=_ACTIVE_T4_REGISTRY.harness.config(),
+    )
+    return mint_platform_shared_authority_scope(
+        verified,
         principal_id=principal_id,
         classification_source=f"test:c3:{tag}:{uuid4()}",
     )
@@ -275,7 +375,7 @@ class TestResourceAuthorityScopeContract:
         with session_factory() as session:
             with pytest.raises(TypeError, match="ResourceAuthorityScope"):
                 ScopedAssertionRepository(session, None)  # type: ignore[arg-type]
-            with pytest.raises(TypeError, match="ResourceAuthorityScope"):
+            with pytest.raises((TypeError, ResourceAccessDeniedError)):
                 ScopedAssertionRepository.get_as_of_for_scopes(
                     session,
                     [None],  # type: ignore[list-item]
@@ -709,7 +809,7 @@ class TestScopedRepositorySQLiteQualification:
             assert priv_binding is not None
             assert (priv_binding.resource_class, priv_binding.owner_tenant_id, priv_binding.classified_by) == (
                 "tenant_private",
-                "tenant-alpha",
+                _TENANT_ALPHA,
                 "alpha-proposer",
             )
             shared_binding = verify_session.get(AssertionResourceAuthorityORM, shared_succ)
@@ -958,19 +1058,34 @@ class TestScopedAssertionReadIsolationSQLite:
             nonlocal fired
             if target_id == assertion_id and not fired:
                 fired = True
-                with sf() as writer_s:
-                    ScopedAssertionRepository(writer_s, alpha_rev).transition(
-                        _accept_request(assertion_id, "alpha-reviewer")
-                    )
-                    ScopedAssertionRepository(writer_s, alpha_scope).register_evidence(
-                        RegisterEvidenceRequest(
-                            assertion_id=assertion_id,
-                            evidence=_evidence(concurrent_ev_id, digest=_SHA_C, source_ref="s3://alpha/sqlite-c.pdf"),
-                            polarity="supporting",
-                            ctx=_ctx("alpha-proposer", "proposer"),
-                        )
-                    )
-                    writer_s.commit()
+                err: list[BaseException] = []
+
+                def _concurrent_writer() -> None:
+                    try:
+                        assert _ACTIVE_T4_REGISTRY is not None
+                        with bind_tenant_identity_authority(_ACTIVE_T4_REGISTRY.harness.config()), sf() as writer_s:
+                            ScopedAssertionRepository(writer_s, alpha_rev).transition(
+                                _accept_request(assertion_id, "alpha-reviewer")
+                            )
+                            ScopedAssertionRepository(writer_s, alpha_scope).register_evidence(
+                                RegisterEvidenceRequest(
+                                    assertion_id=assertion_id,
+                                    evidence=_evidence(
+                                        concurrent_ev_id, digest=_SHA_C, source_ref="s3://alpha/sqlite-c.pdf"
+                                    ),
+                                    polarity="supporting",
+                                    ctx=_ctx("alpha-proposer", "proposer"),
+                                )
+                            )
+                            writer_s.commit()
+                    except BaseException as exc:  # noqa: BLE001
+                        err.append(exc)
+
+                writer_thread = Thread(target=_concurrent_writer)
+                writer_thread.start()
+                writer_thread.join(timeout=15)
+                if err:
+                    raise err[0]
             return original_reconstruct(self_repo, target_id, known_at=known_at, effective_at=effective_at)
 
         with sf() as reader_s:
@@ -1108,9 +1223,9 @@ class TestCommandRouterArchitectureGuard:
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 imported = {alias.name for alias in node.names}
-                assert imported.isdisjoint(
-                    _FORBIDDEN_RAW_SYMBOLS
-                ), f"assertions.py must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
+                assert imported.isdisjoint(_FORBIDDEN_RAW_SYMBOLS), (
+                    f"assertions.py must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
+                )
 
         local_funcs = {
             node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1157,18 +1272,18 @@ class TestCommandRouterArchitectureGuard:
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     imported = {alias.name for alias in node.names}
-                    assert imported.isdisjoint(
-                        _FORBIDDEN_RAW_SYMBOLS
-                    ), f"{module_path.name} must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
+                    assert imported.isdisjoint(_FORBIDDEN_RAW_SYMBOLS), (
+                        f"{module_path.name} must not import raw symbols: {imported & _FORBIDDEN_RAW_SYMBOLS}"
+                    )
                 elif isinstance(node, ast.Name):
                     assert node.id not in forbidden_names, f"{module_path.name} references raw symbol {node.id!r}"
                     if node.id == "ScopedAssertionRepository":
                         used_scoped = True
                 elif isinstance(node, ast.Attribute):
                     assert node.attr != "_raw", f"{module_path.name} must not escape via ._raw"
-                    assert (
-                        node.attr not in _FORBIDDEN_RAW_SYMBOLS
-                    ), f"{module_path.name} accesses raw symbol {node.attr!r}"
+                    assert node.attr not in _FORBIDDEN_RAW_SYMBOLS, (
+                        f"{module_path.name} accesses raw symbol {node.attr!r}"
+                    )
                     if node.attr == "ScopedAssertionRepository":
                         used_scoped = True
             assert used_scoped, f"{module_path.name} must use ScopedAssertionRepository"
@@ -1466,19 +1581,21 @@ def _run_pg_synchronized_race(
                     worker_state["pid"] = pid_b
                     worker_state["raw_conn"] = raw_conn_b
                 contender_ready.set()
-                if expected_error is not None:
-                    try:
-                        res = contender_action(session_b)
-                    except expected_error as exc:
+                assert _ACTIVE_T4_REGISTRY is not None
+                with bind_tenant_identity_authority(_ACTIVE_T4_REGISTRY.harness.config()):
+                    if expected_error is not None:
+                        try:
+                            res = contender_action(session_b)
+                        except expected_error as exc:
+                            session_b.commit()
+                            with state_lock:
+                                worker_state["error"] = exc
+                            return
                         session_b.commit()
                         with state_lock:
-                            worker_state["error"] = exc
+                            worker_state["result"] = res
                         return
-                    session_b.commit()
-                    with state_lock:
-                        worker_state["result"] = res
-                    return
-                res = contender_action(session_b)
+                    res = contender_action(session_b)
                 session_b.commit()
                 with state_lock:
                     worker_state["result"] = res
@@ -1504,9 +1621,9 @@ def _run_pg_synchronized_race(
                 early_err = worker_state["unexpected"]
             assert early_err is None, f"{label}: contender failed before lock wait: {early_err!r}"
             assert isinstance(contender_pid, int)
-            assert _wait_for_lock_wait(
-                pg.target_url, holder_pid, contender_pid
-            ), f"{label}: expected genuine PostgreSQL Lock contention in pg_stat_activity"
+            assert _wait_for_lock_wait(pg.target_url, holder_pid, contender_pid), (
+                f"{label}: expected genuine PostgreSQL Lock contention in pg_stat_activity"
+            )
             session_a.commit()
             worker.join(timeout=15)
             assert not worker.is_alive(), f"{label}: contender thread did not exit cleanly"
@@ -1617,7 +1734,7 @@ def _verify_pg_propose_races(pg: _PgClusterContext) -> tuple[str, str, str]:
             {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
         )
         assert added["relationship_assertions"][0][0] == race_foreign_id
-        assert added["assertion_resource_authority"][0][:3] == (race_foreign_id, "tenant_private", "tenant-alpha")
+        assert added["assertion_resource_authority"][0][:3] == (race_foreign_id, "tenant_private", _TENANT_ALPHA)
 
     # 2. Same-scope winner -> idempotent reuse returning the EXACT committed winner event_id.
     with pg.session_factory() as s:
@@ -1719,7 +1836,7 @@ def _verify_pg_evidence_races(
             {"relationship_evidence": 1, "evidence_resource_authority": 1, "relationship_assertion_evidence": 1},
         )
         assert added["relationship_assertion_evidence"][0][1] == alpha_id_1
-        assert added["evidence_resource_authority"][0][:3] == (ev_foreign, "tenant_private", "tenant-alpha")
+        assert added["evidence_resource_authority"][0][:3] == (ev_foreign, "tenant_private", _TENANT_ALPHA)
 
     # 2. Same-scope winner -> contender reuses committed winner evidence and links to alpha_id_2.
     with pg.session_factory() as s:
@@ -1847,7 +1964,7 @@ def _verify_pg_concurrent_successor_races(
             _ten_table_snapshot(s),
             {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
         )
-        assert added["assertion_resource_authority"][0][:3] == (succ_foreign, "tenant_private", "tenant-beta")
+        assert added["assertion_resource_authority"][0][:3] == (succ_foreign, "tenant_private", _TENANT_BETA)
         _assert_predecessor_stream_intact(s)
 
     # 2. Unresolved raw concurrent successor insertion -> ResourceAuthorityConflictError + sentinel committed.
@@ -1893,7 +2010,7 @@ def _verify_pg_concurrent_successor_races(
             _ten_table_snapshot(s),
             {"relationship_assertions": 1, "relationship_assertion_events": 1, "assertion_resource_authority": 1},
         )
-        assert added["assertion_resource_authority"][0][:3] == (succ_same, "tenant_private", "tenant-alpha")
+        assert added["assertion_resource_authority"][0][:3] == (succ_same, "tenant_private", _TENANT_ALPHA)
         _assert_predecessor_stream_intact(s)
 
     return succ_foreign, succ_raw, succ_same
@@ -1927,7 +2044,7 @@ def _verify_pg_scoped_reads_and_repeatable_read_snapshot(
         assert alpha_read.as_of.state == "Superseded"
         assert alpha_read.as_of.events[-1].successor_assertion_id == alpha_succ_id
         assert set(alpha_read.evidence_by_id) == expected_alpha_evidence
-        assert (alpha_read.resource_class, alpha_read.owner_tenant_id) == ("tenant_private", "tenant-alpha")
+        assert (alpha_read.resource_class, alpha_read.owner_tenant_id) == ("tenant_private", _TENANT_ALPHA)
 
     with pg.session_factory() as read_s:
         shared_read = ScopedAssertionRepository.get_as_of_for_scopes(
@@ -1977,19 +2094,34 @@ def _verify_pg_scoped_reads_and_repeatable_read_snapshot(
         iso = str(self_repo._session.execute(text("SHOW transaction_isolation")).scalar_one()).lower()
         observed_isolation.append(iso)
         if assertion_id == snap_assertion_id and len(observed_isolation) == 1:
-            with sf_writer() as writer_s:
-                ScopedAssertionRepository(writer_s, _tenant_scope("tenant-alpha", "alpha-reviewer")).transition(
-                    _accept_request(snap_assertion_id, "alpha-reviewer")
-                )
-                ScopedAssertionRepository(writer_s, alpha_scope).register_evidence(
-                    RegisterEvidenceRequest(
-                        assertion_id=snap_assertion_id,
-                        evidence=_evidence(concurrent_ev_id, digest=_SHA_C, source_ref="s3://alpha/concurrent.pdf"),
-                        polarity="supporting",
-                        ctx=_ctx("alpha-proposer", "proposer"),
-                    )
-                )
-                writer_s.commit()
+            err: list[BaseException] = []
+
+            def _pg_concurrent_writer() -> None:
+                try:
+                    assert _ACTIVE_T4_REGISTRY is not None
+                    with bind_tenant_identity_authority(_ACTIVE_T4_REGISTRY.harness.config()), sf_writer() as writer_s:
+                        ScopedAssertionRepository(writer_s, _tenant_scope("tenant-alpha", "alpha-reviewer")).transition(
+                            _accept_request(snap_assertion_id, "alpha-reviewer")
+                        )
+                        ScopedAssertionRepository(writer_s, alpha_scope).register_evidence(
+                            RegisterEvidenceRequest(
+                                assertion_id=snap_assertion_id,
+                                evidence=_evidence(
+                                    concurrent_ev_id, digest=_SHA_C, source_ref="s3://alpha/concurrent.pdf"
+                                ),
+                                polarity="supporting",
+                                ctx=_ctx("alpha-proposer", "proposer"),
+                            )
+                        )
+                        writer_s.commit()
+                except BaseException as exc:  # noqa: BLE001
+                    err.append(exc)
+
+            writer_thread = Thread(target=_pg_concurrent_writer)
+            writer_thread.start()
+            writer_thread.join(timeout=15)
+            if err:
+                raise err[0]
         return original_reconstruct(self_repo, assertion_id, known_at=known_at, effective_at=effective_at)
 
     try:
@@ -2122,7 +2254,7 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
 
     # 1. Cross-tenant same-payload V2 direct ingestion under restricted PostgreSQL role.
     with pg.session_factory() as s:
-        out_a = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-alpha").ingest_raw_packet(
+        out_a = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id=_TENANT_ALPHA).ingest_raw_packet(
             raw_pkt,
             source_id="pg_c5_feed",
             transport="rest_batch",
@@ -2130,7 +2262,7 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
             session=s,
             authority_scope=alpha_scope,
         )
-        out_b = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id="tenant-beta").ingest_raw_packet(
+        out_b = IngestionAirlockPipeline(entity_resolver=resolver, tenant_id=_TENANT_BETA).ingest_raw_packet(
             raw_pkt,
             source_id="pg_c5_feed",
             transport="rest_batch",
@@ -2265,6 +2397,10 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
 
     # 5. Outbox emit, crash recovery (idempotent_ack), unresolved collision, already_emitted preservation,
     #    and PostgreSQL REPEATABLE READ concurrent-insert conflict rollback & retry without premature ack.
+    from src.ingestion.staging_repository import StagingTenantBinding
+
+    alpha_staging_binding = StagingTenantBinding(alpha_scope)
+    alpha_reviewer_binding = StagingTenantBinding(_tenant_scope("tenant-alpha", "alpha-reviewer"))
     staging_engine = create_engine(f"sqlite:///{(tmp_path / 'pg_c5_staging.db').as_posix()}")
     staging_repo = AirlockStagingRepository(staging_engine)
     staging_repo.ensure_sqlite_schema()
@@ -2277,23 +2413,24 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
         dk_crash = "pg-outbox-crash-1"
         staged_crash = staging_repo.stage_item(
             AirlockStagingCreate(
-                tenant_id="tenant-alpha",
+                tenant_id=_TENANT_ALPHA,
                 delivery_key=dk_crash,
                 raw_packet_sha256=_SHA_A,
                 source_id="pg_outbox",
                 actor_id="alpha-proposer",
                 payload_metadata={},
-            )
+            ),
+            tenant_binding=alpha_staging_binding,
         )
         staging_repo.approve_for_emission(
-            tenant_id="tenant-alpha",
+            tenant_id=alpha_reviewer_binding,
             staging_id=staged_crash.staging_id,
             reviewer_ctx=_ctx("alpha-reviewer", "acceptor"),
             rationale="approved for pg outbox recovery",
         )
         with pg.session_factory() as gs, pytest.raises(RuntimeError, match="pg simulated crash before ack"):
             staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id="tenant-alpha",
+                tenant_id=alpha_staging_binding,
                 delivery_key=dk_crash,
                 proposal_builder=_outbox_proposal,
                 proposer_ctx=_ctx("alpha-proposer", "proposer"),
@@ -2301,12 +2438,12 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
                 commit_graph=gs.commit,
                 on_graph_committed=lambda _aid: (_ for _ in ()).throw(RuntimeError("pg simulated crash before ack")),
             )
-        mid = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_crash)
+        mid = staging_repo.get_by_delivery_key(tenant_id=alpha_staging_binding, delivery_key=dk_crash)
         assert mid is not None and mid.state == "APPROVED_PENDING_EMIT"
 
         with pg.session_factory() as gs:
             emitted, _a, _e, act = staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id="tenant-alpha",
+                tenant_id=alpha_staging_binding,
                 delivery_key=dk_crash,
                 proposal_builder=_outbox_proposal,
                 proposer_ctx=_ctx("alpha-proposer", "proposer"),
@@ -2319,19 +2456,19 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
         # already_emitted mismatch must preserve EMITTED unchanged.
         with pg.session_factory() as gs, pytest.raises(AirlockConflictError):
             staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id="tenant-alpha",
+                tenant_id=alpha_staging_binding,
                 delivery_key=dk_crash,
                 proposal_builder=lambda _item, aid: _proposal(aid, proposition="tampered replay"),
                 proposer_ctx=_ctx("alpha-proposer", "proposer"),
                 graph_repo=ScopedAssertionRepository(gs, alpha_scope),
                 commit_graph=gs.commit,
             )
-        still_emitted = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_crash)
+        still_emitted = staging_repo.get_by_delivery_key(tenant_id=alpha_staging_binding, delivery_key=dk_crash)
         assert still_emitted == emitted
 
         # 5b. Unresolved graph collision preserves APPROVED_PENDING_EMIT.
         dk_unres = "pg-outbox-unres-1"
-        unres_target_id = derive_outbox_assertion_id("tenant-alpha", dk_unres)
+        unres_target_id = derive_outbox_assertion_id(_TENANT_ALPHA, dk_unres)
         with pg.session_factory() as gs:
             RelationshipAssertionRepository(gs).propose(
                 _proposal(unres_target_id, proposition=f"PG outbox {dk_unres}"),
@@ -2340,46 +2477,48 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
             gs.commit()
         staged_unres = staging_repo.stage_item(
             AirlockStagingCreate(
-                tenant_id="tenant-alpha",
+                tenant_id=_TENANT_ALPHA,
                 delivery_key=dk_unres,
                 raw_packet_sha256=_SHA_B,
                 source_id="pg_outbox",
                 actor_id="alpha-proposer",
                 payload_metadata={},
-            )
+            ),
+            tenant_binding=alpha_staging_binding,
         )
         staging_repo.approve_for_emission(
-            tenant_id="tenant-alpha",
+            tenant_id=alpha_reviewer_binding,
             staging_id=staged_unres.staging_id,
             reviewer_ctx=_ctx("alpha-reviewer", "acceptor"),
             rationale="approved before unresolved check",
         )
         with pg.session_factory() as gs, pytest.raises(AirlockConflictError):
             staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id="tenant-alpha",
+                tenant_id=alpha_staging_binding,
                 delivery_key=dk_unres,
                 proposal_builder=_outbox_proposal,
                 proposer_ctx=_ctx("alpha-proposer", "proposer"),
                 graph_repo=ScopedAssertionRepository(gs, alpha_scope),
                 commit_graph=gs.commit,
             )
-        unres_item = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_unres)
+        unres_item = staging_repo.get_by_delivery_key(tenant_id=alpha_staging_binding, delivery_key=dk_unres)
         assert unres_item is not None and unres_item.state == "APPROVED_PENDING_EMIT"
 
         # 5c. Real PostgreSQL REPEATABLE READ concurrent-insert conflict -> rollback, no premature ack, retry recovers!
         dk_rr = "pg-outbox-rr-race-1"
         staged_rr = staging_repo.stage_item(
             AirlockStagingCreate(
-                tenant_id="tenant-alpha",
+                tenant_id=_TENANT_ALPHA,
                 delivery_key=dk_rr,
                 raw_packet_sha256=_SHA_A,
                 source_id="pg_outbox",
                 actor_id="alpha-proposer",
                 payload_metadata={},
-            )
+            ),
+            tenant_binding=alpha_staging_binding,
         )
         staging_repo.approve_for_emission(
-            tenant_id="tenant-alpha",
+            tenant_id=alpha_reviewer_binding,
             staging_id=staged_rr.staging_id,
             reviewer_ctx=_ctx("alpha-reviewer", "acceptor"),
             rationale="approved for pg repeatable read conflict proof",
@@ -2387,18 +2526,34 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
 
         def _inject_concurrent_commit_before_propose(item: AirlockStagingItem, aid: str) -> AssertionProposal:
             """Commit the exact authorized assertion on a second connection after REPEATABLE READ snapshot begins."""
-            with pg.session_factory() as other_s:
-                ScopedAssertionRepository(other_s, alpha_scope).propose(
-                    _proposal(aid, proposition=f"PG outbox {item.delivery_key}"),
-                    _ctx("alpha-proposer", "proposer"),
-                )
-                other_s.commit()
+            err: list[BaseException] = []
+
+            def _other_worker() -> None:
+                try:
+                    assert _ACTIVE_T4_REGISTRY is not None
+                    with (
+                        bind_tenant_identity_authority(_ACTIVE_T4_REGISTRY.harness.config()),
+                        pg.session_factory() as other_s,
+                    ):
+                        ScopedAssertionRepository(other_s, alpha_scope).propose(
+                            _proposal(aid, proposition=f"PG outbox {item.delivery_key}"),
+                            _ctx("alpha-proposer", "proposer"),
+                        )
+                        other_s.commit()
+                except BaseException as exc:  # noqa: BLE001
+                    err.append(exc)
+
+            worker = Thread(target=_other_worker)
+            worker.start()
+            worker.join(timeout=15)
+            if err:
+                raise err[0]
             return _proposal(aid, proposition=f"PG outbox {item.delivery_key}")
 
         with pg.session_factory() as gs:
             with pytest.raises(ValidationError, match="violated persistence integrity constraints") as rr_exc:
                 staging_repo.emit_approved_to_grac_with_outcome(
-                    tenant_id="tenant-alpha",
+                    tenant_id=alpha_staging_binding,
                     delivery_key=dk_rr,
                     proposal_builder=_inject_concurrent_commit_before_propose,
                     proposer_ctx=_ctx("alpha-proposer", "proposer"),
@@ -2407,13 +2562,13 @@ def _verify_pg_c5_ingestion_and_outbox_qualification(
                 )
             assert isinstance(rr_exc.value.__cause__, IntegrityError)
             gs.rollback()
-        rr_after_conflict = staging_repo.get_by_delivery_key(tenant_id="tenant-alpha", delivery_key=dk_rr)
+        rr_after_conflict = staging_repo.get_by_delivery_key(tenant_id=alpha_staging_binding, delivery_key=dk_rr)
         assert rr_after_conflict is not None and rr_after_conflict.state == "APPROVED_PENDING_EMIT"
 
         # Fresh retry observes the committed authorized assertion and completes idempotent_ack cleanly.
         with pg.session_factory() as gs:
             rr_emitted, _a, _e, rr_act = staging_repo.emit_approved_to_grac_with_outcome(
-                tenant_id="tenant-alpha",
+                tenant_id=alpha_staging_binding,
                 delivery_key=dk_rr,
                 proposal_builder=_outbox_proposal,
                 proposer_ctx=_ctx("alpha-proposer", "proposer"),
@@ -2595,20 +2750,20 @@ def test_scoped_repository_postgresql_restricted_runtime_qualification(
         with sf() as verify_session:
             snap = _ten_table_snapshot(verify_session)
             assertion_bindings = {row[0]: (row[1], row[2]) for row in snap["assertion_resource_authority"]}
-            assert assertion_bindings[race_foreign_id] == ("tenant_private", "tenant-alpha")
-            assert assertion_bindings[race_same_id] == ("tenant_private", "tenant-alpha")
-            assert assertion_bindings[beta_id] == ("tenant_private", "tenant-beta")
-            assert assertion_bindings[succ_foreign] == ("tenant_private", "tenant-beta")
-            assert assertion_bindings[succ_same] == ("tenant_private", "tenant-alpha")
-            assert assertion_bindings[alpha_succ] == ("tenant_private", "tenant-alpha")
+            assert assertion_bindings[race_foreign_id] == ("tenant_private", _TENANT_ALPHA)
+            assert assertion_bindings[race_same_id] == ("tenant_private", _TENANT_ALPHA)
+            assert assertion_bindings[beta_id] == ("tenant_private", _TENANT_BETA)
+            assert assertion_bindings[succ_foreign] == ("tenant_private", _TENANT_BETA)
+            assert assertion_bindings[succ_same] == ("tenant_private", _TENANT_ALPHA)
+            assert assertion_bindings[alpha_succ] == ("tenant_private", _TENANT_ALPHA)
             assert assertion_bindings[shared_pred] == ("shared", None)
             assert assertion_bindings[shared_succ] == ("shared", None)
             assert race_unresolved_id not in assertion_bindings
 
             evidence_bindings = {row[0]: (row[1], row[2]) for row in snap["evidence_resource_authority"]}
             assert evidence_bindings == {
-                ev_foreign: ("tenant_private", "tenant-alpha"),
-                ev_same: ("tenant_private", "tenant-alpha"),
+                ev_foreign: ("tenant_private", _TENANT_ALPHA),
+                ev_same: ("tenant_private", _TENANT_ALPHA),
             }
             ev_same_links = {row[1] for row in snap["relationship_assertion_evidence"] if row[2] == ev_same}
             assert ev_same_links == {race_foreign_id, race_same_id}

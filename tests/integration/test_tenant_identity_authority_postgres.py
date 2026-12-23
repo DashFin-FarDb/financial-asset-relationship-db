@@ -760,27 +760,114 @@ def test_t3_coordination_role_isolation_and_append_only_denials() -> None:
             db.execute(text("UPDATE public.distributed_locks SET holder_id = 'h2' WHERE lock_name = 'lock-1'"))
             db.execute(text("DELETE FROM public.distributed_locks WHERE lock_name = 'lock-1'"))
 
-        # 2. Valid atomic insert of staging item + append-only receipt, plus lifecycle UPDATE.
-        with coord_engine.begin() as db:
+        # 2. Seed an earlier committed historical row (without receipt) as migration owner.
+        owner_engine = create_attested_engine(url, future=True)
+        try:
+            with owner_engine.begin() as db:
+                db.execute(
+                    text(
+                        "INSERT INTO public.airlock_staging_items "
+                        "(tenant_id, staging_id, delivery_key, state, envelope_digest_sha256, raw_packet_sha256, "
+                        "source_id, actor_id, payload_metadata_json, created_at, updated_at) "
+                        "VALUES (:tid, 'sid-hist-earlier', 'dk-hist-earlier', 'PROPOSED', :dig, :raw, "
+                        "'src-hist', 'actor-hist', '{}', :now, :now)"
+                    ),
+                    {"tid": tenant_id, "dig": digest, "raw": raw_sha, "now": now},
+                )
+            # Even migration owner cannot insert a receipt with mismatched delivery_key / envelope_digest_sha256.
+            with pytest.raises(DBAPIError), owner_engine.begin() as db:
+                db.execute(
+                    text(
+                        "INSERT INTO public.airlock_staging_authority "
+                        "(tenant_id, staging_id, delivery_key, envelope_digest_sha256, registry_principal_id, "
+                        "grant_id, custody_sequence, custody_digest, created_at) "
+                        "VALUES (:tid, 'sid-hist-earlier', 'dk-forged', :forged, :pid, :gid, 1, :cdig, :now)"
+                    ),
+                    {
+                        "tid": tenant_id,
+                        "forged": "f" * 64,
+                        "pid": principal_id,
+                        "gid": grant_id,
+                        "cdig": custody_digest,
+                        "now": now,
+                    },
+                )
+        finally:
+            owner_engine.dispose()
+
+        # 3. Direct restricted-role SQL INSERT into either table is denied (even after updating historical row version).
+        with pytest.raises(DBAPIError), coord_engine.begin() as db:
             db.execute(
                 text(
                     "INSERT INTO public.airlock_staging_items "
                     "(tenant_id, staging_id, delivery_key, state, envelope_digest_sha256, raw_packet_sha256, "
                     "source_id, actor_id, payload_metadata_json, created_at, updated_at) "
-                    "VALUES (:tid, 'sid-1', 'dk-1', 'PROPOSED', :dig, :raw, 'src-1', 'actor-1', '{}', :now, :now)"
+                    "VALUES (:tid, 'sid-raw', 'dk-raw', 'PROPOSED', :dig, :raw, 'src-1', 'actor-1', '{}', :now, :now)"
                 ),
                 {"tid": tenant_id, "dig": digest, "raw": raw_sha, "now": now},
+            )
+        with pytest.raises(DBAPIError), coord_engine.begin() as db:
+            db.execute(
+                text(
+                    "UPDATE public.airlock_staging_items SET updated_at = :now "
+                    "WHERE tenant_id = :tid AND staging_id = 'sid-hist-earlier'"
+                ),
+                {"tid": tenant_id, "now": now + timedelta(seconds=1)},
             )
             db.execute(
                 text(
                     "INSERT INTO public.airlock_staging_authority "
                     "(tenant_id, staging_id, delivery_key, envelope_digest_sha256, registry_principal_id, "
                     "grant_id, custody_sequence, custody_digest, created_at) "
-                    "VALUES (:tid, 'sid-1', 'dk-1', :dig, :pid, :gid, 1, :cdig, :now)"
+                    "VALUES (:tid, 'sid-hist-earlier', 'dk-hist-earlier', :dig, :pid, :gid, 1, :cdig, :now)"
                 ),
                 {
                     "tid": tenant_id,
                     "dig": digest,
+                    "pid": principal_id,
+                    "gid": grant_id,
+                    "cdig": custody_digest,
+                    "now": now,
+                },
+            )
+        # Calling atomic helper against an earlier committed historical item must fail (no upsert) with zero receipt.
+        with pytest.raises(DBAPIError), coord_engine.begin() as db:
+            db.execute(
+                text(
+                    "SELECT public.fardb_airlock_stage_item_v1("
+                    ":tid, 'sid-hist-earlier', 'dk-hist-earlier', 'PROPOSED', :dig, :raw, "
+                    "'src-hist', 'actor-hist', '{}', :now, :now, :pid, :gid, 1, :cdig)"
+                ),
+                {
+                    "tid": tenant_id,
+                    "dig": digest,
+                    "raw": raw_sha,
+                    "pid": principal_id,
+                    "gid": grant_id,
+                    "cdig": custody_digest,
+                    "now": now,
+                },
+            )
+        with coord_engine.connect() as db:
+            assert (
+                db.execute(
+                    text("SELECT COUNT(*) FROM public.airlock_staging_authority WHERE staging_id = 'sid-hist-earlier'")
+                ).scalar_one()
+                == 0
+            )
+
+        # 4. Valid atomic creation via hardened SECURITY DEFINER helper, plus lifecycle UPDATE.
+        with coord_engine.begin() as db:
+            db.execute(
+                text(
+                    "SELECT public.fardb_airlock_stage_item_v1("
+                    ":tid, 'sid-1', 'dk-1', 'PROPOSED', :dig, :raw, "
+                    "'src-1', 'actor-1', '{}', :now, :now, :pid, :gid, 1, :cdig)"
+                ),
+                {
+                    "tid": tenant_id,
+                    "dig": digest,
+                    "raw": raw_sha,
                     "pid": principal_id,
                     "gid": grant_id,
                     "cdig": custody_digest,
@@ -795,7 +882,7 @@ def test_t3_coordination_role_isolation_and_append_only_denials() -> None:
                 {"tid": tenant_id, "now": now + timedelta(seconds=1)},
             )
 
-        # 3. Append-only receipt denials (UPDATE, DELETE, TRUNCATE) and immutable envelope/delete denials.
+        # 5. Append-only receipt denials (UPDATE, DELETE, TRUNCATE) and immutable envelope/delete denials.
         denied_coord_statements = (
             "UPDATE public.airlock_staging_authority SET grant_id = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
             "DELETE FROM public.airlock_staging_authority",
@@ -809,37 +896,95 @@ def test_t3_coordination_role_isolation_and_append_only_denials() -> None:
             with pytest.raises(DBAPIError), coord_engine.begin() as db:
                 db.execute(text(statement))
 
-        # 4. Rollback on partial receipt failure leaves zero orphan staging rows.
-        with pytest.raises(DBAPIError), coord_engine.begin() as db:
-            db.execute(
-                text(
-                    "INSERT INTO public.airlock_staging_items "
-                    "(tenant_id, staging_id, delivery_key, state, envelope_digest_sha256, raw_packet_sha256, "
-                    "source_id, actor_id, payload_metadata_json, created_at, updated_at) "
-                    "VALUES (:tid, 'sid-orphan', 'dk-orphan', 'PROPOSED', :dig, :raw, 'src-1', 'actor-1', '{}', :now, :now)"
-                ),
-                {"tid": tenant_id, "dig": digest, "raw": raw_sha, "now": now},
-            )
-            db.execute(
-                text(
-                    "INSERT INTO public.airlock_staging_authority "
-                    "(tenant_id, staging_id, delivery_key, envelope_digest_sha256, registry_principal_id, "
-                    "grant_id, custody_sequence, custody_digest, created_at) "
-                    "VALUES (:tid, 'sid-orphan', 'dk-orphan', :dig, :pid, 'BAD_GRANT', 1, :cdig, :now)"
-                ),
-                {"tid": tenant_id, "dig": digest, "pid": principal_id, "cdig": custody_digest, "now": now},
-            )
+        # 6. Atomic rollback on partial failure (invalid grant_id or forbidden initial state) leaves zero orphan rows.
+        for bad_sid, bad_state, bad_grant in (
+            ("sid-orphan-grant", "PROPOSED", "BAD_GRANT"),
+            ("sid-orphan-state", "EMITTED", grant_id),
+        ):
+            with pytest.raises(DBAPIError), coord_engine.begin() as db:
+                db.execute(
+                    text(
+                        "SELECT public.fardb_airlock_stage_item_v1("
+                        ":tid, :sid, :dk, :st, :dig, :raw, "
+                        "'src-1', 'actor-1', '{}', :now, :now, :pid, :gid, 1, :cdig)"
+                    ),
+                    {
+                        "tid": tenant_id,
+                        "sid": bad_sid,
+                        "dk": f"dk-{bad_sid}",
+                        "st": bad_state,
+                        "dig": digest,
+                        "raw": raw_sha,
+                        "pid": principal_id,
+                        "gid": bad_grant,
+                        "cdig": custody_digest,
+                        "now": now,
+                    },
+                )
         with coord_engine.connect() as db:
             orphan_count = db.execute(
-                text("SELECT COUNT(*) FROM public.airlock_staging_items WHERE staging_id = 'sid-orphan'")
+                text(
+                    "SELECT COUNT(*) FROM public.airlock_staging_items "
+                    "WHERE staging_id IN ('sid-orphan-grant', 'sid-orphan-state')"
+                )
             ).scalar_one()
         assert orphan_count == 0
 
-        # 5. Auth and graph runtime roles have ZERO privileges on airlock tables.
+        # 7. Concurrent duplicate creation via atomic helper: exactly one succeeds, one fails with conflict.
+        def _stage_dup() -> bool:
+            try:
+                with coord_engine.begin() as db:
+                    db.execute(
+                        text(
+                            "SELECT public.fardb_airlock_stage_item_v1("
+                            ":tid, 'sid-conc-dup', 'dk-conc-dup', 'PROPOSED', :dig, :raw, "
+                            "'src-1', 'actor-1', '{}', :now, :now, :pid, :gid, 1, :cdig)"
+                        ),
+                        {
+                            "tid": tenant_id,
+                            "dig": digest,
+                            "raw": raw_sha,
+                            "pid": principal_id,
+                            "gid": grant_id,
+                            "cdig": custody_digest,
+                            "now": now,
+                        },
+                    )
+                return True
+            except DBAPIError:
+                return False
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            dup_results = [f.result(timeout=15) for f in (pool.submit(_stage_dup), pool.submit(_stage_dup))]
+        assert sorted(dup_results) == [False, True]
+        with coord_engine.connect() as db:
+            assert (
+                db.execute(
+                    text("SELECT COUNT(*) FROM public.airlock_staging_items WHERE staging_id = 'sid-conc-dup'")
+                ).scalar_one()
+                == 1
+            )
+            assert (
+                db.execute(
+                    text("SELECT COUNT(*) FROM public.airlock_staging_authority WHERE staging_id = 'sid-conc-dup'")
+                ).scalar_one()
+                == 1
+            )
+
+        # 8. Auth and graph runtime roles have ZERO privileges on airlock tables and atomic staging helper.
         for other_engine in (auth_engine, graph_engine):
             for statement in (
                 "SELECT * FROM public.airlock_staging_items",
                 "SELECT * FROM public.airlock_staging_authority",
+                (
+                    "SELECT public.fardb_airlock_stage_item_v1("
+                    "'tid_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sid-x', 'dk-x', 'PROPOSED', "
+                    "'1111111111111111111111111111111111111111111111111111111111111111', "
+                    "'2222222222222222222222222222222222222222222222222222222222222222', "
+                    "'src', 'act', '{}', now(), now(), "
+                    "'33333333333333333333333333333333', '44444444444444444444444444444444', 1, "
+                    "'5555555555555555555555555555555555555555555555555555555555555555')"
+                ),
             ):
                 with pytest.raises(DBAPIError), other_engine.connect() as db:
                     db.execute(text(statement))

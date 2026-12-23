@@ -304,6 +304,22 @@ class AirlockStagingRepository:
             )
             conn.execute(
                 text("""
+                    CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_authority_envelope_match
+                    BEFORE INSERT ON airlock_staging_authority
+                    WHEN NOT EXISTS (
+                        SELECT 1 FROM airlock_staging_items
+                        WHERE tenant_id = NEW.tenant_id
+                          AND staging_id = NEW.staging_id
+                          AND delivery_key = NEW.delivery_key
+                          AND envelope_digest_sha256 = NEW.envelope_digest_sha256
+                    )
+                    BEGIN
+                        SELECT RAISE(ABORT, 'airlock_staging_authority receipt must match its staging item envelope');
+                    END
+                    """)
+            )
+            conn.execute(
+                text("""
                     CREATE TRIGGER IF NOT EXISTS tr_airlock_staging_authority_no_update
                     BEFORE UPDATE ON airlock_staging_authority
                     BEGIN
@@ -454,6 +470,34 @@ class AirlockStagingRepository:
                     updated_at=now,
                     emitted_at=None,
                 )
+                if self._backend == "postgresql":
+                    session.execute(
+                        text(
+                            "SELECT public.fardb_airlock_stage_item_v1("
+                            ":tenant_id, :staging_id, :delivery_key, :state, "
+                            ":envelope_digest_sha256, :raw_packet_sha256, :source_id, :actor_id, "
+                            ":payload_metadata_json, :created_at, :updated_at, "
+                            ":registry_principal_id, :grant_id, :custody_sequence, :custody_digest)"
+                        ),
+                        {
+                            "tenant_id": tenant_id,
+                            "staging_id": staging_id,
+                            "delivery_key": delivery_key,
+                            "state": payload.initial_state,
+                            "envelope_digest_sha256": digest,
+                            "raw_packet_sha256": payload.raw_packet_sha256,
+                            "source_id": source_id,
+                            "actor_id": actor_id,
+                            "payload_metadata_json": metadata_json,
+                            "created_at": now,
+                            "updated_at": now,
+                            "registry_principal_id": str(scope.registry_principal_id),
+                            "grant_id": str(scope.grant_id),
+                            "custody_sequence": int(scope.custody_sequence or 0),
+                            "custody_digest": str(scope.custody_digest),
+                        },
+                    )
+                    return _orm_to_item(row)
                 receipt = AirlockStagingAuthorityORM(
                     tenant_id=tenant_id,
                     staging_id=staging_id,

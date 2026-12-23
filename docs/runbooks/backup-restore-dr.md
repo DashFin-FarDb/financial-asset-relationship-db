@@ -269,6 +269,17 @@ pg_restore \
 
 If Auth DB, Coordination DB, and Asset Graph DB are separate, restore each dump to its corresponding target database. Do not restore the graph dump over the auth or coordination database, or the auth/coordination dump over the graph database.
 
+#### Disposable physical restore qualification
+
+The physical restore rehearsal on PostgreSQL 15 and 16 verified exact managed-catalog and migration-history parity for the graph, coordination, and combined profiles. It also verified the restricted runtime principals and reloaded the sealed graph snapshots. This evidence applies to independently attested, disposable Docker targets.
+
+1. Use the same PostgreSQL image and server version on source and scratch. Capture a physical backup with its manifest and all required WAL. Record the source container, volume, published endpoint, and database identities.
+2. Verify the backup and WAL with matching-version `pg_verifybackup` in an isolated verifier before copying the verified files into the empty scratch volume. Record the archive and manifest checksums.
+3. Start scratch as a standalone instance with its own container, volume, and loopback endpoint. The physical cluster system identifier is expected to match the source. Attest the scratch resources and endpoint independently, and reject the source endpoint under that attestation. Confirm no standby configuration, WAL receiver, upstream connection, or restore command is active.
+4. Before application startup, verify exact catalog and migration-history parity and exercise both permitted and denied operations with the existing restricted runtime roles. Verify preserved sealed snapshots and record cleanup for the scratch container, volume, and verification resources separately from the source.
+
+Logical portable restore compatibility and hosted-provider recovery qualification remain open. Use the existing approval and evidence gates for any hosted restore.
+
 ### 3. Post-restore, pre-restart table-scoped cleanup
 
 Run this step after PITR/`pg_restore` has completed and before any application process is allowed to start against the restored database. Cleanup is **table-scoped**, not URL-label-scoped:

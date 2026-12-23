@@ -998,3 +998,39 @@ def test_t3_canonical_looking_historical_row_without_receipt_is_denied_and_revok
     )
     assert admin_approve.status_code == 200
     assert admin_approve.json()["state"] == "APPROVED_PENDING_EMIT"
+
+
+def test_reassigned_exact_tenant_key_cannot_disclose_unproven_history(client, staging_repo):
+    """C7 reconciled: a newly granted principal for an exact canonical tenant key cannot disclose unproven history."""
+    from sqlalchemy import text
+
+    from src.ingestion.staging_models import AirlockStagingCreate
+    from tests.unit.ingestion.test_airlock_staging_outbox import seed_historical_staging_item
+
+    payload = _stage_payload(delivery_key="previous-tenant-delivery")
+    seed_historical_staging_item(
+        staging_repo,
+        AirlockStagingCreate(
+            **payload, tenant_id=TENANT_ALPHA, actor_id="proposer_a", staging_id="previous-tenant-item"
+        ),
+        TENANT_ALPHA,
+    )
+
+    def snapshot():
+        with staging_repo._read_session() as session:  # pylint: disable=protected-access
+            return session.execute(text("SELECT * FROM airlock_staging_items ORDER BY tenant_id, staging_id")).all()
+
+    before = snapshot()
+    assert len(before) == 1
+    # Grant proposer_b active membership in TENANT_ALPHA via T1 registry + fresh custody.
+    # Even with a valid current grant, unproven historical staging rows without an ownership receipt must fail closed.
+    harness = app.state.t1_harness
+    harness.grant(TENANT_ALPHA, app.state.t1_principals["proposer_b"], ref="c7-reassigned-grant")
+    harness.publish_checkpoint()
+    response = client.get(
+        "/api/ingestion/staging/previous-tenant-item", headers=_tenant_headers("proposer_b", TENANT_ALPHA)
+    )
+    assert snapshot() == before
+    assert response.status_code in (403, 404)
+    assert "previous-tenant-delivery" not in response.text
+    assert "proposer_a" not in response.text

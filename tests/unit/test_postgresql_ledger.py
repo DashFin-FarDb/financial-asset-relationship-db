@@ -153,7 +153,7 @@ def test_manifest_and_profile_unions_are_deterministic() -> None:
     """The committed manifest must resolve exact, timestamp-ordered component unions."""
     manifest = ledger.load_and_validate_manifest()
 
-    assert manifest.sha256 == "f24b52e7413d876899877f3c30e26f7bce6e81c8d038daf294af5b3c63b7cda8"
+    assert manifest.sha256 == "ae3339c15d59ba2726f6981e996818b106f707c76dc60035af4b153fddafe3df"
     assert len(ledger.EXPECTED_MANAGED_TABLES["graph"]) == 15
     assert ledger.EXPECTED_MANAGED_TABLES["graph"][-3:] == (
         "assertion_resource_authority",

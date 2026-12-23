@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Generator, Iterator
 from datetime import datetime, timedelta, timezone
 from typing import TypeVar
@@ -13,7 +12,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError, ProgrammingError
 
-from src.data.database import Base, create_session_factory, init_db
+from src.data.database import create_session_factory, init_db
 from src.data.db_models import RebuildJobORM
 from src.data.relationship_assertion_db_models import RelationshipProjectionPublicationORM
 from src.data.relationship_assertion_repository import (
@@ -35,6 +34,7 @@ from src.governance.relationship_assertion import (
 from src.governance.relationship_assertion_contract import load_contract_bundle
 from src.logic.relationship_projection import GovernedScope, ProjectRequest, project
 from tests.conftest import enable_sqlite_foreign_keys
+from tests.integration.test_postgres_snapshot_attestation_recovery import postgres_runtime, postgres_test_database
 
 UTC = timezone.utc
 NOW = datetime(2026, 7, 25, 15, 0, 0, tzinfo=UTC)
@@ -76,17 +76,9 @@ pytestmark = pytest.mark.integration
 _MUTATION_ERRORS = (DBAPIError, IntegrityError, OperationalError, ProgrammingError)
 
 
-def _postgres_url() -> str | None:
-    """Return a PostgreSQL URL when CI/local opt-in provides one."""
-    url = os.getenv("ASSET_GRAPH_DATABASE_URL") or os.getenv("GRAC_SCHEMA_DATABASE_URL")
-    if url and url.startswith("postgresql"):
-        return url
-    return None
-
-
 @pytest.fixture(params=["sqlite", "postgresql"])
 def projection_engine(request, tmp_path) -> Generator[Engine, None, None]:
-    """Provide SQLite always; PostgreSQL when an ephemeral URL is configured."""
+    """Exercise SQLite or the restricted runtime on the attested combined profile."""
     dialect = request.param
     if dialect == "sqlite":
         engine = create_engine(f"sqlite:///{tmp_path / 'grac_projection.db'}")
@@ -96,16 +88,11 @@ def projection_engine(request, tmp_path) -> Generator[Engine, None, None]:
         engine.dispose()
         return
 
-    pg_url = _postgres_url()
-    if not pg_url:
-        pytest.skip("PostgreSQL URL not set (ASSET_GRAPH_DATABASE_URL / GRAC_SCHEMA_DATABASE_URL)")
-    pytest.importorskip("psycopg2")
-    engine = create_engine(pg_url, future=True)
-    Base.metadata.drop_all(engine)
-    init_db(engine)
-    yield engine
-    Base.metadata.drop_all(engine)
-    engine.dispose()
+    with (
+        postgres_test_database("combined") as (target, _manifest, _operator),
+        postgres_runtime(target) as (_url, engine),
+    ):
+        yield engine
 
 
 @pytest.fixture

@@ -532,8 +532,8 @@ def _runtime_table_privileges(capabilities: tuple[str, ...]) -> dict[tuple[str, 
             privileges[(GRAPH_RUNTIME_CAPABILITY, table_name)] = frozenset({"SELECT", "INSERT"})
     if COORDINATION_RUNTIME_CAPABILITY in capabilities:
         privileges[(COORDINATION_RUNTIME_CAPABILITY, _COORDINATION_TABLE)] = frozenset(_RLS_COMMANDS)
-        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_STAGING_TABLE)] = frozenset({"SELECT", "INSERT"})
-        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_AUTHORITY_TABLE)] = frozenset({"SELECT", "INSERT"})
+        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_STAGING_TABLE)] = frozenset({"SELECT"})
+        privileges[(COORDINATION_RUNTIME_CAPABILITY, _AIRLOCK_AUTHORITY_TABLE)] = frozenset({"SELECT"})
     return privileges
 
 
@@ -967,6 +967,38 @@ def _verify_runtime_capability_grants(
             )
 
 
+def _verify_coordination_airlock_stage_function(connection: Connection) -> None:
+    """Verify the atomic SECURITY DEFINER staging helper's posture and narrow EXECUTE grants."""
+    rows = connection.execute(
+        text(
+            "SELECT proc.oid, proc.prosecdef, proc.proconfig, pg_get_userbyid(proc.proowner), "
+            "has_function_privilege('public', proc.oid, 'EXECUTE'), "
+            "has_function_privilege('fardb_runtime_auth', proc.oid, 'EXECUTE'), "
+            "has_function_privilege('fardb_runtime_graph', proc.oid, 'EXECUTE'), "
+            "has_function_privilege('fardb_runtime_coordination', proc.oid, 'EXECUTE') "
+            "FROM pg_proc AS proc "
+            "JOIN pg_namespace AS ns ON ns.oid = proc.pronamespace "
+            "WHERE ns.nspname = current_schema() "
+            "AND proc.proname = 'fardb_airlock_stage_item_v1' AND proc.pronargs = 15"
+        )
+    ).all()
+    if len(rows) != 1:
+        raise SchemaCompatibilityError("coordination airlock atomic staging function is missing or ambiguous")
+    _oid, secdef, proconfig, owner_name, pub_exec, auth_exec, graph_exec, coord_exec = rows[0]
+    if (
+        not bool(secdef)
+        or list(proconfig or ()) != ["search_path=pg_catalog"]
+        or owner_name in {"fardb_runtime_auth", "fardb_runtime_graph", "fardb_runtime_coordination"}
+        or bool(pub_exec)
+        or bool(auth_exec)
+        or bool(graph_exec)
+        or not bool(coord_exec)
+    ):
+        raise SchemaCompatibilityError(
+            "coordination airlock atomic staging function posture or grants are incompatible"
+        )
+
+
 def _verify_coordination_airlock_triggers(connection: Connection) -> None:
     """Verify exact immutability triggers and guard functions on airlock tables."""
     expected_triggers = {
@@ -1031,6 +1063,7 @@ def _verify_runtime_capability_catalog(
     )
     if COORDINATION_RUNTIME_CAPABILITY in capabilities:
         _verify_coordination_airlock_triggers(connection)
+        _verify_coordination_airlock_stage_function(connection)
 
 
 def _zero_capability_privileged_relation(connection) -> str | None:

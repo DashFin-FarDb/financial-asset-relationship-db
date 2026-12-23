@@ -136,10 +136,106 @@ $$;
 CREATE FUNCTION public.fardb_airlock_authority_guard() RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
 BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NOT EXISTS (
+            SELECT 1
+            FROM public.airlock_staging_items AS item
+            WHERE item.tenant_id = NEW.tenant_id
+              AND item.staging_id = NEW.staging_id
+              AND item.delivery_key = NEW.delivery_key
+              AND item.envelope_digest_sha256 = NEW.envelope_digest_sha256
+        ) THEN
+            RAISE EXCEPTION 'airlock_staging_authority receipt must match its staging item envelope';
+        END IF;
+        RETURN NEW;
+    END IF;
     IF TG_OP = 'DELETE' OR TG_OP = 'TRUNCATE' THEN
         RAISE EXCEPTION 'airlock_staging_authority receipts cannot be deleted';
     END IF;
     RAISE EXCEPTION 'airlock_staging_authority receipts are immutable';
+END;
+$$;
+
+CREATE FUNCTION public.fardb_airlock_stage_item_v1(
+    p_tenant_id VARCHAR(36),
+    p_staging_id VARCHAR(64),
+    p_delivery_key VARCHAR(128),
+    p_state VARCHAR(32),
+    p_envelope_digest_sha256 VARCHAR(64),
+    p_raw_packet_sha256 VARCHAR(64),
+    p_source_id VARCHAR(128),
+    p_actor_id VARCHAR(128),
+    p_payload_metadata_json TEXT,
+    p_created_at TIMESTAMP WITH TIME ZONE,
+    p_updated_at TIMESTAMP WITH TIME ZONE,
+    p_registry_principal_id VARCHAR(32),
+    p_grant_id VARCHAR(32),
+    p_custody_sequence INTEGER,
+    p_custody_digest VARCHAR(64)
+) RETURNS VOID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog AS $$
+BEGIN
+    IF p_state NOT IN ('PROPOSED', 'ESCALATED') THEN
+        RAISE EXCEPTION 'airlock_staging_items initial state must be PROPOSED or ESCALATED';
+    END IF;
+
+    INSERT INTO public.airlock_staging_items (
+        tenant_id,
+        staging_id,
+        delivery_key,
+        state,
+        envelope_digest_sha256,
+        raw_packet_sha256,
+        source_id,
+        actor_id,
+        reviewer_id,
+        decision_rationale,
+        payload_metadata_json,
+        emitted_assertion_id,
+        emitted_event_id,
+        created_at,
+        updated_at,
+        emitted_at
+    ) VALUES (
+        p_tenant_id,
+        p_staging_id,
+        p_delivery_key,
+        p_state,
+        p_envelope_digest_sha256,
+        p_raw_packet_sha256,
+        p_source_id,
+        p_actor_id,
+        NULL,
+        NULL,
+        p_payload_metadata_json,
+        NULL,
+        NULL,
+        p_created_at,
+        p_updated_at,
+        NULL
+    );
+
+    INSERT INTO public.airlock_staging_authority (
+        tenant_id,
+        staging_id,
+        delivery_key,
+        envelope_digest_sha256,
+        registry_principal_id,
+        grant_id,
+        custody_sequence,
+        custody_digest,
+        created_at
+    ) VALUES (
+        p_tenant_id,
+        p_staging_id,
+        p_delivery_key,
+        p_envelope_digest_sha256,
+        p_registry_principal_id,
+        p_grant_id,
+        p_custody_sequence,
+        p_custody_digest,
+        p_created_at
+    );
 END;
 $$;
 
@@ -152,7 +248,7 @@ CREATE TRIGGER airlock_staging_guard_truncate
     FOR EACH STATEMENT EXECUTE FUNCTION public.fardb_airlock_staging_guard();
 
 CREATE TRIGGER airlock_authority_guard_row
-    BEFORE UPDATE OR DELETE ON public.airlock_staging_authority
+    BEFORE INSERT OR UPDATE OR DELETE ON public.airlock_staging_authority
     FOR EACH ROW EXECUTE FUNCTION public.fardb_airlock_authority_guard();
 
 CREATE TRIGGER airlock_authority_guard_truncate
@@ -161,6 +257,16 @@ CREATE TRIGGER airlock_authority_guard_truncate
 
 REVOKE ALL ON FUNCTION public.fardb_airlock_staging_guard() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.fardb_airlock_authority_guard() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.fardb_airlock_stage_item_v1(
+    VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR,
+    TEXT, TIMESTAMP WITH TIME ZONE, TIMESTAMP WITH TIME ZONE,
+    VARCHAR, VARCHAR, INTEGER, VARCHAR
+) FROM PUBLIC, fardb_runtime_auth, fardb_runtime_graph, fardb_runtime_coordination;
+GRANT EXECUTE ON FUNCTION public.fardb_airlock_stage_item_v1(
+    VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR, VARCHAR,
+    TEXT, TIMESTAMP WITH TIME ZONE, TIMESTAMP WITH TIME ZONE,
+    VARCHAR, VARCHAR, INTEGER, VARCHAR
+) TO fardb_runtime_coordination;
 
 ALTER TABLE public.airlock_staging_items ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.airlock_staging_items FORCE ROW LEVEL SECURITY;
@@ -172,7 +278,7 @@ REVOKE ALL PRIVILEGES ON TABLE public.airlock_staging_items
 REVOKE ALL PRIVILEGES ON TABLE public.airlock_staging_authority
     FROM PUBLIC, fardb_runtime_auth, fardb_runtime_graph, fardb_runtime_coordination;
 
-GRANT SELECT, INSERT ON TABLE public.airlock_staging_items
+GRANT SELECT ON TABLE public.airlock_staging_items
     TO fardb_runtime_coordination;
 GRANT UPDATE (
     state,
@@ -185,19 +291,15 @@ GRANT UPDATE (
 ) ON TABLE public.airlock_staging_items
     TO fardb_runtime_coordination;
 
-GRANT SELECT, INSERT ON TABLE public.airlock_staging_authority
+GRANT SELECT ON TABLE public.airlock_staging_authority
     TO fardb_runtime_coordination;
 
 CREATE POLICY fardb_coordination_select_v1 ON public.airlock_staging_items
     FOR SELECT TO fardb_runtime_coordination USING (true);
-CREATE POLICY fardb_coordination_insert_v1 ON public.airlock_staging_items
-    FOR INSERT TO fardb_runtime_coordination WITH CHECK (true);
 CREATE POLICY fardb_coordination_update_v1 ON public.airlock_staging_items
     FOR UPDATE TO fardb_runtime_coordination USING (true) WITH CHECK (true);
 
 CREATE POLICY fardb_coordination_select_v1 ON public.airlock_staging_authority
     FOR SELECT TO fardb_runtime_coordination USING (true);
-CREATE POLICY fardb_coordination_insert_v1 ON public.airlock_staging_authority
-    FOR INSERT TO fardb_runtime_coordination WITH CHECK (true);
 
 COMMIT;

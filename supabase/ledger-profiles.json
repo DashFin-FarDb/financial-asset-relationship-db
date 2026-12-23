@@ -114,7 +114,7 @@
         {
           "timestamp": "20261222000200",
           "filename": "20261222000200_add_airlock_staging_and_authority.sql",
-          "sha256": "2cafe7885a325090a1943493663eb573d0e5731a3d0c0da301f73ca984aca046"
+          "sha256": "e90c77e76767ea34199d4fdb9b0b6590997a345ef72f19bfd4ab0dd0e146500f"
         }
       ]
     }
@@ -136,7 +136,7 @@
       "components": [
         "coordination"
       ],
-      "catalog_sha256": "ba9f0701719dcd62d1e831448f6a10e6a70c7e7bdc79f862aad3f652120f30e6"
+      "catalog_sha256": "61fde46bc046f10e2c47d62f456603a174b05bfd5a32c61a455bd276f9f86ba1"
     },
     "combined": {
       "components": [
@@ -144,7 +144,7 @@
         "graph",
         "coordination"
       ],
-      "catalog_sha256": "bd7228064ec48c7ddd77d44961fb8f7484c85bbec535e48f16fee3b8c1648f3d"
+      "catalog_sha256": "9726e7821658d13852329728656d88db41b992bfbafba281ec8e7d46e51cdc9a"
     }
   },
   "lineages": {
