@@ -63,7 +63,9 @@ def test_verify_runtime_access_catalog_counts_only_usable_login_grantees(monkeyp
 
 def test_verify_runtime_authority_rejects_unsafe_auth_capability_role(monkeypatch) -> None:
     """A falsy safe-role catalog result must reject the auth capability contract."""
-    fetch_value = MagicMock(side_effect=[True, "fardb_login_auth", 1, True, True, False, True, True, True, True])
+    fetch_value = MagicMock(
+        side_effect=[True, "fardb_login_auth", 1, True, True, False, True, True, True, True, True, True]
+    )
     monkeypatch.setattr(api_database, "DATABASE_TYPE", "postgresql")
     monkeypatch.setattr(api_database, "fetch_value", fetch_value)
 

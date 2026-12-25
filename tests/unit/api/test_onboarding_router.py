@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +14,31 @@ import api.routers.onboarding as onboarding_router_module
 from api.auth import User, get_current_active_user
 from api.routers.onboarding import router as onboarding_router
 from src.config.settings import get_settings
+from src.data.resource_authority import bind_tenant_identity_authority
 from src.data.sample_data import create_sample_database
+from src.data.tenant_identity_authority import insert_transition
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
+_TENANT_ALPHA = "tid_" + "a" * 32
+_TENANT_OTHER = "tid_" + "b" * 32
+
+
+@pytest.fixture(autouse=True)
+def _bind_onboarding_t1_custody(tmp_path: Path) -> Iterator[None]:
+    """Bind verified synthetic T1 custody authority for onboarding router unit tests."""
+    harness = T1CustodyHarness(tmp_path / "t1_onboarding")
+    with harness.engine.begin() as db:
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": _TENANT_ALPHA, "registration_ref": "alpha"})
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": _TENANT_OTHER, "registration_ref": "other"})
+    for username in ("alice_proposer", "bob_reviewer", "viewer_only"):
+        _, principal_id = harness.register_human(username)
+        harness.grant(_TENANT_ALPHA, principal_id, ref=f"grant-{username}")
+    harness.publish_checkpoint()
+    try:
+        with bind_tenant_identity_authority(harness.config()):
+            yield
+    finally:
+        harness.close()
 
 
 def _build_onboarding_client(
@@ -62,13 +88,13 @@ def test_onboarding_status_enforces_tenant_isolation_and_redacts_agc(
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "bob_reviewer")
     monkeypatch.setattr(onboarding_router_module, "get_graph", create_sample_database)
 
-    alice = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    alice = User(username="alice_proposer", roles=("analyst",), tenant_id=_TENANT_ALPHA)
     client = _build_onboarding_client(alice, tenant_isolation_enforced=True)
 
-    ok_resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    ok_resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": _TENANT_ALPHA})
     assert ok_resp.status_code == 200
     payload = ok_resp.json()
-    assert payload["tenant_id"] == "tenant_alpha"
+    assert payload["tenant_id"] == _TENANT_ALPHA
     assert payload["actor_id"] == "alice_proposer"
     assert "analyst" in payload["actor_roles"]
     assert payload["can_propose_assertions"] is True
@@ -84,7 +110,7 @@ def test_onboarding_status_enforces_tenant_isolation_and_redacts_agc(
     assert airlock["payloads_and_digests_redacted"] is True
     assert set(airlock.keys()) == {"chain_valid", "total_sequence", "payloads_and_digests_redacted"}
 
-    cross_resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_other"})
+    cross_resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": _TENANT_OTHER})
     assert cross_resp.status_code == 403
 
 
@@ -95,12 +121,12 @@ def test_domain_verification_enforces_rbac_and_handles_unknown_domains(
     monkeypatch.setenv("ANALYST_USERNAMES", "alice_proposer")
     monkeypatch.delenv("REBUILD_OPERATOR_USERNAMES", raising=False)
 
-    viewer = User(username="viewer_only", roles=("viewer",), tenant_id="tenant_alpha")
+    viewer = User(username="viewer_only", roles=("viewer",), tenant_id=_TENANT_ALPHA)
     viewer_client = _build_onboarding_client(viewer)
     denied = viewer_client.post("/api/onboarding/domains/financial/verify")
     assert denied.status_code == 403
 
-    analyst = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    analyst = User(username="alice_proposer", roles=("analyst",), tenant_id=_TENANT_ALPHA)
     analyst_client = _build_onboarding_client(analyst)
 
     fin = analyst_client.post("/api/onboarding/domains/financial/verify")
@@ -117,7 +143,7 @@ def test_preflight_proposal_endpoint_checks_caller_against_intended_acceptor(
 ) -> None:
     """POST /api/onboarding/preflight-proposal binds proposer_id to TenantContext.actor_id."""
     monkeypatch.setenv("ANALYST_USERNAMES", "alice_proposer")
-    analyst = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    analyst = User(username="alice_proposer", roles=("analyst",), tenant_id=_TENANT_ALPHA)
     client = _build_onboarding_client(analyst)
 
     valid_resp = client.post(
@@ -167,9 +193,9 @@ def test_onboarding_status_airlock_readiness_fails_closed_without_disclosure(
 
     monkeypatch.setattr(onboarding_module, "get_shared_quarantine_ledger", _broken_ledger)
 
-    alice = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    alice = User(username="alice_proposer", roles=("analyst",), tenant_id=_TENANT_ALPHA)
     client = _build_onboarding_client(alice, tenant_isolation_enforced=True)
-    resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    resp = client.get("/api/onboarding/status", headers={"X-Tenant-ID": _TENANT_ALPHA})
     assert resp.status_code == 200
     airlock = resp.json()["ingestion_airlock_readiness"]
     assert airlock == {
@@ -206,12 +232,12 @@ def test_onboarding_status_airlock_cache_and_sanitized_logging(
     monkeypatch.setattr(onboarding_module, "get_shared_quarantine_ledger", lambda _settings=None: fake_ledger)
     monkeypatch.setattr(onboarding_module, "_airlock_cache_entry", None)
 
-    alice = User(username="alice_proposer", roles=("analyst",), tenant_id="tenant_alpha")
+    alice = User(username="alice_proposer", roles=("analyst",), tenant_id=_TENANT_ALPHA)
     client = _build_onboarding_client(alice, tenant_isolation_enforced=True)
 
     # First call verifies once; second call hits cache
-    resp1 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
-    resp2 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+    resp1 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": _TENANT_ALPHA})
+    resp2 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": _TENANT_ALPHA})
     assert resp1.status_code == 200
     assert resp2.status_code == 200
     assert resp1.json()["ingestion_airlock_readiness"]["chain_valid"] is True
@@ -222,7 +248,7 @@ def test_onboarding_status_airlock_cache_and_sanitized_logging(
     fake_ledger.head_sha256 = "b" * 64
     fake_ledger.next_result = (False, 3, "mismatch /secret/spool deadbeef")
     with caplog.at_level(logging.WARNING, logger="api.routers.onboarding"):
-        resp3 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": "tenant_alpha"})
+        resp3 = client.get("/api/onboarding/status", headers={"X-Tenant-ID": _TENANT_ALPHA})
     assert resp3.status_code == 200
     assert resp3.json()["ingestion_airlock_readiness"]["chain_valid"] is False
     assert fake_ledger.verify_calls == 2

@@ -45,8 +45,10 @@ DATABASE_ID = "16384"
 
 def _certificate(tmp_path: Path) -> Path:
     """Create one non-secret test trust root path."""
+    tmp_path.chmod(0o700)
     certificate = tmp_path / "root.crt"
     certificate.write_text("test trust root\n", encoding="utf-8")
+    certificate.chmod(0o600)
     return certificate
 
 
@@ -1737,6 +1739,8 @@ def test_auth_authority_catalog_uses_retained_connection(monkeypatch) -> None:
         (True,),
         ("fardb_login_auth",),
         (1,),
+        (True,),
+        (True,),
         (True,),
         (True,),
         (True,),

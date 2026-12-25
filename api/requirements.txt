@@ -4,10 +4,11 @@
 # to keep the serverless bundle well below Vercel size limits (H-P3-04).
 
 fastapi==0.162.5
+anyio>=4.14.2,<5.0.0  # direct async worker-thread offload in api/rate_limit.py and routers; >=4.14.2 security floor
 uvicorn[standard]>=0.24.0
 pydantic==2.14.4
 h11==0.16.0
-python-multipart>=0.0.32
+python-multipart>=0.0.32,<1.0.0
 numpy>=1.26.0
 
 # Serverless / database dependencies
@@ -17,9 +18,11 @@ psycopg2-binary>=2.9.9
 sqlalchemy>=2.0.0,<2.1.0
 
 # Auth / rate-limiting dependencies
+cryptography>=46.0.0  # Direct Ed25519 custody-journal signature verification
 PyJWT>=2.13.0
 passlib[bcrypt]>=1.7.4
 slowapi==0.1.10  # Pin the tested FastAPI included-router rate-limit adapter helpers.
+limits>=3.0.0,<6.0.0  # direct rate-limit storage reconfiguration & StorageError handling in api/rate_limit.py
 redis==7.4.1  # Shared tenant admission; Python 3.10-compatible, MIT licensed.
 
 # Observability dependencies

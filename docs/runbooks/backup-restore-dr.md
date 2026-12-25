@@ -242,7 +242,7 @@ Provider notes:
 
 ### 2. Portable `pg_restore` procedure
 
-Prefer restoring into an empty target database. This keeps restore execution atomic with `--single-transaction` and avoids destructive cleanup of an existing database:
+Prefer restoring into an empty target database. This keeps restore execution atomic with `--single-transaction` and avoids destructive cleanup of an existing database. When restoring onto a fresh PostgreSQL cluster that has not yet been bootstrapped for FarDb, first provision the three cluster-level NOLOGIN capability roles (`fardb_runtime_auth`, `fardb_runtime_graph`, `fardb_runtime_coordination`) via `scripts/bootstrap_database_capability_roles.py` (which executes `scripts/bootstrap_database_capability_roles.sql`), because database-scoped `pg_dump` archives do not carry cluster-global roles:
 
 ```bash
 createdb fardb_restore_target

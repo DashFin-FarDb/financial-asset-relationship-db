@@ -320,6 +320,8 @@ def create_session_factory(engine: Engine) -> sessionmaker[Session]:
 
 def _initialize_sqlite_tables(engine: Engine) -> None:
     """Configure SQLite connections, create tables, and migrate file databases."""
+    from src.ingestion.staging_models import AirlockBase
+
     from .migrations import apply_migrations
 
     # Apply SQL migrations (e.g., adding heartbeat columns to rebuild_jobs)
@@ -335,6 +337,7 @@ def _initialize_sqlite_tables(engine: Engine) -> None:
         configure_sqlite_engine(engine)
 
     Base.metadata.create_all(engine, tables=[t for t in Base.metadata.sorted_tables if t.name != membership.NAME])
+    AirlockBase.metadata.create_all(engine)
 
     if backend == "sqlite" and url.database and not is_sqlite_memory:
         apply_migrations(url.database)

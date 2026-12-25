@@ -189,18 +189,116 @@ def _ctx(actor_id: str, role: str) -> AuthorityContext:
     )
 
 
+def _canonical_c6_tenant(tenant_id: str) -> str:
+    """Map a test tenant label onto a canonical opaque T1 tenant identifier."""
+    import hashlib
+    import re
+
+    if re.fullmatch(r"tid_[0-9a-f]{32}", tenant_id):
+        return tenant_id
+    return "tid_" + hashlib.sha256(tenant_id.encode("utf-8")).hexdigest()[:32]
+
+
+class _C6ScopedAuthorityRegistry:
+    """Thread-safe T1 registry + custody harness backing verified scopes in C6 tests."""
+
+    def __init__(self, root: Path) -> None:
+        from threading import Lock
+
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
+        self._lock = Lock()
+        self.harness = T1CustodyHarness(root / "t1_c6_pub")
+        self._tenants: set[str] = set()
+        self._principals: dict[str, str] = {}
+        self._grants: set[tuple[str, str]] = set()
+        self.harness.publish_checkpoint()
+
+    def ensure_grant(self, tenant_id: str, principal_id: str) -> str:
+        from src.data.tenant_identity_authority import insert_transition
+
+        canonical_tid = _canonical_c6_tenant(tenant_id)
+        with self._lock:
+            changed = False
+            if canonical_tid not in self._tenants:
+                with self.harness.engine.begin() as db:
+                    insert_transition(
+                        db,
+                        "tenant_identity_registry",
+                        {"tenant_id": canonical_tid, "registration_ref": f"reg-{canonical_tid}"},
+                    )
+                self._tenants.add(canonical_tid)
+                changed = True
+            if principal_id not in self._principals:
+                _, pid = self.harness.register_human(principal_id)
+                self._principals[principal_id] = pid
+                changed = True
+            if (canonical_tid, principal_id) not in self._grants:
+                self.harness.grant(
+                    canonical_tid,
+                    self._principals[principal_id],
+                    ref=f"g-{canonical_tid}-{principal_id}",
+                )
+                self._grants.add((canonical_tid, principal_id))
+                changed = True
+            if changed:
+                self.harness.publish_checkpoint()
+        return canonical_tid
+
+    def close(self) -> None:
+        self.harness.close()
+
+
+_ACTIVE_C6_REGISTRY: _C6ScopedAuthorityRegistry | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _bind_c6_scoped_authority_harness(tmp_path_factory: pytest.TempPathFactory):
+    """Bind a verified T1 registry + custody harness for all tests in this module."""
+    global _ACTIVE_C6_REGISTRY  # noqa: PLW0603
+    from src.data.resource_authority import bind_tenant_identity_authority
+
+    registry = _C6ScopedAuthorityRegistry(tmp_path_factory.mktemp("c6_scoped_authority"))
+    _ACTIVE_C6_REGISTRY = registry
+    try:
+        with bind_tenant_identity_authority(registry.harness.config()):
+            yield
+    finally:
+        _ACTIVE_C6_REGISTRY = None
+        registry.close()
+
+
 def _shared_scope(principal_id: str, tag: str = "test") -> ResourceAuthorityScope:
-    """Build a platform-shared scope."""
-    return ResourceAuthorityScope.for_platform_shared(
+    """Build a verified platform-shared scope."""
+    from src.data.resource_authority import authorize_human_principal, mint_platform_shared_authority_scope
+
+    assert _ACTIVE_C6_REGISTRY is not None
+    shared_tid = _ACTIVE_C6_REGISTRY.ensure_grant("tid_" + "0" * 32, principal_id)
+    verified = authorize_human_principal(
+        principal_id,
+        expected_tenant_id=shared_tid,
+        config=_ACTIVE_C6_REGISTRY.harness.config(),
+    )
+    return mint_platform_shared_authority_scope(
+        verified,
         principal_id=principal_id,
         classification_source=f"test:c6:{tag}",
     )
 
 
 def _tenant_scope(tenant_id: str, principal_id: str, tag: str = "test") -> ResourceAuthorityScope:
-    """Build a tenant-private scope."""
-    return ResourceAuthorityScope.for_tenant(
-        tenant_id=tenant_id,
+    """Build a verified tenant-private scope."""
+    from src.data.resource_authority import authorize_human_principal, mint_tenant_authority_scope
+
+    assert _ACTIVE_C6_REGISTRY is not None
+    canonical_tid = _ACTIVE_C6_REGISTRY.ensure_grant(tenant_id, principal_id)
+    verified = authorize_human_principal(
+        principal_id,
+        expected_tenant_id=canonical_tid,
+        config=_ACTIVE_C6_REGISTRY.harness.config(),
+    )
+    return mint_tenant_authority_scope(
+        verified,
         principal_id=principal_id,
         classification_source=f"test:c6:{tag}",
     )

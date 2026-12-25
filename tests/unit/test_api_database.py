@@ -464,14 +464,14 @@ class TestSchemaInitialization:
             verify_runtime_access_catalog()
 
         mock_execute.assert_not_called()
-        assert mock_fetch_value.call_count == 5
+        assert mock_fetch_value.call_count == 7
         assert "WITH RECURSIVE role_membership" in mock_fetch_value.call_args_list[0].args[0]
 
-    @pytest.mark.parametrize("failing_index", range(5))
+    @pytest.mark.parametrize("failing_index", range(7))
     @patch.object(database, "DATABASE_TYPE", "postgresql")
     def test_verify_runtime_access_catalog_rejects_each_failed_check(self, failing_index):
         """Each independent catalog check must fail closed."""
-        results = [True] * 5
+        results = [True] * 7
         results[failing_index] = False
 
         with (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,10 +19,70 @@ from api.routers import assertions as assertions_router
 from api.services import relationship_index as relationship_index_service
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url, init_db
+from src.data.resource_authority import (
+    ResourceAuthorityScope,
+    authorize_human_principal,
+    bind_tenant_identity_authority,
+    mint_tenant_authority_scope,
+)
+from src.data.tenant_identity_authority import insert_transition
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
 UTC = timezone.utc
-TEST_TENANT_ID = "tenant-test"
+TEST_TENANT_ID = "tid_" + "e" * 32
+TENANT_ALPHA = "tid_" + "a" * 32
+TENANT_BETA = "tid_" + "b" * 32
+TENANT_GAMMA = "tid_" + "c" * 32
 TEST_TENANT_BINDINGS = f"admin:{TEST_TENANT_ID},proposer_a:{TEST_TENANT_ID},proposer_b:{TEST_TENANT_ID}"
+_ACTIVE_HARNESS: T1CustodyHarness | None = None
+
+
+@contextmanager
+def _bind_synthetic_tenants(
+    tmp_path: Path, grants: dict[str, str], *, name: str = "t1_custom"
+) -> Iterator[T1CustodyHarness]:
+    """Bind a verified T1 synthetic custody authority for explicit username -> tenant_id grants."""
+    global _ACTIVE_HARNESS
+    harness = T1CustodyHarness(tmp_path / name)
+    previous = _ACTIVE_HARNESS
+    try:
+        with harness.engine.begin() as db:
+            for tenant_id in sorted(set(grants.values())):
+                insert_transition(
+                    db,
+                    "tenant_identity_registry",
+                    {"tenant_id": tenant_id, "registration_ref": f"reg-{tenant_id[-6:]}"},
+                )
+        for username, tenant_id in grants.items():
+            _, principal_id = harness.register_human(username)
+            harness.grant(tenant_id, principal_id, ref=f"grant-{username}-{tenant_id[-6:]}")
+        harness.publish_checkpoint()
+        _ACTIVE_HARNESS = harness
+        with bind_tenant_identity_authority(harness.config()):
+            yield harness
+    finally:
+        _ACTIVE_HARNESS = previous
+        harness.close()
+
+
+def _mint_tenant_scope(
+    *,
+    tenant_id: str,
+    principal_id: str,
+    classification_source: str,
+) -> ResourceAuthorityScope:
+    """Mint a verified tenant-private ResourceAuthorityScope through the active T1 custody harness."""
+    assert _ACTIVE_HARNESS is not None, "T1 custody harness is not bound"
+    verified = authorize_human_principal(
+        principal_id,
+        expected_tenant_id=tenant_id,
+        config=_ACTIVE_HARNESS.config(),
+    )
+    return mint_tenant_authority_scope(
+        verified,
+        principal_id=principal_id,
+        classification_source=classification_source,
+    )
 
 
 class _AssertionStoreState:
@@ -115,8 +176,8 @@ def initialize_assertion_store(tmp_path_factory: pytest.TempPathFactory) -> Iter
 
 
 @pytest.fixture(autouse=True)
-def configure_graph_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Bind focused API tests to the durable test graph database."""
+def configure_graph_persistence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[None]:
+    """Bind focused API tests to the durable test graph database and synthetic T1 custody authority."""
     relationship_index_service._load_contract_predicates.cache_clear()
     relationship_index_service.invalidate_governed_relationship_index_cache()
 
@@ -130,6 +191,7 @@ def configure_graph_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
     monkeypatch.setenv("TENANT_USER_BINDINGS", TEST_TENANT_BINDINGS)
+    monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a,proposer_b")
     get_settings.cache_clear()
     monkeypatch.setattr(
         assertions_router,
@@ -141,6 +203,13 @@ def configure_graph_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
         "get_graph_lifecycle_settings",
         lambda: settings,
     )
+
+    with _bind_synthetic_tenants(
+        tmp_path,
+        {"admin": TEST_TENANT_ID, "proposer_a": TEST_TENANT_ID, "proposer_b": TEST_TENANT_ID},
+        name="t1_assertion_auth",
+    ):
+        yield
 
 
 @pytest.fixture

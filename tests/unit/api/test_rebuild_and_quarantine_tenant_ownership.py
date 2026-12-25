@@ -22,6 +22,12 @@ from src.data.database import create_session_factory, init_db
 from src.data.db_models import RebuildJobStatus
 from src.data.migrations import apply_migrations
 from src.data.repository import AssetGraphRepository, session_scope
+from src.data.resource_authority import (
+    authorize_human_principal,
+    bind_tenant_identity_authority,
+    mint_tenant_authority_scope,
+)
+from src.data.tenant_identity_authority import insert_transition
 from src.ingestion.entity_resolver import DeterministicEntityResolver
 from src.ingestion.pipeline import IngestionAirlockPipeline, build_proposer_authority_context
 from src.ingestion.quarantine import (
@@ -34,7 +40,8 @@ from src.ingestion.quarantine import (
 )
 from src.ingestion.security import compute_raw_sha256
 from src.logic.asset_graph import AssetRelationshipGraph
-from tests.unit.api_assertion_test_support import seed_users
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+from tests.unit.api_assertion_test_support import TENANT_ALPHA, TENANT_BETA, seed_users
 
 _ = seed_users
 
@@ -82,7 +89,7 @@ def router_db_setup(
     monkeypatch.setenv("USE_REAL_DATA_FETCHER", "false")
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("ASSET_GRAPH_DATABASE_URL", db_url)
-    monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin")
+    monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin,proposer_b")
     monkeypatch.setenv("TENANT_ISOLATION_ENFORCED", "true")
     get_settings.cache_clear()
     clear_graph_lifecycle_settings_cache()
@@ -97,8 +104,21 @@ def router_db_setup(
         lambda *_args, **_kwargs: (AssetRelationshipGraph(), "cache"),
     )
 
-    with TestClient(app) as client:
-        yield client, session_factory
+    harness = T1CustodyHarness(tmp_path / "t1_rebuild_router")
+    with harness.engine.begin() as db:
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TENANT_ALPHA, "registration_ref": "alpha"})
+        insert_transition(db, "tenant_identity_registry", {"tenant_id": TENANT_BETA, "registration_ref": "beta"})
+    _, p_admin = harness.register_human("admin")
+    _, p_beta = harness.register_human("proposer_b")
+    harness.grant(TENANT_ALPHA, p_admin, ref="grant-admin-alpha")
+    harness.grant(TENANT_BETA, p_beta, ref="grant-proposer_b-beta")
+    harness.publish_checkpoint()
+
+    try:
+        with bind_tenant_identity_authority(harness.config()), TestClient(app) as client:
+            yield client, session_factory
+    finally:
+        harness.close()
 
     graph_admin.shutdown_rebuild_executor_sync()
     if graph_admin._REBUILD_RUNTIME.is_busy():  # pylint: disable=protected-access
@@ -223,8 +243,8 @@ def _seed_tenant_jobs(session_factory: Callable[[], object]) -> tuple[str, str]:
     """Seed one pending rebuild job for tenant-alpha and one for tenant-beta."""
     with session_scope(session_factory) as session:
         repo = AssetGraphRepository(session)
-        alpha_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id="tenant-alpha")
-        beta_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id="tenant-beta")
+        alpha_pending_id = repo.create_rebuild_job(requested_by="admin", tenant_id=TENANT_ALPHA)
+        beta_pending_id = repo.create_rebuild_job(requested_by="proposer_b", tenant_id=TENANT_BETA)
     return alpha_pending_id, beta_pending_id
 
 
@@ -241,19 +261,19 @@ class TestRebuildJobRouterTenantOwnership:
 
         rebuild_resp = client.post(
             "/api/graph/rebuild",
-            headers=_tenant_headers("admin", "tenant-alpha"),
+            headers=_tenant_headers("admin", TENANT_ALPHA),
         )
         assert rebuild_resp.status_code == 200
 
         with session_scope(session_factory) as session:
-            alpha_jobs = AssetGraphRepository(session).list_rebuild_jobs(tenant_id="tenant-alpha")
+            alpha_jobs = AssetGraphRepository(session).list_rebuild_jobs(tenant_id=TENANT_ALPHA)
             assert len(alpha_jobs) == 1
             alpha_completed_job_id = alpha_jobs[0].job_id
-            assert alpha_jobs[0].tenant_id == "tenant-alpha"
+            assert alpha_jobs[0].tenant_id == TENANT_ALPHA
 
         ok_status = client.get(
             f"/api/graph/rebuild/jobs/{alpha_completed_job_id}",
-            headers=_tenant_headers("admin", "tenant-alpha"),
+            headers=_tenant_headers("admin", TENANT_ALPHA),
         )
         assert ok_status.status_code == 200
         assert ok_status.json()["job_id"] == alpha_completed_job_id
@@ -261,7 +281,7 @@ class TestRebuildJobRouterTenantOwnership:
         before = AUTH_ACCESS_DENIED_TOTAL.labels(required_role="tenant_boundary")._value.get()
         cross_status = client.get(
             f"/api/graph/rebuild/jobs/{alpha_completed_job_id}",
-            headers=_tenant_headers("admin", "tenant-beta"),
+            headers=_tenant_headers("proposer_b", TENANT_BETA),
         )
         after = AUTH_ACCESS_DENIED_TOTAL.labels(required_role="tenant_boundary")._value.get()
         assert cross_status.status_code == 403
@@ -278,7 +298,7 @@ class TestRebuildJobRouterTenantOwnership:
 
         cross_cancel = client.post(
             f"/api/graph/rebuild/jobs/{alpha_pending_id}/cancel",
-            headers=_tenant_headers("admin", "tenant-beta"),
+            headers=_tenant_headers("proposer_b", TENANT_BETA),
         )
         assert cross_cancel.status_code == 403
         with session_scope(session_factory) as session:
@@ -288,7 +308,7 @@ class TestRebuildJobRouterTenantOwnership:
 
         ok_cancel = client.post(
             f"/api/graph/rebuild/jobs/{alpha_pending_id}/cancel",
-            headers=_tenant_headers("admin", "tenant-alpha"),
+            headers=_tenant_headers("admin", TENANT_ALPHA),
         )
         assert ok_cancel.status_code == 200
 
@@ -302,7 +322,7 @@ class TestRebuildJobRouterTenantOwnership:
 
         alpha_list = client.get(
             "/api/graph/rebuild/jobs",
-            headers=_tenant_headers("admin", "tenant-alpha"),
+            headers=_tenant_headers("admin", TENANT_ALPHA),
         )
         assert alpha_list.status_code == 200
         alpha_payload = alpha_list.json()
@@ -312,7 +332,7 @@ class TestRebuildJobRouterTenantOwnership:
 
         beta_list = client.get(
             "/api/graph/rebuild/jobs",
-            headers=_tenant_headers("admin", "tenant-beta"),
+            headers=_tenant_headers("proposer_b", TENANT_BETA),
         )
         assert beta_list.status_code == 200
         beta_payload = beta_list.json()
@@ -443,21 +463,23 @@ class TestQuarantineLedgerTenantOwnership:
         alpha_pipeline = IngestionAirlockPipeline(
             entity_resolver=resolver,
             quarantine_ledger=shared_ledger,
-            tenant_id="tenant-alpha",
+            tenant_id=TENANT_ALPHA,
         )
         beta_pipeline = IngestionAirlockPipeline(
             entity_resolver=resolver,
             quarantine_ledger=shared_ledger,
-            tenant_id="tenant-beta",
+            tenant_id=TENANT_BETA,
         )
-        alpha_scope = ResourceAuthorityScope.for_tenant(
-            tenant_id="tenant-alpha",
+        v_alpha = authorize_human_principal("admin", expected_tenant_id=TENANT_ALPHA)
+        v_beta = authorize_human_principal("proposer_b", expected_tenant_id=TENANT_BETA)
+        alpha_scope = mint_tenant_authority_scope(
+            v_alpha,
             principal_id="admin",
             classification_source="test:quarantine:alpha",
         )
-        beta_scope = ResourceAuthorityScope.for_tenant(
-            tenant_id="tenant-beta",
-            principal_id="admin",
+        beta_scope = mint_tenant_authority_scope(
+            v_beta,
+            principal_id="proposer_b",
             classification_source="test:quarantine:beta",
         )
 
@@ -474,7 +496,7 @@ class TestQuarantineLedgerTenantOwnership:
                 b"also-not-json",
                 source_id="feed_beta",
                 transport="rest_batch",
-                proposer_ctx=proposer_ctx,
+                proposer_ctx=build_proposer_authority_context("proposer_b"),
                 session=db_session,
                 authority_scope=beta_scope,
             )
@@ -483,26 +505,24 @@ class TestQuarantineLedgerTenantOwnership:
 
         monkeypatch.setattr(ingestion, "get_shared_quarantine_ledger", lambda _settings: shared_ledger)
 
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "admin:tenant-alpha")
         alpha_resp = client.get(
             "/api/ingestion/quarantine",
-            headers=_tenant_headers("admin", "tenant-alpha"),
+            headers=_tenant_headers("admin", TENANT_ALPHA),
         )
         assert alpha_resp.status_code == 200
         assert alpha_resp.headers.get("cache-control") == "no-store"
         assert [r["receipt_id"] for r in alpha_resp.json()["receipts"]] == [alpha_outcome.quarantine_receipt_id]
 
-        # Stale/mismatched server binding must fail closed (403) on quarantine inspection.
+        # Stale/mismatched tenant grant must fail closed (403) on quarantine inspection.
         stale_resp = client.get(
             "/api/ingestion/quarantine",
-            headers=_tenant_headers("admin", "tenant-beta"),
+            headers=_tenant_headers("admin", TENANT_BETA),
         )
         assert stale_resp.status_code == 403
 
-        monkeypatch.setenv("TENANT_USER_BINDINGS", "admin:tenant-beta")
         beta_resp = client.get(
             "/api/ingestion/quarantine",
-            headers=_tenant_headers("admin", "tenant-beta"),
+            headers=_tenant_headers("proposer_b", TENANT_BETA),
         )
         assert beta_resp.status_code == 200
         assert [r["receipt_id"] for r in beta_resp.json()["receipts"]] == [beta_outcome.quarantine_receipt_id]

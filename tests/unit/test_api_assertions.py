@@ -4,6 +4,14 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+
+# Autouse fixtures are imported directly (rather than via `pytest_plugins`) so
+# their autouse behavior stays scoped to this module instead of leaking into
+# every test in the session (`pytest_plugins` registers fixtures
+# session-wide even when declared in a test module). The `client` fixture is
+# redeclared locally instead of imported, since importing it would collide
+# with the `client` parameter name used throughout this module's tests.
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -21,14 +29,12 @@ from src.data.resource_authority_db_models import RESOURCE_AUTHORITY_TABLE_NAMES
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext
 
-# Autouse fixtures are imported directly (rather than via `pytest_plugins`) so
-# their autouse behavior stays scoped to this module instead of leaking into
-# every test in the session (`pytest_plugins` registers fixtures
-# session-wide even when declared in a test module). The `client` fixture is
-# redeclared locally instead of imported, since importing it would collide
-# with the `client` parameter name used throughout this module's tests.
 from .api_assertion_test_support import (
+    TENANT_ALPHA,
+    TENANT_BETA,
+    TENANT_GAMMA,
     _assert_error_response,
+    _bind_synthetic_tenants,
     _decision_payload,
     _headers,
     _proposal_payload,
@@ -782,117 +788,119 @@ def test_command_binding_rejects_missing_stale_duplicate_reserved_and_incomplete
 def test_platform_shared_commands_and_dual_principal_supersession_across_tenants(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Shared commands require PLATFORM_GOVERNANCE_USERNAMES + explicit intent + RBAC + no X-Tenant-ID."""
-    monkeypatch.setenv(
-        "TENANT_USER_BINDINGS",
-        "proposer_a:tenant-alpha,admin:tenant-beta,proposer_b:tenant-gamma",
-    )
     monkeypatch.setenv("REBUILD_OPERATOR_USERNAMES", "admin")
     monkeypatch.setenv("ANALYST_USERNAMES", "proposer_a")
     monkeypatch.setenv("STRICT_ASSERTION_PROPOSER_RBAC", "true")
     monkeypatch.delenv("PLATFORM_GOVERNANCE_USERNAMES", raising=False)
     get_settings.cache_clear()
 
-    proposer_a_tok = _token("proposer_a", tenant_id="tenant-alpha")
-    admin_tok = _token("admin", tenant_id="tenant-beta")
-    proposer_b_tok = _token("proposer_b", tenant_id="tenant-gamma")
+    proposer_a_tok = _token("proposer_a", tenant_id=TENANT_ALPHA)
+    admin_tok = _token("admin", tenant_id=TENANT_BETA)
+    proposer_b_tok = _token("proposer_b", tenant_id=TENANT_GAMMA)
 
     pred_id = str(uuid4())
     succ_id = str(uuid4())
     shared_proposal = {**_proposal_payload(pred_id), "resource_class": "shared"}
 
-    # Without PLATFORM_GOVERNANCE_USERNAMES, even admin/analyst fails closed on shared intent.
-    assert client.post("/api/assertions", json=shared_proposal, headers=_headers(proposer_a_tok)).status_code == 403
-    assert client.post("/api/assertions", json=shared_proposal, headers=_headers(admin_tok)).status_code == 403
+    with _bind_synthetic_tenants(
+        tmp_path,
+        {"proposer_a": TENANT_ALPHA, "admin": TENANT_BETA, "proposer_b": TENANT_GAMMA},
+        name="t1_shared_cmd",
+    ):
+        # Without PLATFORM_GOVERNANCE_USERNAMES, even admin/analyst fails closed on shared intent.
+        assert client.post("/api/assertions", json=shared_proposal, headers=_headers(proposer_a_tok)).status_code == 403
+        assert client.post("/api/assertions", json=shared_proposal, headers=_headers(admin_tok)).status_code == 403
 
-    # Enable separate platform governance for proposer_a (tenant-alpha) and admin (tenant-beta).
-    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "proposer_a,admin")
-    get_settings.cache_clear()
+        # Enable separate platform governance for proposer_a (tenant-alpha) and admin (tenant-beta).
+        monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "proposer_a,admin")
+        get_settings.cache_clear()
 
-    # X-Tenant-ID header is forbidden on shared commands.
-    with_tenant_hdr = {**_headers(proposer_a_tok), "X-Tenant-ID": "tenant-alpha"}
-    assert client.post("/api/assertions", json=shared_proposal, headers=with_tenant_hdr).status_code == 403
+        # X-Tenant-ID header is forbidden on shared commands.
+        with_tenant_hdr = {**_headers(proposer_a_tok), "X-Tenant-ID": TENANT_ALPHA}
+        assert client.post("/api/assertions", json=shared_proposal, headers=with_tenant_hdr).status_code == 403
 
-    # Valid shared proposal commits with ("shared", None) and per-command provenance UUID (ignoring client corr header).
-    created = client.post(
-        "/api/assertions",
-        json=shared_proposal,
-        headers={**_headers(proposer_a_tok), "X-Correlation-ID": "untrusted-client-header"},
-    )
-    assert created.status_code == 200
-    with assertions_router._assertion_repository_session() as session:
-        binding = session.get(AssertionResourceAuthorityORM, pred_id)
-        assert binding is not None
-        assert (binding.resource_class, binding.owner_tenant_id, binding.classified_by) == (
-            "shared",
-            None,
-            "proposer_a",
+        # Valid shared proposal commits with ("shared", None) and per-command provenance UUID (ignoring client corr header).
+        created = client.post(
+            "/api/assertions",
+            json=shared_proposal,
+            headers={**_headers(proposer_a_tok), "X-Correlation-ID": "untrusted-client-header"},
         )
-        assert binding.classification_source.startswith("api:assertions:propose:")
-        assert "untrusted-client-header" not in binding.classification_source
+        assert created.status_code == 200
+        with assertions_router._assertion_repository_session() as session:
+            binding = session.get(AssertionResourceAuthorityORM, pred_id)
+            assert binding is not None
+            assert (binding.resource_class, binding.owner_tenant_id, binding.classified_by) == (
+                "shared",
+                None,
+                "proposer_a",
+            )
+            assert binding.classification_source.startswith("api:assertions:propose:")
+            assert "untrusted-client-header" not in binding.classification_source
 
-    # Shared acceptance by admin (enrolled in tenant-beta, also in PLATFORM_GOVERNANCE_USERNAMES).
-    accepted = client.post(
-        f"/api/assertions/{pred_id}/decisions",
-        json={**_decision_payload("Accepted", 1, "Platform accept"), "resource_class": "shared"},
-        headers=_headers(admin_tok),
-    )
-    assert accepted.status_code == 200
+        # Shared acceptance by admin (enrolled in tenant-beta, also in PLATFORM_GOVERNANCE_USERNAMES).
+        accepted = client.post(
+            f"/api/assertions/{pred_id}/decisions",
+            json={**_decision_payload("Accepted", 1, "Platform accept"), "resource_class": "shared"},
+            headers=_headers(admin_tok),
+        )
+        assert accepted.status_code == 200
 
-    # Nested successor_proposal.resource_class is explicitly forbidden (422).
-    nested_class_payload = {
-        "expected_sequence": 2,
-        "rationale": "Nested class rejected",
-        "accept_rationale": "Accept",
-        "resource_class": "shared",
-        "successor_proposal": {**_proposal_payload(succ_id), "resource_class": "tenant_private"},
-    }
-    assert (
-        client.post(
-            f"/api/assertions/{pred_id}/supersessions",
-            json=nested_class_payload,
-            headers=_supersession_headers(admin_tok, proposer_a_tok),
-        ).status_code
-        == 422
-    )
+        # Nested successor_proposal.resource_class is explicitly forbidden (422).
+        nested_class_payload = {
+            "expected_sequence": 2,
+            "rationale": "Nested class rejected",
+            "accept_rationale": "Accept",
+            "resource_class": "shared",
+            "successor_proposal": {**_proposal_payload(succ_id), "resource_class": "tenant_private"},
+        }
+        assert (
+            client.post(
+                f"/api/assertions/{pred_id}/supersessions",
+                json=nested_class_payload,
+                headers=_supersession_headers(admin_tok, proposer_a_tok),
+            ).status_code
+            == 422
+        )
 
-    # Secondary proposer RBAC enforced independently: grant proposer_b platform governance so only proposer RBAC denies.
-    monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "proposer_a,admin,proposer_b")
-    get_settings.cache_clear()
-    valid_shared_supersede = {
-        "expected_sequence": 2,
-        "rationale": "Platform supersede",
-        "accept_rationale": "Platform accept successor",
-        "resource_class": "shared",
-        "successor_proposal": _proposal_payload(succ_id),
-    }
-    assert (
-        client.post(
+        # Secondary proposer RBAC enforced independently: grant proposer_b platform governance so only proposer RBAC denies.
+        monkeypatch.setenv("PLATFORM_GOVERNANCE_USERNAMES", "proposer_a,admin,proposer_b")
+        get_settings.cache_clear()
+        valid_shared_supersede = {
+            "expected_sequence": 2,
+            "rationale": "Platform supersede",
+            "accept_rationale": "Platform accept successor",
+            "resource_class": "shared",
+            "successor_proposal": _proposal_payload(succ_id),
+        }
+        assert (
+            client.post(
+                f"/api/assertions/{pred_id}/supersessions",
+                json=valid_shared_supersede,
+                headers=_supersession_headers(admin_tok, proposer_b_tok),
+            ).status_code
+            == 403
+        )
+
+        # Dual-principal shared supersession succeeds across unrelated tenant enrollments (alpha + beta) and inherits shared!
+        superseded = client.post(
             f"/api/assertions/{pred_id}/supersessions",
             json=valid_shared_supersede,
-            headers=_supersession_headers(admin_tok, proposer_b_tok),
-        ).status_code
-        == 403
-    )
-
-    # Dual-principal shared supersession succeeds across unrelated tenant enrollments (alpha + beta) and inherits shared!
-    superseded = client.post(
-        f"/api/assertions/{pred_id}/supersessions",
-        json=valid_shared_supersede,
-        headers=_supersession_headers(admin_tok, proposer_a_tok),
-    )
-    assert superseded.status_code == 200
-    assert superseded.json()["state"] == "Superseded"
-    with assertions_router._assertion_repository_session() as session:
-        succ_binding = session.get(AssertionResourceAuthorityORM, succ_id)
-        assert succ_binding is not None
-        assert (succ_binding.resource_class, succ_binding.owner_tenant_id, succ_binding.classified_by) == (
-            "shared",
-            None,
-            "proposer_a",
+            headers=_supersession_headers(admin_tok, proposer_a_tok),
         )
-        assert succ_binding.classification_source.startswith("api:assertions:supersede:")
+        assert superseded.status_code == 200
+        assert superseded.json()["state"] == "Superseded"
+        with assertions_router._assertion_repository_session() as session:
+            succ_binding = session.get(AssertionResourceAuthorityORM, succ_id)
+            assert succ_binding is not None
+            assert (succ_binding.resource_class, succ_binding.owner_tenant_id, succ_binding.classified_by) == (
+                "shared",
+                None,
+                "proposer_a",
+            )
+            assert succ_binding.classification_source.startswith("api:assertions:supersede:")
     get_settings.cache_clear()
 
 
