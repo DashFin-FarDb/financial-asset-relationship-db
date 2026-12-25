@@ -61,8 +61,13 @@ def test_hardening_tier_cumulative_gates_and_soft_rehearsal_cannot_approve_stric
     assert 'if [ "$readiness_status" != "passed" ]; then' in assert_run
     assert 'if [ "$docs_status" != "passed" ]; then' in assert_run
     assert 'if [ "$db_authz_status" != "passed" ]; then' in assert_run
-    assert 'if [ "$HARDENING_TIER" = "P1" ] || [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then' in assert_run
-    assert 'if [ "$hardening_tier_status" != "passed" ] || [ "$gate_hardening_outcome" != "success" ]; then' in assert_run
+    assert (
+        'if [ "$HARDENING_TIER" = "P1" ] || [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then'
+        in assert_run
+    )
+    assert (
+        'if [ "$hardening_tier_status" != "passed" ] || [ "$gate_hardening_outcome" != "success" ]; then' in assert_run
+    )
 
     # Soft rehearsal (hardening_tier=none) is explicitly marked non-eligible for strict approval
     placeholder_step = next(s for s in hosted_steps if s.get("name") == "Prepare Verified Artifact Placeholders")

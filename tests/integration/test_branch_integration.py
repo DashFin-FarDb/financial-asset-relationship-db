@@ -381,9 +381,9 @@ class TestBranchCoherence:
                 for step in job.get("steps", []):
                     run_cmd = step.get("run", "")
                     if wf_file.name in controller_workflows:
-                        assert ".github/" not in run_cmd, (
-                            f"{wf_file} controller step must not reference .github/ in run"
-                        )
+                        assert (
+                            ".github/" not in run_cmd
+                        ), f"{wf_file} controller step must not reference .github/ in run"
                         if "scripts/" in run_cmd:
                             assert any(
                                 script in run_cmd for script in allowed_controller_scripts
@@ -393,9 +393,9 @@ class TestBranchCoherence:
                         external_refs += 1
 
             max_refs = 4 if wf_file.name in controller_workflows else 2
-            assert external_refs <= max_refs, (
-                f"{wf_file} has {external_refs} external file references (should be <={max_refs})"
-            )
+            assert (
+                external_refs <= max_refs
+            ), f"{wf_file} has {external_refs} external file references (should be <={max_refs})"
 
 
 class TestBranchQuality:

@@ -505,7 +505,7 @@ def test_verify_staging_promotion_rejects_duplicate_identity_and_unsupported_ver
     assert exc_info.value.code == 1
 
     # Malformed truncated JSON persistence block fails closed
-    malformed = "```json\n{\"graph_persistence_configured\": true, \"graph\": {\"startup_source\":\n```\ndurable preview\n"
+    malformed = '```json\n{"graph_persistence_configured": true, "graph": {"startup_source":\n```\ndurable preview\n'
     missing_json: list[str] = []
     _check_persistence_proof(malformed, missing_json)
     assert any("Complete durable graph proof" in item for item in missing_json)

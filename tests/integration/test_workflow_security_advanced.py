@@ -238,11 +238,7 @@ class TestWorkflowSecretHandling:
                 # Detect actual interpolation of the secret value ($SECRET, ${SECRET}, ${{ secrets.SECRET }}),
                 # ignoring GitHub Actions ::add-mask:: directives and static error strings naming the variable.
                 secret_value_expr = (
-                    r"(?:\$\{?"
-                    + re.escape(secret_ref)
-                    + r"\b|\$\{\{\s*secrets\."
-                    + re.escape(secret_ref)
-                    + r"\s*\}\})"
+                    r"(?:\$\{?" + re.escape(secret_ref) + r"\b|\$\{\{\s*secrets\." + re.escape(secret_ref) + r"\s*\}\})"
                 )
                 for line_no, line in enumerate(lines, 1):
                     if secret_ref in line and "::add-mask::" not in line:

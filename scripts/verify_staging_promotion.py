@@ -659,9 +659,7 @@ def _check_sha_marker(
     elif _FULL_GIT_SHA_PATTERN.fullmatch(actual_val) is None:
         missing.append(f"Target identity: {label} must be a full 40-character hex Git SHA")
     elif expected_val is not None and actual_val.lower() != expected_val.strip().lower():
-        missing.append(
-            f"Target identity: {label} {actual_val} does not match expected {label} {expected_val.strip()}"
-        )
+        missing.append(f"Target identity: {label} {actual_val} does not match expected {label} {expected_val.strip()}")
 
 
 def _check_artifact_digest(

@@ -145,9 +145,7 @@ def verify_protected_target_url(
     if caller_url is not None and caller_url.strip():
         canonical_caller = normalize_canonical_origin(caller_url, require_https=require_https)
         if canonical_caller is None or canonical_caller != canonical_secret:
-            raise TrustBoundaryError(
-                "Caller-supplied base_url does not match the protected Environment target origin"
-            )
+            raise TrustBoundaryError("Caller-supplied base_url does not match the protected Environment target origin")
 
     return canonical_secret
 
@@ -295,9 +293,7 @@ def verify_qualification_manifest(
     if actual_tier != expected_hardening_tier:
         raise TrustBoundaryError("Manifest hardening_tier mismatch")
 
-    declared_digest = validate_sha256_digest(
-        str(manifest.get("manifest_digest", "")), label="manifest.manifest_digest"
-    )
+    declared_digest = validate_sha256_digest(str(manifest.get("manifest_digest", "")), label="manifest.manifest_digest")
     computed_digest = compute_manifest_digest(manifest)
     if declared_digest != computed_digest or declared_digest != norm_exp_digest:
         raise TrustBoundaryError("Manifest artifact digest mismatch or tampering detected")

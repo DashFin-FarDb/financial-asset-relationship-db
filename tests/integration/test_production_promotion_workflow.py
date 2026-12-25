@@ -147,9 +147,7 @@ def test_production_promotion_limits_external_script_steps(
 ) -> None:
     """Branch coherence: only the three pinned controller verification scripts may be invoked."""
     promo_steps = production_promotion_workflow["jobs"]["promotion-gate"]["steps"]
-    checkout_step = next(
-        step for step in promo_steps if str(step.get("uses", "")).startswith("actions/checkout@")
-    )
+    checkout_step = next(step for step in promo_steps if str(step.get("uses", "")).startswith("actions/checkout@"))
     assert checkout_step.get("with", {}).get("ref") == "${{ needs.require-main.outputs.promotion_controller_sha }}"
     external_steps = [step for step in promo_steps if _step_references_external_path(step)]
     # Exactly three trusted controller scripts: verify_staging_promotion, check_database_authorization, check_hosted_readiness.

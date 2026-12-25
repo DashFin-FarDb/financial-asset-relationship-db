@@ -230,9 +230,7 @@ class TestHostedReadinessWorkflowEnvironment:
         """
         job = hosted_readiness_workflow["jobs"]["hosted-readiness"]
         assert "env" not in job, "The 'hosted-readiness' job must not expose secrets in job-wide 'env'"
-        run_step = next(
-            s for s in job["steps"] if "Run hosted readiness smoke check" in s.get("name", "")
-        )
+        run_step = next(s for s in job["steps"] if "Run hosted readiness smoke check" in s.get("name", ""))
         env = run_step.get("env", {})
         assert "HOSTED_READINESS_BASE_URL" in env, "Run step must define HOSTED_READINESS_BASE_URL env var"
         assert "HOSTED_READINESS_TIMEOUT" in env, "Run step must define HOSTED_READINESS_TIMEOUT env var"
@@ -252,9 +250,7 @@ class TestHostedReadinessWorkflowEnvironment:
 
         trusted_job = jobs["hosted-readiness"]
         assert trusted_job["needs"] == "validate-trusted-controller"
-        run_step = next(
-            s for s in trusted_job["steps"] if "Run hosted readiness smoke check" in s.get("name", "")
-        )
+        run_step = next(s for s in trusted_job["steps"] if "Run hosted readiness smoke check" in s.get("name", ""))
         assert run_step["env"]["HOSTED_READINESS_BASE_URL"] == "${{ secrets.HOSTED_READINESS_BASE_URL }}"
 
     def test_timeout_comes_from_input(self, hosted_readiness_workflow):

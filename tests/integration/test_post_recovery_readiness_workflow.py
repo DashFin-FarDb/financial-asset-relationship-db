@@ -108,9 +108,7 @@ def test_post_recovery_prevents_caller_url_override_and_isolates_scratch_rehears
 
     # Scratch upload uses distinct non-qualifying artifact name and metadata
     scratch_upload = next(
-        step
-        for step in scratch_job["steps"]
-        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        step for step in scratch_job["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@")
     )
     assert scratch_upload["with"]["name"] == "${{ inputs.recovery_context }}-scratch-rehearsal"
     scratch_meta_step = next(
