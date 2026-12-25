@@ -14,6 +14,11 @@ pytestmark = pytest.mark.unit
 
 _VALID_SHA = "a" * 40
 _OTHER_SHA = "b" * 40
+_CONTROLLER_SHA = "c" * 40
+_RECORD_SHA = "d" * 40
+_OTHER_RECORD_SHA = "e" * 40
+_VALID_DIGEST = "sha256:" + "1" * 64
+_OTHER_DIGEST = "sha256:" + "2" * 64
 
 
 def _build_evidence(
@@ -24,6 +29,7 @@ def _build_evidence(
     run_url: str = "https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/12345678",
     proof_extra: dict[str, str] | None = None,
 ) -> str:
+    """Build a baseline promotion evidence Markdown fixture with configurable target identity fields."""
     proof: dict[str, object] = {
         "graph_persistence_configured": True,
         "graph": {
@@ -69,23 +75,28 @@ def test_target_identity_matches_exact_commit_env_url_and_repo(tmp_path: Path) -
         _build_evidence(
             proof_extra={
                 "commit_sha": _VALID_SHA,
+                "controller_sha": _CONTROLLER_SHA,
+                "hosted_bundle_digest": _VALID_DIGEST,
                 "environment": "staging",
                 "base_url": "https://staging.example.test/",
             }
-        ),
+        )
+        + f"\nevidence_version: 2\ncontroller_commit_sha: {_CONTROLLER_SHA}\nhosted_bundle_digest: {_VALID_DIGEST}\n"
+        + "strict_approval_eligible: true\nall_gates_passed: true\n",
         encoding="utf-8",
     )
-    with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path):
-        with pytest.raises(SystemExit) as exc:
-            verify_staging_promotion(
-                "rc.md",
-                expected_commit=_VALID_SHA,
-                expected_environment="staging",
-                expected_base_url="https://staging.example.test:443",
-                expected_repository="DashFin-FarDb/financial-asset-relationship-db",
-                expected_run_id="12345678",
-                require_target_identity=True,
-            )
+    with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path), pytest.raises(SystemExit) as exc:
+        verify_staging_promotion(
+            "rc.md",
+            expected_commit=_VALID_SHA,
+            expected_controller_sha=_CONTROLLER_SHA,
+            expected_hosted_bundle_digest=_VALID_DIGEST,
+            expected_environment="staging",
+            expected_base_url="https://staging.example.test:443",
+            expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+            expected_run_id="12345678",
+            require_target_identity=True,
+        )
     assert exc.value.code == 0
 
 
@@ -93,13 +104,15 @@ def test_require_target_identity_rejects_self_consistent_report_without_controll
     """Self-consistent claims inside a report must fail when controller expectations are omitted."""
     missing: list[str] = []
     check_target_identity(_build_evidence(), missing, require_explicit=True)
-    assert any("all five controller expectations" in item for item in missing)
+    assert any("all seven controller expectations" in item for item in missing)
 
     missing_run: list[str] = []
     check_target_identity(
         _build_evidence(),
         missing_run,
         expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
         expected_environment="staging",
         expected_base_url="https://staging.example.test",
         expected_repository="DashFin-FarDb/financial-asset-relationship-db",
@@ -108,7 +121,7 @@ def test_require_target_identity_rejects_self_consistent_report_without_controll
     )
     assert any("controller-expected run id 99999999" in item for item in missing_run)
 
-    # All five controller expectations are mandatory in required mode (omitting repo or run_id fails closed).
+    # All seven controller expectations are mandatory in required mode (omitting controller_sha/digest/repo/run_id fails closed).
     missing_repo_or_run: list[str] = []
     check_target_identity(
         _build_evidence(),
@@ -118,7 +131,7 @@ def test_require_target_identity_rejects_self_consistent_report_without_controll
         expected_base_url="https://staging.example.test",
         require_explicit=True,
     )
-    assert any("all five controller expectations" in item for item in missing_repo_or_run)
+    assert any("all seven controller expectations" in item for item in missing_repo_or_run)
 
 
 def test_run_provenance_rejects_mixed_malformed_and_foreign_run_ids_and_supports_qualifying_run() -> None:
@@ -176,10 +189,17 @@ def test_run_provenance_rejects_mixed_malformed_and_foreign_run_ids_and_supports
         _build_evidence(
             proof_extra={
                 "commit_sha": _VALID_SHA,
+                "controller_sha": _CONTROLLER_SHA,
+                "hosted_bundle_digest": _VALID_DIGEST,
                 "environment": "staging",
                 "base_url": "https://staging.example.test",
             }
         )
+        + "\nevidence_version: 2"
+        + f"\ncontroller_commit_sha: {_CONTROLLER_SHA}"
+        + f"\nhosted_bundle_digest: {_VALID_DIGEST}"
+        + "\nstrict_approval_eligible: true"
+        + "\nall_gates_passed: true"
         + "\nqualifying_run_url: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/12345678"
         + "\nHistorical baseline: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/11111111\n"
     )
@@ -188,6 +208,8 @@ def test_run_provenance_rejects_mixed_malformed_and_foreign_run_ids_and_supports
         with_qualifying,
         missing_ok,
         expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
         expected_environment="staging",
         expected_base_url="https://staging.example.test",
         expected_repository="DashFin-FarDb/financial-asset-relationship-db",
@@ -224,8 +246,11 @@ def test_origin_parsing_rejects_malformed_delimiters_multi_slash_and_ipv6_ambigu
 def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
     """Both JSON proof formats (including observed_fields) require valid non-duplicate identity fields."""
     # observed_fields format with valid identity passes.
-    observed_ok = _build_evidence().split("```json")[0] + (
-        "```json\n"
+    observed_ok = (
+        _build_evidence().split("```json")[0]
+        + f"evidence_version: 2\ncontroller_commit_sha: {_CONTROLLER_SHA}\nhosted_bundle_digest: {_VALID_DIGEST}\n"
+        + "strict_approval_eligible: true\nall_gates_passed: true\n"
+        + "```json\n"
         + json.dumps(
             {
                 "observed_fields": {
@@ -234,6 +259,8 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
                     "graph.persistence_loaded": True,
                     "graph.startup_source": "persisted",
                     "commit_sha": _VALID_SHA,
+                    "controller_sha": _CONTROLLER_SHA,
+                    "hosted_bundle_digest": _VALID_DIGEST,
                     "environment": "staging",
                     "base_url": "https://staging.example.test",
                 }
@@ -246,6 +273,8 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
         observed_ok,
         missing_obs_ok,
         expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
         expected_environment="staging",
         expected_base_url="https://staging.example.test",
         expected_repository="DashFin-FarDb/financial-asset-relationship-db",
@@ -260,6 +289,8 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
         _build_evidence(),
         missing_in_proof,
         expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
         expected_environment="staging",
         expected_base_url="https://staging.example.test",
         expected_repository="DashFin-FarDb/financial-asset-relationship-db",
@@ -267,6 +298,8 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
         require_explicit=True,
     )
     assert any("missing required commit_sha" in item for item in missing_in_proof)
+    assert any("missing required controller_sha" in item for item in missing_in_proof)
+    assert any("missing required hosted_bundle_digest" in item for item in missing_in_proof)
     assert any("missing required environment" in item for item in missing_in_proof)
     assert any("missing required base_url" in item for item in missing_in_proof)
 
@@ -277,6 +310,8 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
         bad_type,
         missing_type,
         expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
         expected_environment="staging",
         expected_base_url="https://staging.example.test",
         expected_repository="DashFin-FarDb/financial-asset-relationship-db",
@@ -301,6 +336,8 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
         dup_json,
         missing_dup,
         expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
         expected_environment="staging",
         expected_base_url="https://staging.example.test",
         expected_repository="DashFin-FarDb/financial-asset-relationship-db",
@@ -324,10 +361,14 @@ def test_promotion_workflows_activate_required_target_identity_distinctly() -> N
         assert isinstance(parsed, dict)
         assert "--require-target-identity" in raw
         assert '--expected-commit "$CANDIDATE_SHA"' in raw
+        assert '--expected-controller-sha "$QUALIFYING_CONTROLLER_SHA"' in raw
+        assert '--expected-hosted-bundle-digest "$HOSTED_BUNDLE_DIGEST"' in raw
+        assert '--expected-evidence-record-sha "$EVIDENCE_RECORD_SHA"' in raw
         assert f'--expected-environment "{expected_env}"' in raw
         assert '--expected-repository "$GITHUB_REPOSITORY"' in raw
         assert '--expected-run-id "$EVIDENCE_RUN_ID"' in raw
         assert 'if [ "$EVIDENCE_RUN_ID" = "$GITHUB_RUN_ID" ]' in raw
+        assert 'git show "${EVIDENCE_RECORD_SHA}:${EVIDENCE_FILE}"' in raw
 
 
 def test_staging_promotion_enforces_secret_free_trust_boundary() -> None:
@@ -418,3 +459,291 @@ def test_target_identity_rejects_conflicting_markers_and_mismatched_json_proof()
     assert any("persistence JSON commit_sha" in item for item in missing_json)
     assert any("persistence JSON environment" in item for item in missing_json)
     assert any("persistence JSON base_url" in item for item in missing_json)
+
+
+def _build_full_identity_evidence(
+    *,
+    candidate_sha: str = _VALID_SHA,
+    controller_sha: str = _CONTROLLER_SHA,
+    evidence_record_sha: str | None = _RECORD_SHA,
+    hosted_bundle_digest: str = _VALID_DIGEST,
+    environment: str = "staging",
+    base_url: str = "https://staging.example.test",
+    repo: str = "DashFin-FarDb/financial-asset-relationship-db",
+    run_id: str = "12345678",
+    extra_lines: list[str] | None = None,
+    proof_extra: dict[str, str] | None = None,
+) -> str:
+    """Build a complete promotion evidence packet with explicit hosted-bundle and controller bindings."""
+    merged_proof: dict[str, str] = {
+        "commit_sha": candidate_sha,
+        "controller_sha": controller_sha,
+        "hosted_bundle_digest": hosted_bundle_digest,
+        "environment": environment,
+        "base_url": base_url,
+    }
+    if evidence_record_sha is not None:
+        merged_proof["evidence_record_sha"] = evidence_record_sha
+    if proof_extra:
+        merged_proof.update(proof_extra)
+    base = _build_evidence(
+        commit_line=f"target_commit_sha: {candidate_sha}",
+        env_line=f"target_environment: {environment}",
+        url_line=f"target_base_url: {base_url}",
+        run_url=f"https://github.com/{repo}/actions/runs/{run_id}",
+        proof_extra=merged_proof,
+    )
+    additions = [
+        "evidence_version: 2",
+        "strict_approval_eligible: true",
+        "all_gates_passed: true",
+        f"controller_commit_sha: {controller_sha}",
+        f"hosted_bundle_digest: {hosted_bundle_digest}",
+        f"qualifying_run_url: https://github.com/{repo}/actions/runs/{run_id}",
+    ]
+    if evidence_record_sha is not None:
+        additions.append(f"evidence_record_sha: {evidence_record_sha}")
+    if extra_lines:
+        additions.extend(extra_lines)
+    return base + "\n" + "\n".join(additions) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("override_kwargs", "expected_fragment"),
+    [
+        ({"candidate_sha": _OTHER_SHA}, "target_commit_sha"),
+        ({"controller_sha": _OTHER_SHA}, "controller_commit_sha"),
+        ({"evidence_record_sha": _OTHER_RECORD_SHA}, "evidence_record_sha"),
+        ({"repo": "evil-org/other-repo"}, "qualifying_run_url repository"),
+        ({"environment": "production"}, "target_environment"),
+        ({"base_url": "https://other.example.test"}, "target_base_url"),
+        ({"run_id": "99999999"}, "qualifying_run_url run id"),
+        ({"hosted_bundle_digest": _OTHER_DIGEST}, "hosted_bundle_digest"),
+    ],
+)
+def test_target_identity_independently_rejects_each_identity_mismatch(
+    override_kwargs: dict[str, str],
+    expected_fragment: str,
+) -> None:
+    """Every bound identity axis fails closed independently when mismatched."""
+    content = _build_full_identity_evidence(**override_kwargs)
+    missing: list[str] = []
+    check_target_identity(
+        content,
+        missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any(expected_fragment in item for item in missing), missing
+
+
+def test_target_identity_rejects_missing_and_contradictory_controller_and_digest_identities() -> None:
+    """Missing controller/digest/version markers, legacy aliases, and contradictory JSON fields fail closed."""
+    # Exact match passes (even when non-self-referential evidence_record_sha is omitted from packet)
+    ok_missing: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(evidence_record_sha=None),
+        ok_missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert ok_missing == []
+
+    # Absent Markdown evidence_record_sha + matching JSON evidence_record_sha passes
+    ok_json_match: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(
+            evidence_record_sha=None,
+            proof_extra={"evidence_record_sha": _RECORD_SHA},
+        ),
+        ok_json_match,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert ok_json_match == []
+
+    # Absent Markdown evidence_record_sha + conflicting JSON evidence_record_sha fails closed
+    bad_json_rec: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(
+            evidence_record_sha=None,
+            proof_extra={"evidence_record_sha": _OTHER_RECORD_SHA},
+        ),
+        bad_json_rec,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("persistence JSON evidence_record_sha" in item for item in bad_json_rec)
+
+    # Missing controller_commit_sha / hosted_bundle_digest / evidence_version when expected
+    missing_fields: list[str] = []
+    check_target_identity(
+        _build_evidence(
+            proof_extra={
+                "commit_sha": _VALID_SHA,
+                "environment": "staging",
+                "base_url": "https://staging.example.test",
+            }
+        ),
+        missing_fields,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("evidence_version is required" in item for item in missing_fields)
+    assert any("controller_commit_sha" in item for item in missing_fields)
+    assert any("hosted_bundle_digest" in item for item in missing_fields)
+
+    # Legacy artifact_digest alias is rejected (cannot alias hosted_bundle_digest)
+    legacy_missing: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(extra_lines=[f"artifact_digest: {_OTHER_DIGEST}"]),
+        legacy_missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("legacy artifact_digest alias" in item for item in legacy_missing)
+
+    # Contradictory JSON identity fields vs markdown markers
+    contradictory = _build_full_identity_evidence(
+        proof_extra={
+            "controller_sha": _OTHER_SHA,
+            "evidence_record_sha": _OTHER_RECORD_SHA,
+            "hosted_bundle_digest": _OTHER_DIGEST,
+        }
+    )
+    missing_contra: list[str] = []
+    check_target_identity(
+        contradictory,
+        missing_contra,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("persistence JSON controller_sha" in item for item in missing_contra)
+    assert any("persistence JSON evidence_record_sha" in item for item in missing_contra)
+    assert any("persistence JSON hosted_bundle_digest" in item for item in missing_contra)
+
+
+def test_target_identity_rejects_failed_or_soft_rehearsal_evidence() -> None:
+    """Failed strict runs, duplicate/contradictory eligibility JSON, and soft rehearsals fail closed."""
+    base = _build_full_identity_evidence()
+    for bad_replacement, expected_msg in (
+        ("strict_approval_eligible: false", "strict_approval_eligible must be true"),
+        ("all_gates_passed: false", "all_gates_passed must be true"),
+    ):
+        key = bad_replacement.split(":", 1)[0]
+        mutated = base.replace(f"{key}: true", bad_replacement)
+        missing: list[str] = []
+        check_target_identity(
+            mutated,
+            missing,
+            expected_commit=_VALID_SHA,
+            expected_controller_sha=_CONTROLLER_SHA,
+            expected_evidence_record_sha=_RECORD_SHA,
+            expected_hosted_bundle_digest=_VALID_DIGEST,
+            expected_environment="staging",
+            expected_base_url="https://staging.example.test",
+            expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+            expected_run_id="12345678",
+            require_explicit=True,
+        )
+        assert any(expected_msg in item for item in missing), missing
+
+    # Soft rehearsal (including trailing punctuation like "none,") and unknown tiers are rejected
+    for bad_tier in ("none", "none,", "P99"):
+        tier_missing: list[str] = []
+        check_target_identity(
+            base + f"\nhardening_tier: {bad_tier}\n",
+            tier_missing,
+            expected_commit=_VALID_SHA,
+            expected_controller_sha=_CONTROLLER_SHA,
+            expected_hosted_bundle_digest=_VALID_DIGEST,
+            expected_environment="staging",
+            expected_base_url="https://staging.example.test",
+            expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+            expected_run_id="12345678",
+            require_explicit=True,
+        )
+        assert tier_missing, f"Expected rejection for hardening_tier: {bad_tier!r}"
+
+    # Duplicate-key embedded eligibility JSON must be rejected rather than skipped
+    dup_elig = base + '\n```json\n{"strict_approval_eligible": false, "strict_approval_eligible": true}\n```\n'
+    dup_missing: list[str] = []
+    check_target_identity(
+        dup_elig,
+        dup_missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("duplicate keys" in item for item in dup_missing), dup_missing
+
+    # Omitting all_gates_passed even when strict_approval_eligible: true is present must fail closed in strict mode
+    omitted_gates = "\n".join(line for line in base.splitlines() if not line.startswith("all_gates_passed:"))
+    missing_omitted_gates: list[str] = []
+    check_target_identity(
+        omitted_gates,
+        missing_omitted_gates,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("all_gates_passed=true is required" in item for item in missing_omitted_gates), missing_omitted_gates

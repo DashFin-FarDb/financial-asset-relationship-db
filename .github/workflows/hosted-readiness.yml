@@ -4,7 +4,7 @@ name: Hosted readiness smoke check
   workflow_dispatch:
     inputs:
       base_url:
-        description: "Hosted deployment base URL. Prefer repository secret HOSTED_READINESS_BASE_URL for persistent targets."
+        description: "Arbitrary target URL for unprivileged smoke check (leave empty to run trusted hosted check against HOSTED_READINESS_BASE_URL secret)."
         required: false
         type: string
       timeout:
@@ -23,26 +23,86 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  hosted-readiness:
+  # Unprivileged arbitrary-target smoke check: runs with zero secrets and
+  # cannot access HOSTED_READINESS_BASE_URL.
+  smoke-unprivileged:
+    if: ${{ inputs.base_url != '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      HOSTED_READINESS_BASE_URL: ${{ inputs.base_url || secrets.HOSTED_READINESS_BASE_URL }}
-      HOSTED_READINESS_TIMEOUT: ${{ inputs.timeout }}
-      HOSTED_READINESS_REQUIRE_PERSISTENCE: ${{ inputs.require_persistence }}
-
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Skip when hosted readiness target is not configured
-        if: ${{ env.HOSTED_READINESS_BASE_URL == '' }}
-        run: echo "Hosted readiness check skipped - no base URL configured."
+      - name: Run unprivileged smoke check
+        shell: bash
+        env:
+          HOSTED_READINESS_BASE_URL: ${{ inputs.base_url }}
+          HOSTED_READINESS_TIMEOUT: ${{ inputs.timeout }}
+          HOSTED_READINESS_REQUIRE_PERSISTENCE: ${{ inputs.require_persistence }}
+        run: |
+          mask_value="${HOSTED_READINESS_BASE_URL//%/%25}"
+          mask_value="${mask_value//$'\r'/%0D}"
+          mask_value="${mask_value//$'\n'/%0A}"
+          printf '::add-mask::%s\n' "$mask_value"
+          cmd=(python scripts/check_hosted_readiness.py "$HOSTED_READINESS_BASE_URL" --timeout "$HOSTED_READINESS_TIMEOUT")
+          if [ "${HOSTED_READINESS_REQUIRE_PERSISTENCE}" = "true" ]; then
+            # Enables persisted-graph proof and auto-enables --assets-smoke (H-P1-01).
+            cmd+=(--require-persistence)
+          fi
+          "${cmd[@]}"
+
+  # Secret-free preflight for trusted hosted readiness: enforces refs/heads/main
+  # and pins the immutable controller SHA before any secret is read.
+  validate-trusted-controller:
+    if: ${{ inputs.base_url == '' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    outputs:
+      controller_sha: ${{ steps.pin.outputs.controller_sha }}
+    steps:
+      - name: Require main branch for trusted hosted readiness
+        id: pin
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "Error: trusted hosted readiness must be dispatched from refs/heads/main." >&2
+            echo "Got: $REF" >&2
+            exit 1
+          fi
+          echo "controller_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+  # Trusted hosted readiness: checks out the exact pinned main controller SHA
+  # and reads HOSTED_READINESS_BASE_URL only at step scope (never job-wide).
+  hosted-readiness:
+    needs: validate-trusted-controller
+    if: ${{ inputs.base_url == '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-trusted-controller.outputs.controller_sha }}
+          persist-credentials: false
 
       - name: Run hosted readiness smoke check
-        if: ${{ env.HOSTED_READINESS_BASE_URL != '' }}
         shell: bash
+        env:
+          HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
+          HOSTED_READINESS_TIMEOUT: ${{ inputs.timeout }}
+          HOSTED_READINESS_REQUIRE_PERSISTENCE: ${{ inputs.require_persistence }}
         run: |
+          if [ -z "$HOSTED_READINESS_BASE_URL" ]; then
+            echo "Error: trusted hosted readiness requires secrets.HOSTED_READINESS_BASE_URL to be configured." >&2
+            echo "Use the base_url dispatch input for an explicit unprivileged scratch smoke check." >&2
+            exit 1
+          fi
           mask_value="${HOSTED_READINESS_BASE_URL//%/%25}"
           mask_value="${mask_value//$'\r'/%0D}"
           mask_value="${mask_value//$'\n'/%0A}"

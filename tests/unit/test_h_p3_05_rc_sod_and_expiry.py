@@ -137,13 +137,22 @@ def test_sod_rejects_at_prefix_bypass_and_expiry_rejects_future_or_unbounded_dat
         assert "--enforce-expiry" in raw
 
     # Production promotion enforces secret-free require-main trust boundary & credential segregation.
+    import re
+
     prod_raw = (repo_root / ".github/workflows/production-promotion.yml").read_text(encoding="utf-8")
     prod_yaml = yaml.safe_load(prod_raw)
     req_job = prod_yaml["jobs"]["require-main"]
     assert "environment" not in req_job
-    assert "secrets." not in yaml.safe_dump(req_job)
-    assert 'if [ "$CANDIDATE_SHA" != "$GITHUB_SHA" ]' in prod_raw
-    assert 'if [ ! -f "$EVIDENCE_FILE" ]; then' in prod_raw
-    prod_ev = next(s for s in prod_yaml["jobs"]["promotion-gate"]["steps"] if s.get("id") == "evidence_verify")
+    assert re.search(r"secrets\s*(?:\.|\[)", yaml.safe_dump(req_job)) is None
+    pin_steps = [s for s in req_job["steps"] if s.get("id") == "pin"]
+    assert len(pin_steps) == 1
+    pin_run = str(pin_steps[0].get("run", ""))
+    assert 'git merge-base --is-ancestor "$sha_val" HEAD' in pin_run
+    assert 'git merge-base --is-ancestor "$CANDIDATE_SHA" "$EVIDENCE_RECORD_SHA"' in pin_run
+    assert 'git show "${EVIDENCE_RECORD_SHA}:${EVIDENCE_FILE}"' in pin_run
+    assert 'if [ ! -f "$EVIDENCE_FILE" ]; then' in pin_run
+    ev_steps = [s for s in prod_yaml["jobs"]["promotion-gate"]["steps"] if s.get("id") == "evidence_verify"]
+    assert len(ev_steps) == 1
+    prod_ev = ev_steps[0]
     assert "DATABASE_URL" not in prod_ev.get("env", {})
     assert "ASSET_GRAPH_DATABASE_URL" not in prod_ev.get("env", {})

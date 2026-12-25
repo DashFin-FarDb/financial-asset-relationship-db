@@ -470,13 +470,27 @@ Where the hosted readiness checker is available, run:
 python scripts/check_hosted_readiness.py "$BASE_URL" --require-persistence
 ```
 
-For mandatory recovery evidence (H-P1-03), also dispatch
-`.github/workflows/post-recovery-readiness.yml` with
-`recovery_context=post-restore`, the restored `target_environment`, and
-`base_url` set to the scratch or restored target when it differs from the
-Environment secret. Attach the resulting `post-restore-readiness` artifact
-(includes `readiness-output.json` and `recovery-metadata.json`) to the restore
-rehearsal evidence record before treating the restore as verified.
+For mandatory hosted recovery evidence (H-P1-03), distinguish **protected hosted recovery proof** from **unprivileged
+scratch rehearsals**:
+
+- **Protected hosted recovery proof (qualifying):** dispatch `.github/workflows/post-recovery-readiness.yml` from
+  `refs/heads/main` with `recovery_context=post-restore` (or `post-rollback`), `target_environment=staging` or
+  `production`, and `scratch_rehearsal=false` (default). Leave `base_url` empty (or set it to the exact canonical
+  HTTPS origin of the protected Environment secret — caller-supplied URLs cannot override protected targets). Both
+  `staging` and `production` require `refs/heads/main` and an exact-SHA controller checkout. `recovery-metadata.json`
+  records `evidence_class: "hosted_recovery_proof"` and `qualifying_hosted_evidence: true` **only** when both
+  `Check Hosted Readiness` and `Assert Persistence Loaded` succeed (failed protected runs emit
+  `evidence_class: "hosted_recovery_failed_diagnostic"` and `qualifying_hosted_evidence: false`). Attach the qualifying
+  `<recovery_context>-readiness` artifact (`readiness-output.json` plus `recovery-metadata.json`) to the restore
+  evidence record.
+- **Scratch restore rehearsal (non-qualifying):** when verifying an arbitrary restored scratch URL that differs from
+  the protected Environment secret, dispatch `.github/workflows/post-recovery-readiness.yml` from `refs/heads/main`
+  with the required workflow inputs `recovery_context=post-restore` (or `post-rollback`), `target_environment=staging`
+  (or `production`), `scratch_rehearsal=true`, and `base_url` set to the scratch `https://` origin (plus optional
+  `timeout` and `base_url_label`). This runs in an independent secret-free job (`scratch-recovery-rehearsal`) and
+  uploads `<recovery_context>-scratch-rehearsal` with `evidence_class: "scratch_rehearsal_non_qualifying"` and
+  `qualifying_hosted_evidence: false`. Scratch rehearsal artifacts validate restore mechanics but **cannot** satisfy
+  hosted recovery qualification or promotion gates.
 
 ### 3. Functional smoke test
 

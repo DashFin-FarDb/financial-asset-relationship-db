@@ -1,5 +1,6 @@
 """Unit tests for the staging promotion verification script."""
 
+import errno
 import os
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ from scripts.verify_staging_promotion import (
     _check_provider_labels,
     _check_urls,
     _read_evidence_file,
+    check_target_identity,
     verify_staging_promotion,
 )
 
@@ -466,6 +468,57 @@ def test_read_evidence_file_rejects_fifo_without_blocking(tmp_path):
     fifo_path = tmp_path / "evidence.fifo"
     os.mkfifo(fifo_path)
 
+    with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path), pytest.raises(OSError):
+        _read_evidence_file("evidence.fifo")
+
+
+@pytest.mark.unit
+def test_verify_staging_promotion_rejects_duplicate_identity_markers():
+    """Identical duplicate identity markers fail closed."""
+    sha = "a" * 40
+    dup_identical = f"target_commit_sha: {sha}\ntarget_commit_sha: {sha}\n"
+    missing_dup: list[str] = []
+    check_target_identity(dup_identical, missing_dup, expected_commit=sha)
+    assert any("duplicate target_commit_sha" in item for item in missing_dup)
+
+
+@pytest.mark.unit
+def test_verify_staging_promotion_rejects_unsupported_evidence_version():
+    """Unsupported evidence_version markers fail closed."""
+    sha = "a" * 40
+    bad_version = f"evidence_version: 99\ntarget_commit_sha: {sha}\n"
+    missing_ver: list[str] = []
+    check_target_identity(bad_version, missing_ver, expected_commit=sha)
+    assert any("unsupported evidence_version" in item for item in missing_ver)
+
+
+@pytest.mark.unit
+def test_verify_staging_promotion_rejects_malformed_json_persistence_block():
+    """Malformed truncated JSON persistence blocks fail closed."""
+    malformed = '```json\n{"graph_persistence_configured": true, "graph": {"startup_source":\n```\ndurable preview\n'
+    missing_json: list[str] = []
+    _check_persistence_proof(malformed, missing_json)
+    assert any("Complete durable graph proof" in item for item in missing_json)
+
+
+@pytest.mark.unit
+def test_read_evidence_file_rejects_symlink_parent_and_reads_ordinary_file(tmp_path):
+    """Reading through a symlinked parent directory raises a symlink-specific OSError while ordinary paths succeed."""
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "rc.md").write_text("ordinary evidence content", encoding="utf-8")
+
+    # Positive control: ordinary non-symlinked path reads cleanly
     with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path):
-        with pytest.raises(OSError):
-            _read_evidence_file("evidence.fifo")
+        assert _read_evidence_file("real_dir/rc.md") == "ordinary evidence content"
+
+    link_dir = tmp_path / "link_dir"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symlink creation is not supported in this environment: {exc}")
+
+    # Negative control: direct read through symlinked parent raises O_NOFOLLOW/symlink OSError
+    with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path), pytest.raises(OSError) as exc_info:
+        _read_evidence_file("link_dir/rc.md")
+    assert exc_info.value.errno in (errno.ELOOP, errno.ENOTDIR) or "symlink" in str(exc_info.value).lower()

@@ -50,16 +50,79 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
-  actions: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.mode }}
   cancel-in-progress: false
 
 jobs:
+  # Secret-free trust-boundary preflight: requires approved refs/heads/main
+  # dispatch, validates deployed_sha format and lineage, and pins the immutable
+  # controller SHA before staging-manual-gate secrets are exposed.
+  validate-controller:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      controller_sha: ${{ steps.pin.outputs.controller_sha }}
+      deployed_sha: ${{ steps.pin.outputs.deployed_sha }}
+    steps:
+      - name: Require approved controller ref and validate inputs
+        env:
+          REF: ${{ github.ref }}
+          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          SEED_RUN_ID: ${{ inputs.seed_run_id }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "Error: relationship-assertion-staging-proof must be dispatched from refs/heads/main." >&2
+            echo "Got: $REF" >&2
+            exit 1
+          fi
+          if ! [[ "$DEPLOYED_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Error: deployed_sha must be a 40-character hexadecimal string" >&2
+            exit 1
+          fi
+          if [ -n "$SEED_RUN_ID" ]; then
+            if ! [[ "$SEED_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Error: seed_run_id must be a positive numeric GitHub Actions run ID" >&2
+              exit 1
+            fi
+            if [ "$SEED_RUN_ID" = "$GITHUB_RUN_ID" ]; then
+              echo "Error: seed_run_id must not equal the current workflow run ID" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Checkout trusted proof controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify deployed SHA lineage against pinned controller
+        id: pin
+        env:
+          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+        run: |
+          if ! git cat-file -e "${DEPLOYED_SHA}^{commit}" 2>/dev/null; then
+            echo "Error: $DEPLOYED_SHA does not resolve to a commit in this repository." >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$DEPLOYED_SHA" HEAD 2>/dev/null; then
+            echo "Error: $DEPLOYED_SHA is not an ancestor of pinned controller commit $GITHUB_SHA. Execution halted for security." >&2
+            exit 1
+          fi
+          echo "controller_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "deployed_sha=${DEPLOYED_SHA}" >> "$GITHUB_OUTPUT"
+
   staging-proof:
+    needs: validate-controller
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     environment: staging-manual-gate
     timeout-minutes: 20
@@ -68,14 +131,14 @@ jobs:
       - name: Checkout trusted proof source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ needs.validate-controller.outputs.controller_sha }}
           path: proof-source
           persist-credentials: false
           fetch-depth: 0
 
       - name: Validate deployed SHA format
         env:
-          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          DEPLOYED_SHA: ${{ needs.validate-controller.outputs.deployed_sha }}
         run: |
           if [ -z "$DEPLOYED_SHA" ]; then
             echo "Error: deployed_sha is required"
@@ -90,13 +153,13 @@ jobs:
             exit 1
           fi
 
-      - name: Verify SHA is ancestor of main
+      - name: Verify SHA is ancestor of pinned controller
         working-directory: proof-source
         env:
-          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          DEPLOYED_SHA: ${{ needs.validate-controller.outputs.deployed_sha }}
         run: |
-          if ! git merge-base --is-ancestor "$DEPLOYED_SHA" origin/main 2>/dev/null; then
-            echo "Error: $DEPLOYED_SHA is not an ancestor of main branch. Execution halted for security."
+          if ! git merge-base --is-ancestor "$DEPLOYED_SHA" HEAD 2>/dev/null; then
+            echo "Error: $DEPLOYED_SHA is not an ancestor of pinned controller HEAD. Execution halted for security." >&2
             exit 1
           fi
 
@@ -146,7 +209,7 @@ jobs:
           FARDB_EXPOSED_DATABASE_SCHEMAS_ASSET_GRAPH: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_ASSET_GRAPH }}
           FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_COORDINATION }}
           FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES: ${{ secrets.FARDB_EXPOSED_DATABASE_SCHEMAS_POSTGRES }}
-          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          DEPLOYED_SHA: ${{ needs.validate-controller.outputs.deployed_sha }}
         run: |
           set -e
 
@@ -201,13 +264,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SEED_RUN_ID: ${{ inputs.seed_run_id }}
-          EXPECTED_DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          EXPECTED_DEPLOYED_SHA: ${{ needs.validate-controller.outputs.deployed_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
         run: |
           if [ -z "$SEED_RUN_ID" ]; then
-            echo "Error: seed_run_id is required in verify_after_restart mode"
+            echo "Error: seed_run_id is required in verify_after_restart mode" >&2
             exit 1
           fi
-          echo "Downloading seed artifact from run $SEED_RUN_ID..."
+
+          # Verify seed run provenance against approved workflow and controller lineage
+          # via trusted guard helper before downloading any artifact from the run.
+          if [ "$(git rev-parse HEAD)" != "$CONTROLLER_SHA" ]; then
+            echo "Error: proof-source HEAD does not match pinned controller SHA $CONTROLLER_SHA" >&2
+            exit 1
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}" > seed-run-meta.json
+          SEED_HEAD_SHA="$(python scripts/release_controller_guard.py verify-seed-run \
+            --run-meta-json seed-run-meta.json \
+            --expected-run-id "$SEED_RUN_ID")"
+          if ! git merge-base --is-ancestor "$SEED_HEAD_SHA" "$CONTROLLER_SHA" 2>/dev/null; then
+            echo "Error: seed_run_id $SEED_RUN_ID controller SHA $SEED_HEAD_SHA is not an ancestor of pinned controller $CONTROLLER_SHA" >&2
+            exit 1
+          fi
+
+          echo "Downloading seed artifact from verified run $SEED_RUN_ID..."
           gh run download "$SEED_RUN_ID" \
             --repo "$GITHUB_REPOSITORY" \
             --name "staging-proof-seed_and_publish-$SEED_RUN_ID" \
@@ -215,59 +295,15 @@ jobs:
 
           PREVIOUS_RESULT="previous-proof/staging-proof-result.json"
           if [ ! -f "$PREVIOUS_RESULT" ]; then
-            echo "Error: staging-proof-result.json not found in downloaded artifact"
+            echo "Error: staging-proof-result.json not found in downloaded artifact" >&2
             exit 1
           fi
 
-          # Validate that the artifact:
-          # - came from seed_and_publish
-          ACTUAL_MODE=$(jq -r '.metadata.mode' "$PREVIOUS_RESULT")
-          if [ "$ACTUAL_MODE" != "seed_and_publish" ]; then
-            echo "Error: Artifact mode is not seed_and_publish (got $ACTUAL_MODE)"
-            exit 1
-          fi
-
-          # - has status passed
-          STATUS=$(jq -r '.status' "$PREVIOUS_RESULT")
-          if [ "$STATUS" != "passed" ]; then
-            echo "Error: Artifact status is not passed (got $STATUS)"
-            exit 1
-          fi
-
-          # - is bound to the same deployed SHA
-          ARTIFACT_SHA=$(jq -er '.metadata.deployed_sha' "$PREVIOUS_RESULT")
-          if [ "$ARTIFACT_SHA" != "$EXPECTED_DEPLOYED_SHA" ]; then
-            echo "Error: Deployed SHA mismatch (artifact: $ARTIFACT_SHA vs expected: $EXPECTED_DEPLOYED_SHA)"
-            exit 1
-          fi
-
-          # - contains the expected run ID
-          ARTIFACT_RUN_ID=$(jq -r '.metadata.github_run_id' "$PREVIOUS_RESULT")
-          if [ "$ARTIFACT_RUN_ID" != "$SEED_RUN_ID" ]; then
-            echo "Error: Run ID mismatch (artifact: $ARTIFACT_RUN_ID vs input: $SEED_RUN_ID)"
-            exit 1
-          fi
-
-          # - contains required revision and a non-empty governed-scope baseline
-          if jq -e '.evidence.observed.revision_hash // .metadata.raw_revision_hash'             "$PREVIOUS_RESULT" >/dev/null 2>&1; then
-            echo "Artifact contains revision evidence"
-          else
-            echo "Error: Missing required revision evidence in artifact"
-            exit 1
-          fi
-
-          if jq -e '
-            (
-              .evidence.observed.governed_scopes //
-              .metadata.raw_governed_scopes
-            )
-            | select(type == "array" and length > 0)
-          ' "$PREVIOUS_RESULT" >/dev/null 2>&1; then
-            echo "Artifact contains a non-empty governed-scope baseline"
-          else
-            echo "Error: Missing or empty governed-scope baseline in seed artifact"
-            exit 1
-          fi
+          python scripts/release_controller_guard.py verify-seed-run \
+            --run-meta-json seed-run-meta.json \
+            --artifact-json "$PREVIOUS_RESULT" \
+            --expected-deployed-sha "$EXPECTED_DEPLOYED_SHA" \
+            --expected-run-id "$SEED_RUN_ID" >/dev/null
 
           cp "$PREVIOUS_RESULT" previous-staging-proof-result.json
 
@@ -275,7 +311,7 @@ jobs:
         working-directory: proof-source
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          DEPLOYED_SHA: ${{ needs.validate-controller.outputs.deployed_sha }}
           CONTRACT_DIGEST: ${{ inputs.contract_digest }}
           REGISTRY_DIGEST: ${{ inputs.registry_digest }}
           STRICT_MODE: ${{ inputs.strict_mode }}
@@ -418,7 +454,8 @@ jobs:
         working-directory: proof-source
         shell: python
         env:
-          DEPLOYED_SHA: ${{ inputs.deployed_sha }}
+          DEPLOYED_SHA: ${{ needs.validate-controller.outputs.deployed_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           GITHUB_RUN_NUMBER: ${{ github.run_number }}
           GITHUB_SHA: ${{ github.sha }}
@@ -435,6 +472,7 @@ jobs:
                   result['metadata']['github_run_id'] = os.environ.get('GITHUB_RUN_ID')
                   result['metadata']['github_run_number'] = os.environ.get('GITHUB_RUN_NUMBER')
                   result['metadata']['github_sha'] = os.environ.get('GITHUB_SHA')
+                  result['metadata']['controller_sha'] = os.environ.get('CONTROLLER_SHA')
                   result['metadata']['deployed_sha'] = os.environ.get('DEPLOYED_SHA')
                   result['metadata']['workflow'] = 'relationship-assertion-staging-proof'
 
@@ -463,7 +501,7 @@ jobs:
         working-directory: proof-source
         shell: python
         env:
-          DEPLOYED_SHA_SAFE: ${{ inputs.deployed_sha }}
+          DEPLOYED_SHA_SAFE: ${{ needs.validate-controller.outputs.deployed_sha }}
         run: |
           import json
           import os
