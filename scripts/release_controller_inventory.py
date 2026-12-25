@@ -105,10 +105,15 @@ def _validate_single_gate_entry(raw_key: Any, raw_val: Any) -> tuple[str, str]:
 
 
 def _validate_gate_outcomes(gate_outcomes: Mapping[str, Any]) -> dict[str, str]:
-    """Validate candidate gate outcomes against the allowed gate set and outcome vocabulary."""
+    """Validate candidate gate outcomes against the allowed gate set, rejecting duplicate normalized keys."""
     if not isinstance(gate_outcomes, Mapping):
         raise TrustBoundaryError("Manifest gate_outcomes must be a mapping")
-    normalized = dict(_validate_single_gate_entry(k, v) for k, v in gate_outcomes.items())
+    normalized: dict[str, str] = {}
+    for raw_key, raw_val in gate_outcomes.items():
+        key, val = _validate_single_gate_entry(raw_key, raw_val)
+        if key in normalized:
+            raise TrustBoundaryError(f"Duplicate normalized gate outcome key: {key!r}")
+        normalized[key] = val
     missing_gates = [g for g in MANDATORY_CANDIDATE_GATES if g not in normalized]
     if missing_gates:
         raise TrustBoundaryError(f"Missing mandatory candidate gate outcomes: {', '.join(missing_gates)}")
@@ -541,9 +546,14 @@ def build_hosted_release_manifest(
 def verify_seed_run_metadata(
     run_meta: Mapping[str, Any],
     *,
+    expected_run_id: str,
     expected_workflow_path: str = APPROVED_STAGING_PROOF_WORKFLOW_PATH,
 ) -> str:
     """Validate read-only GitHub Actions seed-run metadata and return its normalized controller SHA."""
+    norm_expected_run_id = validate_run_id(expected_run_id, label="expected_run_id")
+    actual_run_id = str(run_meta.get("id", "")).strip()
+    if actual_run_id != norm_expected_run_id:
+        raise TrustBoundaryError("Seed run metadata id mismatch or missing")
     if str(run_meta.get("path", "")).strip() != expected_workflow_path:
         raise TrustBoundaryError("Seed run did not execute the approved staging proof workflow")
     if str(run_meta.get("conclusion", "")).strip() != "success":

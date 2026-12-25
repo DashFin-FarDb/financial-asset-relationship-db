@@ -74,8 +74,8 @@ jobs:
           SCRATCH_REHEARSAL: ${{ inputs.scratch_rehearsal }}
         run: |
           if [ "$REF" != "refs/heads/main" ]; then
-            echo "Error: post-recovery readiness must dispatch from refs/heads/main for both staging and production."
-            echo "Got: $REF"
+            echo "Error: post-recovery readiness must dispatch from refs/heads/main for both staging and production." >&2
+            echo "Got: $REF" >&2
             exit 1
           fi
           python3 - <<'PY'

@@ -45,7 +45,8 @@ def _step_run(workflow: dict[str, Any], job_name: str, step_name: str) -> str:
     for step in steps:
         if step.get("name") == step_name:
             run_body = step.get("run")
-            assert isinstance(run_body, str) and run_body.strip()
+            assert isinstance(run_body, str)
+            assert run_body.strip()
             return run_body
     raise AssertionError(f"Step {step_name!r} not found in job {job_name!r}")
 
@@ -223,7 +224,9 @@ def test_parsed_workflows_enforce_controller_trust_boundaries() -> None:
     seed_step_run = _step_run(rasp, "staging-proof", "Download seed artifact")
     assert "repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}" in seed_step_run
     assert "scripts/release_controller_guard.py verify-seed-run" in seed_step_run
-    assert 'git merge-base --is-ancestor "$SEED_HEAD_SHA" HEAD' in seed_step_run
+    assert '--expected-run-id "$SEED_RUN_ID"' in seed_step_run
+    assert 'if [ "$(git rev-parse HEAD)" != "$CONTROLLER_SHA" ]; then' in seed_step_run
+    assert 'git merge-base --is-ancestor "$SEED_HEAD_SHA" "$CONTROLLER_SHA"' in seed_step_run
 
 
 def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(tmp_path: Path) -> None:

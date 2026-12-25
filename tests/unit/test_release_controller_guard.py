@@ -605,15 +605,48 @@ def test_hosted_release_manifest_rejects_unexpected_extra_file(tmp_path: Path) -
     assert "unexpected_extra_file:candidate-evidence/rogue-extra.xml" in bundle["inventory_errors"]
 
 
+def test_qualification_manifest_rejects_whitespace_duplicate_gate_keys_both_orders(tmp_path: Path) -> None:
+    """Whitespace-variant duplicate gate keys fail closed in both insertion orders."""
+    evidence_dir = tmp_path / "ev"
+    evidence_dir.mkdir()
+    (evidence_dir / "docs-readiness.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+    (evidence_dir / "hardening-tier-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+
+    for colliding_outcomes in (
+        {**_PASSING_GATES, "security": "failure", "security ": "success"},
+        {**_PASSING_GATES, "security ": "success", "security": "failure"},
+    ):
+        with pytest.raises(TrustBoundaryError, match="Duplicate normalized gate outcome key"):
+            build_qualification_manifest(
+                candidate_sha=_CANDIDATE_SHA,
+                controller_sha=_CONTROLLER_SHA,
+                repository=_REPO,
+                qualifying_run_id="424242",
+                hardening_tier="P0",
+                strict_rc_gate=True,
+                gate_outcomes=colliding_outcomes,
+                evidence_dir=evidence_dir,
+                evidence_files=["docs-readiness.json", "hardening-tier-output.json"],
+            )
+
+
 def test_verify_seed_run_metadata_and_artifact_payload() -> None:
-    """Seed-run helper validates workflow path, conclusion, branch, controller SHA, revision, and scopes."""
+    """Seed-run helper validates run ID, workflow path, conclusion, branch, controller SHA, revision, and scopes."""
     good_meta = {
+        "id": 123456,
         "path": ".github/workflows/relationship-assertion-staging-proof.yml",
         "conclusion": "success",
         "head_branch": "main",
         "head_sha": _CONTROLLER_SHA,
     }
-    assert verify_seed_run_metadata(good_meta) == _CONTROLLER_SHA
+    assert verify_seed_run_metadata(good_meta, expected_run_id="123456") == _CONTROLLER_SHA
+
+    # Missing or mismatched run ID in metadata must fail closed
+    missing_id_meta = {k: v for k, v in good_meta.items() if k != "id"}
+    with pytest.raises(TrustBoundaryError, match="id mismatch or missing"):
+        verify_seed_run_metadata(missing_id_meta, expected_run_id="123456")
+    with pytest.raises(TrustBoundaryError, match="id mismatch or missing"):
+        verify_seed_run_metadata({**good_meta, "id": 999999}, expected_run_id="123456")
 
     for bad_key, bad_val in (
         ("path", ".github/workflows/other.yml"),
@@ -622,7 +655,7 @@ def test_verify_seed_run_metadata_and_artifact_payload() -> None:
         ("head_sha", "short"),
     ):
         with pytest.raises(TrustBoundaryError):
-            verify_seed_run_metadata({**good_meta, bad_key: bad_val})
+            verify_seed_run_metadata({**good_meta, bad_key: bad_val}, expected_run_id="123456")
 
     good_artifact = {
         "status": "passed",

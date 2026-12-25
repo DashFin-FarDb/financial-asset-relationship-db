@@ -248,7 +248,7 @@ def _cmd_verify_seed_run(args: argparse.Namespace) -> None:
     root = _resolve_root(args.root)
     run_meta_path = validate_path_within_root(args.run_meta_json, root=root, label="run_meta_json")
     run_meta = load_json_no_duplicates(run_meta_path)
-    seed_controller_sha = verify_seed_run_metadata(run_meta)
+    seed_controller_sha = verify_seed_run_metadata(run_meta, expected_run_id=args.expected_run_id)
     if args.artifact_json:
         artifact_path = validate_path_within_root(args.artifact_json, root=root, label="artifact_json")
         artifact = load_json_no_duplicates(artifact_path)
@@ -342,7 +342,7 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     p_seed.add_argument("--run-meta-json", required=True)
     p_seed.add_argument("--artifact-json", default=None)
     p_seed.add_argument("--expected-deployed-sha", default="")
-    p_seed.add_argument("--expected-run-id", default="")
+    p_seed.add_argument("--expected-run-id", required=True)
 
     _add_manifest_subparsers(sub)
     return parser

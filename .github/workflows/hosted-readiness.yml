@@ -70,8 +70,8 @@ jobs:
           REF: ${{ github.ref }}
         run: |
           if [ "$REF" != "refs/heads/main" ]; then
-            echo "Error: trusted hosted readiness must be dispatched from refs/heads/main."
-            echo "Got: $REF"
+            echo "Error: trusted hosted readiness must be dispatched from refs/heads/main." >&2
+            echo "Got: $REF" >&2
             exit 1
           fi
           echo "controller_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
