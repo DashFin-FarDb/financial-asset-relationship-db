@@ -31,7 +31,6 @@ from src.data.relationship_assertion_repository import (
     RegisterEvidenceRequest,
     RelationshipAssertionRepository,
 )
-from src.data.resource_authority import ResourceAuthorityScope
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import (
     AssertionAsOf,

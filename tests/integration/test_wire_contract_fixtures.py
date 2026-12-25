@@ -31,7 +31,6 @@ from src.data.relationship_assertion_repository import (
     RepositoryTransitionRequest,
 )
 from src.data.repository import AssetGraphRepository, session_scope
-from src.data.resource_authority import ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext

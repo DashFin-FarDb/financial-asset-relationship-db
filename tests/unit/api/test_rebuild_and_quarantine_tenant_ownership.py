@@ -454,7 +454,6 @@ class TestQuarantineLedgerTenantOwnership:
     ) -> None:
         """IngestionAirlockPipeline stamps tenant_id on quarantined items and GET /api/ingestion/quarantine filters."""
         client, session_factory = router_db_setup
-        from src.data.resource_authority import ResourceAuthorityScope
 
         shared_ledger = QuarantineLedger()
         resolver = DeterministicEntityResolver(())
