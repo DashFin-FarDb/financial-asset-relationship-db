@@ -142,7 +142,9 @@ def test_sod_rejects_at_prefix_bypass_and_expiry_rejects_future_or_unbounded_dat
     req_job = prod_yaml["jobs"]["require-main"]
     assert "environment" not in req_job
     assert "secrets." not in yaml.safe_dump(req_job)
-    assert 'if [ "$CANDIDATE_SHA" != "$GITHUB_SHA" ]' in prod_raw
+    assert 'git merge-base --is-ancestor "$sha_val" HEAD' in prod_raw
+    assert 'git merge-base --is-ancestor "$CANDIDATE_SHA" "$EVIDENCE_RECORD_SHA"' in prod_raw
+    assert 'git show "${EVIDENCE_RECORD_SHA}:${EVIDENCE_FILE}"' in prod_raw
     assert 'if [ ! -f "$EVIDENCE_FILE" ]; then' in prod_raw
     prod_ev = next(s for s in prod_yaml["jobs"]["promotion-gate"]["steps"] if s.get("id") == "evidence_verify")
     assert "DATABASE_URL" not in prod_ev.get("env", {})
