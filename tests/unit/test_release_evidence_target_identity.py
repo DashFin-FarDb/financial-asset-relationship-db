@@ -563,6 +563,46 @@ def test_target_identity_rejects_missing_and_contradictory_controller_and_digest
     )
     assert ok_missing == []
 
+    # Absent Markdown evidence_record_sha + matching JSON evidence_record_sha passes
+    ok_json_match: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(
+            evidence_record_sha=None,
+            proof_extra={"evidence_record_sha": _RECORD_SHA},
+        ),
+        ok_json_match,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert ok_json_match == []
+
+    # Absent Markdown evidence_record_sha + conflicting JSON evidence_record_sha fails closed
+    bad_json_rec: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(
+            evidence_record_sha=None,
+            proof_extra={"evidence_record_sha": _OTHER_RECORD_SHA},
+        ),
+        bad_json_rec,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_hosted_bundle_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("persistence JSON evidence_record_sha" in item for item in bad_json_rec)
+
     # Missing controller_commit_sha / hosted_bundle_digest / evidence_version when expected
     missing_fields: list[str] = []
     check_target_identity(

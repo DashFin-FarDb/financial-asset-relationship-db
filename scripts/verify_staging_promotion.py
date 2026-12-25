@@ -1249,7 +1249,7 @@ def check_target_identity(
         content_raw,
         commit_val=markers["commit"],
         controller_sha_val=markers["controller_sha"],
-        evidence_record_sha_val=markers["evidence_record_sha"],
+        evidence_record_sha_val=markers["evidence_record_sha"] or expected_evidence_record_sha,
         hosted_bundle_digest_val=markers["hosted_bundle_digest"],
         env_val=markers["environment"],
         normalized_url=normalized_url,

@@ -387,17 +387,24 @@ class TestBranchCoherence:
 
     _GITHUB_EXEC_RE = re.compile(
         r"(?:^|[;&|\n`(\s])(?:"
-        r"(?:env\s+(?:-\S+\s+)*)?(?:python\d*(?:\.\d+)?|bash|sh|dash|zsh|node|perl|ruby|exec|eval|source|\.)\s+"
+        r"(?:(?:(?:/[A-Za-z0-9._-]+)+/)?env\s+(?:-\S+\s+)*)?"
+        r"(?:(?:(?:/[A-Za-z0-9._-]+)+/)?(?:python\d*(?:\.\d+)?|bash|sh|dash|zsh|node|perl|ruby)|exec|eval|source|\.)\s+"
         r"(?:-\S+\s+)*['\"]?(?:\./)?\.github/"
         r"|(?:['\"]?\./\.github/)"
         r")",
         re.IGNORECASE,
     )
+    _SCRIPT_PATH_RE = re.compile(r"scripts/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+")
 
     @classmethod
     def _executes_github_path(cls, run_cmd: str) -> bool:
         """Return True if a shell run command executes or sources any file under ``.github/``."""
         return cls._GITHUB_EXEC_RE.search(run_cmd) is not None
+
+    @classmethod
+    def _extract_script_refs(cls, run_cmd: str) -> list[str]:
+        """Extract every ``scripts/<path>.<ext>`` reference from a workflow run command."""
+        return cls._SCRIPT_PATH_RE.findall(run_cmd)
 
     @classmethod
     def _count_workflow_external_refs(
@@ -417,7 +424,7 @@ class TestBranchCoherence:
                     assert not cls._executes_github_path(
                         run_cmd
                     ), f"{wf_file} controller step must not execute .github/ files"
-                    script_refs = re.findall(r"scripts/[A-Za-z0-9_./-]+\.py", run_cmd)
+                    script_refs = cls._extract_script_refs(run_cmd)
                     if script_refs:
                         disallowed = [ref for ref in script_refs if ref not in allowed_controller_scripts]
                         assert not disallowed, f"{wf_file} references non-allowlisted scripts: {disallowed}"
@@ -427,11 +434,14 @@ class TestBranchCoherence:
         return external_refs
 
     def test_controller_github_exec_detector_catches_all_shell_forms(self):
-        """Negative controls: all shell execution forms targeting .github/ are caught while string comparisons pass."""
+        """Negative controls: all shell execution forms targeting .github/ and non-.py scripts/ are caught."""
         for bad_cmd in (
             "python .github/scripts/evil.py",
             "python3 .github/scripts/evil.py",
+            "/usr/bin/python3 .github/scripts/evil.py",
             "bash .github/scripts/evil.sh",
+            "/bin/bash .github/scripts/evil.sh",
+            "/usr/bin/env bash .github/scripts/evil.sh",
             "sh .github/scripts/evil.sh",
             "source .github/scripts/evil.sh",
             ". .github/scripts/evil.sh",
@@ -440,6 +450,9 @@ class TestBranchCoherence:
             "eval .github/scripts/evil.sh",
         ):
             assert self._executes_github_path(bad_cmd), f"Expected rejection for: {bad_cmd}"
+
+        # Non-.py script reference (e.g. bash scripts/check.sh) is extracted and rejected by allowlist
+        assert self._extract_script_refs("bash scripts/check.sh") == ["scripts/check.sh"]
 
         # Positive control: read-only workflow path provenance comparison is allowed
         assert not self._executes_github_path(

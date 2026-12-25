@@ -172,8 +172,8 @@ def test_production_promotion_limits_external_script_steps(
         uses_ref = str(step.get("uses") or "")
         assert ".github/" not in run_cmd
         assert ".github/" not in uses_ref
-        step_scripts = re.findall(r"scripts/[A-Za-z0-9_./-]+\.py", run_cmd)
-        assert step_scripts, f"External step {step.get('name')!r} has no recognizable scripts/*.py path"
+        step_scripts = re.findall(r"scripts/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+", run_cmd)
+        assert step_scripts, f"External step {step.get('name')!r} has no recognizable scripts/* path"
         for script_path in step_scripts:
             assert script_path in expected_scripts, f"Unapproved script invoked in promotion-gate: {script_path}"
             found_scripts.add(script_path)

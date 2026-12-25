@@ -495,9 +495,11 @@ The trust boundary separates three distinct evidence records; their digests are 
 
 > **Outstanding release qualification gate (not closed by local hashing):** Marking candidate and hosted manifests
 > non-qualifying contains the risk of premature approval, but does **not** establish independent qualification proof.
-> Independent external candidate qualification (outside the candidate-controlled runner), actual GitHub Actions
-> artifact/run OIDC provenance, GitHub Environment branch restrictions, and authenticated reviewer approvals remain
-> **open release qualification gates**; promotion remains blocked (**HOLD**) until those gates are satisfied live.
+> Matching `hosted_bundle_digest` in a promotion packet against the dispatched input is **not** independent
+> verification of the actual hosted bundle bytes. Independent external candidate qualification (outside the
+> candidate-controlled runner), live hosted bundle byte/OIDC provenance verification, GitHub Environment branch
+> restrictions, and authenticated reviewer approvals remain **open release qualification gates**; promotion remains
+> blocked (**HOLD**) until those gates are satisfied live.
 
 ### Fail-closed conditions
 
