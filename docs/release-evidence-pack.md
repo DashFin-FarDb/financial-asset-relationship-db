@@ -418,6 +418,18 @@ executable artifacts never execute with Environment or repository secrets.
 - **`.github/workflows/relationship-assertion-staging-proof.yml`**: gates `staging-manual-gate` behind a secret-free
   `validate-controller` job requiring `refs/heads/main` and exact-SHA `deployed_sha` lineage, and checks out the
   immutable pinned `controller_sha` instead of floating `main` while preserving GRAC proof semantics.
+- **`.github/workflows/staging-promotion.yml` & `.github/workflows/production-promotion.yml`**: enforce the full
+  producer-to-consumer contract on both promotion consumers. Dispatch inputs (`candidate_sha`,
+  `qualifying_controller_sha`, `evidence_record_sha`, `artifact_digest`, `evidence_run_id`) are treated as assertions
+  to verify, not proof of approval. Preflight (`validate-candidate` / `require-main`) distinguishes the qualifying
+  controller (`qualifying_controller_sha`) from the subsequent promotion controller (`GITHUB_SHA`), verifies ancestry
+  of all three SHAs against `HEAD` and `candidate_sha` against `evidence_record_sha`, and verifies the exact
+  `evidence_file` bytes at its pinned Git revision (`git show "${EVIDENCE_RECORD_SHA}:${EVIDENCE_FILE}"`) without
+  requiring a self-referential SHA inside the file. Privileged `promotion-gate` passes all seven controller
+  expectations (`--expected-commit`, `--expected-controller-sha`, `--expected-artifact-digest`, `--expected-environment`,
+  `--expected-base-url`, `--expected-repository`, `--expected-run-id`) with `--require-target-identity` to
+  `scripts/verify_staging_promotion.py`. Live GitHub artifact provenance and authenticated Environment approvals
+  remain separately verified hosted gates (release posture remains on HOLD until verified live).
 
 ### Required evidence identities and format
 

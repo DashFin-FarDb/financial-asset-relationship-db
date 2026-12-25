@@ -965,6 +965,8 @@ def check_target_identity(
         val is None or not val.strip()
         for val in (
             expected_commit,
+            expected_controller_sha,
+            expected_artifact_digest,
             expected_environment,
             expected_base_url,
             expected_repository,
@@ -972,8 +974,9 @@ def check_target_identity(
         )
     ):
         missing.append(
-            "Target identity: all five controller expectations (expected_commit, expected_environment, "
-            "expected_base_url, expected_repository, expected_run_id) are required in required mode"
+            "Target identity: all seven controller expectations (expected_commit, expected_controller_sha, "
+            "expected_artifact_digest, expected_environment, expected_base_url, expected_repository, "
+            "expected_run_id) are required in required mode"
         )
         return
 
@@ -993,7 +996,7 @@ def check_target_identity(
         controller_sha_val,
         expected_controller_sha,
         label="controller_commit_sha",
-        required=expected_controller_sha is not None,
+        required=require_explicit or expected_controller_sha is not None,
         missing=missing,
     )
     _check_sha_marker(
@@ -1006,7 +1009,7 @@ def check_target_identity(
     _check_artifact_digest(
         artifact_digest_val,
         expected_artifact_digest,
-        required=expected_artifact_digest is not None,
+        required=require_explicit or expected_artifact_digest is not None,
         missing=missing,
     )
     if env_val is None:

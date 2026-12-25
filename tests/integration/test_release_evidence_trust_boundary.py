@@ -642,3 +642,164 @@ def test_disposable_postgres_controller_uses_credentials_while_candidate_cannot(
             text=True,
             env=pg_env,
         )
+
+
+@pytest.mark.parametrize(
+    ("workflow_name", "preflight_job", "preflight_step", "verify_step", "target_env"),
+    [
+        (
+            "staging-promotion.yml",
+            "validate-candidate",
+            "Verify candidate SHA lineage and pinned evidence revision",
+            "Verify Staging Evidence Target Identity",
+            "staging",
+        ),
+        (
+            "production-promotion.yml",
+            "require-main",
+            "Verify lineage and pinned evidence revision on trusted main checkout",
+            "Verify Production Evidence Target Identity, SoD, and Expiry",
+            "production",
+        ),
+    ],
+)
+def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
+    tmp_path: Path,
+    workflow_name: str,
+    preflight_job: str,
+    preflight_step: str,
+    verify_step: str,
+    target_env: str,
+) -> None:
+    """Both promotion consumers distinguish qualifying vs promotion controller and verify pinned evidence revisions."""
+    wf = _load_workflow(workflow_name)
+    preflight_cmd = _step_run(wf, preflight_job, preflight_step)
+    verify_cmd = _step_run(wf, "promotion-gate", verify_step)
+
+    repo = tmp_path / f"promo-{target_env}"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test Bot")
+    _git(repo, "config", "user.email", "test@example.test")
+
+    # Commit 1: candidate_sha
+    (repo / "app.txt").write_text("candidate-v1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "candidate commit")
+    candidate_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Commit 2: qualifying_controller_sha (distinct from subsequent promotion controller)
+    scripts_dir = repo / "scripts"
+    scripts_dir.mkdir()
+    shutil.copy2(REPO_ROOT / "scripts" / "verify_staging_promotion.py", scripts_dir / "verify_staging_promotion.py")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "qualifying controller commit")
+    qualifying_controller_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Commit 3: evidence_record_sha (commits evidence file WITHOUT self-referential commit SHA inside file)
+    artifact_digest = "sha256:" + "a" * 64
+    base_url = f"https://{target_env}.example.test"
+    repo_slug = "DashFin-FarDb/financial-asset-relationship-db"
+    evidence_run_id = "888777"
+    ev_rel = f"docs/evidence-records/{target_env}-rc.md"
+    ev_path = repo / ev_rel
+    ev_path.parent.mkdir(parents=True, exist_ok=True)
+    proof = {
+        "graph_persistence_configured": True,
+        "graph": {
+            "persistence_enabled": True,
+            "persistence_loaded": True,
+            "startup_source": "persisted",
+        },
+        "commit_sha": candidate_sha,
+        "controller_sha": qualifying_controller_sha,
+        "artifact_digest": artifact_digest,
+        "environment": target_env,
+        "base_url": base_url,
+    }
+    ev_content = "\n".join(
+        [
+            f"# {target_env.title()} RC Evidence",
+            "evidence_version: 2",
+            f"target_commit_sha: {candidate_sha}",
+            f"controller_commit_sha: {qualifying_controller_sha}",
+            f"artifact_digest: {artifact_digest}",
+            f"target_environment: {target_env}",
+            f"target_base_url: {base_url}",
+            f"qualifying_run_url: https://github.com/{repo_slug}/actions/runs/{evidence_run_id}",
+            "evidence_capture_date: 2026-12-24",
+            "evidence_expires_at: 2027-01-05",
+            "| Deploy operator | alice |",
+            "| Promotion approver | bob |",
+            "Supabase provider label",
+            "Vercel mapping verified",
+            "DATABASE_URL boundary confirmed",
+            "ASSET_GRAPH_DATABASE_URL distinct boundary confirmed",
+            "COORDINATION_DATABASE_URL boundary confirmed",
+            "Durable preview label confirmed",
+            "Asset smoke evidence: /api/assets?per_page=1",
+            "Hosted readiness check passed",
+            "health.json captured",
+            "Named owners confirmed",
+            "Scanner summary attached",
+            "hardening_ids: H-P0-01, H-P0-02, H-P0-03, H-P0-04, H-P0-06",
+            "topology: jobs=asset_graph; locks=coordination",
+            f"db_authz: PASS|run-{evidence_run_id}",
+            "```json",
+            json.dumps(proof),
+            "```",
+        ]
+    )
+    ev_path.write_text(ev_content + "\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "commit evidence record")
+    evidence_record_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Commit 4: subsequent promotion controller commit (distinct from qualifying_controller_sha)
+    (repo / "promo-bump.txt").write_text("promo-controller\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "subsequent promotion controller")
+    promotion_controller_sha = _git(repo, "rev-parse", "HEAD")
+    assert len({candidate_sha, qualifying_controller_sha, evidence_record_sha, promotion_controller_sha}) == 4
+
+    gh_out = tmp_path / f"gh_out_{target_env}.txt"
+    gh_out.write_text("", encoding="utf-8")
+    base_env = {
+        "CANDIDATE_SHA": candidate_sha,
+        "QUALIFYING_CONTROLLER_SHA": qualifying_controller_sha,
+        "EVIDENCE_RECORD_SHA": evidence_record_sha,
+        "ARTIFACT_DIGEST": artifact_digest,
+        "EVIDENCE_RUN_ID": evidence_run_id,
+        "EVIDENCE_FILE": ev_rel,
+        "HOSTED_READINESS_BASE_URL": base_url,
+        "BASE_URL_INPUT": "",
+        "GITHUB_REPOSITORY": repo_slug,
+        "GITHUB_RUN_ID": "999999",
+        "GITHUB_SHA": promotion_controller_sha,
+        "GITHUB_OUTPUT": str(gh_out),
+    }
+
+    # Positive: preflight + verify pass with distinct qualifying vs promotion controller and pinned evidence revision
+    pre_ok = _run_bash(preflight_cmd, cwd=repo, env=base_env)
+    assert pre_ok.returncode == 0, f"stdout={pre_ok.stdout}\nstderr={pre_ok.stderr}"
+    ver_ok = _run_bash(verify_cmd, cwd=repo, env=base_env)
+    assert ver_ok.returncode == 0, f"stdout={ver_ok.stdout}\nstderr={ver_ok.stderr}"
+
+    # Negative controls: missing field, substituted controller/digest/run/candidate/origin -> fail closed
+    for mut_key, mut_val in (
+        ("QUALIFYING_CONTROLLER_SHA", ""),
+        ("ARTIFACT_DIGEST", ""),
+        ("QUALIFYING_CONTROLLER_SHA", promotion_controller_sha),
+        ("ARTIFACT_DIGEST", "sha256:" + "b" * 64),
+        ("EVIDENCE_RUN_ID", "111222"),
+        ("CANDIDATE_SHA", qualifying_controller_sha),
+        ("BASE_URL_INPUT", "https://attacker.example.test"),
+    ):
+        bad_env = {**base_env, mut_key: mut_val}
+        bad_res = _run_bash(verify_cmd, cwd=repo, env=bad_env)
+        assert bad_res.returncode != 0, f"Expected failure for {mut_key}={mut_val!r}"
+
+    # Negative control: altered evidence file on HEAD after evidence_record_sha -> rejected by pinned revision check
+    ev_path.write_text(ev_content + "\n<!-- tampered after commit -->\n", encoding="utf-8")
+    tampered_res = _run_bash(verify_cmd, cwd=repo, env=base_env)
+    assert tampered_res.returncode != 0

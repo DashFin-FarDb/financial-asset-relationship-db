@@ -150,7 +150,7 @@ def test_production_promotion_limits_external_script_steps(
     checkout_step = next(
         step for step in promo_steps if str(step.get("uses", "")).startswith("actions/checkout@")
     )
-    assert checkout_step.get("with", {}).get("ref") == "${{ github.sha }}"
+    assert checkout_step.get("with", {}).get("ref") == "${{ needs.require-main.outputs.promotion_controller_sha }}"
     external_steps = [step for step in promo_steps if _step_references_external_path(step)]
     # Exactly three trusted controller scripts: verify_staging_promotion, check_database_authorization, check_hosted_readiness.
     assert len(external_steps) == 3
