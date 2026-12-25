@@ -448,7 +448,16 @@ evidence packets verified by `scripts/verify_staging_promotion.py`) bind and ind
 - `target_environment` (`staging`, `production`, `release-evidence`, or `staging-manual-gate`)
 - `target_base_url` (canonical `scheme://host[:port]` origin; never overridable by caller input)
 - `qualifying_run_id` / `qualifying_run_url` (positive numeric Actions run ID, distinct from the promotion run)
-- `artifact_digest` (`sha256:<64-hex>` over the candidate qualification manifest and data files)
+- `candidate_qualification_digest` (`sha256:<64-hex>` over the secret-free candidate qualification manifest) vs.
+  `hosted_bundle_digest` / `artifact_digest` (`sha256:<64-hex>` over the full hosted evidence bundle emitted **after**
+  `Assert All Gates Passed` succeeds — these are distinct assurances)
+- `all_gates_passed: true` and `strict_approval_eligible: true` (emitted strictly **after** `Assert All Gates Passed`;
+  failed or `hardening_tier=none` runs emit `false` and are rejected by promotion consumers)
+
+> **Hosted provenance boundary:** Local hash and marker validation verifies evidence-record consistency against
+> controller expectations only. Actual GitHub Actions artifact/run OIDC provenance, GitHub Environment branch
+> restrictions, and authenticated reviewer approvals remain separately verified hosted release gates (release posture
+> remains on **HOLD** until qualified live).
 
 ### Fail-closed conditions
 

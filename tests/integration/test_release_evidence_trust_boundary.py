@@ -721,6 +721,8 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
         [
             f"# {target_env.title()} RC Evidence",
             "evidence_version: 2",
+            "strict_approval_eligible: true",
+            "all_gates_passed: true",
             f"target_commit_sha: {candidate_sha}",
             f"controller_commit_sha: {qualifying_controller_sha}",
             f"artifact_digest: {artifact_digest}",
@@ -803,3 +805,56 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
     ev_path.write_text(ev_content + "\n<!-- tampered after commit -->\n", encoding="utf-8")
     tampered_res = _run_bash(verify_cmd, cwd=repo, env=base_env)
     assert tampered_res.returncode != 0
+
+
+def test_failed_strict_release_verify_run_never_emits_strict_approval_eligible(tmp_path: Path) -> None:
+    """A failed strict run emits strict_approval_eligible=false and distinct candidate vs hosted bundle digests."""
+    rev = _load_workflow("release-evidence-verify.yml")
+    manifest_step = _step_run(rev, "hosted-verify", "Write Release Evidence Manifest")
+
+    runner = tmp_path / "manifest-runner"
+    (runner / "candidate-evidence").mkdir(parents=True)
+    (runner / "readiness-output.json").write_text('{"status":"failed"}\n', encoding="utf-8")
+    (runner / "db-authz-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+    (runner / "candidate-evidence" / "candidate-qualification.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+    (runner / "candidate-evidence" / "docs-readiness.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+    (runner / "candidate-evidence" / "hardening-tier-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+
+    cand_digest = "sha256:" + "c" * 64
+    base_env = {
+        "CANDIDATE_SHA": "a" * 40,
+        "CONTROLLER_SHA": "b" * 40,
+        "GITHUB_REPOSITORY": "DashFin-FarDb/financial-asset-relationship-db",
+        "GITHUB_RUN_ID": "555111",
+        "TARGET_ENVIRONMENT": "release-evidence",
+        "QUALIFICATION_DIGEST": cand_digest,
+        "HARDENING_TIER": "P0",
+    }
+
+    # Failed assert_all_gates under P0 -> MUST NOT be strict_approval_eligible
+    fail_res = _run_bash(manifest_step, cwd=runner, env={**base_env, "ASSERT_ALL_GATES_OUTCOME": "failure"})
+    assert fail_res.returncode == 0, fail_res.stderr
+    failed_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
+    assert failed_manifest["all_gates_passed"] is False
+    assert failed_manifest["strict_approval_eligible"] is False
+    assert failed_manifest["candidate_qualification_digest"] == cand_digest
+    assert failed_manifest["hosted_bundle_digest"].startswith("sha256:")
+    assert failed_manifest["hosted_bundle_digest"] != cand_digest
+    assert failed_manifest["hosted_provenance_status"] == "local_hash_binding_only_live_github_provenance_pending"
+
+    # Successful assert_all_gates under P0 -> strict_approval_eligible=True
+    ok_res = _run_bash(manifest_step, cwd=runner, env={**base_env, "ASSERT_ALL_GATES_OUTCOME": "success"})
+    assert ok_res.returncode == 0, ok_res.stderr
+    ok_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
+    assert ok_manifest["all_gates_passed"] is True
+    assert ok_manifest["strict_approval_eligible"] is True
+
+    # Soft rehearsal (hardening_tier=none) even when assert succeeds -> strict_approval_eligible=False
+    soft_res = _run_bash(
+        manifest_step,
+        cwd=runner,
+        env={**base_env, "HARDENING_TIER": "none", "ASSERT_ALL_GATES_OUTCOME": "success"},
+    )
+    assert soft_res.returncode == 0, soft_res.stderr
+    soft_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
+    assert soft_manifest["strict_approval_eligible"] is False

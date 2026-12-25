@@ -43,7 +43,19 @@ _EVIDENCE_RECORD_SHA_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _ARTIFACT_DIGEST_PATTERN = re.compile(
-    r"(?:\*\*Artifact digest:\*\*|artifact_digest\s*:)\s*`?([^\s`|]+)`?",
+    r"(?:\*\*Artifact digest:\*\*|artifact_digest\s*:|hosted_bundle_digest\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_STRICT_ELIGIBLE_PATTERN = re.compile(
+    r"(?:\*\*Strict approval eligible:\*\*|strict_approval_eligible\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_ALL_GATES_PASSED_PATTERN = re.compile(
+    r"(?:\*\*All gates passed:\*\*|all_gates_passed\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_HARDENING_TIER_PATTERN = re.compile(
+    r"(?:\*\*Hardening tier:\*\*|hardening_tier\s*:)\s*`?([^\s`|]+)`?",
     re.IGNORECASE,
 )
 _EVIDENCE_VERSION_PATTERN = re.compile(
@@ -691,6 +703,42 @@ def _check_evidence_version(content_raw: str, missing: List[str]) -> None:
         missing.append(f"Target identity: unsupported evidence_version {version_val!r}")
 
 
+def _check_qualifying_eligibility(content_raw: str, *, require_explicit: bool, missing: List[str]) -> None:
+    """Reject failed or soft-rehearsal evidence; require explicit eligibility when enforced.
+
+    Note: this validates evidence-record assertions against controller expectations only.
+    Live GitHub Actions run/artifact OIDC provenance and authenticated Environment approvals
+    remain separately verified hosted release gates.
+    """
+    strict_val = _extract_single_marker(content_raw, _STRICT_ELIGIBLE_PATTERN, "strict_approval_eligible", missing)
+    gates_val = _extract_single_marker(content_raw, _ALL_GATES_PASSED_PATTERN, "all_gates_passed", missing)
+    tier_matches = [m.group(1).strip().strip("`*@ ").lower() for m in _HARDENING_TIER_PATTERN.finditer(content_raw)]
+
+    if "none" in tier_matches:
+        missing.append("Target identity: soft rehearsal (hardening_tier=none) cannot satisfy strict promotion")
+    if strict_val is not None and strict_val.lower() != "true":
+        missing.append("Target identity: strict_approval_eligible must be true (failed/non-qualifying run rejected)")
+    if gates_val is not None and gates_val.lower() != "true":
+        missing.append("Target identity: all_gates_passed must be true (failed/non-qualifying run rejected)")
+
+    json_strict_true = False
+    for block, has_dups in _iter_parsed_json_blocks_with_dup_flag(content_raw):
+        if has_dups:
+            continue
+        if block.get("strict_approval_eligible") is False:
+            missing.append("Target identity: embedded JSON strict_approval_eligible is false")
+        elif block.get("strict_approval_eligible") is True:
+            json_strict_true = True
+        if block.get("all_gates_passed") is False:
+            missing.append("Target identity: embedded JSON all_gates_passed is false")
+        tier_json = block.get("hardening_tier")
+        if isinstance(tier_json, str) and tier_json.strip().lower() == "none":
+            missing.append("Target identity: embedded JSON hardening_tier=none cannot satisfy strict promotion")
+
+    if require_explicit and strict_val is None and not json_strict_true:
+        missing.append("Target identity: strict_approval_eligible=true is required in required mode")
+
+
 def _check_target_commit(
     commit_val: str | None,
     expected_commit: str | None,
@@ -958,6 +1006,7 @@ def check_target_identity(
     independently enforced whenever supplied or declared in the evidence file.
     """
     _check_evidence_version(content_raw, missing)
+    _check_qualifying_eligibility(content_raw, require_explicit=require_explicit, missing=missing)
 
     if require_explicit and any(
         val is None or not val.strip()

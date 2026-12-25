@@ -75,7 +75,8 @@ def test_target_identity_matches_exact_commit_env_url_and_repo(tmp_path: Path) -
                 "base_url": "https://staging.example.test/",
             }
         )
-        + f"\ncontroller_commit_sha: {_CONTROLLER_SHA}\nartifact_digest: {_VALID_DIGEST}\n",
+        + f"\ncontroller_commit_sha: {_CONTROLLER_SHA}\nartifact_digest: {_VALID_DIGEST}\n"
+        + "strict_approval_eligible: true\nall_gates_passed: true\n",
         encoding="utf-8",
     )
     with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path):
@@ -189,6 +190,8 @@ def test_run_provenance_rejects_mixed_malformed_and_foreign_run_ids_and_supports
         )
         + f"\ncontroller_commit_sha: {_CONTROLLER_SHA}"
         + f"\nartifact_digest: {_VALID_DIGEST}"
+        + "\nstrict_approval_eligible: true"
+        + "\nall_gates_passed: true"
         + "\nqualifying_run_url: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/12345678"
         + "\nHistorical baseline: https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/11111111\n"
     )
@@ -238,6 +241,7 @@ def test_persistence_json_observed_fields_format_and_strict_binding() -> None:
     observed_ok = (
         _build_evidence().split("```json")[0]
         + f"controller_commit_sha: {_CONTROLLER_SHA}\nartifact_digest: {_VALID_DIGEST}\n"
+        + "strict_approval_eligible: true\nall_gates_passed: true\n"
         + "```json\n"
         + json.dumps(
             {
@@ -483,6 +487,8 @@ def _build_full_identity_evidence(
     )
     additions = [
         "evidence_version: 2",
+        "strict_approval_eligible: true",
+        "all_gates_passed: true",
         f"controller_commit_sha: {controller_sha}",
         f"evidence_record_sha: {evidence_record_sha}",
         f"artifact_digest: {artifact_digest}",
@@ -598,3 +604,46 @@ def test_target_identity_rejects_missing_and_contradictory_controller_and_digest
     assert any("persistence JSON controller_sha" in item for item in missing_contra)
     assert any("persistence JSON evidence_record_sha" in item for item in missing_contra)
     assert any("persistence JSON artifact_digest" in item for item in missing_contra)
+
+
+def test_target_identity_rejects_failed_or_soft_rehearsal_evidence() -> None:
+    """Failed strict runs (strict_approval_eligible=false / all_gates_passed=false) and soft rehearsals fail closed."""
+    base = _build_full_identity_evidence()
+    for bad_replacement, expected_msg in (
+        ("strict_approval_eligible: false", "strict_approval_eligible must be true"),
+        ("all_gates_passed: false", "all_gates_passed must be true"),
+    ):
+        key = bad_replacement.split(":", 1)[0]
+        mutated = base.replace(f"{key}: true", bad_replacement)
+        missing: list[str] = []
+        check_target_identity(
+            mutated,
+            missing,
+            expected_commit=_VALID_SHA,
+            expected_controller_sha=_CONTROLLER_SHA,
+            expected_evidence_record_sha=_RECORD_SHA,
+            expected_artifact_digest=_VALID_DIGEST,
+            expected_environment="staging",
+            expected_base_url="https://staging.example.test",
+            expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+            expected_run_id="12345678",
+            require_explicit=True,
+        )
+        assert any(expected_msg in item for item in missing), missing
+
+    # Soft rehearsal (hardening_tier=none) rejected even if strict_approval_eligible claims true
+    soft_missing: list[str] = []
+    check_target_identity(
+        base + "\nhardening_tier: none\n",
+        soft_missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_artifact_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("soft rehearsal" in item for item in soft_missing), soft_missing

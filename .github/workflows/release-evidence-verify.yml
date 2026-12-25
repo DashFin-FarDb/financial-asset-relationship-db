@@ -529,12 +529,6 @@ jobs:
 
       - name: Prepare Verified Artifact Placeholders
         if: always()
-        env:
-          CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
-          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
-          QUALIFICATION_DIGEST: ${{ needs.qualify-candidate.outputs.qualification_digest }}
-          HARDENING_TIER: ${{ inputs.hardening_tier }}
-          TARGET_ENVIRONMENT: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'release-evidence' }}
         run: |
           if [ ! -s readiness-output.json ]; then
             echo '{"status":"skipped","reason":"hosted_readiness_not_run"}' > readiness-output.json
@@ -549,45 +543,11 @@ jobs:
           if [ ! -s candidate-evidence/hardening-tier-output.json ]; then
             echo '{"status":"skipped","reason":"hardening_tier_not_run"}' > candidate-evidence/hardening-tier-output.json
           fi
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          tier = os.environ.get("HARDENING_TIER", "P0")
-          payload = {
-              "evidence_version": "2",
-              "candidate_sha": os.environ["CANDIDATE_SHA"],
-              "controller_sha": os.environ["CONTROLLER_SHA"],
-              "repository": os.environ["GITHUB_REPOSITORY"],
-              "qualifying_run_id": os.environ["GITHUB_RUN_ID"],
-              "target_environment": os.environ["TARGET_ENVIRONMENT"],
-              "artifact_digest": os.environ.get("QUALIFICATION_DIGEST", ""),
-              "hardening_tier": tier,
-              "strict_approval_eligible": tier != "none",
-          }
-          Path("release-evidence-manifest.json").write_text(
-              json.dumps(payload, indent=2, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-          PY
-
-      - name: Upload Artifacts
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-evidence
-          path: |
-            candidate-evidence/results-*.xml
-            candidate-evidence/docs-readiness.json
-            candidate-evidence/hardening-tier-output.json
-            candidate-evidence/candidate-qualification.json
-            readiness-output.json
-            db-authz-output.json
-            release-evidence-manifest.json
 
       - name: Assert All Gates Passed
+        id: assert_all_gates
         if: always()
+        continue-on-error: true
         env:
           STRICT_RC_GATE: ${{ inputs.strict_rc_gate }}
           HARDENING_TIER: ${{ inputs.hardening_tier }}
@@ -678,12 +638,84 @@ jobs:
             fi
           fi
 
+      - name: Write Release Evidence Manifest
+        if: always()
+        env:
+          CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
+          QUALIFICATION_DIGEST: ${{ needs.qualify-candidate.outputs.qualification_digest }}
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
+          ASSERT_ALL_GATES_OUTCOME: ${{ steps.assert_all_gates.outcome }}
+          TARGET_ENVIRONMENT: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'release-evidence' }}
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          tier = os.environ.get("HARDENING_TIER", "P0")
+          all_gates_passed = os.environ.get("ASSERT_ALL_GATES_OUTCOME") == "success"
+          strict_approval_eligible = (tier != "none") and all_gates_passed
+
+          bundle_files = {}
+          for rel in (
+              "readiness-output.json",
+              "db-authz-output.json",
+              "candidate-evidence/candidate-qualification.json",
+              "candidate-evidence/docs-readiness.json",
+              "candidate-evidence/hardening-tier-output.json",
+          ):
+              p = Path(rel)
+              if p.is_file() and not p.is_symlink():
+                  bundle_files[rel] = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
+
+          hosted_bundle_digest = "sha256:" + hashlib.sha256(
+              json.dumps(bundle_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+          ).hexdigest()
+
+          payload = {
+              "evidence_version": "2",
+              "candidate_sha": os.environ["CANDIDATE_SHA"],
+              "controller_sha": os.environ["CONTROLLER_SHA"],
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "qualifying_run_id": os.environ["GITHUB_RUN_ID"],
+              "target_environment": os.environ["TARGET_ENVIRONMENT"],
+              "candidate_qualification_digest": os.environ.get("QUALIFICATION_DIGEST", ""),
+              "hosted_bundle_digest": hosted_bundle_digest,
+              "hosted_bundle_files": bundle_files,
+              "hardening_tier": tier,
+              "all_gates_passed": all_gates_passed,
+              "strict_approval_eligible": strict_approval_eligible,
+              "hosted_provenance_status": "local_hash_binding_only_live_github_provenance_pending",
+          }
+          Path("release-evidence-manifest.json").write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-evidence
+          path: |
+            candidate-evidence/results-*.xml
+            candidate-evidence/docs-readiness.json
+            candidate-evidence/hardening-tier-output.json
+            candidate-evidence/candidate-qualification.json
+            readiness-output.json
+            db-authz-output.json
+            release-evidence-manifest.json
+
       - name: Emit Gate Summary
         if: always()
         env:
           HARDENING_TIER: ${{ inputs.hardening_tier }}
           CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
           CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
+          ASSERT_ALL_GATES_OUTCOME: ${{ steps.assert_all_gates.outcome }}
         run: |
           python - <<'PY'
           import glob
@@ -738,6 +770,8 @@ jobs:
           ]
 
           hardening_tier = os.environ.get("HARDENING_TIER", "P0")
+          all_gates_passed = os.environ.get("ASSERT_ALL_GATES_OUTCOME") == "success"
+          strict_eligible = (hardening_tier != "none") and all_gates_passed
           summary_path = os.environ["GITHUB_STEP_SUMMARY"]
           with open(summary_path, "a", encoding="utf-8") as out:
               out.write("## Release Evidence Gate Summary\n")
@@ -749,7 +783,8 @@ jobs:
               out.write("## Trust-Boundary Identity\n")
               out.write(f"- Candidate SHA: `{os.environ.get('CANDIDATE_SHA', '')}`\n")
               out.write(f"- Controller SHA: `{os.environ.get('CONTROLLER_SHA', '')}`\n")
-              out.write(f"- Strict approval eligible: `{hardening_tier != 'none'}`\n")
+              out.write(f"- All mandatory gates passed: `{all_gates_passed}`\n")
+              out.write(f"- Strict approval eligible: `{strict_eligible}`\n")
               out.write("\n")
               out.write("Supplementary checks (not part of the nine canonical gates):\n")
               out.write(
@@ -773,3 +808,9 @@ jobs:
 
           sys.exit(0)
           PY
+
+      - name: Enforce Gate Outcome
+        if: steps.assert_all_gates.outcome != 'success'
+        run: |
+          echo "Mandatory release-evidence gates did not pass; failing hosted-verify job."
+          exit 1

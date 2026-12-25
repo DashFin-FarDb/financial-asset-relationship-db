@@ -69,6 +69,17 @@ def test_hardening_tier_cumulative_gates_and_soft_rehearsal_cannot_approve_stric
         'if [ "$hardening_tier_status" != "passed" ] || [ "$gate_hardening_outcome" != "success" ]; then' in assert_run
     )
 
-    # Soft rehearsal (hardening_tier=none) is explicitly marked non-eligible for strict approval
-    placeholder_step = next(s for s in hosted_steps if s.get("name") == "Prepare Verified Artifact Placeholders")
-    assert '"strict_approval_eligible": tier != "none"' in placeholder_step["run"]
+    # Soft rehearsal (hardening_tier=none) or failed gates cannot produce strict_approval_eligible=true,
+    # and manifest + upload MUST occur AFTER Assert All Gates Passed.
+    step_names = [s.get("name") for s in hosted_steps]
+    assert step_names.index("Assert All Gates Passed") < step_names.index("Write Release Evidence Manifest")
+    assert step_names.index("Write Release Evidence Manifest") < step_names.index("Upload Artifacts")
+    assert step_names.index("Upload Artifacts") < step_names.index("Enforce Gate Outcome")
+
+    manifest_step = next(s for s in hosted_steps if s.get("name") == "Write Release Evidence Manifest")
+    manifest_run = manifest_step["run"]
+    assert 'all_gates_passed = os.environ.get("ASSERT_ALL_GATES_OUTCOME") == "success"' in manifest_run
+    assert 'strict_approval_eligible = (tier != "none") and all_gates_passed' in manifest_run
+    assert '"candidate_qualification_digest"' in manifest_run
+    assert '"hosted_bundle_digest"' in manifest_run
+    assert '"hosted_provenance_status": "local_hash_binding_only_live_github_provenance_pending"' in manifest_run
