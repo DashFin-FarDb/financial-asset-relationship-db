@@ -13,6 +13,7 @@ from scripts.release_controller_guard import (
     TrustBoundaryError,
     build_hosted_release_manifest,
     build_qualification_manifest,
+    compute_manifest_digest,
     normalize_canonical_origin,
     parse_strict_bool,
     validate_approved_ref,
@@ -306,33 +307,62 @@ def test_qualification_manifest_enforces_mandatory_gates_and_forbids_strict_elig
             evidence_files=["docs-readiness.json"],
         )
 
-    # Failed gate builds diagnostic record but fails strict verify_qualification_manifest
-    failed_outcomes = {**_PASSING_GATES, "security": "failure"}
-    diag_manifest = build_qualification_manifest(
+    # Failed mandatory gate (including docs) builds diagnostic record and fails strict verify_qualification_manifest
+    for failed_gate in ("security", "docs"):
+        failed_outcomes = {**_PASSING_GATES, failed_gate: "failure"}
+        diag_manifest = build_qualification_manifest(
+            candidate_sha=_CANDIDATE_SHA,
+            controller_sha=_CONTROLLER_SHA,
+            repository=_REPO,
+            qualifying_run_id="424242",
+            hardening_tier="P0",
+            strict_rc_gate=True,
+            gate_outcomes=failed_outcomes,
+            evidence_dir=evidence_dir,
+            evidence_files=["docs-readiness.json"],
+        )
+        assert diag_manifest["evidence_class"] == "failed_candidate_diagnostic"
+        assert diag_manifest["candidate_gates_passed"] is False
+        assert diag_manifest["strict_approval_eligible"] is False
+        diag_path = evidence_dir / f"diag-{failed_gate}.json"
+        diag_path.write_text(json.dumps(diag_manifest), encoding="utf-8")
+        with pytest.raises(TrustBoundaryError, match="mandatory candidate gates"):
+            verify_qualification_manifest(
+                diag_path,
+                evidence_dir=evidence_dir,
+                expected_candidate_sha=_CANDIDATE_SHA,
+                expected_controller_sha=_CONTROLLER_SHA,
+                expected_repository=_REPO,
+                expected_run_id="424242",
+                expected_digest=diag_manifest["manifest_digest"],
+                expected_hardening_tier="P0",
+            )
+
+    # Forged strict_approval_eligible=True with matching recomputed digest MUST be rejected
+    forged = build_qualification_manifest(
         candidate_sha=_CANDIDATE_SHA,
         controller_sha=_CONTROLLER_SHA,
         repository=_REPO,
         qualifying_run_id="424242",
         hardening_tier="P0",
         strict_rc_gate=True,
-        gate_outcomes=failed_outcomes,
+        gate_outcomes=_PASSING_GATES,
         evidence_dir=evidence_dir,
         evidence_files=["docs-readiness.json"],
     )
-    assert diag_manifest["evidence_class"] == "failed_candidate_diagnostic"
-    assert diag_manifest["candidate_gates_passed"] is False
-    assert diag_manifest["strict_approval_eligible"] is False
-    diag_path = evidence_dir / "diag.json"
-    diag_path.write_text(json.dumps(diag_manifest), encoding="utf-8")
-    with pytest.raises(TrustBoundaryError, match="mandatory candidate gates"):
+    forged["strict_approval_eligible"] = True
+    forged["manifest_digest"] = compute_manifest_digest(forged)
+    forged_path = evidence_dir / "forged-eligible.json"
+    forged_path.write_text(json.dumps(forged), encoding="utf-8")
+    with pytest.raises(TrustBoundaryError, match="strict_approval_eligible"):
         verify_qualification_manifest(
-            diag_path,
+            forged_path,
             evidence_dir=evidence_dir,
             expected_candidate_sha=_CANDIDATE_SHA,
             expected_controller_sha=_CONTROLLER_SHA,
             expected_repository=_REPO,
             expected_run_id="424242",
-            expected_digest=diag_manifest["manifest_digest"],
+            expected_digest=forged["manifest_digest"],
             expected_hardening_tier="P0",
         )
 
@@ -460,6 +490,68 @@ def test_hosted_release_manifest_hashes_junit_xml_and_rejects_extra_or_symlinked
     assert bundle["strict_approval_eligible"] is False
     assert bundle["evidence_class"] == "hosted_verification_pending_external_gate"
     assert "candidate-evidence/results-persistence-1.xml" in bundle["hosted_bundle_files"]
+
+    # Missing/malformed or mismatched candidate_qualification_digest fails closed
+    for bad_digest, expected_err in (
+        ("", "invalid_or_missing_candidate_qualification_digest"),
+        ("not-a-digest", "invalid_or_missing_candidate_qualification_digest"),
+        ("sha256:" + "0" * 64, "candidate_qualification_digest_mismatch"),
+    ):
+        bad_bundle = build_hosted_release_manifest(
+            workspace_dir=ws,
+            candidate_sha=_CANDIDATE_SHA,
+            controller_sha=_CONTROLLER_SHA,
+            repository=_REPO,
+            qualifying_run_id="5001",
+            target_environment="release-evidence",
+            candidate_qualification_digest=bad_digest,
+            hardening_tier="P0",
+            all_gates_passed=True,
+        )
+        assert bad_bundle["bundle_complete"] is False
+        assert bad_bundle["all_gates_passed"] is False
+        assert bad_bundle["evidence_class"] == "failed_diagnostic_evidence"
+        assert expected_err in bad_bundle["inventory_errors"]
+
+    # Tampering an already-included mandatory candidate file (docs-readiness.json) fails cross-check
+    original_docs = (cand_dir / "docs-readiness.json").read_text(encoding="utf-8")
+    (cand_dir / "docs-readiness.json").write_text('{"status":"passed","tampered":true}\n', encoding="utf-8")
+    bundle_tampered = build_hosted_release_manifest(
+        workspace_dir=ws,
+        candidate_sha=_CANDIDATE_SHA,
+        controller_sha=_CONTROLLER_SHA,
+        repository=_REPO,
+        qualifying_run_id="5001",
+        target_environment="release-evidence",
+        candidate_qualification_digest=cand_manifest["manifest_digest"],
+        hardening_tier="P0",
+        all_gates_passed=True,
+    )
+    assert bundle_tampered["bundle_complete"] is False
+    assert bundle_tampered["all_gates_passed"] is False
+    assert "digest_mismatch:candidate-evidence/docs-readiness.json" in bundle_tampered["inventory_errors"]
+    (cand_dir / "docs-readiness.json").write_text(original_docs, encoding="utf-8")
+
+    # Symlink inside candidate-evidence/ marks bundle incomplete and fails closed
+    external_target = tmp_path / "outside.txt"
+    external_target.write_text("outside", encoding="utf-8")
+    sym = cand_dir / "rogue-link.xml"
+    sym.symlink_to(external_target)
+    bundle_symlink = build_hosted_release_manifest(
+        workspace_dir=ws,
+        candidate_sha=_CANDIDATE_SHA,
+        controller_sha=_CONTROLLER_SHA,
+        repository=_REPO,
+        qualifying_run_id="5001",
+        target_environment="release-evidence",
+        candidate_qualification_digest=cand_manifest["manifest_digest"],
+        hardening_tier="P0",
+        all_gates_passed=True,
+    )
+    assert bundle_symlink["bundle_complete"] is False
+    assert bundle_symlink["all_gates_passed"] is False
+    assert "symlink_in_candidate_evidence:rogue-link.xml" in bundle_symlink["inventory_errors"]
+    sym.unlink()
 
     # Adding an unexpected extra file inside candidate-evidence/ marks bundle incomplete and fails closed
     (cand_dir / "rogue-extra.xml").write_text("<testsuite/>\n", encoding="utf-8")

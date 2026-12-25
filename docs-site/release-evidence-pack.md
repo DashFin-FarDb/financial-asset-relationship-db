@@ -464,7 +464,9 @@ The trust boundary separates three distinct evidence records; their digests are 
      `results-*.xml` JUnit files.
 
 2. **Hosted release-evidence manifest (`release-evidence-manifest.json`)** — emitted by `hosted-verify` (privileged
-   controller runner) **after** `Assert All Gates Passed`:
+   controller runner) after `Assert All Gates Passed` completes on **every** run (including failed diagnostic runs,
+   which record `evidence_class: "failed_diagnostic_evidence"` and `all_gates_passed: false` so diagnostics are
+   preserved):
    - **Mandatory fields:** `evidence_version`, `evidence_class` (`hosted_verification_pending_external_gate`,
      `failed_diagnostic_evidence`, or `soft_rehearsal_non_qualifying`), `candidate_sha`, `controller_sha`,
      `repository`, `qualifying_run_id`, `target_environment`, `candidate_qualification_digest`,
@@ -495,10 +497,11 @@ The trust boundary separates three distinct evidence records; their digests are 
      `evidence_record_sha` field inside the Markdown packet; if an `evidence_record_sha` marker is declared inside the
      packet and conflicts with the dispatched `evidence_record_sha`, verification fails closed.
 
-> **Hosted provenance boundary:** Local hash and marker validation verifies evidence-record consistency against
-> controller expectations only. Independent external candidate qualification, actual GitHub Actions artifact/run OIDC
-> provenance, GitHub Environment branch restrictions, and authenticated reviewer approvals remain separately verified
-> hosted release gates (release posture remains on **HOLD** until qualified live).
+> **Outstanding release qualification gate (not closed by local hashing):** Marking candidate and hosted manifests
+> non-qualifying contains the risk of premature approval, but does **not** establish independent qualification proof.
+> Independent external candidate qualification (outside the candidate-controlled runner), actual GitHub Actions
+> artifact/run OIDC provenance, GitHub Environment branch restrictions, and authenticated reviewer approvals remain
+> **open release qualification gates**; promotion remains blocked (**HOLD**) until those gates are satisfied live.
 
 ### Fail-closed conditions
 

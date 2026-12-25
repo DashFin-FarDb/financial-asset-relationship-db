@@ -102,5 +102,6 @@ def test_hardening_tier_cumulative_gates_and_soft_rehearsal_cannot_approve_stric
     )
     manifest_run = manifest_step["run"]
     assert "scripts/release_controller_guard.py build-hosted-bundle" in manifest_run
+    assert '--hardening-tier "$HARDENING_TIER"' in manifest_run
     assert '--all-gates-passed "$ALL_GATES_PASSED"' in manifest_run
     assert '--candidate-qualification-digest "$QUALIFICATION_DIGEST"' in manifest_run

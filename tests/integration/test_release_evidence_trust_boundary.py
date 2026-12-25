@@ -393,7 +393,13 @@ def test_poisoned_candidate_and_path_isolated_from_privileged_runner(tmp_path: P
     assert build_res.returncode == 0, build_res.stderr
     digest = qual_out.read_text(encoding="utf-8").strip().split("=", 1)[1]
 
-    # 2. Independent privileged runner uses clean PATH and pinned controller_sha
+    # 2. Independent privileged runner uses clean runner PATH (no GITHUB_PATH propagation from qualify-candidate)
+    # Prove the workflow enforces separate jobs/runners and does not export candidate PATH/PYTHONPATH into hosted-verify
+    assert rev["jobs"]["qualify-candidate"]["runs-on"] == "ubuntu-latest"
+    assert rev["jobs"]["hosted-verify"]["runs-on"] == "ubuntu-latest"
+    assert "GITHUB_PATH" not in yaml.safe_dump(rev["jobs"]["hosted-verify"])
+    assert "PYTHONPATH" not in yaml.safe_dump(rev["jobs"]["hosted-verify"])
+
     priv_runner = tmp_path / "privileged-runner"
     _git(tmp_path, "clone", str(repo), str(priv_runner))
     _git(priv_runner, "checkout", "--detach", controller_sha)
@@ -408,6 +414,23 @@ def test_poisoned_candidate_and_path_isolated_from_privileged_runner(tmp_path: P
         shutil.copy2(qual_runner / "release-source" / fname, cand_ev / fname)
 
     verify_step = _step_run(rev, "hosted-verify", "Verify Candidate Qualification Manifest")
+    # Control: if a regression leaked poison_bin onto the privileged runner PATH, verify_step would hit POISONED_PATH_EXECUTED
+    leaked_path_probe = _run_bash(
+        verify_step,
+        cwd=priv_runner,
+        env={
+            "PATH": f"{poison_bin}:{Path(sys.executable).parent}:/usr/bin:/bin",
+            "CANDIDATE_SHA": candidate_sha,
+            "CONTROLLER_SHA": controller_sha,
+            "GITHUB_REPOSITORY": "DashFin-FarDb/financial-asset-relationship-db",
+            "GITHUB_RUN_ID": "777001",
+            "QUALIFICATION_DIGEST": digest,
+            "HARDENING_TIER": "P0",
+        },
+    )
+    assert "POISONED_PATH_EXECUTED" in leaked_path_probe.stdout
+
+    # Actual isolated privileged runner executes without candidate PATH and exposes zero secrets to candidate code
     verify_res = _run_bash(
         verify_step,
         cwd=priv_runner,

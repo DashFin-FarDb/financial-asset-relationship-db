@@ -41,8 +41,9 @@ MANDATORY_CANDIDATE_GATES = (
     "recovery",
     "api",
     "security",
+    "docs",
 )
-ALLOWED_CANDIDATE_GATES = frozenset((*MANDATORY_CANDIDATE_GATES, "docs", "hardening_tier"))
+ALLOWED_CANDIDATE_GATES = frozenset((*MANDATORY_CANDIDATE_GATES, "hardening_tier"))
 VALID_GATE_OUTCOMES = frozenset({"success", "failure", "cancelled", "skipped"})
 VALID_HARDENING_TIERS = frozenset({"none", "P0", "P1", "P2", "P3"})
 TIERED_HARDENING_GATES = frozenset({"P1", "P2", "P3"})
@@ -569,38 +570,45 @@ def _collect_candidate_manifest_files(
     manifest_path: Path,
     bundle_files: dict[str, str],
     errors: list[str],
-) -> set[str]:
-    """Hash every candidate file declared in candidate-qualification.json and return expected filenames."""
+) -> tuple[set[str], dict[str, Any] | None]:
+    """Hash and cross-check every file declared in candidate-qualification.json against actual bytes."""
     expected_candidate_files: set[str] = {"candidate-qualification.json"}
     if not manifest_path.is_file() or manifest_path.is_symlink():
-        return expected_candidate_files
+        return expected_candidate_files, None
     try:
         cand_manifest = _load_json_no_duplicates(manifest_path)
     except TrustBoundaryError as exc:
         errors.append(f"invalid_candidate_manifest:{exc}")
-        return expected_candidate_files
+        return expected_candidate_files, None
     raw_digests = cand_manifest.get("file_digests")
     if not isinstance(raw_digests, dict):
         errors.append("missing_candidate_file_digests")
-        return expected_candidate_files
+        return expected_candidate_files, cand_manifest
 
     for name, digest in sorted(raw_digests.items()):
         if not isinstance(name, str) or not isinstance(digest, str):
             errors.append("invalid_candidate_file_digest_entry")
             continue
+        try:
+            expected_digest = validate_sha256_digest(digest, label=f"file_digests[{name}]")
+        except TrustBoundaryError:
+            errors.append(f"invalid_digest_format:candidate-evidence/{name}")
+            continue
         expected_candidate_files.add(name)
         rel_from_ws = f"candidate-evidence/{name}"
         if rel_from_ws in bundle_files:
+            if bundle_files[rel_from_ws] != expected_digest:
+                errors.append(f"digest_mismatch:{rel_from_ws}")
             continue
         try:
             resolved = _assert_safe_relative_path(resolved_ws, Path(rel_from_ws))
             actual = compute_file_sha256(resolved)
-            if actual != digest.lower():
+            if actual != expected_digest:
                 errors.append(f"digest_mismatch:{rel_from_ws}")
             bundle_files[rel_from_ws] = actual
         except TrustBoundaryError as exc:
             errors.append(f"missing_or_invalid:{rel_from_ws}:{exc}")
-    return expected_candidate_files
+    return expected_candidate_files, cand_manifest
 
 
 def _check_unexpected_candidate_entries(
@@ -621,7 +629,32 @@ def _check_unexpected_candidate_entries(
             errors.append(f"unexpected_extra_file:candidate-evidence/{child.name}")
 
 
-def _collect_verified_bundle_inventory(workspace_dir: Path) -> tuple[dict[str, str], list[str]]:
+def _validate_candidate_digest_binding(
+    candidate_qualification_digest: str,
+    cand_manifest: dict[str, Any] | None,
+    errors: list[str],
+) -> str:
+    """Validate candidate_qualification_digest syntax and equality to the actual candidate manifest digest."""
+    try:
+        norm_digest = validate_sha256_digest(
+            candidate_qualification_digest, label="candidate_qualification_digest"
+        )
+    except TrustBoundaryError:
+        errors.append("invalid_or_missing_candidate_qualification_digest")
+        return ""
+    if cand_manifest is None:
+        errors.append("missing_candidate_manifest_for_digest_binding")
+        return norm_digest
+    computed = compute_manifest_digest(cand_manifest)
+    declared = str(cand_manifest.get("manifest_digest", "")).strip().lower()
+    if norm_digest != computed or norm_digest != declared:
+        errors.append("candidate_qualification_digest_mismatch")
+    return norm_digest
+
+
+def _collect_verified_bundle_inventory(
+    workspace_dir: Path,
+) -> tuple[dict[str, str], dict[str, Any] | None, list[str]]:
     """Hash all mandatory hosted/candidate files plus verified JUnit XMLs; report inventory errors."""
     errors: list[str] = []
     bundle_files: dict[str, str] = {}
@@ -635,14 +668,14 @@ def _collect_verified_bundle_inventory(workspace_dir: Path) -> tuple[dict[str, s
             errors.append(f"missing_or_invalid:{rel}:{exc}")
 
     cand_dir = resolved_ws / "candidate-evidence"
-    expected_candidate_files = _collect_candidate_manifest_files(
+    expected_candidate_files, cand_manifest = _collect_candidate_manifest_files(
         resolved_ws,
         cand_dir / "candidate-qualification.json",
         bundle_files,
         errors,
     )
     _check_unexpected_candidate_entries(cand_dir, expected_candidate_files, errors)
-    return dict(sorted(bundle_files.items())), errors
+    return dict(sorted(bundle_files.items())), cand_manifest, errors
 
 
 def build_hosted_release_manifest(
@@ -673,7 +706,10 @@ def build_hosted_release_manifest(
     if not isinstance(all_gates_passed, bool):
         raise TrustBoundaryError("all_gates_passed must be a boolean")
 
-    bundle_files, inventory_errors = _collect_verified_bundle_inventory(workspace_dir)
+    bundle_files, cand_manifest, inventory_errors = _collect_verified_bundle_inventory(workspace_dir)
+    norm_cand_digest = _validate_candidate_digest_binding(
+        candidate_qualification_digest, cand_manifest, inventory_errors
+    )
     bundle_complete = len(inventory_errors) == 0
     effective_passed = all_gates_passed and bundle_complete
 
@@ -697,7 +733,7 @@ def build_hosted_release_manifest(
         "repository": norm_repo,
         "qualifying_run_id": norm_run_id,
         "target_environment": target_environment.strip(),
-        "candidate_qualification_digest": candidate_qualification_digest.strip().lower(),
+        "candidate_qualification_digest": norm_cand_digest,
         "hosted_bundle_digest": hosted_bundle_digest,
         "hosted_bundle_files": bundle_files,
         "bundle_complete": bundle_complete,
