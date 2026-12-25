@@ -322,6 +322,14 @@ class TenantQuotaMiddleware:
             return
         try:
             response = await self._admission_response(request)
+        except SharedStateUnavailableError:
+            response = JSONResponse(
+                {"detail": "Shared coordination state unavailable."},
+                status_code=503,
+                headers={"Cache-Control": "no-store"},
+            )
+            await response(scope, receive, send)
+            return
         except HTTPException as exc:
             response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
         if response is not None:
@@ -401,7 +409,8 @@ class TenantQuotaMiddleware:
         if user is None:
             await self._store_operation("reject_account", identity.tenant, identity.actor, 401)
             raise HTTPException(401, "Institutional account is not active", headers={"WWW-Authenticate": "Bearer"})
-        if auth.is_token_revoked(identity.jti):
+        revoked = await self._run_isolated(self.quota_slots, self.quota_threads, auth.is_token_revoked, identity.jti)
+        if revoked:
             raise HTTPException(
                 401, "Institutional credential is no longer active", headers={"WWW-Authenticate": "Bearer"}
             )

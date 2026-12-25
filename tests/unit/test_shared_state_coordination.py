@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from api import auth as auth_module
 from api import rate_limit as rate_limit_module
 from api.api_models import GraphRebuildResponse
 from api.idempotency import (
@@ -48,12 +49,14 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(autouse=True)
 def _restore_runtime_shared_state_backends() -> Iterator[None]:
     """Ensure runtime module singletons and limiter storage are cleanly restored after every test."""
+    orig_revocation = auth_module._TOKEN_REVOCATION_STORE._shared_backend
     orig_rebuild = rebuild_idempotency_store._shared_backend
     orig_ingest = ingestion_router_module.ingestion_idempotency_store._shared_backend
     orig_replay = ingestion_router_module._shared_replay_cache._shared_backend
     orig_storage_uri = rate_limit_module.limiter._storage_uri or "memory://"
     orig_prefix = rate_limit_module.limiter._key_prefix
     yield
+    auth_module._TOKEN_REVOCATION_STORE.set_shared_backend(orig_revocation)
     rebuild_idempotency_store.set_shared_backend(orig_rebuild)
     ingestion_router_module.ingestion_idempotency_store.set_shared_backend(orig_ingest)
     ingestion_router_module._shared_replay_cache.set_shared_backend(orig_replay)
@@ -294,6 +297,7 @@ def test_tls_validation_deployment_namespace_and_in_place_limiter_preservation(
     assert isinstance(backend, RedisSharedKeyValueBackend)
     assert rate_limit_module.limiter is original_limiter
     assert rate_limit_module.limiter._key_prefix == "fardb:staging-eu-1:rl:"
+    assert auth_module._TOKEN_REVOCATION_STORE.is_shared is True
     assert rebuild_idempotency_store.is_shared is True
     assert ingestion_router_module.ingestion_idempotency_store.is_shared is True
     assert ingestion_router_module._shared_replay_cache.is_shared is True
@@ -361,6 +365,13 @@ def test_shared_nonce_replay_cache_concurrent_and_outage_fail_closed(monkeypatch
     monkeypatch.setenv("REQUIRE_SHARED_STATE", "true")
     with pytest.raises(SharedStateConfigurationError):
         validate_shared_state_posture(idempotency_shared=True, replay_cache_shared=True, rate_limiter_shared=False)
+    with pytest.raises(SharedStateConfigurationError, match="token_revocation_store"):
+        validate_shared_state_posture(
+            idempotency_shared=True,
+            replay_cache_shared=True,
+            rate_limiter_shared=True,
+            token_revocation_shared=False,
+        )
 
 
 def test_async_boundary_offloads_slow_shared_state_io_without_blocking_event_loop() -> None:

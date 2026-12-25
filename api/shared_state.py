@@ -529,6 +529,7 @@ def validate_shared_state_posture(
     idempotency_shared: bool,
     replay_cache_shared: bool,
     rate_limiter_shared: bool = True,
+    token_revocation_shared: bool = True,
 ) -> None:
     """Fail closed when multi-replica shared state is required but a store is process-local."""
     if not is_shared_state_required():
@@ -540,6 +541,8 @@ def validate_shared_state_posture(
         missing.append("nonce_replay_cache")
     if not rate_limiter_shared:
         missing.append("rate_limiter")
+    if not token_revocation_shared:
+        missing.append("token_revocation_store")
     if missing:
         raise SharedStateConfigurationError(
             "Shared state is required (REQUIRE_SHARED_STATE/REQUIRE_SHARED_RATE_LIMIT_STORE=true) "
@@ -552,7 +555,8 @@ def configure_runtime_shared_state(
     backend: SharedKeyValueBackend | None = None,
     verify_connectivity: bool = False,
 ) -> SharedKeyValueBackend | None:
-    """Select and inject the shared backend in-place across idempotency, replay, and rate-limit stores."""
+    """Select and inject the shared backend in-place across auth revocation, idempotency, replay, and rate-limit stores."""
+    from . import auth as auth_module
     from .idempotency import rebuild_idempotency_store
     from .rate_limit import classify_rate_limit_backend, limiter, resolve_rate_limit_storage_uri
     from .routers import ingestion as ingestion_router_module
@@ -562,6 +566,7 @@ def configure_runtime_shared_state(
     if verify_connectivity and isinstance(resolved_backend, RedisSharedKeyValueBackend):
         resolved_backend.ping()
 
+    auth_module._TOKEN_REVOCATION_STORE.set_shared_backend(resolved_backend)
     rebuild_idempotency_store.set_shared_backend(resolved_backend)
     ingestion_router_module.ingestion_idempotency_store.set_shared_backend(resolved_backend)
     ingestion_router_module._shared_replay_cache.set_shared_backend(resolved_backend)
@@ -578,5 +583,6 @@ def configure_runtime_shared_state(
         and ingestion_router_module.ingestion_idempotency_store.is_shared,
         replay_cache_shared=ingestion_router_module._shared_replay_cache.is_shared,
         rate_limiter_shared=rate_limiter_shared,
+        token_revocation_shared=auth_module._TOKEN_REVOCATION_STORE.is_shared,
     )
     return resolved_backend
