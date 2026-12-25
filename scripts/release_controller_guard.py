@@ -677,9 +677,10 @@ def build_hosted_release_manifest(
     bundle_complete = len(inventory_errors) == 0
     effective_passed = all_gates_passed and bundle_complete
 
-    hosted_bundle_digest = "sha256:" + hashlib.sha256(
-        json.dumps(bundle_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    hosted_bundle_digest = (
+        "sha256:"
+        + hashlib.sha256(json.dumps(bundle_files, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    )
 
     if not effective_passed:
         evidence_class = "failed_diagnostic_evidence"

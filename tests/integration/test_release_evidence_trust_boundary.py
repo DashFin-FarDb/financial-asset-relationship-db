@@ -219,7 +219,7 @@ def test_parsed_workflows_enforce_controller_trust_boundaries() -> None:
     assert "verify_after_restart" in rasp_dump
     assert "check_relationship_assertion_proof.py" in rasp_dump
     seed_step_run = _step_run(rasp, "staging-proof", "Download seed artifact")
-    assert 'repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}' in seed_step_run
+    assert "repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}" in seed_step_run
     assert 'select(type == "string" and length > 0)' in seed_step_run
 
 

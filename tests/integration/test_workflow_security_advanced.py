@@ -227,6 +227,7 @@ class TestWorkflowSecretHandling:
             or `printf`. The assertion message includes the secret name, workflow path, and line
             number.
         """
+
     @staticmethod
     def _is_standalone_mask_command(line: str) -> bool:
         """Return True only when a shell line is solely a GitHub Actions ::add-mask:: registration."""

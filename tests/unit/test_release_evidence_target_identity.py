@@ -673,9 +673,7 @@ def test_target_identity_rejects_failed_or_soft_rehearsal_evidence() -> None:
         assert tier_missing, f"Expected rejection for hardening_tier: {bad_tier!r}"
 
     # Duplicate-key embedded eligibility JSON must be rejected rather than skipped
-    dup_elig = (
-        base + '\n```json\n{"strict_approval_eligible": false, "strict_approval_eligible": true}\n```\n'
-    )
+    dup_elig = base + '\n```json\n{"strict_approval_eligible": false, "strict_approval_eligible": true}\n```\n'
     dup_missing: list[str] = []
     check_target_identity(
         dup_elig,
