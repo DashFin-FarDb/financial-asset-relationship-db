@@ -816,7 +816,9 @@ def test_failed_strict_release_verify_run_never_emits_strict_approval_eligible(t
     (runner / "candidate-evidence").mkdir(parents=True)
     (runner / "readiness-output.json").write_text('{"status":"failed"}\n', encoding="utf-8")
     (runner / "db-authz-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
-    (runner / "candidate-evidence" / "candidate-qualification.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+    (runner / "candidate-evidence" / "candidate-qualification.json").write_text(
+        '{"status":"passed"}\n', encoding="utf-8"
+    )
     (runner / "candidate-evidence" / "docs-readiness.json").write_text('{"status":"passed"}\n', encoding="utf-8")
     (runner / "candidate-evidence" / "hardening-tier-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
 
