@@ -1401,7 +1401,9 @@ def test_capability_catalog_verification_has_bounded_round_trips() -> None:
                 connection,
                 (GRAPH_RUNTIME_CAPABILITY, COORDINATION_RUNTIME_CAPABILITY),
             )
-        assert statement_count <= 9
+        # 9 baseline set-based role/RLS/grant queries plus 2 set-based coordination airlock
+        # catalog queries (_verify_coordination_airlock_triggers and _verify_coordination_airlock_stage_function).
+        assert statement_count <= 11
     finally:
         if event.contains(operator_engine, "before_cursor_execute", _count_statement):
             event.remove(operator_engine, "before_cursor_execute", _count_statement)
