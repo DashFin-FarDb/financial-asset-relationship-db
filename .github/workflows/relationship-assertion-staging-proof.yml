@@ -268,32 +268,17 @@ jobs:
           CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
         run: |
           if [ -z "$SEED_RUN_ID" ]; then
-            echo "Error: seed_run_id is required in verify_after_restart mode"
+            echo "Error: seed_run_id is required in verify_after_restart mode" >&2
             exit 1
           fi
 
           # Verify seed run provenance against approved workflow and controller lineage
-          # before downloading any artifact from the run.
-          RUN_META="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}")"
-          SEED_WORKFLOW_PATH="$(printf '%s' "$RUN_META" | jq -r '.path // empty')"
-          SEED_CONCLUSION="$(printf '%s' "$RUN_META" | jq -r '.conclusion // empty')"
-          SEED_HEAD_BRANCH="$(printf '%s' "$RUN_META" | jq -r '.head_branch // empty')"
-          SEED_HEAD_SHA="$(printf '%s' "$RUN_META" | jq -r '.head_sha // empty')"
-
-          if [ "$SEED_WORKFLOW_PATH" != ".github/workflows/relationship-assertion-staging-proof.yml" ]; then
-            echo "Error: seed_run_id $SEED_RUN_ID did not execute approved staging proof workflow (got: $SEED_WORKFLOW_PATH)"
-            exit 1
-          fi
-          if [ "$SEED_CONCLUSION" != "success" ]; then
-            echo "Error: seed_run_id $SEED_RUN_ID did not conclude with success (got: $SEED_CONCLUSION)"
-            exit 1
-          fi
-          if [ "$SEED_HEAD_BRANCH" != "main" ]; then
-            echo "Error: seed_run_id $SEED_RUN_ID did not run from refs/heads/main (got branch: $SEED_HEAD_BRANCH)"
-            exit 1
-          fi
-          if ! [[ "$SEED_HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || ! git merge-base --is-ancestor "$SEED_HEAD_SHA" HEAD 2>/dev/null; then
-            echo "Error: seed_run_id $SEED_RUN_ID controller SHA $SEED_HEAD_SHA is not an ancestor of pinned controller $CONTROLLER_SHA"
+          # via trusted guard helper before downloading any artifact from the run.
+          gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}" > seed-run-meta.json
+          SEED_HEAD_SHA="$(python scripts/release_controller_guard.py verify-seed-run \
+            --run-meta-json seed-run-meta.json)"
+          if ! git merge-base --is-ancestor "$SEED_HEAD_SHA" HEAD 2>/dev/null; then
+            echo "Error: seed_run_id $SEED_RUN_ID controller SHA $SEED_HEAD_SHA is not an ancestor of pinned controller $CONTROLLER_SHA" >&2
             exit 1
           fi
 
@@ -305,75 +290,15 @@ jobs:
 
           PREVIOUS_RESULT="previous-proof/staging-proof-result.json"
           if [ ! -f "$PREVIOUS_RESULT" ]; then
-            echo "Error: staging-proof-result.json not found in downloaded artifact"
+            echo "Error: staging-proof-result.json not found in downloaded artifact" >&2
             exit 1
           fi
 
-          # Validate that the artifact:
-          # - came from relationship-assertion-staging-proof seed_and_publish
-          ACTUAL_WORKFLOW=$(jq -r '.metadata.workflow // empty' "$PREVIOUS_RESULT")
-          if [ "$ACTUAL_WORKFLOW" != "relationship-assertion-staging-proof" ]; then
-            echo "Error: Artifact workflow metadata mismatch (got $ACTUAL_WORKFLOW)"
-            exit 1
-          fi
-
-          ACTUAL_MODE=$(jq -r '.metadata.mode' "$PREVIOUS_RESULT")
-          if [ "$ACTUAL_MODE" != "seed_and_publish" ]; then
-            echo "Error: Artifact mode is not seed_and_publish (got $ACTUAL_MODE)"
-            exit 1
-          fi
-
-          # - has status passed
-          STATUS=$(jq -r '.status' "$PREVIOUS_RESULT")
-          if [ "$STATUS" != "passed" ]; then
-            echo "Error: Artifact status is not passed (got $STATUS)"
-            exit 1
-          fi
-
-          # - is bound to the verified controller SHA of the seed run
-          ARTIFACT_CONTROLLER_SHA=$(jq -er '.metadata.controller_sha // empty' "$PREVIOUS_RESULT")
-          if [ "$ARTIFACT_CONTROLLER_SHA" != "$SEED_HEAD_SHA" ]; then
-            echo "Error: Controller SHA mismatch (artifact: $ARTIFACT_CONTROLLER_SHA vs seed run: $SEED_HEAD_SHA)"
-            exit 1
-          fi
-
-          # - is bound to the same deployed SHA
-          ARTIFACT_SHA=$(jq -er '.metadata.deployed_sha' "$PREVIOUS_RESULT")
-          if [ "$ARTIFACT_SHA" != "$EXPECTED_DEPLOYED_SHA" ]; then
-            echo "Error: Deployed SHA mismatch (artifact: $ARTIFACT_SHA vs expected: $EXPECTED_DEPLOYED_SHA)"
-            exit 1
-          fi
-
-          # - contains the expected run ID
-          ARTIFACT_RUN_ID=$(jq -r '.metadata.github_run_id' "$PREVIOUS_RESULT")
-          if [ "$ARTIFACT_RUN_ID" != "$SEED_RUN_ID" ]; then
-            echo "Error: Run ID mismatch (artifact: $ARTIFACT_RUN_ID vs input: $SEED_RUN_ID)"
-            exit 1
-          fi
-
-          # - contains non-empty string revision evidence and a non-empty governed-scope baseline
-          if jq -e '
-            (.evidence.observed.revision_hash // .metadata.raw_revision_hash)
-            | select(type == "string" and length > 0)
-          ' "$PREVIOUS_RESULT" >/dev/null 2>&1; then
-            echo "Artifact contains non-empty revision evidence"
-          else
-            echo "Error: Missing or empty required revision evidence in artifact"
-            exit 1
-          fi
-
-          if jq -e '
-            (
-              .evidence.observed.governed_scopes //
-              .metadata.raw_governed_scopes
-            )
-            | select(type == "array" and length > 0)
-          ' "$PREVIOUS_RESULT" >/dev/null 2>&1; then
-            echo "Artifact contains a non-empty governed-scope baseline"
-          else
-            echo "Error: Missing or empty governed-scope baseline in seed artifact"
-            exit 1
-          fi
+          python scripts/release_controller_guard.py verify-seed-run \
+            --run-meta-json seed-run-meta.json \
+            --artifact-json "$PREVIOUS_RESULT" \
+            --expected-deployed-sha "$EXPECTED_DEPLOYED_SHA" \
+            --expected-run-id "$SEED_RUN_ID" >/dev/null
 
           cp "$PREVIOUS_RESULT" previous-staging-proof-result.json
 

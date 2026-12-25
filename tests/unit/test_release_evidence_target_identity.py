@@ -29,6 +29,7 @@ def _build_evidence(
     run_url: str = "https://github.com/DashFin-FarDb/financial-asset-relationship-db/actions/runs/12345678",
     proof_extra: dict[str, str] | None = None,
 ) -> str:
+    """Build a baseline promotion evidence Markdown fixture with configurable target identity fields."""
     proof: dict[str, object] = {
         "graph_persistence_configured": True,
         "graph": {

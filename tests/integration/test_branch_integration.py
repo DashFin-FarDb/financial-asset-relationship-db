@@ -385,8 +385,23 @@ class TestBranchCoherence:
                 external_refs <= max_refs
             ), f"{wf_file} has {external_refs} external file references (should be <={max_refs})"
 
-    @staticmethod
+    _GITHUB_EXEC_RE = re.compile(
+        r"(?:^|[;&|\n`(\s])(?:"
+        r"(?:env\s+(?:-\S+\s+)*)?(?:python\d*(?:\.\d+)?|bash|sh|dash|zsh|node|perl|ruby|exec|eval|source|\.)\s+"
+        r"(?:-\S+\s+)*['\"]?(?:\./)?\.github/"
+        r"|(?:['\"]?\./\.github/)"
+        r")",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _executes_github_path(cls, run_cmd: str) -> bool:
+        """Return True if a shell run command executes or sources any file under ``.github/``."""
+        return cls._GITHUB_EXEC_RE.search(run_cmd) is not None
+
+    @classmethod
     def _count_workflow_external_refs(
+        cls,
         wf_file: Path,
         workflow: dict,
         controller_workflows: set[str],
@@ -399,9 +414,8 @@ class TestBranchCoherence:
             for step in job.get("steps", []):
                 run_cmd = step.get("run", "")
                 if is_controller:
-                    # Allow explicit workflow path provenance comparison (not execution) in staging proof.
-                    assert (
-                        "python .github/" not in run_cmd and "bash .github/" not in run_cmd
+                    assert not cls._executes_github_path(
+                        run_cmd
                     ), f"{wf_file} controller step must not execute .github/ files"
                     script_refs = re.findall(r"scripts/[A-Za-z0-9_./-]+\.py", run_cmd)
                     if script_refs:
@@ -411,6 +425,26 @@ class TestBranchCoherence:
                 elif ".github/" in run_cmd or "scripts/" in run_cmd:
                     external_refs += 1
         return external_refs
+
+    def test_controller_github_exec_detector_catches_all_shell_forms(self):
+        """Negative controls: all shell execution forms targeting .github/ are caught while string comparisons pass."""
+        for bad_cmd in (
+            "python .github/scripts/evil.py",
+            "python3 .github/scripts/evil.py",
+            "bash .github/scripts/evil.sh",
+            "sh .github/scripts/evil.sh",
+            "source .github/scripts/evil.sh",
+            ". .github/scripts/evil.sh",
+            "./.github/scripts/evil.sh",
+            "env python3 .github/scripts/evil.py",
+            "eval .github/scripts/evil.sh",
+        ):
+            assert self._executes_github_path(bad_cmd), f"Expected rejection for: {bad_cmd}"
+
+        # Positive control: read-only workflow path provenance comparison is allowed
+        assert not self._executes_github_path(
+            'if [ "$WORKFLOW_PATH" != ".github/workflows/relationship-assertion-staging-proof.yml" ]; then exit 1; fi'
+        )
 
 
 class TestBranchQuality:

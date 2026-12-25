@@ -121,6 +121,8 @@ def _setup_controller_git_repo(tmp_path: Path) -> dict[str, Any]:
 
     # Commit 2: Trusted pinned controller with real repository scripts
     for script_name in (
+        "release_controller_paths.py",
+        "release_controller_inventory.py",
         "release_controller_guard.py",
         "check_database_authorization.py",
         "check_hosted_readiness.py",
@@ -220,7 +222,8 @@ def test_parsed_workflows_enforce_controller_trust_boundaries() -> None:
     assert "check_relationship_assertion_proof.py" in rasp_dump
     seed_step_run = _step_run(rasp, "staging-proof", "Download seed artifact")
     assert "repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}" in seed_step_run
-    assert 'select(type == "string" and length > 0)' in seed_step_run
+    assert "scripts/release_controller_guard.py verify-seed-run" in seed_step_run
+    assert 'git merge-base --is-ancestor "$SEED_HEAD_SHA" HEAD' in seed_step_run
 
 
 def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(tmp_path: Path) -> None:
@@ -317,7 +320,12 @@ def test_main_advancing_after_dispatch_keeps_controller_pinned(tmp_path: Path) -
 
 
 def test_poisoned_candidate_and_path_isolated_from_privileged_runner(tmp_path: Path) -> None:
-    """Poisoned candidate checker, shadowed PATH binary, and artifact extras cannot affect privileged runner."""
+    """Verify local isolated execution and a PATH contamination control against synthetic secrets.
+
+    Limitation: this local test proves isolated step execution and demonstrates that a leaked
+    PATH would hit ``POISONED_PATH_EXECUTED``; actual GitHub Actions runner VM isolation
+    remains a separately verified hosted qualification gate.
+    """
     fixture = _setup_controller_git_repo(tmp_path)
     repo: Path = fixture["repo"]
     candidate_sha = fixture["candidate_sha"]

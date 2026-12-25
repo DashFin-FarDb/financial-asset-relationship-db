@@ -574,6 +574,7 @@ def _parse_json_block_unique_keys(block: str) -> tuple[dict[str, object] | None,
     duplicate_found = False
 
     def _check_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        """Collect JSON object key-value pairs while flagging duplicate keys."""
         nonlocal duplicate_found
         result: dict[str, object] = {}
         for k, v in pairs:
@@ -765,6 +766,43 @@ def _check_json_bool_flag(
         missing.append(f"Target identity: embedded JSON {field} is false")
 
 
+def _check_json_hardening_tier(
+    block: dict[str, object],
+    json_tiers: set[str],
+    missing: List[str],
+) -> None:
+    """Validate an embedded JSON ``hardening_tier`` field against the strict P0-P3 allowlist."""
+    if "hardening_tier" not in block:
+        return
+    tier_json = block["hardening_tier"]
+    if not isinstance(tier_json, str) or not tier_json.strip():
+        missing.append("Target identity: embedded JSON hardening_tier must be a non-empty string")
+        return
+    norm_tier = _normalize_tier_token(tier_json)
+    if norm_tier == "none":
+        missing.append("Target identity: embedded JSON hardening_tier=none cannot satisfy strict promotion")
+    elif norm_tier not in _STRICT_ALLOWED_HARDENING_TIERS:
+        missing.append(f"Target identity: embedded JSON unsupported hardening_tier {norm_tier!r}")
+    else:
+        json_tiers.add(norm_tier)
+
+
+def _check_contradictory_json_sets(
+    strict_vals: set[bool],
+    gates_vals: set[bool],
+    json_tiers: set[str],
+    missing: List[str],
+) -> None:
+    """Record failures when multiple embedded JSON blocks disagree on eligibility or tier."""
+    for seen, field in (
+        (strict_vals, "strict_approval_eligible"),
+        (gates_vals, "all_gates_passed"),
+        (json_tiers, "hardening_tier"),
+    ):
+        if len(seen) > 1:
+            missing.append(f"Target identity: contradictory embedded JSON {field} values")
+
+
 def _check_eligibility_json_blocks(
     content_raw: str,
     missing: List[str],
@@ -780,27 +818,9 @@ def _check_eligibility_json_blocks(
             continue
         _check_json_bool_flag(block, "strict_approval_eligible", strict_vals, missing)
         _check_json_bool_flag(block, "all_gates_passed", gates_vals, missing)
+        _check_json_hardening_tier(block, json_tiers, missing)
 
-        if "hardening_tier" in block:
-            tier_json = block["hardening_tier"]
-            if not isinstance(tier_json, str) or not tier_json.strip():
-                missing.append("Target identity: embedded JSON hardening_tier must be a non-empty string")
-            else:
-                norm_tier = _normalize_tier_token(tier_json)
-                if norm_tier == "none":
-                    missing.append("Target identity: embedded JSON hardening_tier=none cannot satisfy strict promotion")
-                elif norm_tier not in _STRICT_ALLOWED_HARDENING_TIERS:
-                    missing.append(f"Target identity: embedded JSON unsupported hardening_tier {norm_tier!r}")
-                else:
-                    json_tiers.add(norm_tier)
-
-    if len(strict_vals) > 1:
-        missing.append("Target identity: contradictory embedded JSON strict_approval_eligible values")
-    if len(gates_vals) > 1:
-        missing.append("Target identity: contradictory embedded JSON all_gates_passed values")
-    if len(json_tiers) > 1:
-        missing.append("Target identity: contradictory embedded JSON hardening_tier values")
-
+    _check_contradictory_json_sets(strict_vals, gates_vals, json_tiers, missing)
     return (strict_vals == {True}), (gates_vals == {True}), json_tiers
 
 
@@ -1078,63 +1098,45 @@ def _extract_target_identity_markers(content_raw: str, missing: List[str]) -> di
     }
 
 
-def check_target_identity(
-    content_raw: str,
-    missing: List[str],
+def _check_target_environment(
+    env_val: str | None,
+    expected_environment: str | None,
     *,
-    expected_commit: str | None = None,
-    expected_controller_sha: str | None = None,
-    expected_evidence_record_sha: str | None = None,
-    expected_hosted_bundle_digest: str | None = None,
-    expected_candidate_digest: str | None = None,
-    expected_environment: str | None = None,
-    expected_base_url: str | None = None,
-    expected_repository: str | None = None,
-    expected_run_id: str | None = None,
-    require_explicit: bool = False,
+    required: bool,
+    missing: List[str],
 ) -> None:
-    """Verify claimed report identity against controller-supplied expected target values.
-
-    When ``require_explicit=True``, all seven mandatory controller expectations
-    (``expected_commit``, ``expected_controller_sha``, ``expected_hosted_bundle_digest``,
-    ``expected_environment``, ``expected_base_url``, ``expected_repository``,
-    ``expected_run_id``) plus a supported ``evidence_version`` and explicit
-    ``strict_approval_eligible=true`` / ``all_gates_passed=true`` are required.
-    ``expected_evidence_record_sha`` is validated against any declared
-    ``evidence_record_sha`` marker without requiring self-referential embedding
-    (the promotion controller enforces the exact revision via pinned Git byte
-    comparison). ``expected_candidate_digest`` is validated independently from
-    ``hosted_bundle_digest`` whenever supplied or declared; legacy ``artifact_digest``
-    aliases are rejected in strict mode.
-    """
-    _check_evidence_version(content_raw, require_explicit=require_explicit, missing=missing)
-    _check_qualifying_eligibility(content_raw, require_explicit=require_explicit, missing=missing)
-
-    if require_explicit and any(
-        val is None or not val.strip()
-        for val in (
-            expected_commit,
-            expected_controller_sha,
-            expected_hosted_bundle_digest,
-            expected_environment,
-            expected_base_url,
-            expected_repository,
-            expected_run_id,
-        )
-    ):
+    """Validate declared ``target_environment`` against an optional expected environment."""
+    if env_val is None:
+        if required:
+            missing.append("Target identity: target_environment is required")
+    elif expected_environment is not None and env_val.lower() != expected_environment.strip().lower():
         missing.append(
-            "Target identity: all seven controller expectations (expected_commit, expected_controller_sha, "
-            "expected_hosted_bundle_digest, expected_environment, expected_base_url, expected_repository, "
-            "expected_run_id) are required in required mode"
+            f"Target identity: target_environment {env_val!r} does not match expected {expected_environment.strip()!r}"
         )
-        return
 
-    markers = _extract_target_identity_markers(content_raw, missing)
+
+def _has_all_required_expectations(expectations: tuple[str | None, ...]) -> bool:
+    """Return True when every mandatory strict-mode expectation is a non-empty string."""
+    return all(val is not None and bool(val.strip()) for val in expectations)
+
+
+def _check_expected_identity_markers(
+    markers: dict[str, str | None],
+    *,
+    expected_commit: str | None,
+    expected_controller_sha: str | None,
+    expected_evidence_record_sha: str | None,
+    expected_hosted_bundle_digest: str | None,
+    expected_candidate_digest: str | None,
+    expected_environment: str | None,
+    require_explicit: bool,
+    missing: List[str],
+) -> None:
+    """Compare extracted target-identity markers against controller-supplied expectations."""
     if markers["legacy_artifact_digest"] is not None:
         missing.append(
             "Target identity: legacy artifact_digest alias is not accepted; declare hosted_bundle_digest explicitly"
         )
-
     _check_target_commit(markers["commit"], expected_commit, require_explicit or expected_commit is not None, missing)
     _check_sha_marker(
         markers["controller_sha"],
@@ -1164,14 +1166,75 @@ def check_target_identity(
         required=expected_candidate_digest is not None,
         missing=missing,
     )
-    env_val = markers["environment"]
-    if env_val is None:
-        if require_explicit or expected_environment is not None:
-            missing.append("Target identity: target_environment is required")
-    elif expected_environment is not None and env_val.lower() != expected_environment.strip().lower():
+    _check_target_environment(
+        markers["environment"],
+        expected_environment,
+        required=require_explicit or expected_environment is not None,
+        missing=missing,
+    )
+
+
+def check_target_identity(
+    content_raw: str,
+    missing: List[str],
+    *,
+    expected_commit: str | None = None,
+    expected_controller_sha: str | None = None,
+    expected_evidence_record_sha: str | None = None,
+    expected_hosted_bundle_digest: str | None = None,
+    expected_candidate_digest: str | None = None,
+    expected_environment: str | None = None,
+    expected_base_url: str | None = None,
+    expected_repository: str | None = None,
+    expected_run_id: str | None = None,
+    require_explicit: bool = False,
+) -> None:
+    """Verify claimed report identity against controller-supplied expected target values.
+
+    When ``require_explicit=True``, all seven mandatory controller expectations
+    (``expected_commit``, ``expected_controller_sha``, ``expected_hosted_bundle_digest``,
+    ``expected_environment``, ``expected_base_url``, ``expected_repository``,
+    ``expected_run_id``) plus a supported ``evidence_version`` and explicit
+    ``strict_approval_eligible=true`` / ``all_gates_passed=true`` are required.
+    ``expected_evidence_record_sha`` is validated against any declared
+    ``evidence_record_sha`` marker without requiring self-referential embedding
+    (the promotion controller enforces the exact revision via pinned Git byte
+    comparison). ``expected_candidate_digest`` is validated independently from
+    ``hosted_bundle_digest`` whenever supplied or declared; legacy ``artifact_digest``
+    aliases are rejected (intentional v2 schema break; no historical callers exist).
+    """
+    _check_evidence_version(content_raw, require_explicit=require_explicit, missing=missing)
+    _check_qualifying_eligibility(content_raw, require_explicit=require_explicit, missing=missing)
+
+    required_expectations = (
+        expected_commit,
+        expected_controller_sha,
+        expected_hosted_bundle_digest,
+        expected_environment,
+        expected_base_url,
+        expected_repository,
+        expected_run_id,
+    )
+    if require_explicit and not _has_all_required_expectations(required_expectations):
         missing.append(
-            f"Target identity: target_environment {env_val!r} does not match expected {expected_environment.strip()!r}"
+            "Target identity: all seven controller expectations (expected_commit, expected_controller_sha, "
+            "expected_hosted_bundle_digest, expected_environment, expected_base_url, expected_repository, "
+            "expected_run_id) are required in required mode"
         )
+        return
+
+    markers = _extract_target_identity_markers(content_raw, missing)
+    _check_expected_identity_markers(
+        markers,
+        expected_commit=expected_commit,
+        expected_controller_sha=expected_controller_sha,
+        expected_evidence_record_sha=expected_evidence_record_sha,
+        expected_hosted_bundle_digest=expected_hosted_bundle_digest,
+        expected_candidate_digest=expected_candidate_digest,
+        expected_environment=expected_environment,
+        require_explicit=require_explicit,
+        missing=missing,
+    )
 
     normalized_url = _check_target_url_and_repo(
         content_raw,
@@ -1188,7 +1251,7 @@ def check_target_identity(
         controller_sha_val=markers["controller_sha"],
         evidence_record_sha_val=markers["evidence_record_sha"],
         hosted_bundle_digest_val=markers["hosted_bundle_digest"],
-        env_val=env_val,
+        env_val=markers["environment"],
         normalized_url=normalized_url,
         require_in_proof=require_explicit,
         missing=missing,

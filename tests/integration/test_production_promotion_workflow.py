@@ -170,7 +170,8 @@ def test_production_promotion_limits_external_script_steps(
     for step in external_steps:
         run_cmd = str(step.get("run") or "")
         uses_ref = str(step.get("uses") or "")
-        assert ".github/" not in run_cmd and ".github/" not in uses_ref
+        assert ".github/" not in run_cmd
+        assert ".github/" not in uses_ref
         step_scripts = re.findall(r"scripts/[A-Za-z0-9_./-]+\.py", run_cmd)
         assert step_scripts, f"External step {step.get('name')!r} has no recognizable scripts/*.py path"
         for script_path in step_scripts:
