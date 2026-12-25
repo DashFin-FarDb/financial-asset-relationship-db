@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 # pylint: disable=import-error
+import hashlib
 import logging
 import os
 import sqlite3
@@ -37,6 +38,7 @@ from .database import (
     fetch_value,
     get_auth_db_concurrency_limit,
 )
+from .shared_state import SharedKeyValueBackend, SharedStateCapacityError
 
 try:
     import psycopg2
@@ -135,7 +137,6 @@ async def run_auth_db_bounded(func: Callable[..., _AuthResultT], *args: Any) -> 
                 slot_semaphore.release()
         raise
 
-
 UTC = timezone.utc
 
 
@@ -194,13 +195,57 @@ __all__ = [
 ]
 
 
-class TokenRevocationStore:
-    """Thread-safe TTL-bounded JWT revocation blocklist keyed by ``jti``."""
+DEFAULT_REVOCATION_MAX_ENTRIES = 100_000
+DEFAULT_REVOCATION_MAX_BYTES = 16 * 1024 * 1024
 
-    def __init__(self) -> None:
-        """Initialize an empty revocation store."""
+
+class TokenRevocationStore:
+    """Thread-safe TTL- and capacity-bounded JWT revocation blocklist keyed by ``jti``.
+
+    Supports an optional cross-replica ``SharedKeyValueBackend`` (e.g. Redis) so revocations
+    are authoritative across application processes and restarts. Live unexpired revocation
+    records are never evicted under capacity pressure; saturation and backend outages fail
+    closed.
+    """
+
+    def __init__(
+        self,
+        *,
+        shared_backend: SharedKeyValueBackend | None = None,
+        namespace: str = "jwt_revocation",
+        max_entries: int = DEFAULT_REVOCATION_MAX_ENTRIES,
+        max_bytes: int = DEFAULT_REVOCATION_MAX_BYTES,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        """Initialize a revocation store with bounded capacity and optional shared backend."""
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be >= 1")
         self._lock = threading.RLock()
         self._revoked: dict[str, datetime] = {}
+        self._shared_backend = shared_backend
+        self._namespace = namespace.strip() or "jwt_revocation"
+        self._max_entries = max_entries
+        self._max_bytes = max_bytes
+        self._clock = clock or (lambda: datetime.now(UTC))
+
+    @property
+    def is_shared(self) -> bool:
+        """Return True when backed by a cross-replica shared backend."""
+        return self._shared_backend is not None
+
+    def set_shared_backend(self, backend: SharedKeyValueBackend | None) -> None:
+        """Attach or replace the cross-replica shared backend."""
+        with self._lock:
+            self._shared_backend = backend
+
+    def _bucket_name(self) -> str:
+        return f"jwt_rev:{self._namespace}"
+
+    def _shared_key(self, jti: str) -> str:
+        digest = hashlib.sha256(f"{self._namespace}\x1f{jti}".encode()).hexdigest()
+        return f"jwt_rev:{self._namespace}:{digest}"
 
     def _prune_expired_locked(self, now: datetime) -> None:
         expired = [jti for jti, exp in self._revoked.items() if exp <= now]
@@ -208,36 +253,62 @@ class TokenRevocationStore:
             del self._revoked[jti]
 
     def revoke(self, jti: str, *, expires_at: datetime | None = None) -> None:
-        """Record a token ID as revoked until its expiry timestamp."""
+        """Record a token ID as revoked until its expiry timestamp without evicting live records."""
         cleaned = jti.strip()
         if not cleaned:
             return
-        now = datetime.now(UTC)
+        now = self._clock()
         expiry = expires_at or (now + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
         if expiry.tzinfo is None:
             expiry = expiry.replace(tzinfo=UTC)
+        ttl_seconds = (expiry - now).total_seconds()
+        if ttl_seconds <= 0:
+            return
+        backend = self._shared_backend
+        if backend is not None:
+            backend.set_if_absent(
+                self._shared_key(cleaned),
+                "1",
+                ttl_seconds=ttl_seconds,
+                bucket=self._bucket_name(),
+                max_entries=self._max_entries,
+                max_bytes=self._max_bytes,
+            )
+            return
         with self._lock:
             self._prune_expired_locked(now)
-            if expiry > now:
-                self._revoked[cleaned] = expiry
+            existing = self._revoked.get(cleaned)
+            if existing is not None:
+                if expiry > existing:
+                    self._revoked[cleaned] = expiry
+                return
+            if len(self._revoked) >= self._max_entries:
+                raise SharedStateCapacityError("Token revocation store entry capacity reached.")
+            self._revoked[cleaned] = expiry
 
     def is_revoked(self, jti: str | None) -> bool:
-        """Return True if ``jti`` is currently revoked and unexpired."""
+        """Return True if ``jti`` is currently revoked and unexpired (fails closed on backend outage)."""
         if not jti:
             return False
-        now = datetime.now(UTC)
+        cleaned = jti.strip()
+        if not cleaned:
+            return False
+        backend = self._shared_backend
+        if backend is not None:
+            return backend.get(self._shared_key(cleaned)) is not None
+        now = self._clock()
         with self._lock:
             self._prune_expired_locked(now)
-            return jti in self._revoked
+            return cleaned in self._revoked
 
     def clear(self) -> None:
-        """Remove all revoked entries (primarily for tests)."""
+        """Remove all local revoked entries (primarily for tests)."""
         with self._lock:
             self._revoked.clear()
 
     def count(self) -> int:
-        """Return the number of active unexpired revoked token IDs."""
-        now = datetime.now(UTC)
+        """Return the number of active unexpired local revoked token IDs."""
+        now = self._clock()
         with self._lock:
             self._prune_expired_locked(now)
             return len(self._revoked)
@@ -757,11 +828,14 @@ async def get_current_user(
     """
     credentials_exception = _build_credentials_exception()
     expired_exception = _build_expired_exception()
-    username, token_payload = _decode_token_claims(
-        token=token,
-        credentials_exception=credentials_exception,
-        expired_exception=expired_exception,
-        request=request,
+    username, token_payload = await to_thread.run_sync(
+        partial(
+            _decode_token_claims,
+            token=token,
+            credentials_exception=credentials_exception,
+            expired_exception=expired_exception,
+            request=request,
+        )
     )
     user = await run_auth_db_bounded(get_user, username)
     if user is None:

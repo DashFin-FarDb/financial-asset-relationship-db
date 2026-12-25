@@ -203,7 +203,28 @@ async def test_capacity_pressure_fails_closed_without_evicting_live_shielded_wor
         assert replayed == first_response
         assert worker_calls == 1
 
-        # Now that live-cap-key-1 is completed, a new distinct key can evict it and proceed.
+        # While live-cap-key-1 is completed and UNEXPIRED, a new distinct key MUST fail closed (503)
+        # without prematurely evicting the unexpired completed replay entry (NEW-010 contract).
+        with pytest.raises(HTTPException) as completed_sat_exc:
+            await graph_admin.rebuild_graph(
+                current_user=user,
+                tenant_ctx=tenant,
+                idempotency_key="distinct-cap-key-2",
+            )
+        assert completed_sat_exc.value.status_code == 503
+        assert worker_calls == 1
+
+        # live-cap-key-1 was NOT evicted and still replays cleanly within TTL.
+        replayed_again = await graph_admin.rebuild_graph(
+            current_user=user,
+            tenant_ctx=tenant,
+            idempotency_key="live-cap-key-1",
+        )
+        assert replayed_again == first_response
+        assert worker_calls == 1
+
+        # Once live-cap-key-1 expires past TTL, it is pruned and distinct-cap-key-2 proceeds.
+        clock.advance(seconds=61.0)
         second_response = await graph_admin.rebuild_graph(
             current_user=user,
             tenant_ctx=tenant,
@@ -218,8 +239,8 @@ async def test_capacity_pressure_fails_closed_without_evicting_live_shielded_wor
         graph_admin.shutdown_rebuild_executor_sync()
 
 
-def test_capacity_pressure_evicts_oldest_completed_before_failing_closed() -> None:
-    """Capacity eviction removes oldest completed entries first and never evicts live reservations."""
+def test_capacity_pressure_preserves_unexpired_completed_and_prunes_only_after_ttl() -> None:
+    """Capacity pressure fails closed without evicting unexpired completed or live entries; TTL expiry frees slots."""
     clock = _MutableClock(datetime(2026, 12, 23, 12, 0, 0, tzinfo=UTC))
     store = IdempotencyStore(ttl_seconds=60.0, max_entries=3, clock=clock)
     fp = fingerprint_request("/api/graph/rebuild", "False")
@@ -235,7 +256,7 @@ def test_capacity_pressure_evicts_oldest_completed_before_failing_closed() -> No
         reservation_id=res_completed_1.reservation_id,
     )
 
-    clock.advance(seconds=5.0)
+    clock.advance(seconds=10.0)
     res_completed_2 = store.begin_reservation(scope="rebuild", actor="a", key="completed-2", fingerprint=fp)
     assert res_completed_2.reservation_id is not None
     assert store.complete(
@@ -250,27 +271,54 @@ def test_capacity_pressure_evicts_oldest_completed_before_failing_closed() -> No
     res_live_1 = store.begin_reservation(scope="rebuild", actor="a", key="live-1", fingerprint=fp)
     assert not res_live_1.is_replay
 
-    # At max_entries=3 (2 completed + 1 live), adding live-2 evicts oldest completed-1 and preserves completed-2 + live-1.
+    # At max_entries=3 (2 unexpired completed + 1 live), adding live-2 MUST fail closed without eviction.
+    with pytest.raises(IdempotencyStoreSaturatedError):
+        store.begin_reservation(scope="rebuild", actor="a", key="live-2", fingerprint=fp)
+
+    # Both unexpired completed entries still replay cleanly.
+    replay_1 = store.begin_reservation(scope="rebuild", actor="a", key="completed-1", fingerprint=fp)
+    assert replay_1.is_replay is True and replay_1.response == {"job": 1}
+    replay_2 = store.begin_reservation(scope="rebuild", actor="a", key="completed-2", fingerprint=fp)
+    assert replay_2.is_replay is True and replay_2.response == {"job": 2}
+
+    # Advance past completed-1's TTL (t=61s > 60s), while completed-2 (expires t=70s) and live-1 remain valid.
+    clock.advance(seconds=51.0)
     res_live_2 = store.begin_reservation(scope="rebuild", actor="a", key="live-2", fingerprint=fp)
     assert not res_live_2.is_replay
 
-    # completed-2 must still replay cleanly (proving oldest completed-1 was evicted first).
-    replay_2 = store.begin_reservation(scope="rebuild", actor="a", key="completed-2", fingerprint=fp)
-    assert replay_2.is_replay is True
-    assert replay_2.response == {"job": 2}
+    # completed-2 is still unexpired and replays cleanly; live-1 and live-2 are still protected.
+    replay_2_still = store.begin_reservation(scope="rebuild", actor="a", key="completed-2", fingerprint=fp)
+    assert replay_2_still.is_replay is True and replay_2_still.response == {"job": 2}
 
-    # Adding live-3 evicts completed-2, filling all 3 slots with live reservations.
+    # Store is full again (completed-2 + live-1 + live-2) -> live-3 must fail closed.
+    with pytest.raises(IdempotencyStoreSaturatedError):
+        store.begin_reservation(scope="rebuild", actor="a", key="live-3", fingerprint=fp)
+
+    # Advance past completed-2's TTL (t=71s > 70s) -> completed-2 is pruned, freeing 1 slot, while live-1/live-2 stay.
+    clock.advance(seconds=10.0)
     res_live_3 = store.begin_reservation(scope="rebuild", actor="a", key="live-3", fingerprint=fp)
     assert not res_live_3.is_replay
 
-    # Now all 3 slots are occupied by live reservations -> new distinct key must fail closed.
-    with pytest.raises(IdempotencyStoreSaturatedError):
-        store.begin_reservation(scope="rebuild", actor="a", key="live-4", fingerprint=fp)
-
-    # All 3 live reservations remain protected against concurrent reuse.
+    # All 3 live reservations remain protected against concurrent reuse even past TTL.
     for live_key in ("live-1", "live-2", "live-3"):
         with pytest.raises(IdempotencyConflictError, match="already in progress"):
             store.begin_reservation(scope="rebuild", actor="a", key=live_key, fingerprint=fp)
+
+    # Byte capacity enforcement in local mode also fails closed without evicting unexpired completed entries.
+    byte_store = IdempotencyStore(ttl_seconds=60.0, max_entries=10, max_bytes=260, clock=clock)
+    rb1 = byte_store.begin_reservation(scope="rebuild", actor="a", key="b1", fingerprint=fp)
+    assert rb1.reservation_id is not None
+    assert byte_store.complete(
+        scope="rebuild",
+        actor="a",
+        key="b1",
+        fingerprint=fp,
+        response={"ok": True},
+        reservation_id=rb1.reservation_id,
+    )
+    with pytest.raises(IdempotencyStoreSaturatedError):
+        byte_store.begin_reservation(scope="rebuild", actor="a", key="b2", fingerprint=fp)
+    assert byte_store.begin_reservation(scope="rebuild", actor="a", key="b1", fingerprint=fp).is_replay is True
 
 
 def test_stale_complete_and_abort_cannot_mutate_newer_reservation_for_same_key() -> None:

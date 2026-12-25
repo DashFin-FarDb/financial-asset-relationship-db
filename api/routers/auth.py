@@ -117,7 +117,7 @@ async def logout_current_token(
     current_user: User = Depends(get_current_active_user),  # noqa: B008
 ) -> dict[str, str]:
     """Revoke the caller's active JWT access token via its ``jti`` claim."""
-    revoke_access_token(token)
+    await to_thread.run_sync(revoke_access_token, token)
     record_auth_token_revocation()
     _log_security_event(
         _SecurityAuditEvent(

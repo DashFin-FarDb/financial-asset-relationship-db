@@ -34,7 +34,7 @@ class IdempotencyConflictError(RuntimeError):
 
 
 class IdempotencyStoreSaturatedError(RuntimeError):
-    """Raised when the idempotency store is full of active in-progress reservations or exceeds capacity."""
+    """Raised when the idempotency store hits entry or byte capacity without evicting live or unexpired entries."""
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,7 @@ class _IdempotencyEntry:
     expires_at: datetime
     response: Any = None
     reservation_id: str | None = None
+    size_bytes: int = 0
 
 
 def normalize_idempotency_key(raw_key: str | None) -> str | None:
@@ -306,15 +307,43 @@ class IdempotencyStore:
         for k in expired:
             del self._entries[k]
 
-    def _evict_completed_for_capacity_locked(self) -> None:
-        while len(self._entries) >= self._max_entries:
-            evict_key = next(
-                (k for k, entry in self._entries.items() if not entry.in_progress),
-                None,
+    def _local_entry_bytes(
+        self,
+        *,
+        fingerprint: str,
+        in_progress: bool,
+        reservation_id: str | None,
+        response: Any,
+    ) -> int:
+        try:
+            serialized = _serialize_response_value(response) if response is not None else None
+            encoded = _encode_shared_entry(
+                fingerprint=fingerprint,
+                in_progress=in_progress,
+                reservation_id=reservation_id or "",
+                response=serialized,
             )
-            if evict_key is None:
-                raise IdempotencyStoreSaturatedError("Idempotency store is saturated with active in-progress requests.")
-            del self._entries[evict_key]
+            return len(encoded.encode("utf-8"))
+        except (TypeError, ValueError):
+            fallback = _encode_shared_entry(
+                fingerprint=fingerprint,
+                in_progress=in_progress,
+                reservation_id=reservation_id or "",
+                response=repr(response),
+            )
+            return len(fallback.encode("utf-8"))
+
+    def _check_local_capacity_locked(self, *, additional_entries: int, delta_bytes: int) -> None:
+        if additional_entries > 0 and len(self._entries) + additional_entries > self._max_entries:
+            raise IdempotencyStoreSaturatedError(
+                "Idempotency store entry capacity reached; unexpired entries cannot be evicted."
+            )
+        if delta_bytes > 0:
+            current_bytes = sum(entry.size_bytes for entry in self._entries.values())
+            if current_bytes + delta_bytes > self._max_bytes:
+                raise IdempotencyStoreSaturatedError(
+                    "Idempotency store byte capacity reached; unexpired entries cannot be evicted."
+                )
 
     def begin_reservation(
         self,
@@ -327,8 +356,9 @@ class IdempotencyStore:
     ) -> IdempotencyReservation:
         """Begin or replay an idempotent operation and return reservation metadata.
 
-        Live in-progress reservations are never evicted due to TTL expiry or capacity
-        pressure. If all slots or byte budget are occupied, this fails closed by raising
+        Neither live in-progress reservations nor unexpired completed replay entries are
+        evicted under capacity pressure; only expired completed entries are pruned. If all
+        slots or byte budget are occupied, this fails closed by raising
         ``IdempotencyStoreSaturatedError``.
         """
         if self._shared_backend is not None:
@@ -362,19 +392,26 @@ class IdempotencyStore:
                     reservation_id=existing.reservation_id,
                 )
 
+            reservation_id = self._next_reservation_id_locked()
+            entry_bytes = self._local_entry_bytes(
+                fingerprint=fingerprint,
+                in_progress=True,
+                reservation_id=reservation_id,
+                response=None,
+            )
             try:
-                self._evict_completed_for_capacity_locked()
+                self._check_local_capacity_locked(additional_entries=1, delta_bytes=entry_bytes)
             except IdempotencyStoreSaturatedError:
                 record_rebuild_idempotency("saturated")
                 raise
 
-            reservation_id = self._next_reservation_id_locked()
             self._entries[composite] = _IdempotencyEntry(
                 fingerprint=fingerprint,
                 in_progress=True,
                 expires_at=now + self._ttl,
                 response=None,
                 reservation_id=reservation_id,
+                size_bytes=entry_bytes,
             )
             record_rebuild_idempotency("miss")
             return IdempotencyReservation(
@@ -508,6 +545,16 @@ class IdempotencyStore:
                 or existing.fingerprint != fingerprint
             ):
                 return False
+            completed_bytes = self._local_entry_bytes(
+                fingerprint=fingerprint,
+                in_progress=False,
+                reservation_id=reservation_id,
+                response=response,
+            )
+            self._check_local_capacity_locked(
+                additional_entries=0,
+                delta_bytes=completed_bytes - existing.size_bytes,
+            )
             del self._entries[composite]
             self._entries[composite] = _IdempotencyEntry(
                 fingerprint=fingerprint,
@@ -515,6 +562,7 @@ class IdempotencyStore:
                 expires_at=now + self._ttl,
                 response=response,
                 reservation_id=reservation_id,
+                size_bytes=completed_bytes,
             )
             return True
 

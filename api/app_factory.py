@@ -65,7 +65,7 @@ from .routers.research_runs import router as research_runs_router
 from .routers.sla import router as sla_router
 from .routers.system import router as system_router
 from .routers.visualization import router as visualization_router
-from .shared_state import SharedStateUnavailableError, configure_runtime_shared_state
+from .shared_state import SharedStateCapacityError, SharedStateUnavailableError, configure_runtime_shared_state
 
 # pylint: enable=import-error
 
@@ -1047,6 +1047,15 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=503,
             content={"detail": "Shared coordination state unavailable."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.exception_handler(SharedStateCapacityError)
+    async def _shared_state_capacity_handler(_request: Request, _exc: SharedStateCapacityError) -> JSONResponse:
+        """Fail closed with sanitized 503 when shared coordination state capacity is exhausted."""
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Shared coordination state capacity exhausted."},
             headers={"Cache-Control": "no-store"},
         )
 
