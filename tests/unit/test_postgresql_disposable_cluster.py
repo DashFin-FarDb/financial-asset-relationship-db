@@ -335,7 +335,8 @@ def test_docker_transport_timeout_suppresses_traceback_disclosure(monkeypatch) -
 
     tb = "".join(traceback.format_exception(type(error.value), error.value, error.value.__traceback__))
     assert "private-fixture-value" not in tb
-    assert "-e" not in tb
+    assert "'-e'" not in tb
+    assert "POSTGRES_PASSWORD" not in tb
     assert "TimeoutExpired" not in tb
 
 

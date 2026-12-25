@@ -1094,6 +1094,12 @@ def _reject_valid_older_backup(source, backup, early, latest, profiles, evidence
 
 def test_postgres_recovery_mismatched_execution_identity(monkeypatch):
     """Verify original corruption is refused and separately restored history can rebuild and serve."""
+    if os.environ.get("FARDB_EPHEMERAL_POSTGRES_LEDGER_TESTS") != "1" or not os.environ.get(
+        "FARDB_POSTGRES_EVIDENCE_DIR"
+    ):
+        pytest.skip(
+            "Set FARDB_EPHEMERAL_POSTGRES_LEDGER_TESTS=1 and FARDB_POSTGRES_EVIDENCE_DIR to run disposable PostgreSQL recovery tests"
+        )
     evidence = Path(os.environ["FARDB_POSTGRES_EVIDENCE_DIR"])
     source = _read_harness_record()
     with ExitStack() as stack:

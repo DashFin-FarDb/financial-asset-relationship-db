@@ -187,7 +187,14 @@ def test_catalog_requires_one_table_owner_for_portable_ownership(second_owner: s
 
 def test_expected_managed_tables_are_profile_scoped() -> None:
     """A component target must not silently inherit another component's tables."""
-    assert expected_managed_tables("auth") == ("user_credentials",)
+    assert expected_managed_tables("auth") == (
+        "tenant_identity_principals",
+        "tenant_identity_registry",
+        "tenant_identity_retirements",
+        "tenant_membership_grants",
+        "tenant_membership_revocations",
+        "user_credentials",
+    )
     assert "distributed_locks" not in expected_managed_tables("graph")
     assert set(expected_managed_tables("combined")) > set(expected_managed_tables("graph"))
     assert expected_managed_tables("unknown") == ()
@@ -353,9 +360,9 @@ def test_public_scope_requires_exact_function_identity_and_known_schema() -> Non
 def test_history_and_catalog_helpers_cover_pass_and_unknown_scope(monkeypatch) -> None:
     """Core checks compare exact history and stop catalog comparison on unknown scope."""
     manifest = load_and_validate_manifest()
-    migration = manifest.migrations_for_profile("auth")[0]
-    migration_name = migration.filename[len(migration.timestamp) + 1 : -4]
-    history_cursor = StubCursor([(("version", "name"), ((migration.timestamp, migration_name),))])
+    migrations = manifest.migrations_for_profile("auth")
+    history_rows = tuple((m.timestamp, m.filename[len(m.timestamp) + 1 : -4]) for m in migrations)
+    history_cursor = StubCursor([(("version", "name"), history_rows)])
     assert _history_check(history_cursor, manifest, "auth", "fresh-v1").state == CHECK_PASSED
 
     expected = manifest.catalog_digest_for_profile("auth")

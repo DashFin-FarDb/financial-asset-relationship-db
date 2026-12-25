@@ -32,7 +32,11 @@ def test_vercel_api_requirements_excludes_non_production_heavy_packages() -> Non
     packages = _requirement_names(req_path)
 
     required = {
+        "anyio",
+        "boto3",
+        "cryptography",
         "fastapi",
+        "limits",
         "uvicorn",
         "pydantic",
         "python-multipart",
@@ -42,6 +46,7 @@ def test_vercel_api_requirements_excludes_non_production_heavy_packages() -> Non
         "sqlalchemy",
         "pyjwt",
         "passlib",
+        "redis",
         "slowapi",
         "prometheus-client",
         "structlog",

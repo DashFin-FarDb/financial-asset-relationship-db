@@ -377,6 +377,10 @@ def test_promotion_gate_sequence_rebuild_restart_and_persisted_startup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Promotion gate sequence should prove persisted startup and configured durable graph persistence."""
+    from src.data.resource_authority import bind_tenant_identity_authority
+    from src.data.tenant_identity_authority import insert_transition
+    from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
     database_url = _sqlite_url(tmp_path, "promotion-gate.db")
     _init_empty_db(database_url)
     _configure_persistence(monkeypatch, database_url)
@@ -390,8 +394,24 @@ def test_promotion_gate_sequence_rebuild_restart_and_persisted_startup(
         lambda *args, **kwargs: (_seeded_hosted_graph(), "real_data"),
     )
 
-    with TestClient(_authorized_active_user_app(monkeypatch)) as client:
-        rebuild_response = client.post("/api/graph/rebuild")
+    tenant_id = "tid_" + "d" * 32
+    harness = T1CustodyHarness(tmp_path / "t1_promo_gate")
+    try:
+        with harness.engine.begin() as db:
+            insert_transition(
+                db, "tenant_identity_registry", {"tenant_id": tenant_id, "registration_ref": "promo-gate"}
+            )
+        _, principal_id = harness.register_human("admin")
+        harness.grant(tenant_id, principal_id, ref="grant-admin")
+        harness.publish_checkpoint()
+
+        with (
+            bind_tenant_identity_authority(harness.config()),
+            TestClient(_authorized_active_user_app(monkeypatch)) as client,
+        ):
+            rebuild_response = client.post("/api/graph/rebuild", headers={"X-Tenant-ID": tenant_id})
+    finally:
+        harness.close()
 
     assert rebuild_response.status_code == 200
     rebuild_payload = rebuild_response.json()

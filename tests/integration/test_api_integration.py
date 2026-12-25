@@ -231,41 +231,59 @@ class TestAuthenticationFlow:
     """Test authentication and token validation against the backing store."""
 
     @staticmethod
-    def test_token_issuance_and_validation(client):
+    def test_token_issuance_and_validation(client, tmp_path):
         """A valid credential should yield a token that authorizes protected endpoints."""
+        from src.data.resource_authority import bind_tenant_identity_authority
+        from src.data.tenant_identity_authority import insert_transition
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
         credentials = {
             "username": os.environ["ADMIN_USERNAME"],
             "password": os.environ["ADMIN_PASSWORD"],
         }
-        token_response = client.post(
-            "/token",
-            data=credentials,
-            headers={"content-type": "application/x-www-form-urlencoded"},
-        )
-        assert token_response.status_code == 200
-        token = token_response.json()["access_token"]
+        tenant_id = "tid_" + "f" * 32
+        harness = T1CustodyHarness(tmp_path / "t1_api_integration")
+        try:
+            with harness.engine.begin() as db:
+                insert_transition(
+                    db, "tenant_identity_registry", {"tenant_id": tenant_id, "registration_ref": "api-integration"}
+                )
+            _, principal_id = harness.register_human(credentials["username"])
+            harness.grant(tenant_id, principal_id, ref="grant-admin")
+            harness.publish_checkpoint()
 
-        me_response = client.get("/api/users/me", headers={"Authorization": f"Bearer {token}"})
-        assert me_response.status_code == 200
-        payload = me_response.json()
-        assert payload["username"] == credentials["username"]
-        assert payload["email"] == os.environ["ADMIN_EMAIL"]
-        assert payload["full_name"] == os.environ["ADMIN_FULL_NAME"]
-        assert payload["disabled"] is False
-        assert "hashed_password" not in payload  # Security: ensure password hash is never exposed
+            with bind_tenant_identity_authority(harness.config()):
+                token_response = client.post(
+                    "/token",
+                    data=credentials,
+                    headers={"content-type": "application/x-www-form-urlencoded"},
+                )
+                assert token_response.status_code == 200
+                token = token_response.json()["access_token"]
 
-        invalid_response = client.get("/api/users/me", headers={"Authorization": "Bearer invalid-token"})
-        assert invalid_response.status_code == 401
+                me_response = client.get("/api/users/me", headers={"Authorization": f"Bearer {token}"})
+                assert me_response.status_code == 200
+                payload = me_response.json()
+                assert payload["username"] == credentials["username"]
+                assert payload["email"] == os.environ["ADMIN_EMAIL"]
+                assert payload["full_name"] == os.environ["ADMIN_FULL_NAME"]
+                assert payload["disabled"] is False
+                assert "hashed_password" not in payload  # Security: ensure password hash is never exposed
 
-        # Test authentication with incorrect password
-        invalid_credentials = credentials.copy()
-        invalid_credentials["password"] = "wrongpassword"
-        invalid_token_response = client.post(
-            "/token",
-            data=invalid_credentials,
-            headers={"content-type": "application/x-www-form-urlencoded"},
-        )
-        assert invalid_token_response.status_code == 401
+                invalid_response = client.get("/api/users/me", headers={"Authorization": "Bearer invalid-token"})
+                assert invalid_response.status_code == 401
+
+                # Test authentication with incorrect password
+                invalid_credentials = credentials.copy()
+                invalid_credentials["password"] = "wrongpassword"
+                invalid_token_response = client.post(
+                    "/token",
+                    data=invalid_credentials,
+                    headers={"content-type": "application/x-www-form-urlencoded"},
+                )
+                assert invalid_token_response.status_code == 401
+        finally:
+            harness.close()
 
 
 class TestErrorRecovery:

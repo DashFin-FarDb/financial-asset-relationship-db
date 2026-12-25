@@ -12,14 +12,18 @@ from api.main import app
 from src.config.settings import get_settings
 from src.data.database import create_engine_from_url
 from src.data.db_models import RebuildJobStatus
+from src.data.resource_authority import bind_tenant_identity_authority
+from src.data.tenant_identity_authority import insert_transition
 from tests.integration.facade import (
     AssetGraphRepository,
     create_session_factory,
     init_db,
     session_scope,
 )
+from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
 pytestmark = pytest.mark.integration
+_REBUILD_TEST_TENANT = "tid_" + "2" * 32
 
 
 @pytest.fixture()
@@ -35,12 +39,22 @@ def db_setup(
     engine = create_engine_from_url(db_url)
     init_db(engine)
     session_factory = create_session_factory(engine)
-    operator_user = User(username="admin", disabled=False)
+    operator_user = User(username="admin", disabled=False, tenant_id=_REBUILD_TEST_TENANT)
     app.dependency_overrides[get_current_active_user] = lambda: operator_user
     app.dependency_overrides[get_current_rebuild_operator_user] = lambda: operator_user
+    harness = T1CustodyHarness(tmp_path / "t1_rebuild_list")
+    with harness.engine.begin() as db:
+        insert_transition(
+            db, "tenant_identity_registry", {"tenant_id": _REBUILD_TEST_TENANT, "registration_ref": "rebuild-list"}
+        )
+    _, principal_id = harness.register_human("admin")
+    harness.grant(_REBUILD_TEST_TENANT, principal_id, ref="grant-admin")
+    harness.publish_checkpoint()
     try:
-        yield session_factory
+        with bind_tenant_identity_authority(harness.config()):
+            yield session_factory
     finally:
+        harness.close()
         app.dependency_overrides.pop(get_current_active_user, None)
         app.dependency_overrides.pop(get_current_rebuild_operator_user, None)
         engine.dispose()
@@ -55,6 +69,7 @@ def _seed_jobs(session_factory: Callable[[], Any], count: int) -> list[str]:
             repo.create_rebuild_job(
                 requested_by="operator",
                 source=f"seed-{index:03d}",
+                tenant_id=_REBUILD_TEST_TENANT,
             )
             for index in range(count)
         ]

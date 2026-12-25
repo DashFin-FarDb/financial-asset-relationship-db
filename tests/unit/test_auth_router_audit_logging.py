@@ -43,16 +43,31 @@ def _security_payload(mock_security_event):
 
 
 @pytest.mark.asyncio
-async def test_login_success_emits_auth_login_success() -> None:
+async def test_login_success_emits_auth_login_success(tmp_path) -> None:
     """Successful login should emit auth_login_success before returning the bearer token."""
-    user = UserInDB(username="alice", hashed_password="hashed", disabled=False)
+    from src.data.resource_authority import bind_tenant_identity_authority
+    from src.data.tenant_identity_authority import insert_transition
+    from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
 
-    with (
-        patch("api.routers.auth.authenticate_user", return_value=user),
-        patch("api.routers.auth.create_access_token", return_value="issued-token"),
-        patch("api.routers.auth._log_security_event") as mock_security_event,
-    ):
-        response = await login_for_access_token(_request(), _form())
+    user = UserInDB(username="alice", hashed_password="hashed", disabled=False)
+    tenant_id = "tid_" + "a" * 32
+    harness = T1CustodyHarness(tmp_path / "t1_login_audit")
+    try:
+        with harness.engine.begin() as db:
+            insert_transition(db, "tenant_identity_registry", {"tenant_id": tenant_id, "registration_ref": "audit"})
+        _, principal_id = harness.register_human("alice")
+        harness.grant(tenant_id, principal_id, ref="grant-alice")
+        harness.publish_checkpoint()
+
+        with (
+            bind_tenant_identity_authority(harness.config()),
+            patch("api.routers.auth.authenticate_user", return_value=user),
+            patch("api.routers.auth.create_access_token", return_value="issued-token"),
+            patch("api.routers.auth._log_security_event") as mock_security_event,
+        ):
+            response = await login_for_access_token(_request(), _form())
+    finally:
+        harness.close()
 
     assert response.access_token == "issued-token"
     mock_security_event.assert_called_once()

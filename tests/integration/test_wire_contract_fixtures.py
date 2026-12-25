@@ -31,7 +31,6 @@ from src.data.relationship_assertion_repository import (
     RepositoryTransitionRequest,
 )
 from src.data.repository import AssetGraphRepository, session_scope
-from src.data.resource_authority import ResourceAuthorityScope
 from src.data.sample_data import create_sample_database
 from src.data.scoped_assertion_repository import ScopedAssertionRepository
 from src.governance.relationship_assertion import AssertionProposal, AuthorityContext
@@ -116,14 +115,46 @@ def test_backend_contract_matches_frontend_fixtures(
         execution_id = "exec-wire-contract-001"
         graph_repo.mark_rebuild_job_running(job_id, execution_id)
 
-        shared_proposer_scope = ResourceAuthorityScope.for_platform_shared(
-            principal_id="proposer-wire",
-            classification_source="test:wire_contract:propose",
+        from src.data.resource_authority import (
+            authorize_human_principal,
+            bind_tenant_identity_authority,
+            mint_platform_shared_authority_scope,
         )
-        shared_determiner_scope = ResourceAuthorityScope.for_platform_shared(
-            principal_id="determiner-wire",
-            classification_source="test:wire_contract:accept",
-        )
+        from src.data.tenant_identity_authority import insert_transition
+        from tests.unit.api.test_tenant_identity_authority_routes import T1CustodyHarness
+
+        wire_tid = "tid_" + "0" * 32
+        harness = T1CustodyHarness(tmp_path / "t1_wire_contract")
+        request.addfinalizer(harness.close)
+        with harness.engine.begin() as db:
+            insert_transition(
+                db, "tenant_identity_registry", {"tenant_id": wire_tid, "registration_ref": "wire-shared"}
+            )
+        for wire_user in ("proposer-wire", "determiner-wire"):
+            _, pid = harness.register_human(wire_user)
+            harness.grant(wire_tid, pid, ref=f"grant-{wire_user}")
+        harness.publish_checkpoint()
+
+        with bind_tenant_identity_authority(harness.config()):
+            v_proposer = authorize_human_principal(
+                "proposer-wire", expected_tenant_id=wire_tid, config=harness.config()
+            )
+            v_determiner = authorize_human_principal(
+                "determiner-wire", expected_tenant_id=wire_tid, config=harness.config()
+            )
+            shared_proposer_scope = mint_platform_shared_authority_scope(
+                v_proposer,
+                principal_id="proposer-wire",
+                classification_source="test:wire_contract:propose",
+            )
+            shared_determiner_scope = mint_platform_shared_authority_scope(
+                v_determiner,
+                principal_id="determiner-wire",
+                classification_source="test:wire_contract:accept",
+            )
+        authority_cm = bind_tenant_identity_authority(harness.config())
+        authority_cm.__enter__()
+        request.addfinalizer(lambda: authority_cm.__exit__(None, None, None))
         proposer_repo = ScopedAssertionRepository(session, shared_proposer_scope)
         proposal = AssertionProposal(
             assertion_id="as-wire-1",

@@ -925,8 +925,8 @@ class TestDatabaseInitialization:
         assert "has_schema_privilege(assumable.oid, namespace.oid, 'CREATE')" in restricted_query
         assert "namespace.nspowner = assumable.oid" in restricted_query
         assert "database.datdba = assumable.oid" in restricted_query
-        assert "auth_rel.relname = :auth_table" in restricted_query
-        assert connection.execute.call_args_list[0].args[1]["auth_table"] == AUTH_RUNTIME_TABLE
+        assert "auth_rel.relname = ANY(:auth_tables)" in restricted_query
+        assert AUTH_RUNTIME_TABLE in connection.execute.call_args_list[0].args[1]["auth_tables"]
         assert "has_any_column_privilege(assumable.oid, auth_rel.oid, 'SELECT')" in restricted_query
         assert "has_sequence_privilege(assumable.oid, auth_sequence.oid, 'UPDATE')" in restricted_query
         assert "has_function_privilege(assumable.oid, proc.oid, 'EXECUTE')" in restricted_query

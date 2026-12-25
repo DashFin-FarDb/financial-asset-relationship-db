@@ -239,7 +239,11 @@ def test_bootstrap_environment_inspection_and_dual_principal_seeding() -> None:
         upsert_user_fn=fake_upsert,
     )
     assert seeded.separation_of_duties_verified is True
-    assert seeded.recommended_env_exports["TENANT_USER_BINDINGS"] == "alice_proposer:inst_a,bob_reviewer:inst_a"
+    assert seeded.recommended_env_exports == {
+        "ANALYST_USERNAMES": "alice_proposer",
+        "REBUILD_OPERATOR_USERNAMES": "bob_reviewer",
+    }
+    assert "TENANT_USER_BINDINGS" not in seeded.recommended_env_exports
     assert len(upserted) == 2
 
 
