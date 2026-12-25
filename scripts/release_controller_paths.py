@@ -259,8 +259,10 @@ def validate_path_within_root(
         raise TrustBoundaryError(f"Invalid root directory for {label}") from exc
 
     rel = _resolve_relative_under_root(raw_path, resolved_root, label=label)
-    target = resolved_root if (not rel.parts or rel == Path(".")) else _assert_no_symlink_walk(
-        resolved_root, rel, label=label
+    target = (
+        resolved_root
+        if (not rel.parts or rel == Path("."))
+        else _assert_no_symlink_walk(resolved_root, rel, label=label)
     )
     return _assert_path_stat(target, allow_missing=allow_missing, expect_dir=expect_dir, label=label)
 

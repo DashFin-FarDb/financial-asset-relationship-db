@@ -107,7 +107,14 @@ def _create_hosted_workspace(tmp_path: Path) -> tuple[Path, Path, dict]:
 def test_validate_approved_ref_accepts_main_and_rejects_branches_tags_and_empty() -> None:
     """Only explicitly approved refs (default refs/heads/main) pass."""
     assert validate_approved_ref("refs/heads/main") == "refs/heads/main"
-    for bad_ref in ("", "main", "refs/heads/feature", "refs/tags/v1.0.0", "refs/pull/123/merge", "refs/heads/main-evil"):
+    for bad_ref in (
+        "",
+        "main",
+        "refs/heads/feature",
+        "refs/tags/v1.0.0",
+        "refs/pull/123/merge",
+        "refs/heads/main-evil",
+    ):
         with pytest.raises(TrustBoundaryError):
             validate_approved_ref(bad_ref)
 

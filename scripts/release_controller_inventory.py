@@ -130,10 +130,7 @@ def _hash_candidate_evidence_files(evidence_dir: Path, evidence_files: Sequence[
     missing_mandatory = sorted(MANDATORY_CANDIDATE_FILES - set(validated_names))
     if missing_mandatory:
         raise TrustBoundaryError(f"Missing mandatory candidate evidence files: {', '.join(missing_mandatory)}")
-    return {
-        name: compute_file_sha256(_assert_safe_relative_path(evidence_dir, Path(name)))
-        for name in validated_names
-    }
+    return {name: compute_file_sha256(_assert_safe_relative_path(evidence_dir, Path(name))) for name in validated_names}
 
 
 def build_qualification_manifest(
@@ -590,8 +587,16 @@ def verify_seed_artifact_payload(
         (str(metadata.get("workflow", "")).strip(), "relationship-assertion-staging-proof", "workflow"),
         (str(metadata.get("mode", "")).strip(), "seed_and_publish", "mode"),
         (str(payload.get("status", "")).strip(), "passed", "status"),
-        (validate_full_sha(str(metadata.get("controller_sha", "")), label="artifact.controller_sha"), norm_controller, "controller_sha"),
-        (validate_full_sha(str(metadata.get("deployed_sha", "")), label="artifact.deployed_sha"), norm_deployed, "deployed_sha"),
+        (
+            validate_full_sha(str(metadata.get("controller_sha", "")), label="artifact.controller_sha"),
+            norm_controller,
+            "controller_sha",
+        ),
+        (
+            validate_full_sha(str(metadata.get("deployed_sha", "")), label="artifact.deployed_sha"),
+            norm_deployed,
+            "deployed_sha",
+        ),
         (str(metadata.get("github_run_id", "")).strip(), norm_run_id, "github_run_id"),
     )
     for actual, expected, field in exact_checks:
