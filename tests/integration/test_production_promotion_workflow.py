@@ -57,11 +57,18 @@ def test_production_promotion_is_manual_dispatch_only(production_promotion_workf
 def test_production_promotion_requires_main_before_environment(
     production_promotion_workflow: dict,
 ) -> None:
-    """Environment-gated job must wait for a main-ref guard with no Environment secrets."""
+    """Environment-gated job must wait for a secret-free main-ref guard with read-only permissions."""
     jobs = production_promotion_workflow["jobs"]
     assert "require-main" in jobs
-    assert "environment" not in jobs["require-main"]
-    assert jobs["require-main"]["permissions"] == {}
+    require_main = jobs["require-main"]
+    assert "environment" not in require_main
+    assert "secrets." not in yaml.safe_dump(require_main)
+    # Minimal read-only permission is used solely to verify evidence_file on the pinned main checkout.
+    assert require_main["permissions"] == {"contents": "read"}
+    checkout_step = next(
+        step for step in require_main["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert checkout_step.get("with", {}).get("ref") == "${{ github.sha }}"
     needs = jobs["promotion-gate"]["needs"]
     if isinstance(needs, list):
         assert "require-main" in needs
@@ -138,13 +145,20 @@ def test_production_promotion_unsets_empty_untrusted_roles_env(
 def test_production_promotion_limits_external_script_steps(
     production_promotion_workflow: dict,
 ) -> None:
-    """Branch coherence: at most two steps may reference scripts/ or local .github paths."""
-    external_refs = sum(
-        1
-        for step in production_promotion_workflow["jobs"]["promotion-gate"]["steps"]
-        if _step_references_external_path(step)
+    """Branch coherence: only the three pinned controller verification scripts may be invoked."""
+    promo_steps = production_promotion_workflow["jobs"]["promotion-gate"]["steps"]
+    checkout_step = next(
+        step for step in promo_steps if str(step.get("uses", "")).startswith("actions/checkout@")
     )
-    assert external_refs <= 2
+    assert checkout_step.get("with", {}).get("ref") == "${{ github.sha }}"
+    external_steps = [step for step in promo_steps if _step_references_external_path(step)]
+    # Exactly three trusted controller scripts: verify_staging_promotion, check_database_authorization, check_hosted_readiness.
+    assert len(external_steps) == 3
+    joined = "\n".join(str(step.get("run") or "") + str(step.get("uses") or "") for step in external_steps)
+    assert "scripts/verify_staging_promotion.py" in joined
+    assert "scripts/check_database_authorization.py" in joined
+    assert "scripts/check_hosted_readiness.py" in joined
+    assert ".github/" not in joined
 
 
 def test_production_promotion_uploads_production_artifacts(

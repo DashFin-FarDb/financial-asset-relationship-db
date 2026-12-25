@@ -469,3 +469,43 @@ def test_read_evidence_file_rejects_fifo_without_blocking(tmp_path):
     with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path):
         with pytest.raises(OSError):
             _read_evidence_file("evidence.fifo")
+
+
+@pytest.mark.unit
+def test_verify_staging_promotion_rejects_duplicate_identity_and_unsupported_version(tmp_path):
+    """Duplicate identity fields, malformed JSON evidence, and unsupported versions fail closed."""
+    from scripts.verify_staging_promotion import check_target_identity
+
+    sha = "a" * 40
+    # Identical duplicate target_commit_sha markers must be rejected
+    dup_identical = f"target_commit_sha: {sha}\ntarget_commit_sha: {sha}\n"
+    missing_dup: list[str] = []
+    check_target_identity(dup_identical, missing_dup, expected_commit=sha)
+    assert any("duplicate target_commit_sha" in item for item in missing_dup)
+
+    # Unsupported evidence_version fails closed
+    bad_version = f"evidence_version: 99\ntarget_commit_sha: {sha}\n"
+    missing_ver: list[str] = []
+    check_target_identity(bad_version, missing_ver, expected_commit=sha)
+    assert any("unsupported evidence_version" in item for item in missing_ver)
+
+    # Symlink in parent directory component is rejected
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    (real_dir / "rc.md").write_text("supabase vercel mapping", encoding="utf-8")
+    link_dir = tmp_path / "link_dir"
+    try:
+        link_dir.symlink_to(real_dir, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"Symlink creation is not supported in this environment: {exc}")
+
+    with patch("scripts.verify_staging_promotion.REPO_ROOT", tmp_path):
+        with pytest.raises(SystemExit) as exc_info:
+            verify_staging_promotion("link_dir/rc.md")
+    assert exc_info.value.code == 1
+
+    # Malformed truncated JSON persistence block fails closed
+    malformed = "```json\n{\"graph_persistence_configured\": true, \"graph\": {\"startup_source\":\n```\ndurable preview\n"
+    missing_json: list[str] = []
+    _check_persistence_proof(malformed, missing_json)
+    assert any("Complete durable graph proof" in item for item in missing_json)

@@ -356,6 +356,20 @@ class TestBranchCoherence:
 
         # Workflows should be more self-contained
         workflow_files = list(Path(".github/workflows").glob("*.yml"))
+        controller_workflows = {
+            "release-evidence-verify.yml",
+            "staging-promotion.yml",
+            "production-promotion.yml",
+            "post-recovery-readiness.yml",
+            "relationship-assertion-staging-proof.yml",
+        }
+        allowed_controller_scripts = (
+            "scripts/release_controller_guard.py",
+            "scripts/verify_staging_promotion.py",
+            "scripts/check_hosted_readiness.py",
+            "scripts/check_database_authorization.py",
+            "scripts/check_relationship_assertion_proof.py",
+        )
 
         for wf_file in workflow_files:
             with open(wf_file, encoding="utf-8") as f:
@@ -366,11 +380,22 @@ class TestBranchCoherence:
             for job in workflow.get("jobs", {}).values():
                 for step in job.get("steps", []):
                     run_cmd = step.get("run", "")
-                    if ".github/" in run_cmd or "scripts/" in run_cmd:
+                    if wf_file.name in controller_workflows:
+                        assert ".github/" not in run_cmd, (
+                            f"{wf_file} controller step must not reference .github/ in run"
+                        )
+                        if "scripts/" in run_cmd:
+                            assert any(
+                                script in run_cmd for script in allowed_controller_scripts
+                            ), f"{wf_file} references non-allowlisted script in run step"
+                            external_refs += 1
+                    elif ".github/" in run_cmd or "scripts/" in run_cmd:
                         external_refs += 1
 
-            # Should have minimal external references
-            assert external_refs <= 2, f"{wf_file} has {external_refs} external file references (should be <=2)"
+            max_refs = 4 if wf_file.name in controller_workflows else 2
+            assert external_refs <= max_refs, (
+                f"{wf_file} has {external_refs} external file references (should be <={max_refs})"
+            )
 
 
 class TestBranchQuality:

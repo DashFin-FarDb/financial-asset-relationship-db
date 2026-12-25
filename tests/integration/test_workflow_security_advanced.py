@@ -235,11 +235,19 @@ class TestWorkflowSecretHandling:
 
             for secret_ref in secret_refs:
                 lines = raw_content.split("\n")
+                # Detect actual interpolation of the secret value ($SECRET, ${SECRET}, ${{ secrets.SECRET }}),
+                # ignoring GitHub Actions ::add-mask:: directives and static error strings naming the variable.
+                secret_value_expr = (
+                    r"(?:\$\{?"
+                    + re.escape(secret_ref)
+                    + r"\b|\$\{\{\s*secrets\."
+                    + re.escape(secret_ref)
+                    + r"\s*\}\})"
+                )
                 for line_no, line in enumerate(lines, 1):
-                    if secret_ref in line:
-                        # Should not be in echo, print, or printf
+                    if secret_ref in line and "::add-mask::" not in line:
                         assert not re.search(
-                            r"(echo|print|printf)\s+.*" + re.escape(secret_ref),
+                            r"(echo|print|printf)\s+.*" + secret_value_expr,
                             line,
                             re.IGNORECASE,
                         ), f"Secret {secret_ref} may be logged in {workflow['path']} line {line_no}"

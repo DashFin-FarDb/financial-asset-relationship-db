@@ -393,6 +393,66 @@ select cumulative `P1`, `P2`, or `P3` (wired in PR #2010) to enforce the corresp
 `.github/workflows/release-evidence-verify.yml`. Use `hardening_tier=none` only for soft rehearsal runs that must not be
 treated as RC proof.
 
+## Release-Controller Trust Boundary (NEW-001)
+
+Release verification and recovery workflows separate **untrusted candidate qualification** from **privileged hosted
+verification** across independent runners and jobs so that candidate-controlled code, dependencies, caches, or
+executable artifacts never execute with Environment or repository secrets.
+
+### Affected surfaces
+
+- **`.github/workflows/release-evidence-verify.yml`**: splits verification into three independent jobs:
+  1. `validate-controller` (secret-free preflight): requires dispatch from `refs/heads/main`, a full 40-character hex
+     `release_sha`, and ancestry against the pinned controller commit (`github.sha`), pinning `controller_sha` even if
+     `main` advances after dispatch.
+  2. `qualify-candidate` (secret-free runner): checks out `candidate_sha`, installs candidate Python/Node dependencies,
+     runs candidate unit/integration/hardening-tier tests with zero secrets, and emits pure data artifacts plus a
+     SHA-256 `candidate-qualification.json` manifest and `qualification_digest`.
+  3. `hosted-verify` (privileged runner): checks out ONLY the pinned `controller_sha`, installs only the minimal
+     binary-only `psycopg2-binary` driver, verifies `candidate-qualification.json` and every file digest as untrusted
+     data via `scripts/release_controller_guard.py`, and runs `scripts/check_hosted_readiness.py` and
+     `scripts/check_database_authorization.py` strictly against protected Environment secrets.
+- **`.github/workflows/post-recovery-readiness.yml`**: requires `refs/heads/main` and an exact-SHA controller checkout
+  for **both** `staging` and `production`, forbids caller-supplied `base_url` from overriding protected Environment
+  secrets, and routes scratch rehearsals to an independent secret-free `scratch-recovery-rehearsal` job that emits a
+  non-qualifying `<context>-scratch-rehearsal` artifact.
+- **`.github/workflows/hosted-readiness.yml`**: separates unprivileged arbitrary-target smoke checks
+  (`smoke-unprivileged`, zero secrets) from trusted hosted verification (`validate-trusted-controller` ->
+  `hosted-readiness`, requiring `refs/heads/main`, exact-SHA controller checkout, and step-scoped secret access).
+- **`.github/workflows/relationship-assertion-staging-proof.yml`**: gates `staging-manual-gate` behind a secret-free
+  `validate-controller` job requiring `refs/heads/main` and exact-SHA `deployed_sha` lineage, and checks out the
+  immutable pinned `controller_sha` instead of floating `main` while preserving GRAC proof semantics.
+
+### Required evidence identities and format
+
+Qualifying release-evidence manifests (`candidate-qualification.json`, `release-evidence-manifest.json`, and promotion
+evidence packets verified by `scripts/verify_staging_promotion.py`) bind and independently validate:
+
+- `evidence_version` / `manifest_version` (supported versions only; unknown versions fail closed)
+- `target_commit_sha` / `candidate_sha` (full 40-character hexadecimal Git commit SHA)
+- `controller_commit_sha` / `controller_sha` (pinned 40-character controller SHA)
+- `evidence_record_sha` (40-character SHA of the committed evidence record when verified)
+- `repository` (`owner/repo` slug)
+- `target_environment` (`staging`, `production`, `release-evidence`, or `staging-manual-gate`)
+- `target_base_url` (canonical `scheme://host[:port]` origin; never overridable by caller input)
+- `qualifying_run_id` / `qualifying_run_url` (positive numeric Actions run ID, distinct from the promotion run)
+- `artifact_digest` (`sha256:<64-hex>` over the candidate qualification manifest and data files)
+
+### Fail-closed conditions
+
+Verification and promotion fail closed whenever any of the following occurs:
+
+- Dispatch ref is not `refs/heads/main`, or a branch, tag, abbreviated SHA, or non-ancestor commit is supplied.
+- Any identity field (`candidate_sha`, `controller_sha`, `evidence_record_sha`, `repository`, `environment`, `origin`,
+  `qualifying_run_id`, `artifact_digest`) is missing, duplicated, malformed, contradictory, or mismatched.
+- A symlink, path traversal, duplicate JSON key, or unsupported evidence version is detected.
+- Caller-supplied `base_url` differs from the protected Environment `HOSTED_READINESS_BASE_URL` secret.
+- Candidate evidence reports `PASS` while hosted readiness, database authorization (including any missing DB boundary),
+  or mandatory cumulative P0–P3 gates fail, skip, or are missing.
+- `hardening_tier=none` (soft rehearsal) or `scratch_rehearsal=true` is used: these runs emit
+  `strict_approval_eligible: false` / `qualifying_hosted_evidence: false` and cannot satisfy strict release or hosted
+  recovery approval gates.
+
 ## Release Evidence Attachment Checklist
 
 Open one release-candidate evidence issue per release candidate using the

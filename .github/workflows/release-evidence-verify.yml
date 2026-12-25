@@ -4,10 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       release_sha:
-        description: "Commit SHA to verify"
+        description: "Full 40-character commit SHA to verify"
         required: true
       base_url:
-        description: "Hosted readiness base URL"
+        description: >-
+          Optional exact match for protected HOSTED_READINESS_BASE_URL
+          (cannot override the Environment secret)
         required: false
       base_url_label:
         description: "Hosted readiness base URL label"
@@ -35,48 +37,103 @@ on:
         required: false
         default: ""
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  verify:
+  # Secret-free trust-boundary preflight: enforces refs/heads/main, full 40-hex
+  # release_sha, and commit lineage against the pinned controller commit before
+  # any candidate code or privileged environment secret is touched.
+  validate-controller:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
-    environment:
-      name: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'release-evidence' }}
+    timeout-minutes: 5
+    outputs:
+      controller_sha: ${{ steps.pin.outputs.controller_sha }}
+      candidate_sha: ${{ steps.pin.outputs.candidate_sha }}
+      effective_strict: ${{ steps.pin.outputs.effective_strict }}
     steps:
-      - name: Checkout
+      - name: Require approved controller ref and validate inputs
+        env:
+          REF: ${{ github.ref }}
+          RELEASE_SHA: ${{ github.event.inputs.release_sha }}
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
+        run: |
+          if [ "$REF" != "refs/heads/main" ]; then
+            echo "Error: release-evidence-verify must be dispatched from trusted ref refs/heads/main."
+            echo "Got: $REF"
+            exit 1
+          fi
+          if ! [[ "$RELEASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "Error: release_sha must be a full 40-character hexadecimal Git commit SHA."
+            exit 1
+          fi
+          case "$HARDENING_TIER" in
+            none|P0|P1|P2|P3) ;;
+            *)
+              echo "Error: unsupported hardening_tier: $HARDENING_TIER"
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout trusted release controller
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate Release SHA
+      - name: Verify candidate SHA lineage against pinned controller
+        id: pin
         env:
           RELEASE_SHA: ${{ github.event.inputs.release_sha }}
+          STRICT_RC_GATE: ${{ inputs.strict_rc_gate }}
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
         run: |
-          if ! git merge-base --is-ancestor "$RELEASE_SHA" origin/main; then
-            echo "Error: release_sha $RELEASE_SHA is not an ancestor of origin/main."
+          if ! git cat-file -e "${RELEASE_SHA}^{commit}" 2>/dev/null; then
+            echo "Error: release_sha $RELEASE_SHA does not resolve to a commit in this repository."
             exit 1
           fi
+          if ! git merge-base --is-ancestor "$RELEASE_SHA" HEAD; then
+            echo "Error: release_sha $RELEASE_SHA is not an ancestor of pinned controller commit $GITHUB_SHA."
+            exit 1
+          fi
+          EFFECTIVE_STRICT="$STRICT_RC_GATE"
+          if [ "$HARDENING_TIER" != "none" ]; then
+            EFFECTIVE_STRICT="true"
+          fi
+          echo "controller_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "candidate_sha=${RELEASE_SHA}" >> "$GITHUB_OUTPUT"
+          echo "effective_strict=${EFFECTIVE_STRICT}" >> "$GITHUB_OUTPUT"
+
+  # Independent secret-free runner: executes candidate-controlled code, tests,
+  # dependencies, and caches with zero Environment secrets. Emits pure data
+  # artifacts plus a SHA-256 manifest digest for the privileged verifier.
+  qualify-candidate:
+    needs: validate-controller
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      qualification_digest: ${{ steps.manifest.outputs.qualification_digest }}
+    steps:
+      - name: Checkout trusted controller manifest helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-controller.outputs.controller_sha }}
+          path: controller-source
+          persist-credentials: false
 
       - name: Checkout Release SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.inputs.release_sha }}
+          ref: ${{ needs.validate-controller.outputs.candidate_sha }}
           path: release-source
           persist-credentials: false
 
-      - name: Parse Manual Sign-off Tags
-        env:
-          INPUT_TAGS: ${{ github.event.inputs.tags }}
-        run: |
-          if echo "$INPUT_TAGS" | grep -qiE '\[manual-stop\]|\[star\]'; then
-            echo "Manual sign-off tag detected; protected GitHub Environment approval was required before this job started."
-          else
-            echo "No manual sign-off tag detected."
-          fi
       - name: Install Dependencies
-        uses: ./.github/actions/ci-common
+        uses: ./controller-source/.github/actions/ci-common
         with:
           language: python
           python-version: "3.12"
@@ -89,7 +146,7 @@ jobs:
             pip install -r requirements-dev.txt
 
       - name: Install Frontend Dependencies
-        uses: ./.github/actions/ci-common
+        uses: ./controller-source/.github/actions/ci-common
         with:
           language: node
           node-version: "22"
@@ -165,6 +222,7 @@ jobs:
           fi
           echo '{"status": "passed"}' > docs-readiness.json
           exit 0
+
       - name: Run Gate Tests (Security)
         id: gate_security
         continue-on-error: true
@@ -177,20 +235,210 @@ jobs:
           pytest tests/integration/test_graph_admin_router.py -q --junitxml=results-security-3.xml || status=1
           exit $status
 
+      - name: Run Hardening Tier Gates (P1-P3)
+        id: gate_hardening_tier
+        continue-on-error: true
+        working-directory: release-source
+        env:
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
+        run: |
+          if [ "$HARDENING_TIER" = "none" ] || [ "$HARDENING_TIER" = "P0" ]; then
+            echo "{\"status\":\"skipped\",\"tier\":\"$HARDENING_TIER\"}" > hardening-tier-output.json
+            exit 0
+          fi
+          set +e
+          status=0
+          # P1 checks (enforced for P1, P2, P3)
+          pytest \
+            tests/integration/test_hp004_db_authz_workflows.py \
+            tests/integration/test_production_container_workflow.py \
+            -q --junitxml=results-hardening-p1.xml || status=1
+          # P2 checks (enforced for P2, P3)
+          if [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then
+            pytest \
+              tests/unit/test_atomic_monotonic_fencing_cas.py \
+              tests/unit/test_h_p2_02_fencing_token_enforcement.py \
+              tests/unit/test_rebuild_recovery.py \
+              tests/unit/test_recovery_gate.py \
+              tests/unit/test_recovery_gate_startup.py \
+              -q --junitxml=results-hardening-p2.xml || status=1
+          fi
+          # P3 checks (enforced for P3)
+          if [ "$HARDENING_TIER" = "P3" ]; then
+            pytest \
+              tests/unit/test_h_p3_02_global_rate_limit.py \
+              tests/unit/test_shared_rate_limit_store.py \
+              tests/unit/test_jwt_rotation_and_revocation.py \
+              tests/unit/test_rebuild_idempotency_key.py \
+              tests/unit/test_readiness_endpoint.py \
+              -q --junitxml=results-hardening-p3.xml || status=1
+          fi
+          if [ "$status" -eq 0 ]; then
+            echo "{\"status\":\"passed\",\"tier\":\"$HARDENING_TIER\"}" > hardening-tier-output.json
+            exit 0
+          fi
+          echo "{\"status\":\"failed\",\"tier\":\"$HARDENING_TIER\"}" > hardening-tier-output.json
+          exit 1
+
+      - name: Prepare Artifact Placeholders
+        if: always()
+        working-directory: release-source
+        run: |
+          if [ ! -f docs-readiness.json ]; then
+            echo '{"status":"skipped","reason":"docs_gate_not_run"}' > docs-readiness.json
+          fi
+          if [ ! -f hardening-tier-output.json ]; then
+            echo '{"status":"skipped","reason":"hardening_tier_not_run"}' > hardening-tier-output.json
+          fi
+
+      - name: Build Candidate Qualification Manifest
+        id: manifest
+        if: always()
+        env:
+          CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
+          STRICT_RC_GATE: ${{ inputs.strict_rc_gate }}
+          OUTCOME_PERSISTENCE: ${{ steps.gate_persistence.outcome }}
+          OUTCOME_RESTART: ${{ steps.gate_restart.outcome }}
+          OUTCOME_RECOVERY: ${{ steps.gate_recovery.outcome }}
+          OUTCOME_API: ${{ steps.gate_api.outcome }}
+          OUTCOME_DOCS: ${{ steps.gate_docs.outcome }}
+          OUTCOME_SECURITY: ${{ steps.gate_security.outcome }}
+          OUTCOME_HARDENING_TIER: ${{ steps.gate_hardening_tier.outcome }}
+        run: |
+          file_args=(
+            --file docs-readiness.json
+            --file hardening-tier-output.json
+          )
+          for xml_path in release-source/results-*.xml; do
+            if [ -f "$xml_path" ]; then
+              file_args+=(--file "$(basename "$xml_path")")
+            fi
+          done
+          digest="$(python controller-source/scripts/release_controller_guard.py build-manifest \
+            --output release-source/candidate-qualification.json \
+            --evidence-dir release-source \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --controller-sha "$CONTROLLER_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --hardening-tier "$HARDENING_TIER" \
+            --strict-rc-gate "$STRICT_RC_GATE" \
+            --gate-outcome "persistence=${OUTCOME_PERSISTENCE}" \
+            --gate-outcome "restart=${OUTCOME_RESTART}" \
+            --gate-outcome "recovery=${OUTCOME_RECOVERY}" \
+            --gate-outcome "api=${OUTCOME_API}" \
+            --gate-outcome "docs=${OUTCOME_DOCS}" \
+            --gate-outcome "security=${OUTCOME_SECURITY}" \
+            --gate-outcome "hardening_tier=${OUTCOME_HARDENING_TIER}" \
+            "${file_args[@]}")"
+          echo "qualification_digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Candidate Qualification Data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-candidate-qualification
+          path: |
+            release-source/results-*.xml
+            release-source/docs-readiness.json
+            release-source/hardening-tier-output.json
+            release-source/candidate-qualification.json
+
+  # Independent privileged runner: executes ONLY pinned trusted controller
+  # scripts and binary-only psycopg2 driver. Never checks out candidate_sha,
+  # never installs candidate dependencies, and treats downloaded qualification
+  # artifacts strictly as untrusted data verified by SHA-256 digest.
+  hosted-verify:
+    needs:
+      - validate-controller
+      - qualify-candidate
+    if: always() && needs.validate-controller.result == 'success'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'release-evidence' }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout trusted release controller
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-controller.outputs.controller_sha }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Minimal Controller Dependencies
+        run: |
+          python -m pip install \
+            --only-binary ":all:" \
+            "psycopg2-binary==2.9.12"
+
+      - name: Parse Manual Sign-off Tags
+        env:
+          INPUT_TAGS: ${{ github.event.inputs.tags }}
+        run: |
+          if echo "$INPUT_TAGS" | grep -qiE '\[manual-stop\]|\[star\]'; then
+            echo "Manual sign-off tag detected; protected GitHub Environment approval was required before this job started."
+          else
+            echo "No manual sign-off tag detected."
+          fi
+
+      - name: Download Candidate Qualification Data
+        id: download_candidate
+        continue-on-error: true
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-candidate-qualification
+          path: candidate-evidence
+
+      - name: Verify Candidate Qualification Manifest
+        id: verify_candidate_manifest
+        continue-on-error: true
+        env:
+          CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
+          QUALIFICATION_DIGEST: ${{ needs.qualify-candidate.outputs.qualification_digest }}
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
+        run: |
+          python scripts/release_controller_guard.py verify-manifest \
+            --manifest candidate-evidence/candidate-qualification.json \
+            --evidence-dir candidate-evidence \
+            --expected-candidate-sha "$CANDIDATE_SHA" \
+            --expected-controller-sha "$CONTROLLER_SHA" \
+            --expected-repository "$GITHUB_REPOSITORY" \
+            --expected-run-id "$GITHUB_RUN_ID" \
+            --expected-digest "$QUALIFICATION_DIGEST" \
+            --expected-hardening-tier "$HARDENING_TIER"
+
       - name: Check Hosted Readiness
         id: gate_hosted
         continue-on-error: true
-        working-directory: release-source
         env:
           HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
           BASE_URL_INPUT: ${{ github.event.inputs.base_url }}
           REQUIRE_PERSISTENCE: ${{ github.event.inputs.require_persistence }}
           BASE_URL_LABEL: ${{ github.event.inputs.base_url_label }}
         run: |
-          URL="${BASE_URL_INPUT:-$HOSTED_READINESS_BASE_URL}"
-          if [ -n "$URL" ]; then
-            echo "::add-mask::$URL"
+          if [ -z "$HOSTED_READINESS_BASE_URL" ]; then
+            if [ -n "$BASE_URL_INPUT" ]; then
+              echo "Error: caller-supplied base_url cannot substitute for an unset protected readiness URL secret."
+              echo '{"status":"failed","reason":"unprotected_base_url_override"}' > readiness-output.json
+              exit 1
+            fi
+            echo '{"status":"skipped","reason":"no_hosted_readiness_base_url_configured"}' > readiness-output.json
+            exit 0
           fi
+
+          URL="$(python scripts/release_controller_guard.py match-target \
+            --secret-url "$HOSTED_READINESS_BASE_URL" \
+            --caller-url "$BASE_URL_INPUT")"
+          echo "::add-mask::$URL"
 
           PERSISTENCE_FLAG=""
           if [ "$REQUIRE_PERSISTENCE" == "true" ]; then
@@ -203,19 +451,14 @@ jobs:
             LABEL_ARGS=(--base-url-label "$BASE_URL_LABEL")
           fi
 
-          if [ -n "$URL" ]; then
-            # 30s covers Vercel Python cold starts; script default (5s) is too tight.
-            python scripts/check_hosted_readiness.py \
-              "$URL" --json --timeout 30 "${LABEL_ARGS[@]}" $PERSISTENCE_FLAG \
-              > readiness-output.json
-          else
-            echo "{}" > readiness-output.json
-          fi
+          # 30s covers Vercel Python cold starts; script default (5s) is too tight.
+          python scripts/check_hosted_readiness.py \
+            "$URL" --json --timeout 30 "${LABEL_ARGS[@]}" $PERSISTENCE_FLAG \
+            > readiness-output.json
 
       - name: Check Database Authorization
         id: gate_db_authz
         continue-on-error: true
-        working-directory: release-source
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           ASSET_GRAPH_DATABASE_URL: ${{ secrets.ASSET_GRAPH_DATABASE_URL }}
@@ -284,67 +527,50 @@ jobs:
           echo "{\"status\":\"failed\",\"exit_code\":$code}" > db-authz-output.json
           exit 1
 
-      - name: Run Hardening Tier Gates (P1-P3)
-        id: gate_hardening_tier
-        continue-on-error: true
-        working-directory: release-source
-        env:
-          HARDENING_TIER: ${{ inputs.hardening_tier }}
-        run: |
-          if [ "$HARDENING_TIER" = "none" ] || [ "$HARDENING_TIER" = "P0" ]; then
-            echo "{\"status\":\"skipped\",\"tier\":\"$HARDENING_TIER\"}" > hardening-tier-output.json
-            exit 0
-          fi
-          set +e
-          status=0
-          # P1 checks (enforced for P1, P2, P3)
-          pytest \
-            tests/integration/test_hp004_db_authz_workflows.py \
-            tests/integration/test_production_container_workflow.py \
-            -q --junitxml=results-hardening-p1.xml || status=1
-          # P2 checks (enforced for P2, P3)
-          if [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then
-            pytest \
-              tests/unit/test_atomic_monotonic_fencing_cas.py \
-              tests/unit/test_h_p2_02_fencing_token_enforcement.py \
-              tests/unit/test_rebuild_recovery.py \
-              tests/unit/test_recovery_gate.py \
-              tests/unit/test_recovery_gate_startup.py \
-              -q --junitxml=results-hardening-p2.xml || status=1
-          fi
-          # P3 checks (enforced for P3)
-          if [ "$HARDENING_TIER" = "P3" ]; then
-            pytest \
-              tests/unit/test_h_p3_02_global_rate_limit.py \
-              tests/unit/test_shared_rate_limit_store.py \
-              tests/unit/test_jwt_rotation_and_revocation.py \
-              tests/unit/test_rebuild_idempotency_key.py \
-              tests/unit/test_readiness_endpoint.py \
-              -q --junitxml=results-hardening-p3.xml || status=1
-          fi
-          if [ "$status" -eq 0 ]; then
-            echo "{\"status\":\"passed\",\"tier\":\"$HARDENING_TIER\"}" > hardening-tier-output.json
-            exit 0
-          fi
-          echo "{\"status\":\"failed\",\"tier\":\"$HARDENING_TIER\"}" > hardening-tier-output.json
-          exit 1
-
-      - name: Prepare Artifact Placeholders
+      - name: Prepare Verified Artifact Placeholders
         if: always()
-        working-directory: release-source
+        env:
+          CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
+          QUALIFICATION_DIGEST: ${{ needs.qualify-candidate.outputs.qualification_digest }}
+          HARDENING_TIER: ${{ inputs.hardening_tier }}
+          TARGET_ENVIRONMENT: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'release-evidence' }}
         run: |
-          if [ ! -f readiness-output.json ]; then
+          if [ ! -s readiness-output.json ]; then
             echo '{"status":"skipped","reason":"hosted_readiness_not_run"}' > readiness-output.json
           fi
-          if [ ! -f docs-readiness.json ]; then
-            echo '{"status":"skipped","reason":"docs_gate_not_run"}' > docs-readiness.json
-          fi
-          if [ ! -f db-authz-output.json ]; then
+          if [ ! -s db-authz-output.json ]; then
             echo '{"status":"skipped","reason":"db_authz_not_run"}' > db-authz-output.json
           fi
-          if [ ! -f hardening-tier-output.json ]; then
-            echo '{"status":"skipped","reason":"hardening_tier_not_run"}' > hardening-tier-output.json
+          mkdir -p candidate-evidence
+          if [ ! -s candidate-evidence/docs-readiness.json ]; then
+            echo '{"status":"skipped","reason":"docs_gate_not_run"}' > candidate-evidence/docs-readiness.json
           fi
+          if [ ! -s candidate-evidence/hardening-tier-output.json ]; then
+            echo '{"status":"skipped","reason":"hardening_tier_not_run"}' > candidate-evidence/hardening-tier-output.json
+          fi
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          tier = os.environ.get("HARDENING_TIER", "P0")
+          payload = {
+              "evidence_version": "2",
+              "candidate_sha": os.environ["CANDIDATE_SHA"],
+              "controller_sha": os.environ["CONTROLLER_SHA"],
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "qualifying_run_id": os.environ["GITHUB_RUN_ID"],
+              "target_environment": os.environ["TARGET_ENVIRONMENT"],
+              "artifact_digest": os.environ.get("QUALIFICATION_DIGEST", ""),
+              "hardening_tier": tier,
+              "strict_approval_eligible": tier != "none",
+          }
+          Path("release-evidence-manifest.json").write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
 
       - name: Upload Artifacts
         if: always()
@@ -352,23 +578,45 @@ jobs:
         with:
           name: release-evidence
           path: |
-            release-source/results-*.xml
-            release-source/readiness-output.json
-            release-source/docs-readiness.json
-            release-source/db-authz-output.json
-            release-source/hardening-tier-output.json
+            candidate-evidence/results-*.xml
+            candidate-evidence/docs-readiness.json
+            candidate-evidence/hardening-tier-output.json
+            candidate-evidence/candidate-qualification.json
+            readiness-output.json
+            db-authz-output.json
+            release-evidence-manifest.json
 
       - name: Assert All Gates Passed
         if: always()
-        working-directory: release-source
         env:
           STRICT_RC_GATE: ${{ inputs.strict_rc_gate }}
           HARDENING_TIER: ${{ inputs.hardening_tier }}
+          QUALIFY_JOB_RESULT: ${{ needs.qualify-candidate.result }}
+          MANIFEST_VERIFY_OUTCOME: ${{ steps.verify_candidate_manifest.outcome }}
+          HOSTED_OUTCOME: ${{ steps.gate_hosted.outcome }}
+          DB_AUTHZ_OUTCOME: ${{ steps.gate_db_authz.outcome }}
         run: |
-          docs_status=$(jq -r '.status // "skipped"' docs-readiness.json 2>/dev/null || echo "skipped")
+          if [ "$QUALIFY_JOB_RESULT" != "success" ]; then
+            echo "Candidate qualification job did not succeed (result=$QUALIFY_JOB_RESULT)."
+            exit 1
+          fi
+          if [ "$MANIFEST_VERIFY_OUTCOME" != "success" ]; then
+            echo "Candidate qualification manifest verification failed (digest/provenance mismatch)."
+            exit 1
+          fi
+
+          gate_persistence_outcome=$(jq -r '.gate_outcomes.persistence // "missing"' candidate-evidence/candidate-qualification.json)
+          gate_restart_outcome=$(jq -r '.gate_outcomes.restart // "missing"' candidate-evidence/candidate-qualification.json)
+          gate_recovery_outcome=$(jq -r '.gate_outcomes.recovery // "missing"' candidate-evidence/candidate-qualification.json)
+          gate_api_outcome=$(jq -r '.gate_outcomes.api // "missing"' candidate-evidence/candidate-qualification.json)
+          gate_security_outcome=$(jq -r '.gate_outcomes.security // "missing"' candidate-evidence/candidate-qualification.json)
+          gate_docs_outcome=$(jq -r '.gate_outcomes.docs // "missing"' candidate-evidence/candidate-qualification.json)
+          gate_hardening_outcome=$(jq -r '.gate_outcomes.hardening_tier // "missing"' candidate-evidence/candidate-qualification.json)
+
+          docs_status=$(jq -r '.status // "skipped"' candidate-evidence/docs-readiness.json 2>/dev/null || echo "skipped")
           readiness_status=$(jq -r '.status // "skipped"' readiness-output.json 2>/dev/null || echo "skipped")
           db_authz_status=$(jq -r '.status // "skipped"' db-authz-output.json 2>/dev/null || echo "skipped")
-          hardening_tier_status=$(jq -r '.status // "skipped"' hardening-tier-output.json 2>/dev/null || echo "skipped")
+          hardening_tier_status=$(jq -r '.status // "skipped"' candidate-evidence/hardening-tier-output.json 2>/dev/null || echo "skipped")
 
           EFFECTIVE_STRICT="$STRICT_RC_GATE"
           if [ "$HARDENING_TIER" != "none" ]; then
@@ -376,18 +624,18 @@ jobs:
             echo "hardening_tier=$HARDENING_TIER forces strict RC gate."
           fi
 
-          if [ "${{ steps.gate_persistence.outcome }}" != "success" ] || \
-          [ "${{ steps.gate_restart.outcome }}" != "success" ] || \
-          [ "${{ steps.gate_recovery.outcome }}" != "success" ] || \
-          [ "${{ steps.gate_api.outcome }}" != "success" ] || \
-          [ "${{ steps.gate_security.outcome }}" != "success" ] || \
-          [ "${{ steps.gate_hosted.outcome }}" != "success" ] || \
-          [ "${{ steps.gate_docs.outcome }}" != "success" ]; then
+          if [ "$gate_persistence_outcome" != "success" ] || \
+          [ "$gate_restart_outcome" != "success" ] || \
+          [ "$gate_recovery_outcome" != "success" ] || \
+          [ "$gate_api_outcome" != "success" ] || \
+          [ "$gate_security_outcome" != "success" ] || \
+          [ "$HOSTED_OUTCOME" != "success" ] || \
+          [ "$gate_docs_outcome" != "success" ]; then
             echo "One or more gate tests failed!"
             exit 1
           fi
 
-          if [ "$db_authz_status" == "failed" ] || [ "${{ steps.gate_db_authz.outcome }}" == "failure" ]; then
+          if [ "$db_authz_status" == "failed" ] || [ "$DB_AUTHZ_OUTCOME" == "failure" ]; then
             echo "Database authorization gate failed (H-P0-04)."
             exit 1
           fi
@@ -406,7 +654,7 @@ jobs:
               FAILURES="${FAILURES}database authorization (H-P0-04), "
             fi
             if [ "$HARDENING_TIER" = "P1" ] || [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then
-              if [ "$hardening_tier_status" != "passed" ] || [ "${{ steps.gate_hardening_tier.outcome }}" != "success" ]; then
+              if [ "$hardening_tier_status" != "passed" ] || [ "$gate_hardening_outcome" != "success" ]; then
                 FAILURES="${FAILURES}hardening tier ${HARDENING_TIER} gates, "
               fi
             fi
@@ -432,9 +680,10 @@ jobs:
 
       - name: Emit Gate Summary
         if: always()
-        working-directory: release-source
         env:
           HARDENING_TIER: ${{ inputs.hardening_tier }}
+          CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
+          CONTROLLER_SHA: ${{ needs.validate-controller.outputs.controller_sha }}
         run: |
           python - <<'PY'
           import glob
@@ -478,12 +727,12 @@ jobs:
 
           gates = [
               ("Architecture", "MANUAL EVIDENCE REQUIRED", "docs/adr/0001-production-architecture.md; docs/enterprise-deployment-operating-model.md"),
-              ("Durable Persistence", junit_status("results-persistence-*.xml"), "results-persistence-*.xml"),
-              ("Restart / Reload", junit_status("results-restart-*.xml"), "results-restart-*.xml"),
+              ("Durable Persistence", junit_status("candidate-evidence/results-persistence-*.xml"), "candidate-evidence/results-persistence-*.xml"),
+              ("Restart / Reload", junit_status("candidate-evidence/results-restart-*.xml"), "candidate-evidence/results-restart-*.xml"),
               ("Promotion", json_status("readiness-output.json"), "readiness-output.json"),
-              ("API Contract", junit_status("results-api-*.xml"), "results-api-*.xml"),
-              ("Recovery / Rebuild", junit_status("results-recovery-*.xml"), "results-recovery-*.xml"),
-              ("Security", junit_status("results-security-*.xml"), "results-security-*.xml"),
+              ("API Contract", junit_status("candidate-evidence/results-api-*.xml"), "candidate-evidence/results-api-*.xml"),
+              ("Recovery / Rebuild", junit_status("candidate-evidence/results-recovery-*.xml"), "candidate-evidence/results-recovery-*.xml"),
+              ("Security", junit_status("candidate-evidence/results-security-*.xml"), "candidate-evidence/results-security-*.xml"),
               ("Governance", "MANUAL EVIDENCE REQUIRED", "docs/GOVERNANCE.md; docs/governance/state-machine-and-operating-authority.md"),
               ("Disaster Recovery", "MANUAL EVIDENCE REQUIRED", "docs/runbooks/backup-restore-dr.md; docs/adr/0005-backup-restore-dr-strategy.md"),
           ]
@@ -497,15 +746,20 @@ jobs:
               for gate, status, evidence in gates:
                   out.write(f"| {gate} | {status} | {evidence} |\n")
               out.write("\n")
+              out.write("## Trust-Boundary Identity\n")
+              out.write(f"- Candidate SHA: `{os.environ.get('CANDIDATE_SHA', '')}`\n")
+              out.write(f"- Controller SHA: `{os.environ.get('CONTROLLER_SHA', '')}`\n")
+              out.write(f"- Strict approval eligible: `{hardening_tier != 'none'}`\n")
+              out.write("\n")
               out.write("Supplementary checks (not part of the nine canonical gates):\n")
               out.write(
-                  f"- AI System Documentation (Article 13/14): {json_status('docs-readiness.json')} (`docs-readiness.json`)\n"
+                  f"- AI System Documentation (Article 13/14): {json_status('candidate-evidence/docs-readiness.json')} (`docs-readiness.json`)\n"
               )
               out.write(
                   f"- Database authorization (H-P0-04): {json_status('db-authz-output.json')} (`db-authz-output.json`)\n"
               )
               out.write(
-                  f"- Hardening tier ({hardening_tier}): {json_status('hardening-tier-output.json')} (`hardening-tier-output.json`)\n"
+                  f"- Hardening tier ({hardening_tier}): {json_status('candidate-evidence/hardening-tier-output.json')} (`hardening-tier-output.json`)\n"
               )
               out.write("\n")
               out.write("## Hardening backlog\n")

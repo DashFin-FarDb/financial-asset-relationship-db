@@ -418,3 +418,159 @@ def test_target_identity_rejects_conflicting_markers_and_mismatched_json_proof()
     assert any("persistence JSON commit_sha" in item for item in missing_json)
     assert any("persistence JSON environment" in item for item in missing_json)
     assert any("persistence JSON base_url" in item for item in missing_json)
+
+
+_CONTROLLER_SHA = "c" * 40
+_RECORD_SHA = "d" * 40
+_OTHER_RECORD_SHA = "e" * 40
+_VALID_DIGEST = "sha256:" + "1" * 64
+_OTHER_DIGEST = "sha256:" + "2" * 64
+
+
+def _build_full_identity_evidence(
+    *,
+    candidate_sha: str = _VALID_SHA,
+    controller_sha: str = _CONTROLLER_SHA,
+    evidence_record_sha: str = _RECORD_SHA,
+    artifact_digest: str = _VALID_DIGEST,
+    environment: str = "staging",
+    base_url: str = "https://staging.example.test",
+    repo: str = "DashFin-FarDb/financial-asset-relationship-db",
+    run_id: str = "12345678",
+    extra_lines: list[str] | None = None,
+    proof_extra: dict[str, str] | None = None,
+) -> str:
+    merged_proof = {
+        "commit_sha": candidate_sha,
+        "controller_sha": controller_sha,
+        "evidence_record_sha": evidence_record_sha,
+        "artifact_digest": artifact_digest,
+        "environment": environment,
+        "base_url": base_url,
+    }
+    if proof_extra:
+        merged_proof.update(proof_extra)
+    base = _build_evidence(
+        commit_line=f"target_commit_sha: {candidate_sha}",
+        env_line=f"target_environment: {environment}",
+        url_line=f"target_base_url: {base_url}",
+        run_url=f"https://github.com/{repo}/actions/runs/{run_id}",
+        proof_extra=merged_proof,
+    )
+    additions = [
+        "evidence_version: 2",
+        f"controller_commit_sha: {controller_sha}",
+        f"evidence_record_sha: {evidence_record_sha}",
+        f"artifact_digest: {artifact_digest}",
+        f"qualifying_run_url: https://github.com/{repo}/actions/runs/{run_id}",
+    ]
+    if extra_lines:
+        additions.extend(extra_lines)
+    return base + "\n" + "\n".join(additions) + "\n"
+
+
+@pytest.mark.parametrize(
+    ("override_kwargs", "expected_fragment"),
+    [
+        ({"candidate_sha": _OTHER_SHA}, "target_commit_sha"),
+        ({"controller_sha": _OTHER_SHA}, "controller_commit_sha"),
+        ({"evidence_record_sha": _OTHER_RECORD_SHA}, "evidence_record_sha"),
+        ({"repo": "evil-org/other-repo"}, "qualifying_run_url repository"),
+        ({"environment": "production"}, "target_environment"),
+        ({"base_url": "https://other.example.test"}, "target_base_url"),
+        ({"run_id": "99999999"}, "qualifying_run_url run id"),
+        ({"artifact_digest": _OTHER_DIGEST}, "artifact_digest"),
+    ],
+)
+def test_target_identity_independently_rejects_each_identity_mismatch(
+    override_kwargs: dict[str, str],
+    expected_fragment: str,
+) -> None:
+    """Every bound identity axis fails closed independently when mismatched."""
+    content = _build_full_identity_evidence(**override_kwargs)
+    missing: list[str] = []
+    check_target_identity(
+        content,
+        missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_artifact_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any(expected_fragment in item for item in missing), missing
+
+
+def test_target_identity_rejects_missing_and_contradictory_controller_and_digest_identities() -> None:
+    """Missing controller/record/digest markers and contradictory embedded JSON fields fail closed."""
+    # Exact match passes
+    ok_missing: list[str] = []
+    check_target_identity(
+        _build_full_identity_evidence(),
+        ok_missing,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_artifact_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert ok_missing == []
+
+    # Missing controller_commit_sha / evidence_record_sha / artifact_digest when expected
+    missing_fields: list[str] = []
+    check_target_identity(
+        _build_evidence(
+            proof_extra={
+                "commit_sha": _VALID_SHA,
+                "environment": "staging",
+                "base_url": "https://staging.example.test",
+            }
+        ),
+        missing_fields,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_artifact_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("controller_commit_sha" in item for item in missing_fields)
+    assert any("evidence_record_sha" in item for item in missing_fields)
+    assert any("artifact_digest" in item for item in missing_fields)
+
+    # Contradictory JSON identity fields vs markdown markers
+    contradictory = _build_full_identity_evidence(
+        proof_extra={
+            "controller_sha": _OTHER_SHA,
+            "evidence_record_sha": _OTHER_RECORD_SHA,
+            "artifact_digest": _OTHER_DIGEST,
+        }
+    )
+    missing_contra: list[str] = []
+    check_target_identity(
+        contradictory,
+        missing_contra,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_artifact_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("persistence JSON controller_sha" in item for item in missing_contra)
+    assert any("persistence JSON evidence_record_sha" in item for item in missing_contra)
+    assert any("persistence JSON artifact_digest" in item for item in missing_contra)

@@ -35,3 +35,35 @@ def test_hardening_tier_referenced_test_files_exist() -> None:
     assert len(referenced) >= 10
     for rel_path in referenced:
         assert (REPO_ROOT / rel_path).is_file(), f"Missing workflow test target: {rel_path}"
+
+
+def test_hardening_tier_cumulative_gates_and_soft_rehearsal_cannot_approve_strict() -> None:
+    """Cumulative P0-P3 gates fail closed on skipped/failed/missing evidence; none cannot approve strictly."""
+    raw = WORKFLOW_PATH.read_text(encoding="utf-8")
+    parsed = yaml.safe_load(raw)
+    jobs = parsed["jobs"]
+    assert "qualify-candidate" in jobs
+    assert "hosted-verify" in jobs
+
+    # Cumulative P1 -> P2 -> P3 enforcement in qualify-candidate
+    qualify_steps = jobs["qualify-candidate"]["steps"]
+    tier_step = next(s for s in qualify_steps if s.get("id") == "gate_hardening_tier")
+    tier_run = tier_step["run"]
+    assert 'if [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then' in tier_run
+    assert 'if [ "$HARDENING_TIER" = "P3" ]; then' in tier_run
+
+    # Strict assert step in hosted-verify fails closed on skipped/failed/missing evidence
+    hosted_steps = jobs["hosted-verify"]["steps"]
+    assert_step = next(s for s in hosted_steps if s.get("name") == "Assert All Gates Passed")
+    assert_run = assert_step["run"]
+    assert 'if [ "$QUALIFY_JOB_RESULT" != "success" ]; then' in assert_run
+    assert 'if [ "$MANIFEST_VERIFY_OUTCOME" != "success" ]; then' in assert_run
+    assert 'if [ "$readiness_status" != "passed" ]; then' in assert_run
+    assert 'if [ "$docs_status" != "passed" ]; then' in assert_run
+    assert 'if [ "$db_authz_status" != "passed" ]; then' in assert_run
+    assert 'if [ "$HARDENING_TIER" = "P1" ] || [ "$HARDENING_TIER" = "P2" ] || [ "$HARDENING_TIER" = "P3" ]; then' in assert_run
+    assert 'if [ "$hardening_tier_status" != "passed" ] || [ "$gate_hardening_outcome" != "success" ]; then' in assert_run
+
+    # Soft rehearsal (hardening_tier=none) is explicitly marked non-eligible for strict approval
+    placeholder_step = next(s for s in hosted_steps if s.get("name") == "Prepare Verified Artifact Placeholders")
+    assert '"strict_approval_eligible": tier != "none"' in placeholder_step["run"]

@@ -122,3 +122,32 @@ def test_release_evidence_parses_as_workflow(release_evidence_raw: str) -> None:
     data = yaml.safe_load(release_evidence_raw)
     assert isinstance(data, dict)
     assert "jobs" in data
+
+
+def test_release_evidence_separates_candidate_qualification_from_privileged_db_authz(
+    release_evidence_raw: str,
+) -> None:
+    """NEW-001: candidate qualification must run secret-free; privileged hosted-verify uses pinned controller only."""
+    data = yaml.safe_load(release_evidence_raw)
+    jobs = data["jobs"]
+    assert {"validate-controller", "qualify-candidate", "hosted-verify"} <= set(jobs)
+
+    # Secret-free jobs must not bind any Environment or reference secrets.*
+    for secret_free_job in ("validate-controller", "qualify-candidate"):
+        job_cfg = jobs[secret_free_job]
+        assert "environment" not in job_cfg
+        assert "secrets." not in yaml.safe_dump(job_cfg)
+
+    # Privileged job runs on its own runner, pinned to controller_sha, with binary-only driver
+    hosted_job = jobs["hosted-verify"]
+    assert "environment" in hosted_job
+    hosted_dump = yaml.safe_dump(hosted_job)
+    assert "candidate_sha" not in next(
+        str(s.get("with", {}).get("ref", ""))
+        for s in hosted_job["steps"]
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert "needs.validate-controller.outputs.controller_sha" in hosted_dump
+    assert "pip install -r requirements.txt" not in hosted_dump
+    assert "--only-binary" in hosted_dump
+    assert "verify-manifest" in hosted_dump
