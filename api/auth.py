@@ -57,7 +57,7 @@ def _get_auth_db_gate() -> tuple[threading.BoundedSemaphore, CapacityLimiter]:
     global _AUTH_DB_GATE_LIMIT, _AUTH_DB_SLOT_SEMAPHORE, _AUTH_DB_THREAD_LIMITER
     limit = get_auth_db_concurrency_limit()
     with _AUTH_DB_GATE_LOCK:
-        if _AUTH_DB_SLOT_SEMAPHORE is None or _AUTH_DB_THREAD_LIMITER is None or _AUTH_DB_GATE_LIMIT != limit:
+        if _AUTH_DB_SLOT_SEMAPHORE is None or _AUTH_DB_THREAD_LIMITER is None or limit != _AUTH_DB_GATE_LIMIT:
             _AUTH_DB_GATE_LIMIT = limit
             _AUTH_DB_SLOT_SEMAPHORE = threading.BoundedSemaphore(limit)
             _AUTH_DB_THREAD_LIMITER = CapacityLimiter(limit)
