@@ -85,6 +85,10 @@ class GraphStartupMetadata:
     startup_timestamp: datetime
 
 
+class RuntimeShuttingDownError(RuntimeError):
+    """Raised when an operational admission is attempted while runtime is draining or stopped."""
+
+
 class GraphRuntimeLifecycleState(str, Enum):  # noqa: UP042 - StrEnum requires Python 3.11+
     """Explicit hosted graph runtime lifecycle states."""
 
@@ -188,6 +192,14 @@ def get_runtime_lifecycle_state() -> GraphRuntimeLifecycleState:
     """Return the current hosted graph runtime lifecycle state via graph_lock."""
     with graph_lock:
         return graph_state.lifecycle_state
+
+
+def is_runtime_shutting_down() -> bool:
+    """Return True when the runtime lifecycle is draining (SHUTTING_DOWN) or STOPPED."""
+    return get_runtime_lifecycle_state() in (
+        GraphRuntimeLifecycleState.SHUTTING_DOWN,
+        GraphRuntimeLifecycleState.STOPPED,
+    )
 
 
 def transition_runtime_lifecycle_state(next_state: GraphRuntimeLifecycleState) -> None:
@@ -295,6 +307,11 @@ def get_graph_with_startup_source() -> tuple[AssetRelationshipGraph, GraphStartu
     """
     with graph_lock:
         if graph_state.graph is None:
+            if graph_state.lifecycle_state in (
+                GraphRuntimeLifecycleState.SHUTTING_DOWN,
+                GraphRuntimeLifecycleState.STOPPED,
+            ):
+                raise AuthoritativeGraphUnavailableError("Graph runtime is shutting down.")
             if graph_state.lifecycle_state == GraphRuntimeLifecycleState.REBUILDING:
                 raise AuthoritativeGraphUnavailableError("Authoritative graph is currently rebuilding.")
             if graph_state.lifecycle_state == GraphRuntimeLifecycleState.READY:
@@ -305,7 +322,6 @@ def get_graph_with_startup_source() -> tuple[AssetRelationshipGraph, GraphStartu
                 _is_persistence_enabled(db_url) or monotonic() < graph_state.provider_retry_after
             ):
                 raise AuthoritativeGraphUnavailableError(_NO_AUTHORITATIVE_GRAPH_MESSAGE)
-            _normalize_shutdown_state()
             _transition_lifecycle_state(GraphRuntimeLifecycleState.INITIALIZING)
             try:
                 graph, startup_metadata = initialize_graph_runtime()
@@ -520,13 +536,22 @@ def reset_graph() -> None:
 
 
 def begin_rebuild() -> None:
-    """Transition lifecycle state to REBUILDING before rebuild execution."""
+    """Transition lifecycle state to REBUILDING before rebuild execution.
+
+    Raises:
+        RuntimeShuttingDownError: When the runtime is SHUTTING_DOWN or STOPPED;
+            shutdown states must never be implicitly revived by rebuild admission.
+    """
     with graph_lock:
+        if graph_state.lifecycle_state in (
+            GraphRuntimeLifecycleState.SHUTTING_DOWN,
+            GraphRuntimeLifecycleState.STOPPED,
+        ):
+            raise RuntimeShuttingDownError("Graph runtime is shutting down; rebuild admission rejected.")
         # Rebuild can be the first hosted lifecycle operation after process start
         # (UNINITIALIZED), a recovery path after startup/rebuild failure (FAILED),
         # or a routine refresh while READY. Transition directly to REBUILDING without
         # transient intermediate hops through READY when uninitialized or failed.
-        _normalize_shutdown_state()
         _transition_lifecycle_state(GraphRuntimeLifecycleState.REBUILDING)
 
 
@@ -559,14 +584,37 @@ def complete_rebuild(*, succeeded: bool) -> None:
         _transition_lifecycle_state(GraphRuntimeLifecycleState.FAILED)
 
 
-def begin_shutdown() -> None:
-    """Transition lifecycle state to SHUTTING_DOWN then STOPPED."""
+def begin_drain() -> None:
+    """Transition lifecycle state to SHUTTING_DOWN to stop new admissions while draining in-flight work."""
+    with graph_lock:
+        if graph_state.lifecycle_state in (
+            GraphRuntimeLifecycleState.SHUTTING_DOWN,
+            GraphRuntimeLifecycleState.STOPPED,
+        ):
+            return
+        _transition_lifecycle_state(GraphRuntimeLifecycleState.SHUTTING_DOWN)
+
+
+def complete_shutdown() -> None:
+    """Finalize an orderly drain by transitioning SHUTTING_DOWN (or active states) to STOPPED."""
     with graph_lock:
         if graph_state.lifecycle_state == GraphRuntimeLifecycleState.STOPPED:
             return
         if graph_state.lifecycle_state != GraphRuntimeLifecycleState.SHUTTING_DOWN:
             _transition_lifecycle_state(GraphRuntimeLifecycleState.SHUTTING_DOWN)
         _transition_lifecycle_state(GraphRuntimeLifecycleState.STOPPED)
+
+
+def restart_runtime() -> None:
+    """Explicitly transition a STOPPED runtime back to UNINITIALIZED for legitimate restart."""
+    with graph_lock:
+        if graph_state.lifecycle_state == GraphRuntimeLifecycleState.STOPPED:
+            _transition_lifecycle_state(GraphRuntimeLifecycleState.UNINITIALIZED)
+
+
+def begin_shutdown() -> None:
+    """Transition lifecycle state to SHUTTING_DOWN then STOPPED."""
+    complete_shutdown()
 
 
 def _initialize_graph() -> AssetRelationshipGraph:

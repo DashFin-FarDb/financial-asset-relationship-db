@@ -89,7 +89,7 @@ from ..auth import (
     enforce_assertion_proposer_rbac,
     get_current_rebuild_operator_user,
 )
-from ..graph_lifecycle import get_graph
+from ..graph_lifecycle import get_graph, is_runtime_shutting_down
 from ..graph_lifecycle_providers import (
     GraphPersistenceInvalidUrlError,
     GraphPersistenceNonDurableError,
@@ -159,6 +159,16 @@ def _apply_private_cache_headers(response: Response) -> None:
     """Prevent shared caching of authenticated tenant-private ingestion and staging responses."""
     for header_name, header_value in _PRIVATE_INGESTION_HEADERS.items():
         response.headers[header_name] = header_value
+
+
+def _reject_if_runtime_draining() -> None:
+    """Reject new ingestion/staging admissions during SHUTTING_DOWN or STOPPED without mutating state."""
+    if is_runtime_shutting_down():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Service is shutting down; ingestion admission rejected.",
+            headers=_PRIVATE_INGESTION_HEADERS,
+        )
 
 
 def _require_scope_tenant_id(scope: ResourceAuthorityScope) -> str:
@@ -690,6 +700,7 @@ async def ingest_json_batch(
 ) -> IngestionBatchResponse:
     """Ingest a JSON batch of clean or messy records into GRAC ``Proposed`` assertions."""
     _apply_private_cache_headers(response)
+    _reject_if_runtime_draining()
     settings = get_settings()
     enforce_assertion_proposer_rbac(principal.user, settings, request=request)
     try:
@@ -830,6 +841,7 @@ async def ingest_ndjson_packet_stream(
 ) -> IngestionBatchResponse:
     """Ingest a chunked/streaming NDJSON packet body with per-line framing and byte limits."""
     _apply_private_cache_headers(response)
+    _reject_if_runtime_draining()
     settings = get_settings()
     enforce_assertion_proposer_rbac(principal.user, settings, request=request)
     try:
@@ -953,6 +965,7 @@ async def ingest_signed_webhook(
     callers retrying after a transient ``503`` must re-sign with a fresh nonce and timestamp.
     """
     _apply_private_cache_headers(response)
+    _reject_if_runtime_draining()
     settings = get_settings()
     try:
         safe_source = validate_source_identifier(source_id)
@@ -1140,6 +1153,14 @@ def _authenticate_websocket_proposer(
         return None
 
 
+async def _close_websocket_if_draining(websocket: WebSocket) -> bool:
+    """Close a WebSocket with 1012 and return True when the runtime is shutting down."""
+    if not is_runtime_shutting_down():
+        return False
+    await websocket.close(code=status.WS_1012_SERVICE_RESTART)
+    return True
+
+
 @router.websocket("/api/ingestion/ws/packets")
 async def ingest_websocket_packets(
     websocket: WebSocket,
@@ -1147,6 +1168,8 @@ async def ingest_websocket_packets(
     allow_fuzzy: bool = True,
 ) -> None:
     """Accept persistent authenticated WebSocket real-time packet streams."""
+    if await _close_websocket_if_draining(websocket):
+        return
     settings = get_settings()
     try:
         safe_source = validate_source_identifier(source_id)
@@ -1197,7 +1220,7 @@ async def ingest_websocket_packets(
     try:
         while True:
             message = await websocket.receive()
-            if message.get("type") == "websocket.disconnect":
+            if message.get("type") == "websocket.disconnect" or await _close_websocket_if_draining(websocket):
                 break
 
             # Re-verify token expiry/revocation, proposer RBAC, and unchanged tenant binding before each packet.
@@ -1284,6 +1307,7 @@ def stage_airlock_item(
 ) -> AirlockStageItemResponse:
     """Stage a metadata-only item in the tenant-isolated ADR 0014 airlock staging store."""
     _apply_private_cache_headers(response)
+    _reject_if_runtime_draining()
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
     authority_scope, _ = resolve_staging_tenant_authority(
         principal,
@@ -1431,6 +1455,7 @@ def decide_airlock_staging_item(
 ) -> AirlockStageItemResponse:
     """Apply an authorized reviewer decision (approve/reject/revoke/supersede) to a staged item."""
     _apply_private_cache_headers(response)
+    _reject_if_runtime_draining()
     reviewer = get_current_rebuild_operator_user(
         current_user=principal.user,
         settings=get_settings(),
@@ -1475,6 +1500,7 @@ def emit_airlock_staging_item(
 ) -> AirlockStagingEmitResponse:
     """Execute the idempotent two-step outbox handoff from ADR 0014 staging into GRAC ``Proposed``."""
     _apply_private_cache_headers(response)
+    _reject_if_runtime_draining()
     enforce_assertion_proposer_rbac(principal.user, get_settings(), request=request)
     authority_scope, _ = resolve_staging_tenant_authority(
         principal,

@@ -25,6 +25,7 @@ from ..auth import (
     resolve_user_roles,
     resolve_user_tenant,
     revoke_access_token,
+    run_auth_db_bounded,
 )
 from ..metrics import record_auth_login, record_auth_token_revocation
 from ..models import UserPublic
@@ -49,7 +50,7 @@ async def login_for_access_token(
     Returns:
         Token: A `Token` object containing the JWT in `access_token` and `token_type` set to "bearer".
     """
-    user = await to_thread.run_sync(authenticate_user, form_data.username, form_data.password)
+    user = await run_auth_db_bounded(authenticate_user, form_data.username, form_data.password)
     if user is None or user is False:
         record_auth_login("failure")
         _log_security_event(

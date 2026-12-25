@@ -1,14 +1,17 @@
 """Institutional admission before graph work, preserving public and explicit limits."""
 
+import asyncio
 import logging
 import math
 import sqlite3
+import threading
 from functools import partial
 from typing import Callable, Protocol
 
 from anyio import CapacityLimiter, Semaphore, WouldBlock, to_thread
 from fastapi import HTTPException, Request
 from fastapi.routing import iter_route_contexts
+from limits.errors import StorageError  # type: ignore[import-not-found]
 from slowapi.middleware import SlowAPIMiddleware, _should_exempt, sync_check_limits
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
@@ -21,15 +24,170 @@ from src.config.settings import Settings
 from src.observability.facade import ObservabilityEvent, log_event
 
 from .. import auth
+from ..database import DatabasePoolExhaustedError, get_auth_db_concurrency_limit
+from ..shared_state import SharedStateUnavailableError
 from ..tenant_quota_identity import resolve_institutional_identity
 from ..tenant_quota_store import QuotaDecision, QuotaUnavailable, RedisTenantQuota
 
 try:
     import psycopg2
 except ImportError:
-    _ACCOUNT_DB_ERRORS: tuple[type[Exception], ...] = (sqlite3.Error, SQLAlchemyError)
+    _ACCOUNT_DB_ERRORS: tuple[type[Exception], ...] = (DatabasePoolExhaustedError, sqlite3.Error, SQLAlchemyError)
 else:
-    _ACCOUNT_DB_ERRORS = (sqlite3.Error, psycopg2.Error, SQLAlchemyError)
+    _ACCOUNT_DB_ERRORS = (DatabasePoolExhaustedError, sqlite3.Error, psycopg2.Error, SQLAlchemyError)
+
+_IP_LIMIT_UNAVAILABLE_DETAIL = "Shared coordination state unavailable."
+_IP_LIMIT_CAPACITY_DETAIL = "Rate limit admission capacity unavailable"
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+
+
+def _is_rate_limit_storage_error(exc: Exception) -> bool:
+    """Return True when ``exc`` indicates a rate-limit storage/Redis availability failure."""
+    return isinstance(exc, (SharedStateUnavailableError, StorageError, ConnectionError, TimeoutError, OSError)) or type(
+        exc
+    ).__module__.startswith("redis")
+
+
+def _sanitized_rate_limit_503(detail: str) -> JSONResponse:
+    """Return a sanitized 503 response for rate-limit storage or admission capacity failures."""
+    return JSONResponse({"detail": detail}, status_code=503, headers=_NO_STORE_HEADERS)
+
+
+_DEFAULT_SYNC_CHECK_LIMITS = sync_check_limits
+
+
+def _check_limits_fail_closed(limiter, request: Request, handler: Callable | None, app) -> tuple[Response | None, bool]:
+    """Use NonBlockingLimiter's fail-closed check unless sync_check_limits was explicitly patched."""
+    if sync_check_limits is not _DEFAULT_SYNC_CHECK_LIMITS:
+        return sync_check_limits(limiter, request, handler, app)
+    check_fn = getattr(limiter, "check_middleware_limit", None)
+    if callable(check_fn):
+        return check_fn(request, handler, app)
+    return sync_check_limits(limiter, request, handler, app)
+
+
+def _inject_headers_fail_closed(limiter, response: Response, view_rate_limit) -> Response:
+    """Use NonBlockingLimiter's fail-closed header injection when available."""
+    inject_fn = getattr(limiter, "inject_headers_fail_closed", None)
+    if callable(inject_fn):
+        return inject_fn(response, view_rate_limit)
+    return limiter._inject_headers(response, view_rate_limit)
+
+
+async def _run_with_worker_owned_slot(
+    slots: Semaphore,
+    threads: CapacityLimiter,
+    function: Callable,
+    *args,
+):
+    """Run ``function`` off the event loop, retaining ``slots`` until the worker truly exits."""
+    loop = asyncio.get_running_loop()
+    state_lock = threading.Lock()
+    worker_started = False
+    cancelled_before_start = False
+
+    def _execute_and_release():
+        nonlocal worker_started
+        with state_lock:
+            if cancelled_before_start:
+                return None
+            worker_started = True
+        try:
+            return function(*args)
+        finally:
+            try:
+                loop.call_soon_threadsafe(slots.release)
+            except RuntimeError:
+                pass
+
+    try:
+        return await to_thread.run_sync(
+            partial(_execute_and_release),
+            limiter=threads,
+            abandon_on_cancel=False,
+        )
+    except BaseException:
+        with state_lock:
+            if not worker_started:
+                cancelled_before_start = True
+                slots.release()
+        raise
+
+
+async def _run_ip_limit_check_bounded(
+    limiter,
+    request: Request,
+    handler: Callable | None,
+    app,
+    *,
+    slots: Semaphore,
+    threads: CapacityLimiter,
+) -> tuple[Response | None, bool]:
+    """Bound concurrent IP-limit Redis checks and map outages/exhaustion to sanitized 503."""
+    try:
+        slots.acquire_nowait()
+    except WouldBlock:
+        return _sanitized_rate_limit_503(_IP_LIMIT_CAPACITY_DETAIL), False
+    try:
+        return await _run_with_worker_owned_slot(
+            slots,
+            threads,
+            _check_limits_fail_closed,
+            limiter,
+            request,
+            handler,
+            app,
+        )
+    except Exception as exc:
+        if _is_rate_limit_storage_error(exc):
+            log_event(
+                logger,
+                logging.WARNING,
+                ObservabilityEvent(
+                    event="rate_limit_storage_unavailable",
+                    message=f"Rate limit storage unavailable in middleware: {type(exc).__name__}",
+                    metadata={"error": type(exc).__name__},
+                ),
+            )
+            return _sanitized_rate_limit_503(_IP_LIMIT_UNAVAILABLE_DETAIL), False
+        raise
+
+
+async def _run_ip_limit_inject_headers_bounded(
+    limiter,
+    response: Response,
+    view_rate_limit,
+    *,
+    slots: Semaphore,
+    threads: CapacityLimiter,
+) -> Response:
+    """Bound concurrent IP-limit header injection and fail closed with sanitized 503 on outage."""
+    try:
+        slots.acquire_nowait()
+    except WouldBlock:
+        return _sanitized_rate_limit_503(_IP_LIMIT_CAPACITY_DETAIL)
+    try:
+        return await _run_with_worker_owned_slot(
+            slots,
+            threads,
+            _inject_headers_fail_closed,
+            limiter,
+            response,
+            view_rate_limit,
+        )
+    except Exception as exc:
+        if _is_rate_limit_storage_error(exc):
+            log_event(
+                logger,
+                logging.WARNING,
+                ObservabilityEvent(
+                    event="rate_limit_storage_unavailable",
+                    message=f"Rate limit header injection failed: {type(exc).__name__}",
+                    metadata={"error": type(exc).__name__},
+                ),
+            )
+            return _sanitized_rate_limit_503(_IP_LIMIT_UNAVAILABLE_DETAIL)
+        raise
 
 
 logger = logging.getLogger(__name__)
@@ -84,10 +242,17 @@ def _is_core_operation(request: Request) -> bool:
 class InstitutionalIPLimitMiddleware(SlowAPIMiddleware):
     """Resolve lazy FastAPI routers and skip the default IP gate after admission."""
 
-    def __init__(self, app: ASGIApp, *, ip_limit_threads: CapacityLimiter | None = None) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        ip_limit_threads: CapacityLimiter | None = None,
+        ip_limit_slots: Semaphore | None = None,
+    ) -> None:
         """Bind a dedicated worker pool so slow IP-limit Redis I/O cannot starve auth DB lookups."""
         super().__init__(app)
         self.ip_limit_threads = ip_limit_threads or CapacityLimiter(16)
+        self.ip_limit_slots = ip_limit_slots or Semaphore(max(1, int(self.ip_limit_threads.total_tokens)))
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Preserve SlowAPI exemptions, explicit decorators and response headers."""
@@ -97,17 +262,24 @@ class InstitutionalIPLimitMiddleware(SlowAPIMiddleware):
         handler = _route_handler(request)
         if _should_exempt(limiter, handler):
             return await call_next(request)
-        error_response, inject_headers = await to_thread.run_sync(
-            partial(sync_check_limits, limiter, request, handler, request.app),
-            limiter=self.ip_limit_threads,
+        error_response, inject_headers = await _run_ip_limit_check_bounded(
+            limiter,
+            request,
+            handler,
+            request.app,
+            slots=self.ip_limit_slots,
+            threads=self.ip_limit_threads,
         )
         if error_response is not None:
             return error_response
         response = await call_next(request)
         if inject_headers:
-            response = await to_thread.run_sync(
-                partial(limiter._inject_headers, response, request.state.view_rate_limit),
-                limiter=self.ip_limit_threads,
+            response = await _run_ip_limit_inject_headers_bounded(
+                limiter,
+                response,
+                request.state.view_rate_limit,
+                slots=self.ip_limit_slots,
+                threads=self.ip_limit_threads,
             )
         return response
 
@@ -121,10 +293,12 @@ class TenantQuotaMiddleware:
         self.settings = settings
         self.limits = dict(settings.tenant_quota_limits)
         self.store = store
+        account_capacity = max(1, min(16, get_auth_db_concurrency_limit()))
         self.quota_slots = Semaphore(16)
-        self.account_slots = Semaphore(16)
+        self.account_slots = Semaphore(account_capacity)
         self.quota_threads = CapacityLimiter(16)
-        self.account_threads = CapacityLimiter(16)
+        self.account_threads = CapacityLimiter(account_capacity)
+        self.ip_limit_slots = Semaphore(16)
         self.ip_limit_threads = CapacityLimiter(16)
         if settings.tenant_quota_enabled and store is None:
             self.store = RedisTenantQuota(settings.tenant_quota_redis_url, settings.tenant_quota_namespace)
@@ -165,16 +339,23 @@ class TenantQuotaMiddleware:
         limiter = request.app.state.limiter
         if not limiter.enabled or _should_exempt(limiter, handler):
             return response
-        limited, inject_headers = await to_thread.run_sync(
-            partial(sync_check_limits, limiter, request, handler, request.app),
-            limiter=self.ip_limit_threads,
+        limited, inject_headers = await _run_ip_limit_check_bounded(
+            limiter,
+            request,
+            handler,
+            request.app,
+            slots=self.ip_limit_slots,
+            threads=self.ip_limit_threads,
         )
         if limited is not None:
             return limited
         if inject_headers:
-            response = await to_thread.run_sync(
-                partial(limiter._inject_headers, response, request.state.view_rate_limit),
-                limiter=self.ip_limit_threads,
+            response = await _run_ip_limit_inject_headers_bounded(
+                limiter,
+                response,
+                request.state.view_rate_limit,
+                slots=self.ip_limit_slots,
+                threads=self.ip_limit_threads,
             )
         return response
 

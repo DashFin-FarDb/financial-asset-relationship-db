@@ -68,9 +68,11 @@ from ..api_models import (
 from ..auth import User, get_current_rebuild_operator_user
 from ..graph_lifecycle import (
     GraphRuntimeLifecycleState,
+    RuntimeShuttingDownError,
     begin_rebuild,
     complete_rebuild,
     get_runtime_lifecycle_state,
+    is_runtime_shutting_down,
     synchronize_runtime_graph,
 )
 from ..graph_lifecycle_providers import (
@@ -257,13 +259,29 @@ def _rebuild_in_progress_error() -> HTTPException:
     )
 
 
+def _rebuild_shutting_down_error() -> HTTPException:
+    """Return a sanitized 503 when rebuild admission is rejected during shutdown/drain."""
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Service is shutting down; rebuild admission rejected.",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _claim_rebuild_or_raise() -> asyncio.Lock:
     """Claim rebuild execution or raise a fail-fast HTTP error."""
+    if is_runtime_shutting_down():
+        GRAPH_REBUILD_ADMISSION_TOTAL.labels(result="rejected_shutdown").inc()
+        raise _rebuild_shutting_down_error()
     rebuild_lock = _REBUILD_RUNTIME.get_lock()
     if _REBUILD_RUNTIME.is_busy() or rebuild_lock.locked():
         GRAPH_REBUILD_ADMISSION_TOTAL.labels(result="rejected_busy").inc()
         raise _rebuild_in_progress_error()
-    _REBUILD_RUNTIME.mark_busy()
+    try:
+        _REBUILD_RUNTIME.mark_busy()
+    except RuntimeShuttingDownError:
+        GRAPH_REBUILD_ADMISSION_TOTAL.labels(result="rejected_shutdown").inc()
+        raise _rebuild_shutting_down_error() from None
     return rebuild_lock
 
 
@@ -788,6 +806,10 @@ async def rebuild_graph(
     idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> GraphRebuildResponse:
     """Rebuild, persist, and synchronize graph state (supports optional Idempotency-Key)."""
+    if is_runtime_shutting_down():
+        GRAPH_REBUILD_ADMISSION_TOTAL.labels(result="rejected_shutdown").inc()
+        raise _rebuild_shutting_down_error()
+
     settings = get_graph_lifecycle_settings()
     loop = asyncio.get_running_loop()
     started_at = perf_counter()
