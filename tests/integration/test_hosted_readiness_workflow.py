@@ -218,6 +218,13 @@ class TestHostedReadinessWorkflowInputs:
         assert input_cfg.get("type") == "boolean", "require_persistence type must be boolean"
 
 
+def _require_step(steps: list[dict], predicate, *, description: str) -> dict:
+    """Return the sole step matching ``predicate``, failing with a clear diagnostic otherwise."""
+    matches = [s for s in steps if predicate(s)]
+    assert len(matches) == 1, f"Expected exactly 1 step matching {description}, found {len(matches)}"
+    return matches[0]
+
+
 @pytest.mark.integration
 class TestHostedReadinessWorkflowEnvironment:
     """Verify the workflow environment configuration."""
@@ -230,7 +237,11 @@ class TestHostedReadinessWorkflowEnvironment:
         """
         job = hosted_readiness_workflow["jobs"]["hosted-readiness"]
         assert "env" not in job, "The 'hosted-readiness' job must not expose secrets in job-wide 'env'"
-        run_step = next(s for s in job["steps"] if "Run hosted readiness smoke check" in s.get("name", ""))
+        run_step = _require_step(
+            job["steps"],
+            lambda s: "Run hosted readiness smoke check" in s.get("name", ""),
+            description="Run hosted readiness smoke check",
+        )
         env = run_step.get("env", {})
         assert "HOSTED_READINESS_BASE_URL" in env, "Run step must define HOSTED_READINESS_BASE_URL env var"
         assert "HOSTED_READINESS_TIMEOUT" in env, "Run step must define HOSTED_READINESS_TIMEOUT env var"
@@ -244,19 +255,31 @@ class TestHostedReadinessWorkflowEnvironment:
         assert "smoke-unprivileged" in jobs
         assert "validate-trusted-controller" in jobs
         smoke_job = jobs["smoke-unprivileged"]
-        assert "secrets." not in yaml.safe_dump(smoke_job)
-        smoke_step = next(s for s in smoke_job["steps"] if "Run unprivileged smoke check" in s.get("name", ""))
+        assert re.search(r"secrets\s*(?:\.|\[)", yaml.safe_dump(smoke_job)) is None
+        smoke_step = _require_step(
+            smoke_job["steps"],
+            lambda s: "Run unprivileged smoke check" in s.get("name", ""),
+            description="Run unprivileged smoke check",
+        )
         assert smoke_step["env"]["HOSTED_READINESS_BASE_URL"] == "${{ inputs.base_url }}"
 
         trusted_job = jobs["hosted-readiness"]
         assert trusted_job["needs"] == "validate-trusted-controller"
-        run_step = next(s for s in trusted_job["steps"] if "Run hosted readiness smoke check" in s.get("name", ""))
+        run_step = _require_step(
+            trusted_job["steps"],
+            lambda s: "Run hosted readiness smoke check" in s.get("name", ""),
+            description="Run hosted readiness smoke check",
+        )
         assert run_step["env"]["HOSTED_READINESS_BASE_URL"] == "${{ secrets.HOSTED_READINESS_BASE_URL }}"
 
     def test_timeout_comes_from_input(self, hosted_readiness_workflow):
         """Timeout must come from inputs.timeout."""
         job = hosted_readiness_workflow["jobs"]["hosted-readiness"]
-        run_step = next(s for s in job["steps"] if "Run hosted readiness smoke check" in s.get("name", ""))
+        run_step = _require_step(
+            job["steps"],
+            lambda s: "Run hosted readiness smoke check" in s.get("name", ""),
+            description="Run hosted readiness smoke check",
+        )
         env = run_step.get("env", {})
         assert (
             env.get("HOSTED_READINESS_TIMEOUT") == "${{ inputs.timeout }}"
@@ -265,7 +288,11 @@ class TestHostedReadinessWorkflowEnvironment:
     def test_require_persistence_comes_from_input(self, hosted_readiness_workflow):
         """Require persistence must come from inputs.require_persistence."""
         job = hosted_readiness_workflow["jobs"]["hosted-readiness"]
-        run_step = next(s for s in job["steps"] if "Run hosted readiness smoke check" in s.get("name", ""))
+        run_step = _require_step(
+            job["steps"],
+            lambda s: "Run hosted readiness smoke check" in s.get("name", ""),
+            description="Run hosted readiness smoke check",
+        )
         env = run_step.get("env", {})
         assert (
             env.get("HOSTED_READINESS_REQUIRE_PERSISTENCE") == "${{ inputs.require_persistence }}"
@@ -314,27 +341,30 @@ class TestHostedReadinessWorkflowSteps:
         ), f"actions/checkout must be pinned to a full commit SHA, got: {sha_part}"
 
     def test_checkout_pins_controller_sha_for_trusted_hosted_job(self, hosted_readiness_steps):
-        """Trusted hosted-readiness checkout must pin to validated controller_sha."""
-        checkout_step = next(
-            (s for s in hosted_readiness_steps if "actions/checkout" in s.get("uses", "")),
-            None,
+        """Trusted hosted-readiness must have exactly one actions/checkout@ step pinned to controller_sha."""
+        checkout_step = _require_step(
+            hosted_readiness_steps,
+            lambda s: str(s.get("uses", "")).startswith("actions/checkout@"),
+            description="actions/checkout@ in hosted-readiness",
         )
-        assert checkout_step is not None
         assert (
             checkout_step.get("with", {}).get("ref")
             == "${{ needs.validate-trusted-controller.outputs.controller_sha }}"
         )
 
-    def test_skip_path_handles_unset_secret(self, hosted_readiness_steps):
-        """Trusted hosted-readiness cleanly skips when HOSTED_READINESS_BASE_URL secret is unset."""
-        run_check_step = next(
-            (s for s in hosted_readiness_steps if "Run hosted readiness smoke check" in s.get("name", "")),
-            None,
+    def test_trusted_job_fails_closed_when_secret_unset(self, hosted_readiness_steps):
+        """Trusted hosted-readiness fails closed (exit 1 before smoke command) when secret is unset."""
+        run_check_step = _require_step(
+            hosted_readiness_steps,
+            lambda s: "Run hosted readiness smoke check" in s.get("name", ""),
+            description="Run hosted readiness smoke check",
         )
-        assert run_check_step is not None
         run_script = run_check_step.get("run", "")
-        assert 'if [ -z "$HOSTED_READINESS_BASE_URL" ]; then' in run_script
-        assert "Hosted readiness check skipped - no base URL configured." in run_script
+        guard_idx = run_script.index('if [ -z "$HOSTED_READINESS_BASE_URL" ]; then')
+        exit_idx = run_script.index("exit 1", guard_idx)
+        cmd_idx = run_script.index("scripts/check_hosted_readiness.py")
+        assert guard_idx < exit_idx < cmd_idx
+        assert "Hosted readiness check skipped" not in run_script
 
     def test_run_check_step_exists(self, hosted_readiness_steps):
         """A step to run the hosted readiness smoke check must be present."""

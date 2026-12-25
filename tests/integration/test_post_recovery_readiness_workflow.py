@@ -63,6 +63,16 @@ def test_post_recovery_target_environment_options(post_recovery_workflow: dict) 
     assert "target_environment" in str(env_name)
 
 
+SECRET_REF_RE = re.compile(r"secrets\s*(?:\.|\[)")
+
+
+def _require_step(steps: list[dict], predicate, *, description: str) -> dict:
+    """Return the unique step matching ``predicate``, raising a clear AssertionError if absent."""
+    matches = [step for step in steps if predicate(step)]
+    assert len(matches) == 1, f"Expected exactly 1 step matching {description}, found {len(matches)}"
+    return matches[0]
+
+
 def test_post_recovery_requires_main_for_staging_and_production(post_recovery_workflow: dict) -> None:
     """Both staging and production recovery must gate Environment access behind a main-ref check and exact controller SHA."""
     jobs = post_recovery_workflow["jobs"]
@@ -71,7 +81,7 @@ def test_post_recovery_requires_main_for_staging_and_production(post_recovery_wo
     assert "if" not in jobs["require-main"]
     assert jobs["require-main"]["permissions"] == {}
     assert "environment" not in jobs["require-main"]
-    assert "secrets." not in yaml.safe_dump(jobs["require-main"])
+    assert SECRET_REF_RE.search(yaml.safe_dump(jobs["require-main"])) is None
 
     needs = jobs["recovery-readiness"]["needs"]
     if isinstance(needs, list):
@@ -80,15 +90,13 @@ def test_post_recovery_requires_main_for_staging_and_production(post_recovery_wo
         assert needs == "require-main"
     assert "refs/heads/main" in WORKFLOW_PATH.read_text(encoding="utf-8")
 
-    checkout = next(
-        step
-        for step in jobs["recovery-readiness"]["steps"]
-        if str(step.get("uses", "")).startswith("actions/checkout@")
+    checkout = _require_step(
+        jobs["recovery-readiness"]["steps"],
+        lambda s: str(s.get("uses", "")).startswith("actions/checkout@"),
+        description="actions/checkout@ in recovery-readiness",
     )
-    checkout_ref = str(checkout.get("with", {}).get("ref", ""))
-    assert "needs.require-main.outputs.controller_sha" in checkout_ref
-    assert checkout_ref.strip() != "main"
-    assert "github.ref" not in checkout_ref
+    checkout_ref = str(checkout.get("with", {}).get("ref", "")).strip()
+    assert checkout_ref == "${{ needs.require-main.outputs.controller_sha }}"
 
 
 def test_post_recovery_prevents_caller_url_override_and_isolates_scratch_rehearsal(
@@ -100,19 +108,45 @@ def test_post_recovery_prevents_caller_url_override_and_isolates_scratch_rehears
     assert "scratch-recovery-rehearsal" in jobs
     scratch_job = jobs["scratch-recovery-rehearsal"]
     assert "environment" not in scratch_job
-    assert "secrets." not in yaml.safe_dump(scratch_job)
+    assert SECRET_REF_RE.search(yaml.safe_dump(scratch_job)) is None
 
-    # Protected job must never fall back to base_input or secret_url
+    # Protected job Check Hosted Readiness step must validate secret_url via verify_protected_target_url(..., require_https=True)
+    readiness_step = _require_step(
+        jobs["recovery-readiness"]["steps"],
+        lambda s: s.get("name") == "Check Hosted Readiness",
+        description="Check Hosted Readiness in recovery-readiness",
+    )
+    readiness_run = str(readiness_step.get("run", ""))
     assert "base_input or secret_url" not in post_recovery_raw
-    assert "verify_protected_target_url" in post_recovery_raw
+    assert 'not secret_url.startswith("https://")' in readiness_run
+    assert "verify_protected_target_url(" in readiness_run
+    assert "secret_url," in readiness_run
+    assert "base_input or None," in readiness_run
+    assert "require_https=True," in readiness_run
+
+    # Protected metadata derives qualifying_hosted_evidence from readiness + persistence outcomes (never hardcoded True)
+    meta_step = _require_step(
+        jobs["recovery-readiness"]["steps"],
+        lambda s: s.get("name") == "Write Recovery Metadata",
+        description="Write Recovery Metadata in recovery-readiness",
+    )
+    meta_run = str(meta_step.get("run", ""))
+    assert '"qualifying_hosted_evidence": True' not in meta_run
+    assert 'os.environ.get("READINESS_OUTCOME") == "success"' in meta_run
+    assert 'os.environ.get("ASSERT_PERSISTENCE_OUTCOME") == "success"' in meta_run
+    assert "qualifying = readiness_ok and persistence_ok" in meta_run
 
     # Scratch upload uses distinct non-qualifying artifact name and metadata
-    scratch_upload = next(
-        step for step in scratch_job["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    scratch_upload = _require_step(
+        scratch_job["steps"],
+        lambda s: str(s.get("uses", "")).startswith("actions/upload-artifact@"),
+        description="actions/upload-artifact@ in scratch-recovery-rehearsal",
     )
     assert scratch_upload["with"]["name"] == "${{ inputs.recovery_context }}-scratch-rehearsal"
-    scratch_meta_step = next(
-        step for step in scratch_job["steps"] if step.get("name") == "Write Scratch Rehearsal Metadata"
+    scratch_meta_step = _require_step(
+        scratch_job["steps"],
+        lambda s: s.get("name") == "Write Scratch Rehearsal Metadata",
+        description="Write Scratch Rehearsal Metadata in scratch-recovery-rehearsal",
     )
     assert '"qualifying_hosted_evidence": False' in str(scratch_meta_step.get("run", ""))
 
@@ -144,8 +178,10 @@ def test_post_recovery_validates_dispatch_inputs(post_recovery_raw: str) -> None
     """Dispatch strings must be validated before they reach the readiness command."""
     assert "timeout must be a positive number" in post_recovery_raw
     assert "timeout_value <= 0" in post_recovery_raw
-    assert "base_url_label is invalid" in post_recovery_raw
-    assert 'startswith("https://")' in post_recovery_raw
+    assert "validate_timeout_seconds" in post_recovery_raw
+    assert "validate_base_url_label" in post_recovery_raw
+    assert "validate-recovery-inputs" in post_recovery_raw
+    assert 'not secret_url.startswith("https://")' in post_recovery_raw
     assert "validated-url.txt" in post_recovery_raw
     assert "eval " not in post_recovery_raw.lower()
 
@@ -154,12 +190,13 @@ def test_post_recovery_asserts_only_after_readiness_success(
     post_recovery_workflow: dict,
 ) -> None:
     """jq assertions must not run when readiness failed to produce output."""
-    assert_step = next(
-        step
-        for step in post_recovery_workflow["jobs"]["recovery-readiness"]["steps"]
-        if step.get("name") == "Assert Persistence Loaded"
+    assert_step = _require_step(
+        post_recovery_workflow["jobs"]["recovery-readiness"]["steps"],
+        lambda s: s.get("name") == "Assert Persistence Loaded",
+        description="Assert Persistence Loaded in recovery-readiness",
     )
     assert assert_step.get("if") == "steps.readiness.outcome == 'success'"
+    assert assert_step.get("id") == "assert_persistence"
 
 
 def test_post_recovery_writes_metadata_and_placeholders(post_recovery_raw: str) -> None:

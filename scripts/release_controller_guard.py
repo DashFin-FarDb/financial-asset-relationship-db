@@ -5,7 +5,8 @@ Used by release-verification workflows and promotion verifiers to enforce:
 - Full 40-character hexadecimal Git SHA validation (rejecting branches/tags/short SHAs)
 - Canonical HTTP(S) target-origin normalization and protected-target exact matching
 - Deterministic SHA-256 manifest generation and fail-closed verification for
-  candidate qualification artifacts passed across runner boundaries as data only.
+  candidate qualification artifacts passed across runner boundaries as data only
+- Fail-closed hosted release-evidence bundle digesting over exact verified inventories.
 """
 
 from __future__ import annotations
@@ -30,6 +31,8 @@ _FULL_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _POSITIVE_INT_RE = re.compile(r"^[1-9][0-9]*$")
+_TIMEOUT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_BASE_URL_LABEL_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _FORBIDDEN_ORIGIN_CHARS = frozenset({"@", "?", "#", ";"})
 
 MANDATORY_CANDIDATE_GATES = (
@@ -39,7 +42,17 @@ MANDATORY_CANDIDATE_GATES = (
     "api",
     "security",
 )
+ALLOWED_CANDIDATE_GATES = frozenset((*MANDATORY_CANDIDATE_GATES, "docs", "hardening_tier"))
+VALID_GATE_OUTCOMES = frozenset({"success", "failure", "cancelled", "skipped"})
 VALID_HARDENING_TIERS = frozenset({"none", "P0", "P1", "P2", "P3"})
+TIERED_HARDENING_GATES = frozenset({"P1", "P2", "P3"})
+MANDATORY_HOSTED_BUNDLE_FILES = (
+    "readiness-output.json",
+    "db-authz-output.json",
+    "candidate-evidence/candidate-qualification.json",
+    "candidate-evidence/docs-readiness.json",
+    "candidate-evidence/hardening-tier-output.json",
+)
 
 
 class TrustBoundaryError(ValueError):
@@ -63,7 +76,7 @@ def validate_full_sha(value: str, *, label: str = "sha") -> str:
     return cleaned.lower()
 
 
-def validate_sha256_digest(value: str, *, label: str = "artifact_digest") -> str:
+def validate_sha256_digest(value: str, *, label: str = "hosted_bundle_digest") -> str:
     """Validate a canonical ``sha256:<64-lowercase-hex>`` digest."""
     cleaned = value.strip().lower() if isinstance(value, str) else ""
     if _SHA256_DIGEST_RE.fullmatch(cleaned) is None:
@@ -77,9 +90,14 @@ def validate_repository_slug(value: str, *, label: str = "repository") -> str:
     if _REPO_SLUG_RE.fullmatch(cleaned) is None:
         raise TrustBoundaryError(f"{label} must be a valid owner/repo slug")
     owner, repo = cleaned.split("/", 1)
-    if owner in {".", ".."} or repo in {".", ".."} or ".." in cleaned:
+    if _has_traversal_segment(owner, repo, cleaned):
         raise TrustBoundaryError(f"{label} must not contain path traversal segments")
     return cleaned
+
+
+def _has_traversal_segment(owner: str, repo: str, full_slug: str) -> bool:
+    """Return True if an owner/repo slug contains dot-segment traversal."""
+    return owner in {".", ".."} or repo in {".", ".."} or ".." in full_slug
 
 
 def validate_run_id(value: str, *, current_run_id: str | None = None, label: str = "run_id") -> str:
@@ -92,8 +110,37 @@ def validate_run_id(value: str, *, current_run_id: str | None = None, label: str
     return cleaned
 
 
-def normalize_canonical_origin(raw_url: str, *, require_https: bool = False) -> str | None:
-    """Normalize ``scheme://host[:port]``, rejecting credentials, paths, queries, fragments, or bad IPv6."""
+def parse_strict_bool(raw: str, *, label: str = "boolean") -> bool:
+    """Parse an explicit ``true`` or ``false`` CLI boolean value; fail closed otherwise."""
+    cleaned = raw.strip().lower() if isinstance(raw, str) else ""
+    if cleaned == "true":
+        return True
+    if cleaned == "false":
+        return False
+    raise TrustBoundaryError(f"{label} must be explicitly 'true' or 'false'")
+
+
+def validate_timeout_seconds(raw: str) -> str:
+    """Validate a strictly positive finite timeout string in seconds."""
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    if _TIMEOUT_RE.fullmatch(cleaned) is None:
+        raise TrustBoundaryError("timeout must be a positive number")
+    value = float(cleaned)
+    if value <= 0 or value == float("inf"):
+        raise TrustBoundaryError("timeout must be a positive finite number")
+    return cleaned
+
+
+def validate_base_url_label(raw: str) -> str:
+    """Validate an operator-safe base_url_label token."""
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    if _BASE_URL_LABEL_RE.fullmatch(cleaned) is None:
+        raise TrustBoundaryError("base_url_label is invalid")
+    return cleaned
+
+
+def _parse_origin_components(raw_url: str, *, require_https: bool) -> tuple[str, str, int | None] | None:
+    """Parse and validate scheme, host, and optional port for a canonical HTTP(S) origin."""
     if not isinstance(raw_url, str):
         return None
     cleaned = raw_url.strip()
@@ -113,20 +160,37 @@ def normalize_canonical_origin(raw_url: str, *, require_https: bool = False) -> 
         return None
     if parsed.path not in {"", "/"}:
         return None
-    if port is not None and not (1 <= port <= 65535):
+    if port is not None and not 1 <= port <= 65535:
         return None
+    return scheme, parsed.hostname.lower(), port
 
-    host = parsed.hostname.lower()
-    if ":" in host:
-        try:
-            ipaddress.IPv6Address(host)
-        except ValueError:
-            return None
-        formatted_host = f"[{host}]"
-    else:
-        formatted_host = host
 
-    if port is not None and not ((scheme == "https" and port == 443) or (scheme == "http" and port == 80)):
+def _format_origin_host(host: str) -> str | None:
+    """Validate IPv6 bracket formatting for an origin host."""
+    if ":" not in host:
+        return host
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return None
+    return f"[{host}]"
+
+
+def _is_default_port(scheme: str, port: int) -> bool:
+    """Return True when ``port`` is the default port for ``scheme``."""
+    return (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+
+
+def normalize_canonical_origin(raw_url: str, *, require_https: bool = False) -> str | None:
+    """Normalize ``scheme://host[:port]``, rejecting credentials, paths, queries, fragments, or bad IPv6."""
+    components = _parse_origin_components(raw_url, require_https=require_https)
+    if components is None:
+        return None
+    scheme, host, port = components
+    formatted_host = _format_origin_host(host)
+    if formatted_host is None:
+        return None
+    if port is not None and not _is_default_port(scheme, port):
         return f"{scheme}://{formatted_host}:{port}"
     return f"{scheme}://{formatted_host}"
 
@@ -150,17 +214,85 @@ def verify_protected_target_url(
     return canonical_secret
 
 
+def _assert_no_symlink_walk(root: Path, rel_path: Path, *, label: str) -> Path:
+    """Walk ``rel_path`` under ``root`` rejecting traversal and symlinks at every segment."""
+    if rel_path.is_absolute() or any(part in ("", ".", "..") for part in rel_path.parts):
+        raise TrustBoundaryError(f"Unsafe {label} path")
+    current = root
+    for part in rel_path.parts:
+        candidate = current / part
+        try:
+            is_link = candidate.is_symlink()
+        except OSError as exc:
+            raise TrustBoundaryError(f"Unreadable {label} path") from exc
+        if is_link:
+            raise TrustBoundaryError(f"Symlink rejected in {label} path")
+        current = candidate
+    return current
+
+
+def validate_path_within_root(
+    raw_path: str | Path,
+    *,
+    root: Path,
+    allow_missing: bool = False,
+    expect_dir: bool = False,
+    label: str = "path",
+) -> Path:
+    """Validate that a caller-supplied path stays strictly inside ``root`` without symlink traversal."""
+    text = str(raw_path).strip()
+    if not text or "\x00" in text:
+        raise TrustBoundaryError(f"Invalid {label}")
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise TrustBoundaryError(f"Invalid root directory for {label}") from exc
+
+    candidate = Path(text)
+    if candidate.is_absolute():
+        try:
+            rel = candidate.relative_to(resolved_root)
+        except ValueError as exc:
+            raise TrustBoundaryError(f"{label} escapes allowed root directory") from exc
+    else:
+        rel = candidate
+
+    if not rel.parts or rel == Path("."):
+        target = resolved_root
+    else:
+        target = _assert_no_symlink_walk(resolved_root, rel, label=label)
+
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError as exc:
+        if allow_missing:
+            return target
+        raise TrustBoundaryError(f"Required {label} is missing") from exc
+    except OSError as exc:
+        raise TrustBoundaryError(f"Unreadable {label}") from exc
+
+    if stat.S_ISLNK(st.st_mode):
+        raise TrustBoundaryError(f"Symlink rejected for {label}")
+    if expect_dir and not stat.S_ISDIR(st.st_mode):
+        raise TrustBoundaryError(f"{label} must be a directory")
+    if not expect_dir and not stat.S_ISREG(st.st_mode):
+        raise TrustBoundaryError(f"{label} must be a regular file")
+    return target
+
+
 def _assert_safe_relative_path(base_dir: Path, rel_path: Path) -> Path:
     """Resolve a path under ``base_dir`` while rejecting traversal, symlinks, and non-regular files."""
     if rel_path.is_absolute() or any(part in ("", ".", "..") for part in rel_path.parts):
         raise TrustBoundaryError(f"Unsafe artifact path: {rel_path}")
-    current = base_dir.resolve()
-    for part in rel_path.parts:
-        candidate = current / part
-        if candidate.is_symlink():
-            raise TrustBoundaryError(f"Symlink rejected in artifact path: {rel_path}")
-        current = candidate
-    st = os.lstat(current)
+    try:
+        resolved_base = base_dir.resolve(strict=True)
+    except OSError as exc:
+        raise TrustBoundaryError("Evidence directory is missing or unreadable") from exc
+    current = _assert_no_symlink_walk(resolved_base, rel_path, label="artifact")
+    try:
+        st = os.lstat(current)
+    except OSError as exc:
+        raise TrustBoundaryError(f"Artifact path missing or unreadable: {rel_path}") from exc
     if not stat.S_ISREG(st.st_mode):
         raise TrustBoundaryError(f"Artifact path is not a regular file: {rel_path}")
     return current
@@ -169,9 +301,12 @@ def _assert_safe_relative_path(base_dir: Path, rel_path: Path) -> Path:
 def compute_file_sha256(path: Path) -> str:
     """Compute canonical ``sha256:<hex>`` digest of a regular file."""
     hasher = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            hasher.update(chunk)
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                hasher.update(chunk)
+    except OSError as exc:
+        raise TrustBoundaryError("Failed to read artifact file for hashing") from exc
     return f"sha256:{hasher.hexdigest()}"
 
 
@@ -180,6 +315,37 @@ def compute_manifest_digest(manifest: Mapping[str, Any]) -> str:
     payload = {key: value for key, value in manifest.items() if key != "manifest_digest"}
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+
+
+def _validate_gate_outcomes(gate_outcomes: Mapping[str, Any]) -> dict[str, str]:
+    """Validate candidate gate outcomes against the allowed gate set and outcome vocabulary."""
+    if not isinstance(gate_outcomes, Mapping):
+        raise TrustBoundaryError("Manifest gate_outcomes must be a mapping")
+    normalized: dict[str, str] = {}
+    for raw_key, raw_val in gate_outcomes.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+            raise TrustBoundaryError("Manifest gate_outcomes keys and values must be strings")
+        key = raw_key.strip()
+        val = raw_val.strip().lower()
+        if key not in ALLOWED_CANDIDATE_GATES:
+            raise TrustBoundaryError(f"Unsupported candidate gate name: {key!r}")
+        if val not in VALID_GATE_OUTCOMES:
+            raise TrustBoundaryError(f"Unsupported gate outcome for {key!r}: {val!r}")
+        normalized[key] = val
+
+    missing_gates = [g for g in MANDATORY_CANDIDATE_GATES if g not in normalized]
+    if missing_gates:
+        raise TrustBoundaryError(f"Missing mandatory candidate gate outcomes: {', '.join(missing_gates)}")
+    return dict(sorted(normalized.items()))
+
+
+def _candidate_gates_passed(gate_outcomes: Mapping[str, str], hardening_tier: str) -> bool:
+    """Return True iff all mandatory candidate gates (and required tier gates) succeeded."""
+    if any(gate_outcomes.get(gate) != "success" for gate in MANDATORY_CANDIDATE_GATES):
+        return False
+    if hardening_tier in TIERED_HARDENING_GATES and gate_outcomes.get("hardening_tier") != "success":
+        return False
+    return True
 
 
 def build_qualification_manifest(
@@ -194,13 +360,22 @@ def build_qualification_manifest(
     evidence_dir: Path,
     evidence_files: Sequence[str],
 ) -> dict[str, Any]:
-    """Build a versioned candidate qualification manifest with per-file and overall SHA-256 digests."""
+    """Build a preliminary candidate qualification manifest with per-file and overall SHA-256 digests.
+
+    Candidate manifests execute on the candidate-controlled runner and therefore NEVER claim
+    ``strict_approval_eligible=True``; failed candidate runs are preserved as diagnostic records.
+    """
+    if not isinstance(strict_rc_gate, bool):
+        raise TrustBoundaryError("strict_rc_gate must be a boolean")
     norm_candidate = validate_full_sha(candidate_sha, label="candidate_sha")
     norm_controller = validate_full_sha(controller_sha, label="controller_sha")
     norm_repo = validate_repository_slug(repository, label="repository")
     norm_run_id = validate_run_id(qualifying_run_id, label="qualifying_run_id")
     if hardening_tier not in VALID_HARDENING_TIERS:
         raise TrustBoundaryError(f"Unsupported hardening_tier: {hardening_tier!r}")
+
+    normalized_outcomes = _validate_gate_outcomes(gate_outcomes)
+    gates_passed = _candidate_gates_passed(normalized_outcomes, hardening_tier)
 
     file_digests: dict[str, str] = {}
     for raw_rel in sorted(set(evidence_files)):
@@ -209,17 +384,21 @@ def build_qualification_manifest(
         file_digests[rel.as_posix()] = compute_file_sha256(resolved)
 
     effective_strict = strict_rc_gate or hardening_tier != "none"
+    evidence_class = "preliminary_candidate_qualification" if gates_passed else "failed_candidate_diagnostic"
     manifest: dict[str, Any] = {
         "manifest_version": CURRENT_MANIFEST_VERSION,
+        "evidence_class": evidence_class,
+        "candidate_provenance": "candidate_runner_preliminary_untrusted",
         "candidate_sha": norm_candidate,
         "controller_sha": norm_controller,
         "repository": norm_repo,
         "qualifying_run_id": norm_run_id,
         "hardening_tier": hardening_tier,
-        "strict_rc_gate": bool(strict_rc_gate),
+        "strict_rc_gate": strict_rc_gate,
         "effective_strict": effective_strict,
-        "strict_approval_eligible": hardening_tier != "none",
-        "gate_outcomes": {str(k): str(v) for k, v in sorted(gate_outcomes.items())},
+        "candidate_gates_passed": gates_passed,
+        "strict_approval_eligible": False,
+        "gate_outcomes": normalized_outcomes,
         "file_digests": file_digests,
     }
     manifest["manifest_digest"] = compute_manifest_digest(manifest)
@@ -227,10 +406,11 @@ def build_qualification_manifest(
 
 
 def _load_json_no_duplicates(path: Path) -> dict[str, Any]:
-    """Load a JSON object from disk, rejecting duplicate keys."""
+    """Load a JSON object from disk, rejecting duplicate keys with bounded sanitized errors."""
     duplicate_found = False
 
     def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        """Collect JSON object key-value pairs while flagging duplicate keys."""
         nonlocal duplicate_found
         out: dict[str, Any] = {}
         for k, v in pairs:
@@ -240,41 +420,37 @@ def _load_json_no_duplicates(path: Path) -> dict[str, Any]:
         return out
 
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_pairs)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise TrustBoundaryError(f"Malformed JSON manifest {path}: {exc}") from exc
+        raw_text = path.read_text(encoding="utf-8")
+        parsed = json.loads(raw_text, object_pairs_hook=_pairs)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise TrustBoundaryError("Malformed or unreadable JSON manifest") from exc
     if duplicate_found:
-        raise TrustBoundaryError(f"Manifest {path} contains duplicate JSON keys")
+        raise TrustBoundaryError("Manifest contains duplicate JSON keys")
     if not isinstance(parsed, dict):
-        raise TrustBoundaryError(f"Manifest {path} must be a JSON object")
+        raise TrustBoundaryError("Manifest must be a JSON object")
     return parsed
 
 
-def verify_qualification_manifest(
-    manifest_path: Path,
+def _verify_manifest_identity(
+    manifest: Mapping[str, Any],
     *,
-    evidence_dir: Path,
     expected_candidate_sha: str,
     expected_controller_sha: str,
     expected_repository: str,
     expected_run_id: str,
-    expected_digest: str,
     expected_hardening_tier: str,
-) -> dict[str, Any]:
-    """Verify candidate qualification manifest provenance, digest, and file integrity (fail closed)."""
-    if manifest_path.is_symlink():
-        raise TrustBoundaryError("Manifest path must not be a symlink")
-    manifest = _load_json_no_duplicates(manifest_path)
-
+) -> str:
+    """Verify manifest version and core identity bindings; return normalized hardening tier."""
     version = str(manifest.get("manifest_version", ""))
     if version not in SUPPORTED_MANIFEST_VERSIONS:
         raise TrustBoundaryError(f"Unsupported manifest_version: {version!r}")
+    if expected_hardening_tier not in VALID_HARDENING_TIERS:
+        raise TrustBoundaryError(f"Unsupported expected_hardening_tier: {expected_hardening_tier!r}")
 
     norm_exp_candidate = validate_full_sha(expected_candidate_sha, label="expected_candidate_sha")
     norm_exp_controller = validate_full_sha(expected_controller_sha, label="expected_controller_sha")
     norm_exp_repo = validate_repository_slug(expected_repository, label="expected_repository").lower()
     norm_exp_run = validate_run_id(expected_run_id, label="expected_run_id")
-    norm_exp_digest = validate_sha256_digest(expected_digest, label="expected_digest")
 
     actual_candidate = validate_full_sha(str(manifest.get("candidate_sha", "")), label="manifest.candidate_sha")
     actual_controller = validate_full_sha(str(manifest.get("controller_sha", "")), label="manifest.controller_sha")
@@ -292,7 +468,47 @@ def verify_qualification_manifest(
         raise TrustBoundaryError("Manifest qualifying_run_id mismatch")
     if actual_tier != expected_hardening_tier:
         raise TrustBoundaryError("Manifest hardening_tier mismatch")
+    return actual_tier
 
+
+def _verify_manifest_gates_and_flags(
+    manifest: Mapping[str, Any],
+    *,
+    hardening_tier: str,
+    require_passing_gates: bool,
+) -> None:
+    """Validate boolean flags, non-eligibility of candidate manifests, and mandatory gate outcomes."""
+    for bool_field in ("strict_rc_gate", "effective_strict", "strict_approval_eligible"):
+        if not isinstance(manifest.get(bool_field), bool):
+            raise TrustBoundaryError(f"Manifest {bool_field} must be a boolean")
+
+    if manifest["strict_approval_eligible"] is not False:
+        raise TrustBoundaryError("Candidate qualification manifest must never claim strict_approval_eligible=true")
+
+    expected_effective_strict = manifest["strict_rc_gate"] or hardening_tier != "none"
+    if manifest["effective_strict"] is not expected_effective_strict:
+        raise TrustBoundaryError("Manifest effective_strict is inconsistent with strict_rc_gate and hardening_tier")
+
+    normalized_outcomes = _validate_gate_outcomes(manifest.get("gate_outcomes", {}))
+    passed = _candidate_gates_passed(normalized_outcomes, hardening_tier)
+    if "candidate_gates_passed" in manifest:
+        if not isinstance(manifest["candidate_gates_passed"], bool):
+            raise TrustBoundaryError("Manifest candidate_gates_passed must be a boolean")
+        if manifest["candidate_gates_passed"] is not passed:
+            raise TrustBoundaryError("Manifest candidate_gates_passed is inconsistent with gate_outcomes")
+
+    if require_passing_gates and not passed:
+        raise TrustBoundaryError("Manifest mandatory candidate gates did not all pass")
+
+
+def _verify_manifest_digest_and_files(
+    manifest: Mapping[str, Any],
+    *,
+    evidence_dir: Path,
+    expected_digest: str,
+) -> None:
+    """Verify manifest canonical SHA-256 digest and every listed evidence file digest."""
+    norm_exp_digest = validate_sha256_digest(expected_digest, label="expected_digest")
     declared_digest = validate_sha256_digest(str(manifest.get("manifest_digest", "")), label="manifest.manifest_digest")
     computed_digest = compute_manifest_digest(manifest)
     if declared_digest != computed_digest or declared_digest != norm_exp_digest:
@@ -310,17 +526,214 @@ def verify_qualification_manifest(
         if compute_file_sha256(resolved) != expected_file_digest:
             raise TrustBoundaryError(f"Evidence file digest mismatch for {raw_rel}")
 
+
+def verify_qualification_manifest(
+    manifest_path: Path,
+    *,
+    evidence_dir: Path,
+    expected_candidate_sha: str,
+    expected_controller_sha: str,
+    expected_repository: str,
+    expected_run_id: str,
+    expected_digest: str,
+    expected_hardening_tier: str,
+    require_passing_gates: bool = True,
+) -> dict[str, Any]:
+    """Verify candidate qualification manifest provenance, gates, digest, and file integrity (fail closed)."""
+    if manifest_path.is_symlink():
+        raise TrustBoundaryError("Manifest path must not be a symlink")
+    manifest = _load_json_no_duplicates(manifest_path)
+    actual_tier = _verify_manifest_identity(
+        manifest,
+        expected_candidate_sha=expected_candidate_sha,
+        expected_controller_sha=expected_controller_sha,
+        expected_repository=expected_repository,
+        expected_run_id=expected_run_id,
+        expected_hardening_tier=expected_hardening_tier,
+    )
+    _verify_manifest_gates_and_flags(
+        manifest,
+        hardening_tier=actual_tier,
+        require_passing_gates=require_passing_gates,
+    )
+    _verify_manifest_digest_and_files(
+        manifest,
+        evidence_dir=evidence_dir,
+        expected_digest=expected_digest,
+    )
     return manifest
 
 
-def _cli() -> int:
-    """CLI entrypoint for workflow controller steps."""
+def _collect_candidate_manifest_files(
+    resolved_ws: Path,
+    manifest_path: Path,
+    bundle_files: dict[str, str],
+    errors: list[str],
+) -> set[str]:
+    """Hash every candidate file declared in candidate-qualification.json and return expected filenames."""
+    expected_candidate_files: set[str] = {"candidate-qualification.json"}
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return expected_candidate_files
+    try:
+        cand_manifest = _load_json_no_duplicates(manifest_path)
+    except TrustBoundaryError as exc:
+        errors.append(f"invalid_candidate_manifest:{exc}")
+        return expected_candidate_files
+    raw_digests = cand_manifest.get("file_digests")
+    if not isinstance(raw_digests, dict):
+        errors.append("missing_candidate_file_digests")
+        return expected_candidate_files
+
+    for name, digest in sorted(raw_digests.items()):
+        if not isinstance(name, str) or not isinstance(digest, str):
+            errors.append("invalid_candidate_file_digest_entry")
+            continue
+        expected_candidate_files.add(name)
+        rel_from_ws = f"candidate-evidence/{name}"
+        if rel_from_ws in bundle_files:
+            continue
+        try:
+            resolved = _assert_safe_relative_path(resolved_ws, Path(rel_from_ws))
+            actual = compute_file_sha256(resolved)
+            if actual != digest.lower():
+                errors.append(f"digest_mismatch:{rel_from_ws}")
+            bundle_files[rel_from_ws] = actual
+        except TrustBoundaryError as exc:
+            errors.append(f"missing_or_invalid:{rel_from_ws}:{exc}")
+    return expected_candidate_files
+
+
+def _check_unexpected_candidate_entries(
+    cand_dir: Path,
+    expected_candidate_files: set[str],
+    errors: list[str],
+) -> None:
+    """Reject symlinks and unlisted extra files inside candidate-evidence/."""
+    if cand_dir.is_symlink():
+        errors.append("symlink_candidate_evidence_dir")
+        return
+    if not cand_dir.is_dir():
+        return
+    for child in sorted(cand_dir.iterdir()):
+        if child.is_symlink():
+            errors.append(f"symlink_in_candidate_evidence:{child.name}")
+        elif child.name not in expected_candidate_files:
+            errors.append(f"unexpected_extra_file:candidate-evidence/{child.name}")
+
+
+def _collect_verified_bundle_inventory(workspace_dir: Path) -> tuple[dict[str, str], list[str]]:
+    """Hash all mandatory hosted/candidate files plus verified JUnit XMLs; report inventory errors."""
+    errors: list[str] = []
+    bundle_files: dict[str, str] = {}
+    resolved_ws = workspace_dir.resolve(strict=True)
+
+    for rel in MANDATORY_HOSTED_BUNDLE_FILES:
+        try:
+            resolved = _assert_safe_relative_path(resolved_ws, Path(rel))
+            bundle_files[rel] = compute_file_sha256(resolved)
+        except TrustBoundaryError as exc:
+            errors.append(f"missing_or_invalid:{rel}:{exc}")
+
+    cand_dir = resolved_ws / "candidate-evidence"
+    expected_candidate_files = _collect_candidate_manifest_files(
+        resolved_ws,
+        cand_dir / "candidate-qualification.json",
+        bundle_files,
+        errors,
+    )
+    _check_unexpected_candidate_entries(cand_dir, expected_candidate_files, errors)
+    return dict(sorted(bundle_files.items())), errors
+
+
+def build_hosted_release_manifest(
+    *,
+    workspace_dir: Path,
+    candidate_sha: str,
+    controller_sha: str,
+    repository: str,
+    qualifying_run_id: str,
+    target_environment: str,
+    candidate_qualification_digest: str,
+    hardening_tier: str,
+    all_gates_passed: bool,
+) -> dict[str, Any]:
+    """Build the hosted release-evidence manifest and digest over the exact verified inventory.
+
+    Because candidate gate outcomes currently originate from the candidate-controlled runner
+    and live GitHub Actions OIDC/artifact provenance is not yet established locally,
+    ``strict_approval_eligible`` remains ``False`` (non-qualifying) until an independent
+    external qualification gate is verified.
+    """
+    norm_candidate = validate_full_sha(candidate_sha, label="candidate_sha")
+    norm_controller = validate_full_sha(controller_sha, label="controller_sha")
+    norm_repo = validate_repository_slug(repository, label="repository")
+    norm_run_id = validate_run_id(qualifying_run_id, label="qualifying_run_id")
+    if hardening_tier not in VALID_HARDENING_TIERS:
+        raise TrustBoundaryError(f"Unsupported hardening_tier: {hardening_tier!r}")
+    if not isinstance(all_gates_passed, bool):
+        raise TrustBoundaryError("all_gates_passed must be a boolean")
+
+    bundle_files, inventory_errors = _collect_verified_bundle_inventory(workspace_dir)
+    bundle_complete = len(inventory_errors) == 0
+    effective_passed = all_gates_passed and bundle_complete
+
+    hosted_bundle_digest = "sha256:" + hashlib.sha256(
+        json.dumps(bundle_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    if not effective_passed:
+        evidence_class = "failed_diagnostic_evidence"
+    elif hardening_tier == "none":
+        evidence_class = "soft_rehearsal_non_qualifying"
+    else:
+        evidence_class = "hosted_verification_pending_external_gate"
+
+    return {
+        "evidence_version": CURRENT_MANIFEST_VERSION,
+        "evidence_class": evidence_class,
+        "candidate_sha": norm_candidate,
+        "controller_sha": norm_controller,
+        "repository": norm_repo,
+        "qualifying_run_id": norm_run_id,
+        "target_environment": target_environment.strip(),
+        "candidate_qualification_digest": candidate_qualification_digest.strip().lower(),
+        "hosted_bundle_digest": hosted_bundle_digest,
+        "hosted_bundle_files": bundle_files,
+        "bundle_complete": bundle_complete,
+        "inventory_errors": inventory_errors,
+        "hardening_tier": hardening_tier,
+        "all_gates_passed": effective_passed,
+        "strict_approval_eligible": False,
+        "candidate_gate_provenance": "candidate_runner_untrusted_pending_independent_gate",
+        "hosted_provenance_status": "non_qualifying_pending_independent_qualification_and_live_github_provenance",
+    }
+
+
+def _parse_gate_outcome_args(items: Sequence[str]) -> dict[str, str]:
+    """Parse ``gate=outcome`` CLI arguments, rejecting malformed or duplicate gate entries."""
+    outcomes: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise TrustBoundaryError(f"Invalid --gate-outcome value: {item!r}")
+        raw_key, raw_val = item.split("=", 1)
+        key = raw_key.strip()
+        val = raw_val.strip()
+        if not key or not val:
+            raise TrustBoundaryError(f"Empty gate name or outcome in --gate-outcome: {item!r}")
+        if key in outcomes:
+            raise TrustBoundaryError(f"Duplicate --gate-outcome key: {key!r}")
+        outcomes[key] = val
+    return outcomes
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for release-controller guard subcommands."""
     parser = argparse.ArgumentParser(description="Release-controller trust-boundary validation helper.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ref = sub.add_parser("validate-ref")
     p_ref.add_argument("--ref", required=True)
-    p_ref.add_argument("--allowed", action="append", default=["refs/heads/main"])
+    p_ref.add_argument("--allowed", action="append", default=None)
 
     p_sha = sub.add_parser("validate-sha")
     p_sha.add_argument("--sha", required=True)
@@ -331,7 +744,14 @@ def _cli() -> int:
     p_target.add_argument("--caller-url", default="")
     p_target.add_argument("--require-https", action="store_true")
 
+    p_rec = sub.add_parser("validate-recovery-inputs")
+    p_rec.add_argument("--timeout", required=True)
+    p_rec.add_argument("--base-url-label", required=True)
+    p_rec.add_argument("--base-url", default="")
+    p_rec.add_argument("--scratch-rehearsal", default="false")
+
     p_build = sub.add_parser("build-manifest")
+    p_build.add_argument("--root", default=None)
     p_build.add_argument("--output", required=True)
     p_build.add_argument("--evidence-dir", required=True)
     p_build.add_argument("--candidate-sha", required=True)
@@ -344,6 +764,7 @@ def _cli() -> int:
     p_build.add_argument("--file", dest="files", action="append", default=[])
 
     p_verify = sub.add_parser("verify-manifest")
+    p_verify.add_argument("--root", default=None)
     p_verify.add_argument("--manifest", required=True)
     p_verify.add_argument("--evidence-dir", required=True)
     p_verify.add_argument("--expected-candidate-sha", required=True)
@@ -352,53 +773,142 @@ def _cli() -> int:
     p_verify.add_argument("--expected-run-id", required=True)
     p_verify.add_argument("--expected-digest", required=True)
     p_verify.add_argument("--expected-hardening-tier", required=True)
+    p_verify.add_argument("--allow-failed-gates", action="store_true")
 
+    p_bundle = sub.add_parser("build-hosted-bundle")
+    p_bundle.add_argument("--root", default=None)
+    p_bundle.add_argument("--output", required=True)
+    p_bundle.add_argument("--candidate-sha", required=True)
+    p_bundle.add_argument("--controller-sha", required=True)
+    p_bundle.add_argument("--repository", required=True)
+    p_bundle.add_argument("--run-id", required=True)
+    p_bundle.add_argument("--target-environment", required=True)
+    p_bundle.add_argument("--candidate-qualification-digest", default="")
+    p_bundle.add_argument("--hardening-tier", required=True)
+    p_bundle.add_argument("--all-gates-passed", required=True)
+
+    return parser
+
+
+def _resolve_root(raw_root: str | None) -> Path:
+    """Resolve the CLI root directory, defaulting to the current working directory."""
+    return Path(raw_root).resolve(strict=True) if raw_root else Path.cwd().resolve(strict=True)
+
+
+def _cmd_build_manifest(args: argparse.Namespace) -> None:
+    """Handle the ``build-manifest`` CLI subcommand."""
+    root = _resolve_root(args.root)
+    evidence_dir = validate_path_within_root(args.evidence_dir, root=root, expect_dir=True, label="evidence_dir")
+    out_path = validate_path_within_root(args.output, root=root, allow_missing=True, label="output")
+    outcomes = _parse_gate_outcome_args(args.gate_outcome)
+    strict_rc_gate = parse_strict_bool(args.strict_rc_gate, label="--strict-rc-gate")
+    manifest = build_qualification_manifest(
+        candidate_sha=args.candidate_sha,
+        controller_sha=args.controller_sha,
+        repository=args.repository,
+        qualifying_run_id=args.run_id,
+        hardening_tier=args.hardening_tier,
+        strict_rc_gate=strict_rc_gate,
+        gate_outcomes=outcomes,
+        evidence_dir=evidence_dir,
+        evidence_files=args.files,
+    )
+    try:
+        out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise TrustBoundaryError("Failed to write qualification manifest") from exc
+    print(manifest["manifest_digest"])
+
+
+def _cmd_verify_manifest(args: argparse.Namespace) -> None:
+    """Handle the ``verify-manifest`` CLI subcommand."""
+    root = _resolve_root(args.root)
+    evidence_dir = validate_path_within_root(args.evidence_dir, root=root, expect_dir=True, label="evidence_dir")
+    manifest_path = validate_path_within_root(args.manifest, root=root, label="manifest")
+    verify_qualification_manifest(
+        manifest_path,
+        evidence_dir=evidence_dir,
+        expected_candidate_sha=args.expected_candidate_sha,
+        expected_controller_sha=args.expected_controller_sha,
+        expected_repository=args.expected_repository,
+        expected_run_id=args.expected_run_id,
+        expected_digest=args.expected_digest,
+        expected_hardening_tier=args.expected_hardening_tier,
+        require_passing_gates=not args.allow_failed_gates,
+    )
+
+
+def _cmd_build_hosted_bundle(args: argparse.Namespace) -> None:
+    """Handle the ``build-hosted-bundle`` CLI subcommand."""
+    root = _resolve_root(args.root)
+    out_path = validate_path_within_root(args.output, root=root, allow_missing=True, label="output")
+    all_gates_passed = parse_strict_bool(args.all_gates_passed, label="--all-gates-passed")
+    payload = build_hosted_release_manifest(
+        workspace_dir=root,
+        candidate_sha=args.candidate_sha,
+        controller_sha=args.controller_sha,
+        repository=args.repository,
+        qualifying_run_id=args.run_id,
+        target_environment=args.target_environment,
+        candidate_qualification_digest=args.candidate_qualification_digest,
+        hardening_tier=args.hardening_tier,
+        all_gates_passed=all_gates_passed,
+    )
+    try:
+        out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as exc:
+        raise TrustBoundaryError("Failed to write hosted release manifest") from exc
+    print(payload["hosted_bundle_digest"])
+
+
+def _cmd_validate_recovery_inputs(args: argparse.Namespace) -> None:
+    """Handle the ``validate-recovery-inputs`` CLI subcommand."""
+    timeout = validate_timeout_seconds(args.timeout)
+    label = validate_base_url_label(args.base_url_label)
+    scratch = parse_strict_bool(args.scratch_rehearsal, label="--scratch-rehearsal")
+    base_url = args.base_url.strip()
+    if scratch and not base_url:
+        raise TrustBoundaryError("base_url is required when scratch_rehearsal=true")
+    canonical_url = ""
+    if base_url:
+        normalized = normalize_canonical_origin(base_url, require_https=True)
+        if normalized is None:
+            raise TrustBoundaryError("hosted readiness base URL must be a valid https:// origin")
+        canonical_url = normalized
+    print(json.dumps({"timeout": timeout, "base_url_label": label, "base_url": canonical_url}))
+
+
+def _dispatch_cli(args: argparse.Namespace) -> None:
+    """Dispatch parsed CLI arguments to the corresponding subcommand handler."""
+    if args.command == "validate-ref":
+        allowed = tuple(dict.fromkeys(args.allowed)) if args.allowed is not None else ("refs/heads/main",)
+        validate_approved_ref(args.ref, allowed_refs=allowed)
+    elif args.command == "validate-sha":
+        print(validate_full_sha(args.sha, label=args.label))
+    elif args.command == "match-target":
+        print(
+            verify_protected_target_url(
+                args.secret_url,
+                args.caller_url or None,
+                require_https=args.require_https,
+            )
+        )
+    elif args.command == "validate-recovery-inputs":
+        _cmd_validate_recovery_inputs(args)
+    elif args.command == "build-manifest":
+        _cmd_build_manifest(args)
+    elif args.command == "verify-manifest":
+        _cmd_verify_manifest(args)
+    elif args.command == "build-hosted-bundle":
+        _cmd_build_hosted_bundle(args)
+
+
+def _cli() -> int:
+    """CLI entrypoint for workflow controller steps."""
+    parser = _build_cli_parser()
     args = parser.parse_args()
     try:
-        if args.command == "validate-ref":
-            validate_approved_ref(args.ref, allowed_refs=tuple(dict.fromkeys(args.allowed)))
-        elif args.command == "validate-sha":
-            print(validate_full_sha(args.sha, label=args.label))
-        elif args.command == "match-target":
-            print(
-                verify_protected_target_url(
-                    args.secret_url,
-                    args.caller_url or None,
-                    require_https=args.require_https,
-                )
-            )
-        elif args.command == "build-manifest":
-            outcomes: dict[str, str] = {}
-            for item in args.gate_outcome:
-                if "=" not in item:
-                    raise TrustBoundaryError(f"Invalid --gate-outcome value: {item!r}")
-                key, val = item.split("=", 1)
-                outcomes[key.strip()] = val.strip()
-            manifest = build_qualification_manifest(
-                candidate_sha=args.candidate_sha,
-                controller_sha=args.controller_sha,
-                repository=args.repository,
-                qualifying_run_id=args.run_id,
-                hardening_tier=args.hardening_tier,
-                strict_rc_gate=args.strict_rc_gate.strip().lower() == "true",
-                gate_outcomes=outcomes,
-                evidence_dir=Path(args.evidence_dir),
-                evidence_files=args.files,
-            )
-            out_path = Path(args.output)
-            out_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            print(manifest["manifest_digest"])
-        elif args.command == "verify-manifest":
-            verify_qualification_manifest(
-                Path(args.manifest),
-                evidence_dir=Path(args.evidence_dir),
-                expected_candidate_sha=args.expected_candidate_sha,
-                expected_controller_sha=args.expected_controller_sha,
-                expected_repository=args.expected_repository,
-                expected_run_id=args.expected_run_id,
-                expected_digest=args.expected_digest,
-                expected_hardening_tier=args.expected_hardening_tier,
-            )
+        _dispatch_cli(args)
     except TrustBoundaryError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

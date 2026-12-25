@@ -99,8 +99,9 @@ jobs:
           HOSTED_READINESS_REQUIRE_PERSISTENCE: ${{ inputs.require_persistence }}
         run: |
           if [ -z "$HOSTED_READINESS_BASE_URL" ]; then
-            echo "Hosted readiness check skipped - no base URL configured."
-            exit 0
+            echo "Error: trusted hosted readiness requires secrets.HOSTED_READINESS_BASE_URL to be configured." >&2
+            echo "Use the base_url dispatch input for an explicit unprivileged scratch smoke check." >&2
+            exit 1
           fi
           mask_value="${HOSTED_READINESS_BASE_URL//%/%25}"
           mask_value="${mask_value//$'\r'/%0D}"

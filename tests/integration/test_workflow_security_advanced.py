@@ -227,26 +227,57 @@ class TestWorkflowSecretHandling:
             or `printf`. The assertion message includes the secret name, workflow path, and line
             number.
         """
+    @staticmethod
+    def _is_standalone_mask_command(line: str) -> bool:
+        """Return True only when a shell line is solely a GitHub Actions ::add-mask:: registration."""
+        stripped = line.strip()
+        if "::add-mask::" not in stripped:
+            return False
+        if any(sep in stripped for sep in (";", "&&", "||", "|", "`", "$(")):
+            return False
+        return bool(
+            re.fullmatch(
+                r"""(?:echo\s+(?:-[neE]+\s+)?|printf\s+['"]::add-mask::%s\\n['"]\s+)[^\n]+""",
+                stripped,
+                re.IGNORECASE,
+            )
+        )
+
+    @classmethod
+    def _line_logs_secret(cls, line: str, secret_ref: str) -> bool:
+        """Return True if a line logs the secret value outside a standalone ::add-mask:: command."""
+        if secret_ref not in line or cls._is_standalone_mask_command(line):
+            return False
+        secret_value_expr = (
+            r"(?:\$\{?" + re.escape(secret_ref) + r"\b|\$\{\{\s*secrets\." + re.escape(secret_ref) + r"\s*\}\})"
+        )
+        return bool(re.search(r"(echo|print|printf)\s+.*" + secret_value_expr, line, re.IGNORECASE))
+
+    @classmethod
+    def test_secrets_not_logged(cls, all_workflows):
+        """
+        Verify workflow files do not log secret values via echo, print, or printf.
+
+        Only standalone ``::add-mask::`` registration lines are exempted; chained same-line
+        secret output (for example ``echo "::add-mask::$TOKEN"; echo "$TOKEN"``) is flagged.
+        """
         for workflow in all_workflows:
             raw_content = workflow["raw"]
-
-            # Find all references to secrets
             secret_refs = re.findall(r"secrets\.([A-Za-z0-9_\-]+)", raw_content)
 
             for secret_ref in secret_refs:
-                lines = raw_content.split("\n")
-                # Detect actual interpolation of the secret value ($SECRET, ${SECRET}, ${{ secrets.SECRET }}),
-                # ignoring GitHub Actions ::add-mask:: directives and static error strings naming the variable.
-                secret_value_expr = (
-                    r"(?:\$\{?" + re.escape(secret_ref) + r"\b|\$\{\{\s*secrets\." + re.escape(secret_ref) + r"\s*\}\})"
-                )
-                for line_no, line in enumerate(lines, 1):
-                    if secret_ref in line and "::add-mask::" not in line:
-                        assert not re.search(
-                            r"(echo|print|printf)\s+.*" + secret_value_expr,
-                            line,
-                            re.IGNORECASE,
-                        ), f"Secret {secret_ref} may be logged in {workflow['path']} line {line_no}"
+                for line_no, line in enumerate(raw_content.split("\n"), 1):
+                    assert not cls._line_logs_secret(
+                        line, secret_ref
+                    ), f"Secret {secret_ref} may be logged in {workflow['path']} line {line_no}"
+
+    @classmethod
+    def test_same_line_mask_and_secret_echo_is_flagged(cls):
+        """Negative control: a line combining ::add-mask:: with secret output must be flagged."""
+        assert not cls._line_logs_secret('echo "::add-mask::$API_TOKEN"', "API_TOKEN")
+        assert not cls._line_logs_secret("printf '::add-mask::%s\\n' \"$API_TOKEN\"", "API_TOKEN")
+        assert cls._line_logs_secret('echo "::add-mask::$API_TOKEN"; echo "$API_TOKEN"', "API_TOKEN")
+        assert cls._line_logs_secret('echo "::add-mask::$API_TOKEN" && echo "${API_TOKEN}"', "API_TOKEN")
 
     @staticmethod
     def test_secrets_not_in_artifact_uploads(all_workflows):

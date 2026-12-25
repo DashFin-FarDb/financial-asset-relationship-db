@@ -142,12 +142,9 @@ def test_release_evidence_separates_candidate_qualification_from_privileged_db_a
     hosted_job = jobs["hosted-verify"]
     assert "environment" in hosted_job
     hosted_dump = yaml.safe_dump(hosted_job)
-    assert "candidate_sha" not in next(
-        str(s.get("with", {}).get("ref", ""))
-        for s in hosted_job["steps"]
-        if str(s.get("uses", "")).startswith("actions/checkout@")
-    )
-    assert "needs.validate-controller.outputs.controller_sha" in hosted_dump
+    checkout_steps = [s for s in hosted_job["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkout_steps) == 1
+    assert checkout_steps[0].get("with", {}).get("ref") == "${{ needs.validate-controller.outputs.controller_sha }}"
     assert "pip install -r requirements.txt" not in hosted_dump
     assert "--only-binary" in hosted_dump
     assert "verify-manifest" in hosted_dump

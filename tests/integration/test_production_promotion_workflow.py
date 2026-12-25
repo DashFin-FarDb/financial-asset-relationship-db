@@ -1,5 +1,6 @@
 """Contract tests for the production-promotion.yml GitHub Actions workflow (H-P1-02)."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,16 @@ def test_production_promotion_is_manual_dispatch_only(production_promotion_workf
     assert "tags" in inputs
 
 
+SECRET_REF_RE = re.compile(r"secrets\s*(?:\.|\[)")
+
+
+def _require_single_checkout(steps: list[dict], *, job_name: str) -> dict:
+    """Return the sole actions/checkout@ step in a job, failing with a clear diagnostic otherwise."""
+    matches = [step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert len(matches) == 1, f"Expected exactly 1 actions/checkout@ step in {job_name}, found {len(matches)}"
+    return matches[0]
+
+
 def test_production_promotion_requires_main_before_environment(
     production_promotion_workflow: dict,
 ) -> None:
@@ -62,12 +73,10 @@ def test_production_promotion_requires_main_before_environment(
     assert "require-main" in jobs
     require_main = jobs["require-main"]
     assert "environment" not in require_main
-    assert "secrets." not in yaml.safe_dump(require_main)
+    assert SECRET_REF_RE.search(yaml.safe_dump(require_main)) is None
     # Minimal read-only permission is used solely to verify evidence_file on the pinned main checkout.
     assert require_main["permissions"] == {"contents": "read"}
-    checkout_step = next(
-        step for step in require_main["steps"] if str(step.get("uses", "")).startswith("actions/checkout@")
-    )
+    checkout_step = _require_single_checkout(require_main["steps"], job_name="require-main")
     assert checkout_step.get("with", {}).get("ref") == "${{ github.sha }}"
     needs = jobs["promotion-gate"]["needs"]
     if isinstance(needs, list):
@@ -145,18 +154,29 @@ def test_production_promotion_unsets_empty_untrusted_roles_env(
 def test_production_promotion_limits_external_script_steps(
     production_promotion_workflow: dict,
 ) -> None:
-    """Branch coherence: only the three pinned controller verification scripts may be invoked."""
+    """Branch coherence: every script reference in promotion-gate must be in the exact 3-script allowlist."""
     promo_steps = production_promotion_workflow["jobs"]["promotion-gate"]["steps"]
-    checkout_step = next(step for step in promo_steps if str(step.get("uses", "")).startswith("actions/checkout@"))
+    checkout_step = _require_single_checkout(promo_steps, job_name="promotion-gate")
     assert checkout_step.get("with", {}).get("ref") == "${{ needs.require-main.outputs.promotion_controller_sha }}"
     external_steps = [step for step in promo_steps if _step_references_external_path(step)]
-    # Exactly three trusted controller scripts: verify_staging_promotion, check_database_authorization, check_hosted_readiness.
     assert len(external_steps) == 3
-    joined = "\n".join(str(step.get("run") or "") + str(step.get("uses") or "") for step in external_steps)
-    assert "scripts/verify_staging_promotion.py" in joined
-    assert "scripts/check_database_authorization.py" in joined
-    assert "scripts/check_hosted_readiness.py" in joined
-    assert ".github/" not in joined
+
+    expected_scripts = {
+        "scripts/verify_staging_promotion.py",
+        "scripts/check_database_authorization.py",
+        "scripts/check_hosted_readiness.py",
+    }
+    found_scripts: set[str] = set()
+    for step in external_steps:
+        run_cmd = str(step.get("run") or "")
+        uses_ref = str(step.get("uses") or "")
+        assert ".github/" not in run_cmd and ".github/" not in uses_ref
+        step_scripts = re.findall(r"scripts/[A-Za-z0-9_./-]+\.py", run_cmd)
+        assert step_scripts, f"External step {step.get('name')!r} has no recognizable scripts/*.py path"
+        for script_path in step_scripts:
+            assert script_path in expected_scripts, f"Unapproved script invoked in promotion-gate: {script_path}"
+            found_scripts.add(script_path)
+    assert found_scripts == expected_scripts
 
 
 def test_production_promotion_uploads_production_artifacts(

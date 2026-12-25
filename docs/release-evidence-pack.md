@@ -399,76 +399,122 @@ executable artifacts never execute with Environment or repository secrets.
 
 - **`.github/workflows/release-evidence-verify.yml`**: splits verification into three independent jobs:
   1. `validate-controller` (secret-free preflight): requires dispatch from `refs/heads/main`, a full 40-character hex
-     `release_sha`, and ancestry against the pinned controller commit (`github.sha`), pinning `controller_sha` even if
-     `main` advances after dispatch.
+     `release_sha`, and ancestry against the pinned controller commit (`github.sha`), pinning `controller_sha` and
+     `effective_strict` even if `main` advances after dispatch.
   2. `qualify-candidate` (secret-free runner): checks out `candidate_sha`, installs candidate Python/Node dependencies,
      runs candidate unit/integration/hardening-tier tests with zero secrets, and emits pure data artifacts plus a
-     SHA-256 `candidate-qualification.json` manifest and `qualification_digest`.
-  3. `hosted-verify` (privileged runner): checks out ONLY the pinned `controller_sha`, installs only the minimal
-     binary-only `psycopg2-binary` driver, verifies `candidate-qualification.json` and every file digest as untrusted
-     data via `scripts/release_controller_guard.py`, and runs `scripts/check_hosted_readiness.py` and
-     `scripts/check_database_authorization.py` strictly against protected Environment secrets.
+     preliminary `candidate-qualification.json` manifest (`strict_approval_eligible: false` always) and its canonical
+     `qualification_digest`.
+  3. `hosted-verify` (privileged runner): starts only when `!cancelled()` and `validate-controller` succeeded; checks
+     out ONLY the pinned `controller_sha`, installs only the minimal binary-only `psycopg2-binary` driver, verifies
+     `candidate-qualification.json` and every file digest as untrusted data via `scripts/release_controller_guard.py`,
+     and gates `Check Hosted Readiness` (requiring HTTPS and recording rejected target origins as `status: "failed"`)
+     and `Check Database Authorization` strictly on `steps.verify_candidate_manifest.outcome == 'success'`. After
+     `Assert All Gates Passed`, `build-hosted-bundle` computes `hosted_bundle_digest` over the exact verified evidence
+     inventory (including all verified `candidate-evidence/results-*.xml` files) and fails closed on missing, extra, or
+     symlinked files.
 - **`.github/workflows/post-recovery-readiness.yml`**: requires `refs/heads/main` and an exact-SHA controller checkout
   for **both** `staging` and `production`, forbids caller-supplied `base_url` from overriding protected Environment
-  secrets, and routes scratch rehearsals to an independent secret-free `scratch-recovery-rehearsal` job that emits a
-  non-qualifying `<context>-scratch-rehearsal` artifact.
+  secrets, derives `qualifying_hosted_evidence` strictly from both `readiness` and `assert_persistence` succeeding
+  (failed runs emit `hosted_recovery_failed_diagnostic` with `qualifying_hosted_evidence: false`), and routes scratch
+  rehearsals to an independent secret-free `scratch-recovery-rehearsal` job that emits a non-qualifying
+  `<context>-scratch-rehearsal` artifact.
 - **`.github/workflows/hosted-readiness.yml`**: separates unprivileged arbitrary-target smoke checks
   (`smoke-unprivileged`, zero secrets) from trusted hosted verification (`validate-trusted-controller` ->
-  `hosted-readiness`, requiring `refs/heads/main`, exact-SHA controller checkout, and step-scoped secret access).
+  `hosted-readiness`, requiring `refs/heads/main`, exact-SHA controller checkout, step-scoped secret access, and
+  failing closed when `secrets.HOSTED_READINESS_BASE_URL` is unset).
 - **`.github/workflows/relationship-assertion-staging-proof.yml`**: gates `staging-manual-gate` behind a secret-free
-  `validate-controller` job requiring `refs/heads/main` and exact-SHA `deployed_sha` lineage, and checks out the
-  immutable pinned `controller_sha` instead of floating `main` while preserving GRAC proof semantics.
+  `validate-controller` job requiring `refs/heads/main` and exact-SHA `deployed_sha` lineage, checks out the immutable
+  pinned `controller_sha` instead of floating `main`, authenticates `seed_run_id` provenance against the approved
+  workflow path/conclusion/branch/controller-SHA lineage before downloading artifacts, and requires non-empty string
+  revision evidence while preserving GRAC proof semantics.
 - **`.github/workflows/staging-promotion.yml` & `.github/workflows/production-promotion.yml`**: enforce the full
   producer-to-consumer contract on both promotion consumers. Dispatch inputs (`candidate_sha`,
-  `qualifying_controller_sha`, `evidence_record_sha`, `artifact_digest`, `evidence_run_id`) are treated as assertions
-  to verify, not proof of approval. Preflight (`validate-candidate` / `require-main`) distinguishes the qualifying
-  controller (`qualifying_controller_sha`) from the subsequent promotion controller (`GITHUB_SHA`), verifies ancestry
-  of all three SHAs against `HEAD` and `candidate_sha` against `evidence_record_sha`, and verifies the exact
+  `qualifying_controller_sha`, `evidence_record_sha`, `hosted_bundle_digest`, `evidence_run_id`) are treated as
+  assertions to verify, not proof of approval. Preflight (`validate-candidate` / `require-main`) distinguishes the
+  qualifying controller (`qualifying_controller_sha`) from the subsequent promotion controller (`GITHUB_SHA`), verifies
+  ancestry of all three SHAs against `HEAD` and `candidate_sha` against `evidence_record_sha`, and verifies the exact
   `evidence_file` bytes at its pinned Git revision (`git show "${EVIDENCE_RECORD_SHA}:${EVIDENCE_FILE}"`) without
-  requiring a self-referential SHA inside the file. Privileged `promotion-gate` passes all seven controller
-  expectations (`--expected-commit`, `--expected-controller-sha`, `--expected-artifact-digest`, `--expected-environment`,
-  `--expected-base-url`, `--expected-repository`, `--expected-run-id`) with `--require-target-identity` to
-  `scripts/verify_staging_promotion.py`. Live GitHub artifact provenance and authenticated Environment approvals
-  remain separately verified hosted gates (release posture remains on HOLD until verified live).
+  requiring a self-referential SHA inside the file. Privileged `promotion-gate` passes all seven mandatory controller
+  expectations (`--expected-commit`, `--expected-controller-sha`, `--expected-hosted-bundle-digest`,
+  `--expected-environment`, `--expected-base-url`, `--expected-repository`, `--expected-run-id`) plus
+  `--expected-evidence-record-sha` (rejecting conflicting declared markers without requiring self-referential embedding)
+  with `--require-target-identity` to `scripts/verify_staging_promotion.py`.
 
-### Required evidence identities and format
+### Required evidence records, digests, and provenance
 
-Qualifying release-evidence manifests (`candidate-qualification.json`, `release-evidence-manifest.json`, and promotion
-evidence packets verified by `scripts/verify_staging_promotion.py`) bind and independently validate:
+The trust boundary separates three distinct evidence records; their digests are **not interchangeable**:
 
-- `evidence_version` / `manifest_version` (supported versions only; unknown versions fail closed)
-- `target_commit_sha` / `candidate_sha` (full 40-character hexadecimal Git commit SHA)
-- `controller_commit_sha` / `controller_sha` (pinned 40-character controller SHA)
-- `evidence_record_sha` (40-character SHA of the committed evidence record when verified)
-- `repository` (`owner/repo` slug)
-- `target_environment` (`staging`, `production`, `release-evidence`, or `staging-manual-gate`)
-- `target_base_url` (canonical `scheme://host[:port]` origin; never overridable by caller input)
-- `qualifying_run_id` / `qualifying_run_url` (positive numeric Actions run ID, distinct from the promotion run)
-- `candidate_qualification_digest` (`sha256:<64-hex>` over the secret-free candidate qualification manifest) vs.
-  `hosted_bundle_digest` / `artifact_digest` (`sha256:<64-hex>` over the full hosted evidence bundle emitted **after**
-  `Assert All Gates Passed` succeeds — these are distinct assurances)
-- `all_gates_passed: true` and `strict_approval_eligible: true` (emitted strictly **after** `Assert All Gates Passed`;
-  failed or `hardening_tier=none` runs emit `false` and are rejected by promotion consumers)
+1. **Candidate qualification manifest (`candidate-qualification.json`)** — emitted by `qualify-candidate` (secret-free
+   candidate runner; preliminary untrusted data only):
+   - **Mandatory fields:** `manifest_version`, `evidence_class` (`preliminary_candidate_qualification` or
+     `failed_candidate_diagnostic`), `candidate_provenance` (`candidate_runner_preliminary_untrusted`),
+     `candidate_sha`, `controller_sha`, `repository`, `qualifying_run_id`, `hardening_tier`, `strict_rc_gate`,
+     `effective_strict`, `candidate_gates_passed`, `strict_approval_eligible` (always `false`), `gate_outcomes` (all
+     mandatory candidate gates `persistence`, `restart`, `recovery`, `api`, `security`, plus `docs` and
+     `hardening_tier`), `file_digests`, and `manifest_digest`.
+   - **Digest algorithm (`candidate_qualification_digest` / `manifest_digest`):** `sha256:<64-hex>` computed over
+     canonicalized manifest JSON (`sort_keys=True, separators=(",", ":")`) **excluding** the `manifest_digest` key
+     itself (not raw file bytes).
+   - **File coverage (`file_digests`):** `docs-readiness.json`, `hardening-tier-output.json`, and all emitted
+     `results-*.xml` JUnit files.
+
+2. **Hosted release-evidence manifest (`release-evidence-manifest.json`)** — emitted by `hosted-verify` (privileged
+   controller runner) **after** `Assert All Gates Passed`:
+   - **Mandatory fields:** `evidence_version`, `evidence_class` (`hosted_verification_pending_external_gate`,
+     `failed_diagnostic_evidence`, or `soft_rehearsal_non_qualifying`), `candidate_sha`, `controller_sha`,
+     `repository`, `qualifying_run_id`, `target_environment`, `candidate_qualification_digest`,
+     `hosted_bundle_digest`, `hosted_bundle_files`, `bundle_complete`, `inventory_errors`, `hardening_tier`,
+     `all_gates_passed`, `strict_approval_eligible`, `candidate_gate_provenance`, and `hosted_provenance_status`.
+   - **Digest algorithm (`hosted_bundle_digest`):** `sha256:<64-hex>` computed over the canonicalized
+     `hosted_bundle_files` JSON map (`sort_keys=True, separators=(",", ":")`), where each entry maps a relative path to
+     its file-content SHA-256 digest.
+   - **File coverage (`hosted_bundle_files`):** `readiness-output.json`, `db-authz-output.json`,
+     `candidate-evidence/candidate-qualification.json`, `candidate-evidence/docs-readiness.json`,
+     `candidate-evidence/hardening-tier-output.json`, and every verified `candidate-evidence/results-*.xml` file in
+     sorted order. Missing, extra, or symlinked files set `bundle_complete: false` and `all_gates_passed: false`.
+   - **Eligibility semantics:** Because `qualify-candidate` shares a writable runner with candidate code and live
+     GitHub Actions OIDC/artifact provenance is not yet verified locally, `release-evidence-verify.yml` marks
+     `strict_approval_eligible: false` (`hosted_provenance_status: non_qualifying_pending_independent_qualification_and_live_github_provenance`)
+     until an independent external qualification gate is established.
+
+3. **Promotion evidence record (committed Markdown RC packet)** — verified by `staging-promotion.yml` and
+   `production-promotion.yml` via `scripts/verify_staging_promotion.py --require-target-identity`:
+   - **Mandatory markers:** `evidence_version` (supported version), `target_commit_sha`, `controller_commit_sha`,
+     `hosted_bundle_digest` (enter the verified `hosted_bundle_digest` from `release-evidence-manifest.json`, **not**
+     `candidate_qualification_digest` and **not** a legacy `artifact_digest` alias), `target_environment`,
+     `target_base_url` (canonical HTTPS origin matching the protected Environment secret), `qualifying_run_url`,
+     `strict_approval_eligible: true`, `all_gates_passed: true`, and persistence proof JSON containing `commit_sha`,
+     `controller_sha`, `hosted_bundle_digest`, `environment`, and `base_url`.
+   - **Git revision binding (`evidence_record_sha`):** Enforced by pinned Git byte comparison
+     (`git show "${EVIDENCE_RECORD_SHA}:${EVIDENCE_FILE}"`) rather than requiring a self-referential
+     `evidence_record_sha` field inside the Markdown packet; if an `evidence_record_sha` marker is declared inside the
+     packet and conflicts with the dispatched `evidence_record_sha`, verification fails closed.
 
 > **Hosted provenance boundary:** Local hash and marker validation verifies evidence-record consistency against
-> controller expectations only. Actual GitHub Actions artifact/run OIDC provenance, GitHub Environment branch
-> restrictions, and authenticated reviewer approvals remain separately verified hosted release gates (release posture
-> remains on **HOLD** until qualified live).
+> controller expectations only. Independent external candidate qualification, actual GitHub Actions artifact/run OIDC
+> provenance, GitHub Environment branch restrictions, and authenticated reviewer approvals remain separately verified
+> hosted release gates (release posture remains on **HOLD** until qualified live).
 
 ### Fail-closed conditions
 
 Verification and promotion fail closed whenever any of the following occurs:
 
 - Dispatch ref is not `refs/heads/main`, or a branch, tag, abbreviated SHA, or non-ancestor commit is supplied.
-- Any identity field (`candidate_sha`, `controller_sha`, `evidence_record_sha`, `repository`, `environment`, `origin`,
-  `qualifying_run_id`, `artifact_digest`) is missing, duplicated, malformed, contradictory, or mismatched.
-- A symlink, path traversal, duplicate JSON key, or unsupported evidence version is detected.
-- Caller-supplied `base_url` differs from the protected Environment `HOSTED_READINESS_BASE_URL` secret.
-- Candidate evidence reports `PASS` while hosted readiness, database authorization (including any missing DB boundary),
-  or mandatory cumulative P0–P3 gates fail, skip, or are missing.
-- `hardening_tier=none` (soft rehearsal) or `scratch_rehearsal=true` is used: these runs emit
-  `strict_approval_eligible: false` / `qualifying_hosted_evidence: false` and cannot satisfy strict release or hosted
-  recovery approval gates.
+- Any required identity field (`candidate_sha`, `controller_sha`, `repository`, `target_environment`, `target_base_url`,
+  `qualifying_run_id`, `hosted_bundle_digest`, `evidence_version`) is missing, duplicated, malformed, contradictory,
+  aliased via legacy `artifact_digest`, or mismatched; or a declared `evidence_record_sha` conflicts with the pinned
+  Git commit SHA.
+- A symlink, path traversal, duplicate JSON key (including in eligibility JSON blocks), extra/missing bundle file, or
+  unsupported evidence version is detected.
+- Caller-supplied `base_url` differs from the protected HTTPS Environment `HOSTED_READINESS_BASE_URL` secret (or the
+  protected secret is unset during a trusted `hosted-readiness.yml` or strict verification run).
+- In strict runs (`hardening_tier` in `P0..P3` or `strict_rc_gate=true`), candidate evidence reports `PASS` while
+  hosted readiness, database authorization (including any missing DB boundary), or mandatory cumulative P0–P3 gates
+  fail, skip, or are missing. (Soft rehearsals with `hardening_tier=none` intentionally permit skipped hosted/DB gates
+  for diagnostic rehearsal only, emit `strict_approval_eligible: false`, and cannot satisfy strict promotion gates.)
+- Scratch recovery rehearsals (`scratch_rehearsal=true` in `post-recovery-readiness.yml`) emit
+  `qualifying_hosted_evidence: false` and cannot satisfy hosted recovery qualification or promotion gates.
 
 ## Release Evidence Attachment Checklist
 

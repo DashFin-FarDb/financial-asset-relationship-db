@@ -363,39 +363,54 @@ class TestBranchCoherence:
             "post-recovery-readiness.yml",
             "relationship-assertion-staging-proof.yml",
         }
-        allowed_controller_scripts = (
-            "scripts/release_controller_guard.py",
-            "scripts/verify_staging_promotion.py",
-            "scripts/check_hosted_readiness.py",
-            "scripts/check_database_authorization.py",
-            "scripts/check_relationship_assertion_proof.py",
+        allowed_controller_scripts = frozenset(
+            {
+                "scripts/release_controller_guard.py",
+                "scripts/verify_staging_promotion.py",
+                "scripts/check_hosted_readiness.py",
+                "scripts/check_database_authorization.py",
+                "scripts/check_relationship_assertion_proof.py",
+            }
         )
 
         for wf_file in workflow_files:
             with open(wf_file, encoding="utf-8") as f:
                 workflow = yaml.safe_load(f)
 
-            # Count steps that reference external files
-            external_refs = 0
-            for job in workflow.get("jobs", {}).values():
-                for step in job.get("steps", []):
-                    run_cmd = step.get("run", "")
-                    if wf_file.name in controller_workflows:
-                        assert (
-                            ".github/" not in run_cmd
-                        ), f"{wf_file} controller step must not reference .github/ in run"
-                        if "scripts/" in run_cmd:
-                            assert any(
-                                script in run_cmd for script in allowed_controller_scripts
-                            ), f"{wf_file} references non-allowlisted script in run step"
-                            external_refs += 1
-                    elif ".github/" in run_cmd or "scripts/" in run_cmd:
-                        external_refs += 1
-
-            max_refs = 4 if wf_file.name in controller_workflows else 2
+            external_refs = self._count_workflow_external_refs(
+                wf_file, workflow, controller_workflows, allowed_controller_scripts
+            )
+            max_refs = 6 if wf_file.name in controller_workflows else 2
             assert (
                 external_refs <= max_refs
             ), f"{wf_file} has {external_refs} external file references (should be <={max_refs})"
+
+    @staticmethod
+    def _count_workflow_external_refs(
+        wf_file: Path,
+        workflow: dict,
+        controller_workflows: set[str],
+        allowed_controller_scripts: frozenset[str],
+    ) -> int:
+        """Count external script/action references and verify every controller script path against the allowlist."""
+        external_refs = 0
+        is_controller = wf_file.name in controller_workflows
+        for job in workflow.get("jobs", {}).values():
+            for step in job.get("steps", []):
+                run_cmd = step.get("run", "")
+                if is_controller:
+                    # Allow explicit workflow path provenance comparison (not execution) in staging proof.
+                    assert (
+                        "python .github/" not in run_cmd and "bash .github/" not in run_cmd
+                    ), f"{wf_file} controller step must not execute .github/ files"
+                    script_refs = re.findall(r"scripts/[A-Za-z0-9_./-]+\.py", run_cmd)
+                    if script_refs:
+                        disallowed = [ref for ref in script_refs if ref not in allowed_controller_scripts]
+                        assert not disallowed, f"{wf_file} references non-allowlisted scripts: {disallowed}"
+                        external_refs += 1
+                elif ".github/" in run_cmd or "scripts/" in run_cmd:
+                    external_refs += 1
+        return external_refs
 
 
 class TestBranchQuality:

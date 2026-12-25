@@ -354,7 +354,7 @@ jobs:
     needs:
       - validate-controller
       - qualify-candidate
-    if: always() && needs.validate-controller.result == 'success'
+    if: ${{ !cancelled() && needs.validate-controller.result == 'success' }}
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -418,6 +418,7 @@ jobs:
 
       - name: Check Hosted Readiness
         id: gate_hosted
+        if: ${{ steps.verify_candidate_manifest.outcome == 'success' }}
         continue-on-error: true
         env:
           HOSTED_READINESS_BASE_URL: ${{ secrets.HOSTED_READINESS_BASE_URL }}
@@ -435,9 +436,13 @@ jobs:
             exit 0
           fi
 
-          URL="$(python scripts/release_controller_guard.py match-target \
+          if ! URL="$(python scripts/release_controller_guard.py match-target \
             --secret-url "$HOSTED_READINESS_BASE_URL" \
-            --caller-url "$BASE_URL_INPUT")"
+            --caller-url "$BASE_URL_INPUT" \
+            --require-https)"; then
+            echo '{"status":"failed","reason":"target_origin_mismatch_or_insecure"}' > readiness-output.json
+            exit 1
+          fi
           echo "::add-mask::$URL"
 
           PERSISTENCE_FLAG=""
@@ -458,6 +463,7 @@ jobs:
 
       - name: Check Database Authorization
         id: gate_db_authz
+        if: ${{ steps.verify_candidate_manifest.outcome == 'success' }}
         continue-on-error: true
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -549,7 +555,7 @@ jobs:
         if: always()
         continue-on-error: true
         env:
-          STRICT_RC_GATE: ${{ inputs.strict_rc_gate }}
+          EFFECTIVE_STRICT: ${{ needs.validate-controller.outputs.effective_strict }}
           HARDENING_TIER: ${{ inputs.hardening_tier }}
           QUALIFY_JOB_RESULT: ${{ needs.qualify-candidate.result }}
           MANIFEST_VERIFY_OUTCOME: ${{ steps.verify_candidate_manifest.outcome }}
@@ -578,10 +584,8 @@ jobs:
           db_authz_status=$(jq -r '.status // "skipped"' db-authz-output.json 2>/dev/null || echo "skipped")
           hardening_tier_status=$(jq -r '.status // "skipped"' candidate-evidence/hardening-tier-output.json 2>/dev/null || echo "skipped")
 
-          EFFECTIVE_STRICT="$STRICT_RC_GATE"
           if [ "$HARDENING_TIER" != "none" ]; then
-            EFFECTIVE_STRICT="true"
-            echo "hardening_tier=$HARDENING_TIER forces strict RC gate."
+            echo "hardening_tier=$HARDENING_TIER forces strict RC gate (effective_strict=$EFFECTIVE_STRICT)."
           fi
 
           if [ "$gate_persistence_outcome" != "success" ] || \
@@ -639,6 +643,7 @@ jobs:
           fi
 
       - name: Write Release Evidence Manifest
+        id: write_manifest
         if: always()
         env:
           CANDIDATE_SHA: ${{ needs.validate-controller.outputs.candidate_sha }}
@@ -648,52 +653,20 @@ jobs:
           ASSERT_ALL_GATES_OUTCOME: ${{ steps.assert_all_gates.outcome }}
           TARGET_ENVIRONMENT: ${{ (contains(inputs.tags, '[manual-stop]') || contains(inputs.tags, '[star]')) && 'staging-manual-gate' || 'release-evidence' }}
         run: |
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          tier = os.environ.get("HARDENING_TIER", "P0")
-          all_gates_passed = os.environ.get("ASSERT_ALL_GATES_OUTCOME") == "success"
-          strict_approval_eligible = (tier != "none") and all_gates_passed
-
-          bundle_files = {}
-          for rel in (
-              "readiness-output.json",
-              "db-authz-output.json",
-              "candidate-evidence/candidate-qualification.json",
-              "candidate-evidence/docs-readiness.json",
-              "candidate-evidence/hardening-tier-output.json",
-          ):
-              p = Path(rel)
-              if p.is_file() and not p.is_symlink():
-                  bundle_files[rel] = "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()
-
-          hosted_bundle_digest = "sha256:" + hashlib.sha256(
-              json.dumps(bundle_files, sort_keys=True, separators=(",", ":")).encode("utf-8")
-          ).hexdigest()
-
-          payload = {
-              "evidence_version": "2",
-              "candidate_sha": os.environ["CANDIDATE_SHA"],
-              "controller_sha": os.environ["CONTROLLER_SHA"],
-              "repository": os.environ["GITHUB_REPOSITORY"],
-              "qualifying_run_id": os.environ["GITHUB_RUN_ID"],
-              "target_environment": os.environ["TARGET_ENVIRONMENT"],
-              "candidate_qualification_digest": os.environ.get("QUALIFICATION_DIGEST", ""),
-              "hosted_bundle_digest": hosted_bundle_digest,
-              "hosted_bundle_files": bundle_files,
-              "hardening_tier": tier,
-              "all_gates_passed": all_gates_passed,
-              "strict_approval_eligible": strict_approval_eligible,
-              "hosted_provenance_status": "local_hash_binding_only_live_github_provenance_pending",
-          }
-          Path("release-evidence-manifest.json").write_text(
-              json.dumps(payload, indent=2, sort_keys=True) + "\n",
-              encoding="utf-8",
-          )
-          PY
+          ALL_GATES_PASSED="false"
+          if [ "$ASSERT_ALL_GATES_OUTCOME" = "success" ]; then
+            ALL_GATES_PASSED="true"
+          fi
+          python scripts/release_controller_guard.py build-hosted-bundle \
+            --output release-evidence-manifest.json \
+            --candidate-sha "$CANDIDATE_SHA" \
+            --controller-sha "$CONTROLLER_SHA" \
+            --repository "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --target-environment "$TARGET_ENVIRONMENT" \
+            --candidate-qualification-digest "$QUALIFICATION_DIGEST" \
+            --hardening-tier "$HARDENING_TIER" \
+            --all-gates-passed "$ALL_GATES_PASSED"
 
       - name: Upload Artifacts
         if: always()
@@ -770,8 +743,15 @@ jobs:
           ]
 
           hardening_tier = os.environ.get("HARDENING_TIER", "P0")
-          all_gates_passed = os.environ.get("ASSERT_ALL_GATES_OUTCOME") == "success"
-          strict_eligible = (hardening_tier != "none") and all_gates_passed
+          manifest_data = {}
+          try:
+              with open("release-evidence-manifest.json", "r", encoding="utf-8") as mf:
+                  manifest_data = json.load(mf)
+          except Exception:
+              manifest_data = {}
+          all_gates_passed = bool(manifest_data.get("all_gates_passed", False))
+          strict_eligible = bool(manifest_data.get("strict_approval_eligible", False))
+          evidence_class = str(manifest_data.get("evidence_class", "failed_diagnostic_evidence"))
           summary_path = os.environ["GITHUB_STEP_SUMMARY"]
           with open(summary_path, "a", encoding="utf-8") as out:
               out.write("## Release Evidence Gate Summary\n")
@@ -783,6 +763,7 @@ jobs:
               out.write("## Trust-Boundary Identity\n")
               out.write(f"- Candidate SHA: `{os.environ.get('CANDIDATE_SHA', '')}`\n")
               out.write(f"- Controller SHA: `{os.environ.get('CONTROLLER_SHA', '')}`\n")
+              out.write(f"- Evidence class: `{evidence_class}`\n")
               out.write(f"- All mandatory gates passed: `{all_gates_passed}`\n")
               out.write(f"- Strict approval eligible: `{strict_eligible}`\n")
               out.write("\n")
@@ -810,7 +791,16 @@ jobs:
           PY
 
       - name: Enforce Gate Outcome
-        if: steps.assert_all_gates.outcome != 'success'
+        if: always()
+        env:
+          ASSERT_ALL_GATES_OUTCOME: ${{ steps.assert_all_gates.outcome }}
+          WRITE_MANIFEST_OUTCOME: ${{ steps.write_manifest.outcome }}
         run: |
-          echo "Mandatory release-evidence gates did not pass; failing hosted-verify job."
-          exit 1
+          if [ "$ASSERT_ALL_GATES_OUTCOME" != "success" ] || [ "$WRITE_MANIFEST_OUTCOME" != "success" ]; then
+            echo "Mandatory release-evidence gates did not pass; failing hosted-verify job."
+            exit 1
+          fi
+          if [ "$(jq -r '.bundle_complete // false' release-evidence-manifest.json 2>/dev/null || echo false)" != "true" ]; then
+            echo "Hosted evidence bundle inventory is incomplete or corrupted; failing hosted-verify job."
+            exit 1
+          fi

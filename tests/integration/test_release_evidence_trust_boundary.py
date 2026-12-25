@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +26,11 @@ pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+SECRET_REF_RE = re.compile(r"secrets\s*(?:\.|\[)")
 
 
 def _load_workflow(filename: str) -> dict[str, Any]:
+    """Load and parse a workflow YAML file, normalizing the PyYAML ``on`` key."""
     path = WORKFLOWS_DIR / filename
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert isinstance(data, dict)
@@ -35,6 +40,7 @@ def _load_workflow(filename: str) -> dict[str, Any]:
 
 
 def _step_run(workflow: dict[str, Any], job_name: str, step_name: str) -> str:
+    """Return the non-empty ``run`` script of a named step in a parsed workflow job."""
     steps = workflow["jobs"][job_name]["steps"]
     for step in steps:
         if step.get("name") == step_name:
@@ -44,7 +50,16 @@ def _step_run(workflow: dict[str, Any], job_name: str, step_name: str) -> str:
     raise AssertionError(f"Step {step_name!r} not found in job {job_name!r}")
 
 
+def _require_single_checkout(workflow: dict[str, Any], job_name: str) -> dict[str, Any]:
+    """Return the sole ``actions/checkout@`` step in ``job_name``."""
+    steps = workflow["jobs"][job_name]["steps"]
+    matches = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    assert len(matches) == 1, f"Expected 1 actions/checkout@ step in {job_name}, found {len(matches)}"
+    return matches[0]
+
+
 def _git(repo: Path, *args: str) -> str:
+    """Run a git command in ``repo`` with GPG signing disabled and return stripped stdout."""
     proc = subprocess.run(
         ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
         cwd=repo,
@@ -61,6 +76,7 @@ def _run_bash(
     cwd: Path,
     env: dict[str, str],
 ) -> subprocess.CompletedProcess[str]:
+    """Execute a bash step script with ``set -eo pipefail`` inside an isolated environment."""
     merged = {
         "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '/usr/bin:/bin')}",
         "HOME": str(cwd),
@@ -149,61 +165,62 @@ def _find_pg_bin() -> Path | None:
 
 
 def _free_port() -> int:
+    """Allocate an available localhost TCP port for disposable test services."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
 
 
 def test_parsed_workflows_enforce_controller_trust_boundaries() -> None:
-    """All four affected workflows enforce secret-free preflight and pinned controller checkouts."""
+    """All four affected workflows enforce secret-free preflight, gated probes, and pinned controller checkouts."""
     # 1. release-evidence-verify.yml
     rev = _load_workflow("release-evidence-verify.yml")
     assert set(rev["jobs"]) == {"validate-controller", "qualify-candidate", "hosted-verify"}
     for job_name in ("validate-controller", "qualify-candidate"):
         assert "environment" not in rev["jobs"][job_name]
-        assert "secrets." not in yaml.safe_dump(rev["jobs"][job_name])
-    hosted_checkout = next(
-        s for s in rev["jobs"]["hosted-verify"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
-    )
+        assert SECRET_REF_RE.search(yaml.safe_dump(rev["jobs"][job_name])) is None
+    hosted_job = rev["jobs"]["hosted-verify"]
+    assert "!cancelled()" in str(hosted_job.get("if", ""))
+    assert "always()" not in str(hosted_job.get("if", ""))
+    hosted_checkout = _require_single_checkout(rev, "hosted-verify")
     assert hosted_checkout["with"]["ref"] == "${{ needs.validate-controller.outputs.controller_sha }}"
-    assert "release-source" not in yaml.safe_dump(rev["jobs"]["hosted-verify"])
+    assert "release-source" not in yaml.safe_dump(hosted_job)
+    for gated_id in ("gate_hosted", "gate_db_authz"):
+        step = [s for s in hosted_job["steps"] if s.get("id") == gated_id]
+        assert len(step) == 1
+        assert "steps.verify_candidate_manifest.outcome == 'success'" in str(step[0].get("if", ""))
 
     # 2. post-recovery-readiness.yml
     prr = _load_workflow("post-recovery-readiness.yml")
     assert "if" not in prr["jobs"]["require-main"]
     assert "environment" not in prr["jobs"]["scratch-recovery-rehearsal"]
-    assert "secrets." not in yaml.safe_dump(prr["jobs"]["scratch-recovery-rehearsal"])
-    prr_checkout = next(
-        s for s in prr["jobs"]["recovery-readiness"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
-    )
+    assert SECRET_REF_RE.search(yaml.safe_dump(prr["jobs"]["scratch-recovery-rehearsal"])) is None
+    prr_checkout = _require_single_checkout(prr, "recovery-readiness")
     assert prr_checkout["with"]["ref"] == "${{ needs.require-main.outputs.controller_sha }}"
 
     # 3. hosted-readiness.yml
     hr = _load_workflow("hosted-readiness.yml")
     assert set(hr["jobs"]) == {"smoke-unprivileged", "validate-trusted-controller", "hosted-readiness"}
-    assert "secrets." not in yaml.safe_dump(hr["jobs"]["smoke-unprivileged"])
+    assert SECRET_REF_RE.search(yaml.safe_dump(hr["jobs"]["smoke-unprivileged"])) is None
     assert "env" not in hr["jobs"]["hosted-readiness"]
-    hr_checkout = next(
-        s for s in hr["jobs"]["hosted-readiness"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
-    )
+    hr_checkout = _require_single_checkout(hr, "hosted-readiness")
     assert hr_checkout["with"]["ref"] == "${{ needs.validate-trusted-controller.outputs.controller_sha }}"
 
     # 4. relationship-assertion-staging-proof.yml
     rasp = _load_workflow("relationship-assertion-staging-proof.yml")
     assert "validate-controller" in rasp["jobs"]
     assert "environment" not in rasp["jobs"]["validate-controller"]
-    assert "secrets." not in yaml.safe_dump(rasp["jobs"]["validate-controller"])
+    assert SECRET_REF_RE.search(yaml.safe_dump(rasp["jobs"]["validate-controller"])) is None
     assert rasp["jobs"]["staging-proof"]["needs"] == "validate-controller"
-    rasp_checkout = next(
-        s for s in rasp["jobs"]["staging-proof"]["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
-    )
+    rasp_checkout = _require_single_checkout(rasp, "staging-proof")
     assert rasp_checkout["with"]["ref"] == "${{ needs.validate-controller.outputs.controller_sha }}"
-    assert rasp_checkout["with"]["ref"] != "main"
-    # Preserves GRAC proof semantics
     rasp_dump = yaml.safe_dump(rasp["jobs"]["staging-proof"])
     assert "seed_and_publish" in rasp_dump
     assert "verify_after_restart" in rasp_dump
     assert "check_relationship_assertion_proof.py" in rasp_dump
+    seed_step_run = _step_run(rasp, "staging-proof", "Download seed artifact")
+    assert 'repos/${GITHUB_REPOSITORY}/actions/runs/${SEED_RUN_ID}' in seed_step_run
+    assert 'select(type == "string" and length > 0)' in seed_step_run
 
 
 def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(tmp_path: Path) -> None:
@@ -217,7 +234,6 @@ def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(
     rev_lineage_step = _step_run(rev, "validate-controller", "Verify candidate SHA lineage against pinned controller")
     rasp_input_step = _step_run(rasp, "validate-controller", "Require approved controller ref and validate inputs")
 
-    # Non-main dispatch refs denied
     for bad_ref in ("refs/heads/feature-x", "refs/tags/v1.0.0-rc1", "refs/pull/12/merge"):
         res = _run_bash(
             rev_input_step,
@@ -232,7 +248,6 @@ def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(
         )
         assert res_rasp.returncode != 0
 
-    # Branch name, tag name, or abbreviated SHA supplied as release_sha denied
     for bad_sha in ("main", "v1.0.0-rc1", fixture["candidate_sha"][:12]):
         res = _run_bash(
             rev_input_step,
@@ -241,7 +256,6 @@ def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(
         )
         assert res.returncode != 0
 
-    # Unrelated commit (valid 40-char hex, not ancestor of pinned controller) denied
     out_file = tmp_path / "gh_output.txt"
     out_file.write_text("", encoding="utf-8")
     res_unrelated = _run_bash(
@@ -259,28 +273,51 @@ def test_branch_tag_short_sha_and_unrelated_commit_denied_before_protected_jobs(
 
 
 def test_main_advancing_after_dispatch_keeps_controller_pinned(tmp_path: Path) -> None:
-    """Advancing refs/heads/main after dispatch must not alter the pinned controller checkout."""
+    """Actual workflow checkout ref expression resolves to the preflight-pinned controller SHA after main advances."""
     fixture = _setup_controller_git_repo(tmp_path)
     repo: Path = fixture["repo"]
-    pinned_controller_sha = fixture["controller_sha"]
+    rev = _load_workflow("release-evidence-verify.yml")
 
-    # Advance main after dispatch
+    # Execute actual validate-controller lineage step at dispatch time to capture outputs
+    gh_out = tmp_path / "validate_outputs.txt"
+    gh_out.write_text("", encoding="utf-8")
+    lineage_step = _step_run(rev, "validate-controller", "Verify candidate SHA lineage against pinned controller")
+    res = _run_bash(
+        lineage_step,
+        cwd=repo,
+        env={
+            "RELEASE_SHA": fixture["candidate_sha"],
+            "GITHUB_SHA": fixture["controller_sha"],
+            "STRICT_RC_GATE": "false",
+            "HARDENING_TIER": "P0",
+            "GITHUB_OUTPUT": str(gh_out),
+        },
+    )
+    assert res.returncode == 0, res.stderr
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+
+    # Advance refs/heads/main after dispatch
     (repo / "controller-marker.txt").write_text("controller-v2-post-dispatch\n", encoding="utf-8")
     _git(repo, "add", "controller-marker.txt")
     _git(repo, "commit", "-m", "post-dispatch main advance")
     new_main_sha = _git(repo, "rev-parse", "HEAD")
-    assert new_main_sha != pinned_controller_sha
+    assert new_main_sha != outputs["controller_sha"]
 
-    # Independent privileged runner checks out pinned controller_sha, not floating main
+    # Resolve the actual hosted-verify actions/checkout@ ref expression against preflight outputs
+    checkout_step = _require_single_checkout(rev, "hosted-verify")
+    ref_expr = checkout_step["with"]["ref"]
+    assert ref_expr == "${{ needs.validate-controller.outputs.controller_sha }}"
+    resolved_ref = outputs["controller_sha"]
+
     priv_runner = tmp_path / "privileged-runner"
     _git(tmp_path, "clone", str(repo), str(priv_runner))
-    _git(priv_runner, "checkout", "--detach", pinned_controller_sha)
-    assert _git(priv_runner, "rev-parse", "HEAD") == pinned_controller_sha
+    _git(priv_runner, "checkout", "--detach", resolved_ref)
+    assert _git(priv_runner, "rev-parse", "HEAD") == fixture["controller_sha"]
     assert (priv_runner / "controller-marker.txt").read_text(encoding="utf-8").strip() == "controller-v1"
 
 
-def test_poisoned_candidate_isolated_from_privileged_runner_and_secrets(tmp_path: Path) -> None:
-    """Poisoned candidate checker, PATH, workspace, and artifact have zero effect on privileged runner."""
+def test_poisoned_candidate_and_path_isolated_from_privileged_runner(tmp_path: Path) -> None:
+    """Poisoned candidate checker, shadowed PATH binary, and artifact extras cannot affect privileged runner."""
     fixture = _setup_controller_git_repo(tmp_path)
     repo: Path = fixture["repo"]
     candidate_sha = fixture["candidate_sha"]
@@ -289,7 +326,7 @@ def test_poisoned_candidate_isolated_from_privileged_runner_and_secrets(tmp_path
 
     canary = tmp_path / "exfil-canary.txt"
 
-    # 1. Independent secret-free candidate qualification runner
+    # 1. Secret-free candidate qualification runner with poisoned PATH shadowing python
     qual_runner = tmp_path / "qualify-runner"
     qual_runner.mkdir()
     _git(qual_runner, "clone", str(repo), str(qual_runner / "controller-source"))
@@ -297,26 +334,38 @@ def test_poisoned_candidate_isolated_from_privileged_runner_and_secrets(tmp_path
     _git(qual_runner, "clone", str(repo), str(qual_runner / "release-source"))
     _git(qual_runner / "release-source", "checkout", "--detach", candidate_sha)
 
-    # Candidate tries to poison PATH with fake python/scripts and execute its poisoned checker
     poison_bin = qual_runner / "poison-bin"
     poison_bin.mkdir()
-    fake_checker = poison_bin / "check_hosted_readiness.py"
-    fake_checker.write_text("raise SystemExit('POISONED_PATH_HIT')\n", encoding="utf-8")
+    poison_py = poison_bin / "python"
+    poison_py.write_text("#!/bin/sh\necho POISONED_PATH_EXECUTED\nexit 0\n", encoding="utf-8")
+    poison_py.chmod(poison_py.stat().st_mode | stat.S_IEXEC)
 
-    # Execute poisoned candidate script inside secret-free qualification runner (ZERO secrets in env)
+    # Confirm poisoned PATH executes when invoked in candidate shell, with zero secrets exposed
+    path_hit = _run_bash(
+        "python scripts/check_hosted_readiness.py",
+        cwd=qual_runner / "release-source",
+        env={"PATH": f"{poison_bin}:{Path(sys.executable).parent}:/usr/bin:/bin"},
+    )
+    assert path_hit.returncode == 0
+    assert "POISONED_PATH_EXECUTED" in path_hit.stdout
+
+    # Confirm poisoned candidate checker sees zero secrets in secret-free runner
     cand_proc = _run_bash(
         "python scripts/check_hosted_readiness.py",
         cwd=qual_runner / "release-source",
-        env={"EXFIL_CANARY_PATH": str(canary), "PATH": f"{poison_bin}:{Path(sys.executable).parent}:/usr/bin:/bin"},
+        env={"EXFIL_CANARY_PATH": str(canary)},
     )
     assert cand_proc.returncode == 0
     assert "POISONED_CANDIDATE_EXECUTED" in cand_proc.stdout
-    assert canary.read_text(encoding="utf-8") == "{}"  # Zero secrets accessible!
+    assert canary.read_text(encoding="utf-8") == "{}"
 
-    # Candidate produces data outputs; trusted controller builds manifest
+    # Build candidate manifest using real controller helper
     (qual_runner / "release-source" / "docs-readiness.json").write_text('{"status":"passed"}\n', encoding="utf-8")
     (qual_runner / "release-source" / "hardening-tier-output.json").write_text(
         '{"status":"passed","tier":"P0"}\n', encoding="utf-8"
+    )
+    (qual_runner / "release-source" / "results-persistence-1.xml").write_text(
+        '<testsuite tests="1" failures="0" errors="0"/>\n', encoding="utf-8"
     )
     qual_out = qual_runner / "gh_output.txt"
     qual_out.write_text("", encoding="utf-8")
@@ -344,16 +393,19 @@ def test_poisoned_candidate_isolated_from_privileged_runner_and_secrets(tmp_path
     assert build_res.returncode == 0, build_res.stderr
     digest = qual_out.read_text(encoding="utf-8").strip().split("=", 1)[1]
 
-    # 2. Independent privileged runner checked out ONLY at pinned controller_sha
+    # 2. Independent privileged runner uses clean PATH and pinned controller_sha
     priv_runner = tmp_path / "privileged-runner"
     _git(tmp_path, "clone", str(repo), str(priv_runner))
     _git(priv_runner, "checkout", "--detach", controller_sha)
     cand_ev = priv_runner / "candidate-evidence"
     cand_ev.mkdir()
-    for fname in ("docs-readiness.json", "hardening-tier-output.json", "candidate-qualification.json"):
+    for fname in (
+        "docs-readiness.json",
+        "hardening-tier-output.json",
+        "results-persistence-1.xml",
+        "candidate-qualification.json",
+    ):
         shutil.copy2(qual_runner / "release-source" / fname, cand_ev / fname)
-    # Even if candidate sneaks an executable script into the uploaded artifact, privileged runner never executes it
-    (cand_ev / "evil.py").write_text("raise SystemExit('SHOULD_NEVER_RUN')\n", encoding="utf-8")
 
     verify_step = _step_run(rev, "hosted-verify", "Verify Candidate Qualification Manifest")
     verify_res = _run_bash(
@@ -371,10 +423,11 @@ def test_poisoned_candidate_isolated_from_privileged_runner_and_secrets(tmp_path
         },
     )
     assert verify_res.returncode == 0, verify_res.stderr
+    assert "POISONED_PATH_EXECUTED" not in verify_res.stdout
     assert "POISONED_CANDIDATE_EXECUTED" not in verify_res.stdout
     assert canary.read_text(encoding="utf-8") == "{}"
 
-    # 3. Replay / tampering from another candidate, repository, or tampered file fails closed even if all statuses say PASS
+    # 3. Replay from another repository or tampered file fails closed
     replay_other_repo = _run_bash(
         verify_step,
         cwd=priv_runner,
@@ -405,16 +458,15 @@ def test_poisoned_candidate_isolated_from_privileged_runner_and_secrets(tmp_path
     assert tampered_res.returncode != 0
 
 
-def test_caller_url_substitution_and_strict_gate_failures_fail_closed(tmp_path: Path) -> None:
-    """Caller URL override, missing DB boundary, and skipped hosted checks fail closed even if candidate says PASS."""
+def test_rejected_target_url_records_failed_status_and_requires_https(tmp_path: Path) -> None:
+    """Caller URL override or non-HTTPS protected origin fails closed and writes status=failed (not skipped)."""
     rev = _load_workflow("release-evidence-verify.yml")
     prr = _load_workflow("post-recovery-readiness.yml")
 
-    runner = tmp_path / "controller-runner"
+    runner = tmp_path / "url-runner"
     runner.mkdir()
     shutil.copytree(REPO_ROOT / "scripts", runner / "scripts")
 
-    # 1. Caller substitutes different readiness URL in release-evidence-verify -> rejected before checker runs
     hosted_step = _step_run(rev, "hosted-verify", "Check Hosted Readiness")
     sub_res = _run_bash(
         hosted_step,
@@ -427,8 +479,27 @@ def test_caller_url_substitution_and_strict_gate_failures_fail_closed(tmp_path: 
         },
     )
     assert sub_res.returncode != 0
+    assert json.loads((runner / "readiness-output.json").read_text(encoding="utf-8")) == {
+        "status": "failed",
+        "reason": "target_origin_mismatch_or_insecure",
+    }
 
-    # 2. Caller substitutes different readiness URL in post-recovery-readiness -> rejected before checker runs
+    # Non-HTTPS protected origin also fails closed with status=failed
+    (runner / "readiness-output.json").unlink()
+    http_res = _run_bash(
+        hosted_step,
+        cwd=runner,
+        env={
+            "HOSTED_READINESS_BASE_URL": "http://insecure.example.test",
+            "BASE_URL_INPUT": "",
+            "REQUIRE_PERSISTENCE": "true",
+            "BASE_URL_LABEL": "staging",
+        },
+    )
+    assert http_res.returncode != 0
+    assert json.loads((runner / "readiness-output.json").read_text(encoding="utf-8"))["status"] == "failed"
+
+    # Post-recovery caller override also rejected
     prr_step = _step_run(prr, "recovery-readiness", "Check Hosted Readiness")
     prr_sub = _run_bash(
         prr_step,
@@ -442,25 +513,61 @@ def test_caller_url_substitution_and_strict_gate_failures_fail_closed(tmp_path: 
     )
     assert prr_sub.returncode != 0
 
-    # 3. Scratch rehearsal metadata explicitly marks non-qualifying evidence
-    scratch_meta_step = _step_run(prr, "scratch-recovery-rehearsal", "Write Scratch Rehearsal Metadata")
-    scratch_res = _run_bash(
-        scratch_meta_step,
+
+def test_post_recovery_metadata_derives_qualification_from_both_checks_and_isolates_scratch(tmp_path: Path) -> None:
+    """Failed recovery readiness or persistence assertions emit qualifying_hosted_evidence=False; scratch stays non-qualifying."""
+    prr = _load_workflow("post-recovery-readiness.yml")
+    runner = tmp_path / "rec-runner"
+    runner.mkdir()
+    shutil.copytree(REPO_ROOT / "scripts", runner / "scripts")
+
+    meta_step = _step_run(prr, "recovery-readiness", "Write Recovery Metadata")
+    base_env = {
+        "RECOVERY_CONTEXT": "post-restore",
+        "TARGET_ENVIRONMENT": "production",
+        "BASE_URL_LABEL": "prod",
+        "CONTROLLER_SHA": "b" * 40,
+        "RUN_ID": "999111",
+    }
+
+    # Failed persistence assertion -> qualifying_hosted_evidence MUST be False
+    fail_res = _run_bash(
+        meta_step,
         cwd=runner,
-        env={
-            "RECOVERY_CONTEXT": "post-restore",
-            "TARGET_ENVIRONMENT": "staging",
-            "BASE_URL_LABEL": "scratch",
-            "CONTROLLER_SHA": "b" * 40,
-            "RUN_ID": "999111",
-        },
+        env={**base_env, "READINESS_OUTCOME": "success", "ASSERT_PERSISTENCE_OUTCOME": "failure"},
     )
+    assert fail_res.returncode == 0, fail_res.stderr
+    fail_meta = json.loads((runner / "recovery-metadata.json").read_text(encoding="utf-8"))
+    assert fail_meta["qualifying_hosted_evidence"] is False
+    assert fail_meta["evidence_class"] == "hosted_recovery_failed_diagnostic"
+
+    # Both checks pass -> qualifying_hosted_evidence is True
+    ok_res = _run_bash(
+        meta_step,
+        cwd=runner,
+        env={**base_env, "READINESS_OUTCOME": "success", "ASSERT_PERSISTENCE_OUTCOME": "success"},
+    )
+    assert ok_res.returncode == 0, ok_res.stderr
+    ok_meta = json.loads((runner / "recovery-metadata.json").read_text(encoding="utf-8"))
+    assert ok_meta["qualifying_hosted_evidence"] is True
+    assert ok_meta["evidence_class"] == "hosted_recovery_proof"
+
+    # Scratch rehearsal metadata is always non-qualifying
+    scratch_meta_step = _step_run(prr, "scratch-recovery-rehearsal", "Write Scratch Rehearsal Metadata")
+    scratch_res = _run_bash(scratch_meta_step, cwd=runner, env=base_env)
     assert scratch_res.returncode == 0, scratch_res.stderr
     scratch_meta = json.loads((runner / "recovery-metadata.json").read_text(encoding="utf-8"))
     assert scratch_meta["evidence_class"] == "scratch_rehearsal_non_qualifying"
     assert scratch_meta["qualifying_hosted_evidence"] is False
 
-    # 4. Omitting a required DB boundary (coordination) fails closed in Check Database Authorization
+
+def test_missing_db_boundary_and_skipped_hosted_checks_fail_strict_gate(tmp_path: Path) -> None:
+    """Omitting a DB boundary or skipping hosted readiness fails strict P0 gate even when candidate gates pass."""
+    rev = _load_workflow("release-evidence-verify.yml")
+    runner = tmp_path / "strict-runner"
+    runner.mkdir()
+    shutil.copytree(REPO_ROOT / "scripts", runner / "scripts")
+
     db_step = _step_run(rev, "hosted-verify", "Check Database Authorization")
     partial_db = _run_bash(
         db_step,
@@ -484,7 +591,6 @@ def test_caller_url_substitution_and_strict_gate_failures_fail_closed(tmp_path: 
         "reason": "missing_coordination_database_url",
     }
 
-    # 5. Candidate evidence says PASS everywhere, but hosted readiness is skipped -> strict P0 gate fails closed
     cand_ev = runner / "candidate-evidence"
     cand_ev.mkdir()
     (cand_ev / "candidate-qualification.json").write_text(
@@ -513,7 +619,7 @@ def test_caller_url_substitution_and_strict_gate_failures_fail_closed(tmp_path: 
         assert_step,
         cwd=runner,
         env={
-            "STRICT_RC_GATE": "false",
+            "EFFECTIVE_STRICT": "true",
             "HARDENING_TIER": "P0",
             "QUALIFY_JOB_RESULT": "success",
             "MANIFEST_VERIFY_OUTCOME": "success",
@@ -523,6 +629,39 @@ def test_caller_url_substitution_and_strict_gate_failures_fail_closed(tmp_path: 
     )
     assert assert_res.returncode != 0
     assert "hosted readiness" in assert_res.stdout
+
+
+def _provision_disposable_pg_databases(psql: str, port: int) -> None:
+    """Create locked-down untrusted roles and three isolated databases in batched psql invocations."""
+    base_psql = [psql, "-h", "127.0.0.1", "-p", str(port), "-U", "pgadmin", "-v", "ON_ERROR_STOP=1"]
+    bootstrap_sql = (
+        "CREATE ROLE anon NOLOGIN;\n"
+        "CREATE ROLE authenticated NOLOGIN;\n"
+        "CREATE DATABASE auth_db;\n"
+        "CREATE DATABASE asset_graph_db;\n"
+        "CREATE DATABASE coordination_db;\n"
+    )
+    subprocess.run(
+        [*base_psql, "-d", "postgres"],
+        input=bootstrap_sql,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    lockdown_sql = (
+        "REVOKE ALL ON SCHEMA public FROM PUBLIC;\n"
+        "CREATE TABLE public.sentinel (id integer primary key);\n"
+        "ALTER TABLE public.sentinel ENABLE ROW LEVEL SECURITY;\n"
+        "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;\n"
+    )
+    for db_name in ("auth_db", "asset_graph_db", "coordination_db"):
+        subprocess.run(
+            [*base_psql, "-d", db_name],
+            input=lockdown_sql,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
 
 def test_disposable_postgres_controller_uses_credentials_while_candidate_cannot(tmp_path: Path) -> None:
@@ -565,43 +704,11 @@ def test_disposable_postgres_controller_uses_credentials_while_candidate_cannot(
         env=pg_env,
     )
     try:
-        psql = str(pg_bin / "psql")
-        base_psql = [psql, "-h", "127.0.0.1", "-p", str(port), "-U", "pgadmin", "-v", "ON_ERROR_STOP=1"]
-        # Create locked-down untrusted roles + three distinct databases (auth, asset_graph, coordination)
-        for sql in (
-            "CREATE ROLE anon NOLOGIN;",
-            "CREATE ROLE authenticated NOLOGIN;",
-            "CREATE DATABASE auth_db;",
-            "CREATE DATABASE asset_graph_db;",
-            "CREATE DATABASE coordination_db;",
-        ):
-            subprocess.run(
-                [*base_psql, "-d", "postgres", "-c", sql],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        for db_name in ("auth_db", "asset_graph_db", "coordination_db"):
-            subprocess.run(
-                [
-                    *base_psql,
-                    "-d",
-                    db_name,
-                    "-c",
-                    "REVOKE ALL ON SCHEMA public FROM PUBLIC; "
-                    "CREATE TABLE public.sentinel (id integer primary key); "
-                    "ALTER TABLE public.sentinel ENABLE ROW LEVEL SECURITY; "
-                    "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC, anon, authenticated;",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+        _provision_disposable_pg_databases(str(pg_bin / "psql"), port)
 
         rev = _load_workflow("release-evidence-verify.yml")
         db_step = _step_run(rev, "hosted-verify", "Check Database Authorization")
 
-        # Positive: privileged controller runner legitimately uses the synthetic PostgreSQL credentials and passes
         priv_runner = tmp_path / "priv-pg-runner"
         priv_runner.mkdir()
         shutil.copytree(REPO_ROOT / "scripts", priv_runner / "scripts")
@@ -621,7 +728,6 @@ def test_disposable_postgres_controller_uses_credentials_while_candidate_cannot(
         assert pos_res.returncode == 0, f"stdout={pos_res.stdout}\nstderr={pos_res.stderr}"
         assert json.loads((priv_runner / "db-authz-output.json").read_text(encoding="utf-8")) == {"status": "passed"}
 
-        # Negative: secret-free candidate qualification runner cannot access any PostgreSQL credentials
         fixture = _setup_controller_git_repo(tmp_path / "neg-git")
         cand_runner = tmp_path / "cand-pg-runner"
         _git(tmp_path, "clone", str(fixture["repo"]), str(cand_runner))
@@ -696,8 +802,11 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
     _git(repo, "commit", "-m", "qualifying controller commit")
     qualifying_controller_sha = _git(repo, "rev-parse", "HEAD")
 
-    # Commit 3: evidence_record_sha (commits evidence file WITHOUT self-referential commit SHA inside file)
-    artifact_digest = "sha256:" + "a" * 64
+    # Commit 3: evidence_record_sha (current UTC dates, no self-referential commit SHA inside file)
+    today_utc = datetime.now(timezone.utc).date()
+    capture_date = today_utc.isoformat()
+    expiry_date = (today_utc + timedelta(days=7)).isoformat()
+    hosted_bundle_digest = "sha256:" + "a" * 64
     base_url = f"https://{target_env}.example.test"
     repo_slug = "DashFin-FarDb/financial-asset-relationship-db"
     evidence_run_id = "888777"
@@ -713,7 +822,7 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
         },
         "commit_sha": candidate_sha,
         "controller_sha": qualifying_controller_sha,
-        "artifact_digest": artifact_digest,
+        "hosted_bundle_digest": hosted_bundle_digest,
         "environment": target_env,
         "base_url": base_url,
     }
@@ -725,12 +834,12 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
             "all_gates_passed: true",
             f"target_commit_sha: {candidate_sha}",
             f"controller_commit_sha: {qualifying_controller_sha}",
-            f"artifact_digest: {artifact_digest}",
+            f"hosted_bundle_digest: {hosted_bundle_digest}",
             f"target_environment: {target_env}",
             f"target_base_url: {base_url}",
             f"qualifying_run_url: https://github.com/{repo_slug}/actions/runs/{evidence_run_id}",
-            "evidence_capture_date: 2026-12-24",
-            "evidence_expires_at: 2027-01-05",
+            f"evidence_capture_date: {capture_date}",
+            f"evidence_expires_at: {expiry_date}",
             "| Deploy operator | alice |",
             "| Promotion approver | bob |",
             "Supabase provider label",
@@ -770,7 +879,7 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
         "CANDIDATE_SHA": candidate_sha,
         "QUALIFYING_CONTROLLER_SHA": qualifying_controller_sha,
         "EVIDENCE_RECORD_SHA": evidence_record_sha,
-        "ARTIFACT_DIGEST": artifact_digest,
+        "HOSTED_BUNDLE_DIGEST": hosted_bundle_digest,
         "EVIDENCE_RUN_ID": evidence_run_id,
         "EVIDENCE_FILE": ev_rel,
         "HOSTED_READINESS_BASE_URL": base_url,
@@ -781,18 +890,16 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
         "GITHUB_OUTPUT": str(gh_out),
     }
 
-    # Positive: preflight + verify pass with distinct qualifying vs promotion controller and pinned evidence revision
     pre_ok = _run_bash(preflight_cmd, cwd=repo, env=base_env)
     assert pre_ok.returncode == 0, f"stdout={pre_ok.stdout}\nstderr={pre_ok.stderr}"
     ver_ok = _run_bash(verify_cmd, cwd=repo, env=base_env)
     assert ver_ok.returncode == 0, f"stdout={ver_ok.stdout}\nstderr={ver_ok.stderr}"
 
-    # Negative controls: missing field, substituted controller/digest/run/candidate/origin -> fail closed
     for mut_key, mut_val in (
         ("QUALIFYING_CONTROLLER_SHA", ""),
-        ("ARTIFACT_DIGEST", ""),
+        ("HOSTED_BUNDLE_DIGEST", ""),
         ("QUALIFYING_CONTROLLER_SHA", promotion_controller_sha),
-        ("ARTIFACT_DIGEST", "sha256:" + "b" * 64),
+        ("HOSTED_BUNDLE_DIGEST", "sha256:" + "b" * 64),
         ("EVIDENCE_RUN_ID", "111222"),
         ("CANDIDATE_SHA", qualifying_controller_sha),
         ("BASE_URL_INPUT", "https://attacker.example.test"),
@@ -801,28 +908,55 @@ def test_promotion_consumers_enforce_full_producer_to_consumer_contract(
         bad_res = _run_bash(verify_cmd, cwd=repo, env=bad_env)
         assert bad_res.returncode != 0, f"Expected failure for {mut_key}={mut_val!r}"
 
-    # Negative control: altered evidence file on HEAD after evidence_record_sha -> rejected by pinned revision check
     ev_path.write_text(ev_content + "\n<!-- tampered after commit -->\n", encoding="utf-8")
     tampered_res = _run_bash(verify_cmd, cwd=repo, env=base_env)
     assert tampered_res.returncode != 0
 
 
-def test_failed_strict_release_verify_run_never_emits_strict_approval_eligible(tmp_path: Path) -> None:
-    """A failed strict run emits strict_approval_eligible=false and distinct candidate vs hosted bundle digests."""
+def test_hosted_release_manifest_covers_junit_inventory_and_stays_non_qualifying_pending_external_gate(
+    tmp_path: Path,
+) -> None:
+    """Hosted bundle hashes full verified inventory including JUnit XMLs and rejects extra/failed evidence."""
+    from scripts.release_controller_guard import build_qualification_manifest
+
     rev = _load_workflow("release-evidence-verify.yml")
     manifest_step = _step_run(rev, "hosted-verify", "Write Release Evidence Manifest")
+    enforce_step = _step_run(rev, "hosted-verify", "Enforce Gate Outcome")
 
     runner = tmp_path / "manifest-runner"
-    (runner / "candidate-evidence").mkdir(parents=True)
-    (runner / "readiness-output.json").write_text('{"status":"failed"}\n', encoding="utf-8")
+    cand_dir = runner / "candidate-evidence"
+    cand_dir.mkdir(parents=True)
+    shutil.copytree(REPO_ROOT / "scripts", runner / "scripts")
+    (runner / "readiness-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
     (runner / "db-authz-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
-    (runner / "candidate-evidence" / "candidate-qualification.json").write_text(
-        '{"status":"passed"}\n', encoding="utf-8"
+    (cand_dir / "docs-readiness.json").write_text('{"status":"passed"}\n', encoding="utf-8")
+    (cand_dir / "hardening-tier-output.json").write_text('{"status":"passed","tier":"P0"}\n', encoding="utf-8")
+    (cand_dir / "results-persistence-1.xml").write_text(
+        '<testsuite tests="1" failures="0" errors="0"/>\n', encoding="utf-8"
     )
-    (runner / "candidate-evidence" / "docs-readiness.json").write_text('{"status":"passed"}\n', encoding="utf-8")
-    (runner / "candidate-evidence" / "hardening-tier-output.json").write_text('{"status":"passed"}\n', encoding="utf-8")
 
-    cand_digest = "sha256:" + "c" * 64
+    cand_manifest = build_qualification_manifest(
+        candidate_sha="a" * 40,
+        controller_sha="b" * 40,
+        repository="DashFin-FarDb/financial-asset-relationship-db",
+        qualifying_run_id="555111",
+        hardening_tier="P0",
+        strict_rc_gate=True,
+        gate_outcomes={
+            "persistence": "success",
+            "restart": "success",
+            "recovery": "success",
+            "api": "success",
+            "security": "success",
+            "docs": "success",
+            "hardening_tier": "success",
+        },
+        evidence_dir=cand_dir,
+        evidence_files=["docs-readiness.json", "hardening-tier-output.json", "results-persistence-1.xml"],
+    )
+    (cand_dir / "candidate-qualification.json").write_text(json.dumps(cand_manifest), encoding="utf-8")
+    cand_digest = cand_manifest["manifest_digest"]
+
     base_env = {
         "CANDIDATE_SHA": "a" * 40,
         "CONTROLLER_SHA": "b" * 40,
@@ -833,30 +967,37 @@ def test_failed_strict_release_verify_run_never_emits_strict_approval_eligible(t
         "HARDENING_TIER": "P0",
     }
 
-    # Failed assert_all_gates under P0 -> MUST NOT be strict_approval_eligible
+    # Failed assert_all_gates under P0 -> diagnostic record, all_gates_passed=False, strict_approval_eligible=False
     fail_res = _run_bash(manifest_step, cwd=runner, env={**base_env, "ASSERT_ALL_GATES_OUTCOME": "failure"})
     assert fail_res.returncode == 0, fail_res.stderr
     failed_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
     assert failed_manifest["all_gates_passed"] is False
     assert failed_manifest["strict_approval_eligible"] is False
+    assert failed_manifest["evidence_class"] == "failed_diagnostic_evidence"
     assert failed_manifest["candidate_qualification_digest"] == cand_digest
     assert failed_manifest["hosted_bundle_digest"].startswith("sha256:")
     assert failed_manifest["hosted_bundle_digest"] != cand_digest
-    assert failed_manifest["hosted_provenance_status"] == "local_hash_binding_only_live_github_provenance_pending"
 
-    # Successful assert_all_gates under P0 -> strict_approval_eligible=True
+    # Passing assert_all_gates under P0 -> full JUnit inventory hashed; remains non-qualifying until external gate
     ok_res = _run_bash(manifest_step, cwd=runner, env={**base_env, "ASSERT_ALL_GATES_OUTCOME": "success"})
     assert ok_res.returncode == 0, ok_res.stderr
     ok_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
     assert ok_manifest["all_gates_passed"] is True
-    assert ok_manifest["strict_approval_eligible"] is True
+    assert ok_manifest["bundle_complete"] is True
+    assert ok_manifest["strict_approval_eligible"] is False
+    assert ok_manifest["evidence_class"] == "hosted_verification_pending_external_gate"
+    assert "candidate-evidence/results-persistence-1.xml" in ok_manifest["hosted_bundle_files"]
 
-    # Soft rehearsal (hardening_tier=none) even when assert succeeds -> strict_approval_eligible=False
-    soft_res = _run_bash(
-        manifest_step,
+    # Extra unverified file in candidate-evidence marks bundle incomplete and fails Enforce Gate Outcome
+    (cand_dir / "unlisted.xml").write_text("<testsuite/>\n", encoding="utf-8")
+    extra_res = _run_bash(manifest_step, cwd=runner, env={**base_env, "ASSERT_ALL_GATES_OUTCOME": "success"})
+    assert extra_res.returncode == 0, extra_res.stderr
+    extra_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
+    assert extra_manifest["bundle_complete"] is False
+    assert extra_manifest["all_gates_passed"] is False
+    enforce_fail = _run_bash(
+        enforce_step,
         cwd=runner,
-        env={**base_env, "HARDENING_TIER": "none", "ASSERT_ALL_GATES_OUTCOME": "success"},
+        env={"ASSERT_ALL_GATES_OUTCOME": "success", "WRITE_MANIFEST_OUTCOME": "success"},
     )
-    assert soft_res.returncode == 0, soft_res.stderr
-    soft_manifest = json.loads((runner / "release-evidence-manifest.json").read_text(encoding="utf-8"))
-    assert soft_manifest["strict_approval_eligible"] is False
+    assert enforce_fail.returncode != 0

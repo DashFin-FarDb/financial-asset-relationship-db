@@ -42,10 +42,19 @@ _EVIDENCE_RECORD_SHA_PATTERN = re.compile(
     r"(?:\*\*Evidence record SHA:\*\*|evidence_record_sha\s*:)\s*`?([^\s`|]+)`?",
     re.IGNORECASE,
 )
-_ARTIFACT_DIGEST_PATTERN = re.compile(
-    r"(?:\*\*Artifact digest:\*\*|artifact_digest\s*:|hosted_bundle_digest\s*:)\s*`?([^\s`|]+)`?",
+_HOSTED_BUNDLE_DIGEST_PATTERN = re.compile(
+    r"(?:\*\*Hosted bundle digest:\*\*|hosted_bundle_digest\s*:)\s*`?([^\s`|]+)`?",
     re.IGNORECASE,
 )
+_CANDIDATE_DIGEST_PATTERN = re.compile(
+    r"(?:\*\*Candidate qualification digest:\*\*|candidate_qualification_digest\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_LEGACY_ARTIFACT_DIGEST_PATTERN = re.compile(
+    r"(?:\*\*Artifact digest:\*\*|artifact_digest\s*:)\s*`?([^\s`|]+)`?",
+    re.IGNORECASE,
+)
+_STRICT_ALLOWED_HARDENING_TIERS = frozenset({"p0", "p1", "p2", "p3"})
 _STRICT_ELIGIBLE_PATTERN = re.compile(
     r"(?:\*\*Strict approval eligible:\*\*|strict_approval_eligible\s*:)\s*`?([^\s`|]+)`?",
     re.IGNORECASE,
@@ -674,73 +683,145 @@ def _check_sha_marker(
         missing.append(f"Target identity: {label} {actual_val} does not match expected {label} {expected_val.strip()}")
 
 
-def _check_artifact_digest(
+def _check_digest_marker(
     digest_val: str | None,
     expected_digest: str | None,
     *,
+    label: str,
     required: bool,
     missing: List[str],
 ) -> None:
-    """Validate an artifact SHA-256 digest marker against syntax and an optional expected digest."""
+    """Validate a SHA-256 digest marker against syntax and an optional expected digest."""
     if expected_digest is not None and _SHA256_DIGEST_PATTERN.fullmatch(expected_digest.strip()) is None:
-        missing.append("Target identity: expected_artifact_digest must match sha256:<64-hex>")
+        missing.append(f"Target identity: expected_{label} must match sha256:<64-hex>")
         return
     if digest_val is None:
         if required:
-            missing.append("Target identity: artifact_digest (sha256:<64-hex>) is required")
+            missing.append(f"Target identity: {label} (sha256:<64-hex>) is required")
     elif _SHA256_DIGEST_PATTERN.fullmatch(digest_val) is None:
-        missing.append("Target identity: artifact_digest must match sha256:<64-hex>")
+        missing.append(f"Target identity: {label} must match sha256:<64-hex>")
     elif expected_digest is not None and digest_val.lower() != expected_digest.strip().lower():
-        missing.append(
-            f"Target identity: artifact_digest {digest_val} does not match expected {expected_digest.strip()}"
-        )
+        missing.append(f"Target identity: {label} {digest_val} does not match expected {expected_digest.strip()}")
 
 
-def _check_evidence_version(content_raw: str, missing: List[str]) -> None:
-    """Reject unsupported evidence_version markers when declared."""
+def _check_evidence_version(content_raw: str, *, require_explicit: bool, missing: List[str]) -> None:
+    """Require supported evidence_version in strict mode and reject unsupported versions whenever declared."""
     version_val = _extract_single_marker(content_raw, _EVIDENCE_VERSION_PATTERN, "evidence_version", missing)
-    if version_val is not None and version_val.lower() not in _SUPPORTED_EVIDENCE_VERSIONS:
+    if version_val is None:
+        if require_explicit:
+            missing.append("Target identity: evidence_version is required in required mode")
+        return
+    if version_val.lower() not in _SUPPORTED_EVIDENCE_VERSIONS:
         missing.append(f"Target identity: unsupported evidence_version {version_val!r}")
 
 
+def _normalize_tier_token(raw: str) -> str:
+    """Normalize a hardening_tier token by stripping Markdown and trailing punctuation."""
+    return raw.strip().strip("`*@ ,.;:").lower()
+
+
+def _check_eligibility_markers(
+    content_raw: str,
+    missing: List[str],
+) -> tuple[str | None, str | None, set[str]]:
+    """Validate Markdown eligibility markers and return (strict_val, gates_val, normalized_tiers)."""
+    strict_val = _extract_single_marker(content_raw, _STRICT_ELIGIBLE_PATTERN, "strict_approval_eligible", missing)
+    gates_val = _extract_single_marker(content_raw, _ALL_GATES_PASSED_PATTERN, "all_gates_passed", missing)
+    tier_matches = [_normalize_tier_token(m.group(1)) for m in _HARDENING_TIER_PATTERN.finditer(content_raw)]
+
+    valid_tiers: set[str] = set()
+    for tier in tier_matches:
+        if tier == "none":
+            missing.append("Target identity: soft rehearsal (hardening_tier=none) cannot satisfy strict promotion")
+        elif tier not in _STRICT_ALLOWED_HARDENING_TIERS:
+            missing.append(f"Target identity: unsupported hardening_tier {tier!r} (allowed: P0-P3)")
+        else:
+            valid_tiers.add(tier)
+
+    if len(valid_tiers) > 1:
+        missing.append("Target identity: conflicting hardening_tier markers found")
+    if strict_val is not None and strict_val.lower() != "true":
+        missing.append("Target identity: strict_approval_eligible must be true (failed/non-qualifying run rejected)")
+    if gates_val is not None and gates_val.lower() != "true":
+        missing.append("Target identity: all_gates_passed must be true (failed/non-qualifying run rejected)")
+    return strict_val, gates_val, valid_tiers
+
+
+def _check_json_bool_flag(
+    block: dict[str, object],
+    field: str,
+    seen_values: set[bool],
+    missing: List[str],
+) -> None:
+    """Validate a strict boolean eligibility field in an embedded JSON block."""
+    if field not in block:
+        return
+    val = block[field]
+    if not isinstance(val, bool):
+        missing.append(f"Target identity: embedded JSON {field} must be a boolean")
+        return
+    seen_values.add(val)
+    if val is False:
+        missing.append(f"Target identity: embedded JSON {field} is false")
+
+
+def _check_eligibility_json_blocks(
+    content_raw: str,
+    missing: List[str],
+) -> tuple[bool, bool, set[str]]:
+    """Validate eligibility fields across all embedded JSON blocks, rejecting duplicates and contradictions."""
+    strict_vals: set[bool] = set()
+    gates_vals: set[bool] = set()
+    json_tiers: set[str] = set()
+
+    for block, has_dups in _iter_parsed_json_blocks_with_dup_flag(content_raw):
+        if has_dups:
+            missing.append("Target identity: embedded JSON block must not contain duplicate keys")
+            continue
+        _check_json_bool_flag(block, "strict_approval_eligible", strict_vals, missing)
+        _check_json_bool_flag(block, "all_gates_passed", gates_vals, missing)
+
+        if "hardening_tier" in block:
+            tier_json = block["hardening_tier"]
+            if not isinstance(tier_json, str) or not tier_json.strip():
+                missing.append("Target identity: embedded JSON hardening_tier must be a non-empty string")
+            else:
+                norm_tier = _normalize_tier_token(tier_json)
+                if norm_tier == "none":
+                    missing.append("Target identity: embedded JSON hardening_tier=none cannot satisfy strict promotion")
+                elif norm_tier not in _STRICT_ALLOWED_HARDENING_TIERS:
+                    missing.append(f"Target identity: embedded JSON unsupported hardening_tier {norm_tier!r}")
+                else:
+                    json_tiers.add(norm_tier)
+
+    if len(strict_vals) > 1:
+        missing.append("Target identity: contradictory embedded JSON strict_approval_eligible values")
+    if len(gates_vals) > 1:
+        missing.append("Target identity: contradictory embedded JSON all_gates_passed values")
+    if len(json_tiers) > 1:
+        missing.append("Target identity: contradictory embedded JSON hardening_tier values")
+
+    return (strict_vals == {True}), (gates_vals == {True}), json_tiers
+
+
 def _check_qualifying_eligibility(content_raw: str, *, require_explicit: bool, missing: List[str]) -> None:
-    """Reject failed or soft-rehearsal evidence; require explicit eligibility when enforced.
+    """Reject failed, duplicate-key, contradictory, or soft-rehearsal evidence; require explicit flags in strict mode.
 
     Note: this validates evidence-record assertions against controller expectations only.
     Live GitHub Actions run/artifact OIDC provenance and authenticated Environment approvals
     remain separately verified hosted release gates.
     """
-    strict_val = _extract_single_marker(content_raw, _STRICT_ELIGIBLE_PATTERN, "strict_approval_eligible", missing)
-    gates_val = _extract_single_marker(content_raw, _ALL_GATES_PASSED_PATTERN, "all_gates_passed", missing)
-    tier_matches = [m.group(1).strip().strip("`*@ ").lower() for m in _HARDENING_TIER_PATTERN.finditer(content_raw)]
+    strict_val, gates_val, marker_tiers = _check_eligibility_markers(content_raw, missing)
+    json_strict_true, json_gates_true, json_tiers = _check_eligibility_json_blocks(content_raw, missing)
 
-    if "none" in tier_matches:
-        missing.append("Target identity: soft rehearsal (hardening_tier=none) cannot satisfy strict promotion")
-    if strict_val is not None and strict_val.lower() != "true":
-        missing.append("Target identity: strict_approval_eligible must be true (failed/non-qualifying run rejected)")
-    if gates_val is not None and gates_val.lower() != "true":
-        missing.append("Target identity: all_gates_passed must be true (failed/non-qualifying run rejected)")
+    if marker_tiers and json_tiers and marker_tiers != json_tiers:
+        missing.append("Target identity: hardening_tier marker disagrees with embedded JSON hardening_tier")
 
-    json_strict_true = False
-    json_gates_true = False
-    for block, has_dups in _iter_parsed_json_blocks_with_dup_flag(content_raw):
-        if has_dups:
-            continue
-        if block.get("strict_approval_eligible") is False:
-            missing.append("Target identity: embedded JSON strict_approval_eligible is false")
-        elif block.get("strict_approval_eligible") is True:
-            json_strict_true = True
-        if block.get("all_gates_passed") is False:
-            missing.append("Target identity: embedded JSON all_gates_passed is false")
-        elif block.get("all_gates_passed") is True:
-            json_gates_true = True
-        tier_json = block.get("hardening_tier")
-        if isinstance(tier_json, str) and tier_json.strip().lower() == "none":
-            missing.append("Target identity: embedded JSON hardening_tier=none cannot satisfy strict promotion")
-
-    if require_explicit and strict_val is None and not json_strict_true:
+    strict_marker_true = strict_val is not None and strict_val.lower() == "true"
+    gates_marker_true = gates_val is not None and gates_val.lower() == "true"
+    if require_explicit and not (strict_marker_true or json_strict_true):
         missing.append("Target identity: strict_approval_eligible=true is required in required mode")
-    if require_explicit and gates_val is None and not json_gates_true:
+    if require_explicit and not (gates_marker_true or json_gates_true):
         missing.append("Target identity: all_gates_passed=true is required in required mode")
 
 
@@ -920,13 +1001,30 @@ def _check_persistence_json_identity(
     commit_val: str | None,
     controller_sha_val: str | None = None,
     evidence_record_sha_val: str | None = None,
-    artifact_digest_val: str | None = None,
+    hosted_bundle_digest_val: str | None = None,
     env_val: str | None,
     normalized_url: str | None,
     require_in_proof: bool,
     missing: List[str],
 ) -> None:
     """Bind persistence proof JSON (top-level or observed_fields format) to declared target identity."""
+    bindings = (
+        ("commit_sha", commit_val, "target_commit_sha", require_in_proof),
+        (
+            "controller_sha",
+            controller_sha_val,
+            "controller_commit_sha",
+            require_in_proof or controller_sha_val is not None,
+        ),
+        ("evidence_record_sha", evidence_record_sha_val, "evidence_record_sha", False),
+        (
+            "hosted_bundle_digest",
+            hosted_bundle_digest_val,
+            "hosted_bundle_digest",
+            require_in_proof or hosted_bundle_digest_val is not None,
+        ),
+        ("environment", env_val, "target_environment", require_in_proof),
+    )
     proof_blocks = [
         (block, has_dups)
         for block, has_dups in _iter_parsed_json_blocks_with_dup_flag(content_raw)
@@ -937,46 +1035,15 @@ def _check_persistence_json_identity(
             missing.append("Target identity: persistence JSON proof must not contain duplicate keys")
             continue
 
-        _check_json_field_binding(
-            block,
-            field="commit_sha",
-            expected_val=commit_val,
-            marker_label="target_commit_sha",
-            require_in_proof=require_in_proof,
-            missing=missing,
-        )
-        _check_json_field_binding(
-            block,
-            field="controller_sha",
-            expected_val=controller_sha_val,
-            marker_label="controller_commit_sha",
-            require_in_proof=False,
-            missing=missing,
-        )
-        _check_json_field_binding(
-            block,
-            field="evidence_record_sha",
-            expected_val=evidence_record_sha_val,
-            marker_label="evidence_record_sha",
-            require_in_proof=False,
-            missing=missing,
-        )
-        _check_json_field_binding(
-            block,
-            field="artifact_digest",
-            expected_val=artifact_digest_val,
-            marker_label="artifact_digest",
-            require_in_proof=False,
-            missing=missing,
-        )
-        _check_json_field_binding(
-            block,
-            field="environment",
-            expected_val=env_val,
-            marker_label="target_environment",
-            require_in_proof=require_in_proof,
-            missing=missing,
-        )
+        for field, expected_val, marker_label, field_required in bindings:
+            _check_json_field_binding(
+                block,
+                field=field,
+                expected_val=expected_val,
+                marker_label=marker_label,
+                require_in_proof=field_required,
+                missing=missing,
+            )
 
         block_url, url_err = _extract_json_identity_field(block, "base_url", missing)
         if not url_err:
@@ -987,6 +1054,30 @@ def _check_persistence_json_identity(
                     missing.append("Target identity: persistence JSON base_url does not match target_base_url")
 
 
+def _extract_target_identity_markers(content_raw: str, missing: List[str]) -> dict[str, str | None]:
+    """Extract all single-value target-identity markers from an evidence packet."""
+    return {
+        "commit": _extract_single_marker(content_raw, _TARGET_COMMIT_PATTERN, "target_commit_sha", missing),
+        "controller_sha": _extract_single_marker(
+            content_raw, _CONTROLLER_COMMIT_PATTERN, "controller_commit_sha", missing
+        ),
+        "evidence_record_sha": _extract_single_marker(
+            content_raw, _EVIDENCE_RECORD_SHA_PATTERN, "evidence_record_sha", missing
+        ),
+        "hosted_bundle_digest": _extract_single_marker(
+            content_raw, _HOSTED_BUNDLE_DIGEST_PATTERN, "hosted_bundle_digest", missing
+        ),
+        "candidate_digest": _extract_single_marker(
+            content_raw, _CANDIDATE_DIGEST_PATTERN, "candidate_qualification_digest", missing
+        ),
+        "legacy_artifact_digest": _extract_single_marker(
+            content_raw, _LEGACY_ARTIFACT_DIGEST_PATTERN, "artifact_digest", missing
+        ),
+        "environment": _extract_single_marker(content_raw, _TARGET_ENV_PATTERN, "target_environment", missing),
+        "base_url": _extract_single_marker(content_raw, _TARGET_BASE_URL_PATTERN, "target_base_url", missing),
+    }
+
+
 def check_target_identity(
     content_raw: str,
     missing: List[str],
@@ -994,7 +1085,8 @@ def check_target_identity(
     expected_commit: str | None = None,
     expected_controller_sha: str | None = None,
     expected_evidence_record_sha: str | None = None,
-    expected_artifact_digest: str | None = None,
+    expected_hosted_bundle_digest: str | None = None,
+    expected_candidate_digest: str | None = None,
     expected_environment: str | None = None,
     expected_base_url: str | None = None,
     expected_repository: str | None = None,
@@ -1003,14 +1095,19 @@ def check_target_identity(
 ) -> None:
     """Verify claimed report identity against controller-supplied expected target values.
 
-    When ``require_explicit=True``, all five core controller expectations
-    (``expected_commit``, ``expected_environment``, ``expected_base_url``,
-    ``expected_repository``, ``expected_run_id``) are mandatory. Optional
-    controller-boundary bindings (``expected_controller_sha``,
-    ``expected_evidence_record_sha``, ``expected_artifact_digest``) are
-    independently enforced whenever supplied or declared in the evidence file.
+    When ``require_explicit=True``, all seven mandatory controller expectations
+    (``expected_commit``, ``expected_controller_sha``, ``expected_hosted_bundle_digest``,
+    ``expected_environment``, ``expected_base_url``, ``expected_repository``,
+    ``expected_run_id``) plus a supported ``evidence_version`` and explicit
+    ``strict_approval_eligible=true`` / ``all_gates_passed=true`` are required.
+    ``expected_evidence_record_sha`` is validated against any declared
+    ``evidence_record_sha`` marker without requiring self-referential embedding
+    (the promotion controller enforces the exact revision via pinned Git byte
+    comparison). ``expected_candidate_digest`` is validated independently from
+    ``hosted_bundle_digest`` whenever supplied or declared; legacy ``artifact_digest``
+    aliases are rejected in strict mode.
     """
-    _check_evidence_version(content_raw, missing)
+    _check_evidence_version(content_raw, require_explicit=require_explicit, missing=missing)
     _check_qualifying_eligibility(content_raw, require_explicit=require_explicit, missing=missing)
 
     if require_explicit and any(
@@ -1018,7 +1115,7 @@ def check_target_identity(
         for val in (
             expected_commit,
             expected_controller_sha,
-            expected_artifact_digest,
+            expected_hosted_bundle_digest,
             expected_environment,
             expected_base_url,
             expected_repository,
@@ -1027,43 +1124,47 @@ def check_target_identity(
     ):
         missing.append(
             "Target identity: all seven controller expectations (expected_commit, expected_controller_sha, "
-            "expected_artifact_digest, expected_environment, expected_base_url, expected_repository, "
+            "expected_hosted_bundle_digest, expected_environment, expected_base_url, expected_repository, "
             "expected_run_id) are required in required mode"
         )
         return
 
-    commit_val = _extract_single_marker(content_raw, _TARGET_COMMIT_PATTERN, "target_commit_sha", missing)
-    controller_sha_val = _extract_single_marker(
-        content_raw, _CONTROLLER_COMMIT_PATTERN, "controller_commit_sha", missing
-    )
-    evidence_record_sha_val = _extract_single_marker(
-        content_raw, _EVIDENCE_RECORD_SHA_PATTERN, "evidence_record_sha", missing
-    )
-    artifact_digest_val = _extract_single_marker(content_raw, _ARTIFACT_DIGEST_PATTERN, "artifact_digest", missing)
-    env_val = _extract_single_marker(content_raw, _TARGET_ENV_PATTERN, "target_environment", missing)
-    url_val = _extract_single_marker(content_raw, _TARGET_BASE_URL_PATTERN, "target_base_url", missing)
+    markers = _extract_target_identity_markers(content_raw, missing)
+    if markers["legacy_artifact_digest"] is not None:
+        missing.append(
+            "Target identity: legacy artifact_digest alias is not accepted; declare hosted_bundle_digest explicitly"
+        )
 
-    _check_target_commit(commit_val, expected_commit, require_explicit or expected_commit is not None, missing)
+    _check_target_commit(markers["commit"], expected_commit, require_explicit or expected_commit is not None, missing)
     _check_sha_marker(
-        controller_sha_val,
+        markers["controller_sha"],
         expected_controller_sha,
         label="controller_commit_sha",
         required=require_explicit or expected_controller_sha is not None,
         missing=missing,
     )
     _check_sha_marker(
-        evidence_record_sha_val,
+        markers["evidence_record_sha"],
         expected_evidence_record_sha,
         label="evidence_record_sha",
-        required=expected_evidence_record_sha is not None,
+        required=False,
         missing=missing,
     )
-    _check_artifact_digest(
-        artifact_digest_val,
-        expected_artifact_digest,
-        required=require_explicit or expected_artifact_digest is not None,
+    _check_digest_marker(
+        markers["hosted_bundle_digest"],
+        expected_hosted_bundle_digest,
+        label="hosted_bundle_digest",
+        required=require_explicit or expected_hosted_bundle_digest is not None,
         missing=missing,
     )
+    _check_digest_marker(
+        markers["candidate_digest"],
+        expected_candidate_digest,
+        label="candidate_qualification_digest",
+        required=expected_candidate_digest is not None,
+        missing=missing,
+    )
+    env_val = markers["environment"]
     if env_val is None:
         if require_explicit or expected_environment is not None:
             missing.append("Target identity: target_environment is required")
@@ -1074,7 +1175,7 @@ def check_target_identity(
 
     normalized_url = _check_target_url_and_repo(
         content_raw,
-        url_val,
+        markers["base_url"],
         expected_base_url,
         expected_repository,
         expected_run_id,
@@ -1083,10 +1184,10 @@ def check_target_identity(
     )
     _check_persistence_json_identity(
         content_raw,
-        commit_val=commit_val,
-        controller_sha_val=controller_sha_val,
-        evidence_record_sha_val=evidence_record_sha_val,
-        artifact_digest_val=artifact_digest_val,
+        commit_val=markers["commit"],
+        controller_sha_val=markers["controller_sha"],
+        evidence_record_sha_val=markers["evidence_record_sha"],
+        hosted_bundle_digest_val=markers["hosted_bundle_digest"],
         env_val=env_val,
         normalized_url=normalized_url,
         require_in_proof=require_explicit,
@@ -1104,7 +1205,8 @@ def verify_staging_promotion(
     expected_commit: str | None = None,
     expected_controller_sha: str | None = None,
     expected_evidence_record_sha: str | None = None,
-    expected_artifact_digest: str | None = None,
+    expected_hosted_bundle_digest: str | None = None,
+    expected_candidate_digest: str | None = None,
     expected_environment: str | None = None,
     expected_base_url: str | None = None,
     expected_repository: str | None = None,
@@ -1149,7 +1251,8 @@ def verify_staging_promotion(
         expected_commit=expected_commit,
         expected_controller_sha=expected_controller_sha,
         expected_evidence_record_sha=expected_evidence_record_sha,
-        expected_artifact_digest=expected_artifact_digest,
+        expected_hosted_bundle_digest=expected_hosted_bundle_digest,
+        expected_candidate_digest=expected_candidate_digest,
         expected_environment=expected_environment,
         expected_base_url=expected_base_url,
         expected_repository=expected_repository,
@@ -1198,12 +1301,17 @@ if __name__ == "__main__":
     parser.add_argument(
         "--expected-evidence-record-sha",
         default=None,
-        help="Expected 40-char hex Git commit SHA of the evidence record.",
+        help="Expected 40-char hex Git commit SHA of the evidence record (rejects conflicting declared markers).",
     )
     parser.add_argument(
-        "--expected-artifact-digest",
+        "--expected-hosted-bundle-digest",
         default=None,
-        help="Expected sha256:<64-hex> digest of the qualifying evidence artifact.",
+        help="Expected sha256:<64-hex> digest of the verified hosted release-evidence bundle.",
+    )
+    parser.add_argument(
+        "--expected-candidate-digest",
+        default=None,
+        help="Optional expected sha256:<64-hex> digest of the preliminary candidate-qualification manifest.",
     )
     parser.add_argument("--expected-environment", default=None, help="Expected target environment name.")
     parser.add_argument("--expected-base-url", default=None, help="Expected canonical target base URL.")
@@ -1212,7 +1320,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--require-target-identity",
         action="store_true",
-        help="Require controller-supplied expected_commit/environment/base_url matching the evidence packet.",
+        help=(
+            "Require all seven controller expectations (expected_commit, expected_controller_sha, "
+            "expected_hosted_bundle_digest, expected_environment, expected_base_url, expected_repository, "
+            "expected_run_id), supported evidence_version, and explicit strict_approval_eligible/all_gates_passed=true."
+        ),
     )
     args = parser.parse_args()
 
@@ -1224,7 +1336,8 @@ if __name__ == "__main__":
         expected_commit=args.expected_commit,
         expected_controller_sha=args.expected_controller_sha,
         expected_evidence_record_sha=args.expected_evidence_record_sha,
-        expected_artifact_digest=args.expected_artifact_digest,
+        expected_hosted_bundle_digest=args.expected_hosted_bundle_digest,
+        expected_candidate_digest=args.expected_candidate_digest,
         expected_environment=args.expected_environment,
         expected_base_url=args.expected_base_url,
         expected_repository=args.expected_repository,

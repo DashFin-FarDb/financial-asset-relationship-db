@@ -159,6 +159,8 @@ jobs:
           sys.path.insert(0, ".")
           from scripts.release_controller_guard import (
               TrustBoundaryError,
+              validate_base_url_label,
+              validate_timeout_seconds,
               verify_protected_target_url,
           )
 
@@ -167,36 +169,15 @@ jobs:
           base_input = os.environ.get("BASE_URL_INPUT", "")
           secret_url = os.environ.get("HOSTED_READINESS_BASE_URL", "")
 
-          # Reject 0 / 0.0; require a strictly positive finite timeout.
           try:
-              timeout_value = float(timeout)
-          except ValueError:
-              timeout_value = 0.0
-          if (
-              not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", timeout)
-              or timeout_value <= 0 or timeout_value == float("inf")
-          ):
-              print("Error: timeout must be a positive number", file=sys.stderr)
-              sys.exit(1)
-          if not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", label):
-              print("Error: base_url_label is invalid", file=sys.stderr)
-              sys.exit(1)
-
-          if not secret_url:
-              print(
-                  "Error: hosted readiness base URL is required",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          if not secret_url.startswith("https://") or any(
-              ch in secret_url for ch in "\r\n\0`$"
-          ):
-              print(
-                  "Error: hosted readiness base URL is invalid",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          try:
+              timeout = validate_timeout_seconds(timeout)
+              label = validate_base_url_label(label)
+              if not secret_url:
+                  raise TrustBoundaryError("hosted readiness base URL is required")
+              if not secret_url.startswith("https://") or any(
+                  ch in secret_url for ch in "\r\n\0`$"
+              ):
+                  raise TrustBoundaryError("hosted readiness base URL is invalid")
               url = verify_protected_target_url(
                   secret_url,
                   base_input or None,
@@ -235,6 +216,7 @@ jobs:
           mv readiness-output.tmp readiness-output.json
 
       - name: Assert Persistence Loaded
+        id: assert_persistence
         if: steps.readiness.outcome == 'success'
         run: |
           cfg='.observed_fields."graph_persistence_configured"'
@@ -278,23 +260,41 @@ jobs:
           BASE_URL_LABEL: ${{ github.event.inputs.base_url_label }}
           CONTROLLER_SHA: ${{ needs.require-main.outputs.controller_sha }}
           RUN_ID: ${{ github.run_id }}
+          READINESS_OUTCOME: ${{ steps.readiness.outcome }}
+          ASSERT_PERSISTENCE_OUTCOME: ${{ steps.assert_persistence.outcome }}
         run: |
           python - <<'PY'
           import json
           import os
-          import re
           import sys
           from datetime import datetime, timezone
 
-          label = os.environ.get("BASE_URL_LABEL", "")
-          if not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", label):
-              print("Error: base_url_label is invalid", file=sys.stderr)
+          sys.path.insert(0, ".")
+          from scripts.release_controller_guard import (
+              TrustBoundaryError,
+              validate_base_url_label,
+          )
+
+          try:
+              label = validate_base_url_label(os.environ.get("BASE_URL_LABEL", ""))
+          except TrustBoundaryError as exc:
+              print(f"Error: {exc}", file=sys.stderr)
               sys.exit(1)
+
+          readiness_ok = os.environ.get("READINESS_OUTCOME") == "success"
+          persistence_ok = os.environ.get("ASSERT_PERSISTENCE_OUTCOME") == "success"
+          qualifying = readiness_ok and persistence_ok
 
           payload = {
               "hardening_id": "H-P1-03",
-              "evidence_class": "hosted_recovery_proof",
-              "qualifying_hosted_evidence": True,
+              "evidence_class": (
+                  "hosted_recovery_proof"
+                  if qualifying
+                  else "hosted_recovery_failed_diagnostic"
+              ),
+              "qualifying_hosted_evidence": qualifying,
+              "readiness_passed": readiness_ok,
+              "persistence_assertions_passed": persistence_ok,
               "controller_sha": os.environ["CONTROLLER_SHA"],
               "recovery_context": os.environ["RECOVERY_CONTEXT"],
               "target_environment": os.environ["TARGET_ENVIRONMENT"],
@@ -365,33 +365,14 @@ jobs:
           TIMEOUT: ${{ github.event.inputs.timeout }}
           BASE_URL_LABEL: ${{ github.event.inputs.base_url_label }}
         run: |
-          python - <<'PY'
-          import os
-          import re
-          import sys
-          from pathlib import Path
-
-          sys.path.insert(0, ".")
-          from scripts.release_controller_guard import normalize_canonical_origin
-
-          timeout = os.environ.get("TIMEOUT", "")
-          label = os.environ.get("BASE_URL_LABEL", "")
-          base_input = os.environ.get("BASE_URL_INPUT", "").strip()
-          url = normalize_canonical_origin(base_input, require_https=True)
-          if url is None:
-              print("Error: scratch rehearsal requires a valid https:// base_url origin", file=sys.stderr)
-              sys.exit(1)
-          if not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", label):
-              print("Error: base_url_label is invalid", file=sys.stderr)
-              sys.exit(1)
-          Path("validated-url.txt").write_text(url, encoding="utf-8")
-          Path("validated-timeout.txt").write_text(timeout, encoding="utf-8")
-          Path("validated-label.txt").write_text(label, encoding="utf-8")
-          PY
-
-          URL="$(cat validated-url.txt)"
-          TIMEOUT="$(cat validated-timeout.txt)"
-          BASE_URL_LABEL="$(cat validated-label.txt)"
+          VALIDATED_JSON="$(python scripts/release_controller_guard.py validate-recovery-inputs \
+            --timeout "$TIMEOUT" \
+            --base-url-label "$BASE_URL_LABEL" \
+            --base-url "$BASE_URL_INPUT" \
+            --scratch-rehearsal true)"
+          URL="$(printf '%s' "$VALIDATED_JSON" | jq -r '.base_url')"
+          TIMEOUT="$(printf '%s' "$VALIDATED_JSON" | jq -r '.timeout')"
+          BASE_URL_LABEL="$(printf '%s' "$VALIDATED_JSON" | jq -r '.base_url_label')"
           echo "::add-mask::$URL"
 
           if ! python scripts/check_hosted_readiness.py \
@@ -445,6 +426,7 @@ jobs:
 
       - name: Upload Scratch Rehearsal Artifacts
         if: always()
+        # v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.recovery_context }}-scratch-rehearsal
