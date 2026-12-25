@@ -647,3 +647,21 @@ def test_target_identity_rejects_failed_or_soft_rehearsal_evidence() -> None:
         require_explicit=True,
     )
     assert any("soft rehearsal" in item for item in soft_missing), soft_missing
+
+    # Omitting all_gates_passed even when strict_approval_eligible: true is present must fail closed in strict mode
+    omitted_gates = "\n".join(line for line in base.splitlines() if not line.startswith("all_gates_passed:"))
+    missing_omitted_gates: list[str] = []
+    check_target_identity(
+        omitted_gates,
+        missing_omitted_gates,
+        expected_commit=_VALID_SHA,
+        expected_controller_sha=_CONTROLLER_SHA,
+        expected_evidence_record_sha=_RECORD_SHA,
+        expected_artifact_digest=_VALID_DIGEST,
+        expected_environment="staging",
+        expected_base_url="https://staging.example.test",
+        expected_repository="DashFin-FarDb/financial-asset-relationship-db",
+        expected_run_id="12345678",
+        require_explicit=True,
+    )
+    assert any("all_gates_passed=true is required" in item for item in missing_omitted_gates), missing_omitted_gates

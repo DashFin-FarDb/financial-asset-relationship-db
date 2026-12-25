@@ -722,6 +722,7 @@ def _check_qualifying_eligibility(content_raw: str, *, require_explicit: bool, m
         missing.append("Target identity: all_gates_passed must be true (failed/non-qualifying run rejected)")
 
     json_strict_true = False
+    json_gates_true = False
     for block, has_dups in _iter_parsed_json_blocks_with_dup_flag(content_raw):
         if has_dups:
             continue
@@ -731,12 +732,16 @@ def _check_qualifying_eligibility(content_raw: str, *, require_explicit: bool, m
             json_strict_true = True
         if block.get("all_gates_passed") is False:
             missing.append("Target identity: embedded JSON all_gates_passed is false")
+        elif block.get("all_gates_passed") is True:
+            json_gates_true = True
         tier_json = block.get("hardening_tier")
         if isinstance(tier_json, str) and tier_json.strip().lower() == "none":
             missing.append("Target identity: embedded JSON hardening_tier=none cannot satisfy strict promotion")
 
     if require_explicit and strict_val is None and not json_strict_true:
         missing.append("Target identity: strict_approval_eligible=true is required in required mode")
+    if require_explicit and gates_val is None and not json_gates_true:
+        missing.append("Target identity: all_gates_passed=true is required in required mode")
 
 
 def _check_target_commit(
