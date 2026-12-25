@@ -636,9 +636,7 @@ def _validate_candidate_digest_binding(
 ) -> str:
     """Validate candidate_qualification_digest syntax and equality to the actual candidate manifest digest."""
     try:
-        norm_digest = validate_sha256_digest(
-            candidate_qualification_digest, label="candidate_qualification_digest"
-        )
+        norm_digest = validate_sha256_digest(candidate_qualification_digest, label="candidate_qualification_digest")
     except TrustBoundaryError:
         errors.append("invalid_or_missing_candidate_qualification_digest")
         return ""
