@@ -204,6 +204,12 @@ def configure_graph_persistence(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
         lambda: settings,
     )
 
+    from src.data.resource_authority import _BOUND_AUTHORITY_CONFIG
+
+    if _BOUND_AUTHORITY_CONFIG.get() is not None:
+        yield
+        return
+
     with _bind_synthetic_tenants(
         tmp_path,
         {"admin": TEST_TENANT_ID, "proposer_a": TEST_TENANT_ID, "proposer_b": TEST_TENANT_ID},
