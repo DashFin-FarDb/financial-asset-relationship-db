@@ -34,9 +34,11 @@ from src.observability.sentry import initialize_sentry
 from .cors_policy import configure_cors
 from .graph_lifecycle import (
     GraphRuntimeLifecycleState,
-    begin_shutdown,
+    begin_drain,
+    complete_shutdown,
     get_graph,
     get_runtime_lifecycle_state,
+    restart_runtime,
     sync_with_latest_rebuild,
 )
 from .graph_lifecycle_providers import (
@@ -449,6 +451,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from .rate_limit import classify_rate_limit_backend
 
     setup_tracing()
+    restart_runtime()
     record_rate_limit_backend(classify_rate_limit_backend())
     start_time = time.perf_counter()
     trace_id: str | None = None
@@ -868,7 +871,7 @@ async def _perform_orderly_shutdown(
             message="Initiating orderly application lifespan teardown processing...",
         ),
     )
-    begin_shutdown()
+    begin_drain()
 
     if sync_task is not None:
         sync_task.cancel()
@@ -886,6 +889,8 @@ async def _perform_orderly_shutdown(
 
     if has_persistence:
         shutdown_rebuild_executor()
+
+    complete_shutdown()
 
     log_event(
         logger,

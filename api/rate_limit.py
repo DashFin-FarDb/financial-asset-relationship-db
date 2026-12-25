@@ -25,7 +25,7 @@ from fastapi import Request, Response, WebSocket
 from limits.errors import StorageError  # type: ignore[import-not-found]
 from limits.storage import storage_from_string  # type: ignore[import-not-found]
 from limits.strategies import STRATEGIES  # type: ignore[import-not-found]
-from slowapi import Limiter  # type: ignore[import-not-found]
+from slowapi import Limiter, _rate_limit_exceeded_handler  # type: ignore[import-not-found]
 from slowapi.errors import RateLimitExceeded  # type: ignore[import-not-found]
 from slowapi.util import get_remote_address  # type: ignore[import-not-found]
 from starlette.requests import HTTPConnection
@@ -286,6 +286,39 @@ class NonBlockingLimiter(Limiter):
             self._check_request_limit(request, func, in_middleware)
         except RateLimitExceeded:
             raise
+        except (StorageError, ConnectionError, TimeoutError, OSError) as exc:
+            raise SharedStateUnavailableError(f"Rate limit storage unavailable: {type(exc).__name__}") from exc
+        except Exception as exc:
+            if type(exc).__module__.startswith("redis"):
+                raise SharedStateUnavailableError(f"Rate limit storage unavailable: {type(exc).__name__}") from exc
+            raise
+
+    def check_middleware_limit(
+        self,
+        request: Request,
+        handler: Callable[..., Any] | None,
+        app: Any,
+    ) -> tuple[Response | None, bool]:
+        """Run middleware IP rate-limit checks using the fail-closed shared-state contract.
+
+        Raises ``SharedStateUnavailableError`` on storage/Redis outages instead of passing
+        raw transport exceptions into SlowAPI's ``RateLimitExceeded`` handler.
+        """
+        if not self._auto_check or getattr(request.state, "_rate_limiting_complete", False):
+            return None, False
+        try:
+            self._checked_request_limit_fail_closed(request, handler, True)
+        except RateLimitExceeded as exc:
+            exception_handler = app.exception_handlers.get(RateLimitExceeded, _rate_limit_exceeded_handler)
+            if inspect.iscoroutinefunction(exception_handler):
+                exception_handler = _rate_limit_exceeded_handler
+            return exception_handler(request, exc), False
+        return None, True
+
+    def inject_headers_fail_closed(self, response: Response, view_rate_limit: Any) -> Response:
+        """Inject rate-limit response headers while mapping storage failures to SharedStateUnavailableError."""
+        try:
+            return self._inject_headers(response, view_rate_limit)
         except (StorageError, ConnectionError, TimeoutError, OSError) as exc:
             raise SharedStateUnavailableError(f"Rate limit storage unavailable: {type(exc).__name__}") from exc
         except Exception as exc:

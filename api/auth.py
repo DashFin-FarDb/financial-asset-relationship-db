@@ -5,20 +5,23 @@ from __future__ import annotations
 # pylint: disable=import-error
 import logging
 import os
+import sqlite3
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Any
+from functools import partial
+from typing import Annotated, Any, TypeVar
 
 import jwt
-from anyio import to_thread
+from anyio import CapacityLimiter, to_thread
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jwt import ExpiredSignatureError, InvalidSignatureError, InvalidTokenError
 from passlib.context import CryptContext  # pyright: ignore[reportMissingModuleSource]
 from pydantic import BaseModel
+from sqlalchemy.exc import SQLAlchemyError
 from typing_extensions import TypedDict
 
 from api.models import User, UserInDB
@@ -26,7 +29,112 @@ from src.config.settings import Settings, get_settings, load_settings
 from src.observability.context import get_request_context
 from src.observability.facade import ObservabilityEvent, log_event
 
-from .database import execute, fetch_one, fetch_value
+from . import database as _database_module
+from .database import (
+    DatabasePoolExhaustedError,
+    execute,
+    fetch_one,
+    fetch_value,
+    get_auth_db_concurrency_limit,
+)
+
+try:
+    import psycopg2
+except ImportError:
+    _AUTH_DB_ERRORS: tuple[type[Exception], ...] = (DatabasePoolExhaustedError, sqlite3.Error, SQLAlchemyError)
+else:
+    _AUTH_DB_ERRORS = (DatabasePoolExhaustedError, sqlite3.Error, psycopg2.Error, SQLAlchemyError)
+
+_AuthResultT = TypeVar("_AuthResultT")
+_AUTH_DB_GATE_LOCK = threading.Lock()
+_AUTH_DB_GATE_LIMIT: int = 0
+_AUTH_DB_SLOT_SEMAPHORE: threading.BoundedSemaphore | None = None
+_AUTH_DB_THREAD_LIMITER: CapacityLimiter | None = None
+
+
+def _get_auth_db_gate() -> tuple[threading.BoundedSemaphore, CapacityLimiter]:
+    """Return the auth DB slot semaphore and worker limiter reconciled with DB pool capacity."""
+    global _AUTH_DB_GATE_LIMIT, _AUTH_DB_SLOT_SEMAPHORE, _AUTH_DB_THREAD_LIMITER
+    limit = get_auth_db_concurrency_limit()
+    with _AUTH_DB_GATE_LOCK:
+        if _AUTH_DB_SLOT_SEMAPHORE is None or _AUTH_DB_THREAD_LIMITER is None or _AUTH_DB_GATE_LIMIT != limit:
+            _AUTH_DB_GATE_LIMIT = limit
+            _AUTH_DB_SLOT_SEMAPHORE = threading.BoundedSemaphore(limit)
+            _AUTH_DB_THREAD_LIMITER = CapacityLimiter(limit)
+        return _AUTH_DB_SLOT_SEMAPHORE, _AUTH_DB_THREAD_LIMITER
+
+
+def _reset_auth_db_concurrency_gate() -> None:
+    """Reset the cached auth DB concurrency gate (for deterministic tests)."""
+    global _AUTH_DB_GATE_LIMIT, _AUTH_DB_SLOT_SEMAPHORE, _AUTH_DB_THREAD_LIMITER
+    with _AUTH_DB_GATE_LOCK:
+        _AUTH_DB_GATE_LIMIT = 0
+        _AUTH_DB_SLOT_SEMAPHORE = None
+        _AUTH_DB_THREAD_LIMITER = None
+
+
+async def run_auth_db_bounded(func: Callable[..., _AuthResultT], *args: Any) -> _AuthResultT:
+    """Run a synchronous auth DB lookup under a pool-reconciled concurrency bound.
+
+    Capacity is acquired non-blockingly before launching the worker and released only inside
+    the worker thread's ``finally`` block after the DB call returns. Cancellation never
+    abandons a running worker or releases its capacity while it still owns a DB connection.
+    """
+    slot_semaphore, thread_limiter = _get_auth_db_gate()
+    if not slot_semaphore.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service capacity unavailable",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    state_lock = threading.Lock()
+    worker_started = False
+    cancelled_before_start = False
+
+    def _execute_and_release() -> _AuthResultT:
+        nonlocal worker_started
+        with state_lock:
+            if cancelled_before_start:
+                return None  # type: ignore[return-value]
+            worker_started = True
+        try:
+            return func(*args)
+        finally:
+            slot_semaphore.release()
+
+    try:
+        return await to_thread.run_sync(
+            partial(_execute_and_release),
+            limiter=thread_limiter,
+            abandon_on_cancel=False,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if isinstance(exc, (_AUTH_DB_ERRORS, _database_module.DatabasePoolExhaustedError)):
+            log_event(
+                logger,
+                logging.WARNING,
+                ObservabilityEvent(
+                    event="auth_db_unavailable",
+                    message=f"Authentication database lookup failed: {type(exc).__name__}",
+                    metadata={"error": type(exc).__name__},
+                ),
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Authentication service temporarily unavailable",
+                headers={"Cache-Control": "no-store"},
+            ) from None
+        raise
+    except BaseException:
+        with state_lock:
+            if not worker_started:
+                cancelled_before_start = True
+                slot_semaphore.release()
+        raise
+
 
 UTC = timezone.utc
 
@@ -655,7 +763,7 @@ async def get_current_user(
         expired_exception=expired_exception,
         request=request,
     )
-    user = await to_thread.run_sync(get_user, username)
+    user = await run_auth_db_bounded(get_user, username)
     if user is None:
         _log_security_event(
             _SecurityAuditEvent(

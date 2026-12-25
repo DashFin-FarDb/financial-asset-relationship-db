@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Annotated, Any
 
+from anyio import to_thread
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -115,6 +117,58 @@ def _to_response(record: ResearchRunRecord, linked: list[str] | None = None) -> 
     )
 
 
+def _create_research_run_sync(
+    repo: ResearchRunRepository,
+    payload: ResearchRunCreate,
+) -> tuple[ResearchRunRecord, list[str]]:
+    """Create a ResearchRun and load its linked assertions within one worker thread."""
+    record = repo.create_run(payload)
+    linked = repo.list_linked_assertions(record.run_id, tenant_id=record.tenant_id)
+    return record, linked
+
+
+def _list_research_runs_sync(
+    repo: ResearchRunRepository,
+    *,
+    domain_id: str | None,
+    tenant_id: str,
+    limit: int,
+    offset: int,
+) -> tuple[list[tuple[ResearchRunRecord, list[str]]], int]:
+    """List ResearchRuns and their linked assertions within one worker thread."""
+    records, total = repo.list_runs(domain_id=domain_id, tenant_id=tenant_id, limit=limit, offset=offset)
+    items = [(rec, repo.list_linked_assertions(rec.run_id, tenant_id=tenant_id)) for rec in records]
+    return items, total
+
+
+def _get_research_run_sync(
+    repo: ResearchRunRepository,
+    run_id: str,
+    *,
+    tenant_id: str,
+) -> tuple[ResearchRunRecord, list[str]] | None:
+    """Fetch a ResearchRun and its linked assertions within one worker thread."""
+    record = repo.get_run(run_id, tenant_id=tenant_id)
+    if record is None:
+        return None
+    return record, repo.list_linked_assertions(record.run_id, tenant_id=tenant_id)
+
+
+def _link_assertion_sync(
+    repo: ResearchRunRepository,
+    run_id: str,
+    assertion_id: str,
+    *,
+    tenant_id: str,
+) -> tuple[ResearchRunRecord, list[str]] | None:
+    """Link an assertion and reload the ResearchRun within one worker thread."""
+    repo.link_assertion(run_id, assertion_id, tenant_id=tenant_id)
+    record = repo.get_run(run_id, tenant_id=tenant_id)
+    if record is None:
+        return None
+    return record, repo.list_linked_assertions(record.run_id, tenant_id=tenant_id)
+
+
 @router.post("", response_model=ResearchRunResponse, status_code=status.HTTP_201_CREATED)
 async def create_research_run(
     body: ResearchRunCreateRequest,
@@ -136,14 +190,14 @@ async def create_research_run(
 
     try:
         payload = ResearchRunCreate(**kwargs)
-        record = repo.create_run(payload)
+        record, linked = await to_thread.run_sync(partial(_create_research_run_sync, repo, payload))
     except ValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except ResearchRunConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
     record_research_run_created(record.domain_id)
-    return _to_response(record, linked=repo.list_linked_assertions(record.run_id, tenant_id=record.tenant_id))
+    return _to_response(record, linked=linked)
 
 
 @router.get("", response_model=ResearchRunListResponse)
@@ -157,8 +211,10 @@ async def list_research_runs(
 ) -> ResearchRunListResponse:
     """List immutable ResearchRun records scoped to the caller's tenant."""
     tenant_id = tenant_ctx.tenant_id
-    records, total = repo.list_runs(domain_id=domain_id, tenant_id=tenant_id, limit=limit, offset=offset)
-    items = [_to_response(rec, linked=repo.list_linked_assertions(rec.run_id, tenant_id=tenant_id)) for rec in records]
+    rows, total = await to_thread.run_sync(
+        partial(_list_research_runs_sync, repo, domain_id=domain_id, tenant_id=tenant_id, limit=limit, offset=offset)
+    )
+    items = [_to_response(rec, linked=linked) for rec, linked in rows]
     return ResearchRunListResponse(
         items=items,
         count=len(items),
@@ -176,10 +232,11 @@ async def get_research_run(
 ) -> ResearchRunResponse:
     """Fetch a single immutable ResearchRun by ID within the caller's tenant."""
     tenant_id = tenant_ctx.tenant_id
-    record = repo.get_run(run_id, tenant_id=tenant_id)
-    if record is None:
+    result = await to_thread.run_sync(partial(_get_research_run_sync, repo, run_id, tenant_id=tenant_id))
+    if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ResearchRun not found")
-    return _to_response(record, linked=repo.list_linked_assertions(record.run_id, tenant_id=tenant_id))
+    record, linked = result
+    return _to_response(record, linked=linked)
 
 
 @router.post("/{run_id}/assertions", response_model=ResearchRunResponse, status_code=status.HTTP_201_CREATED)
@@ -193,11 +250,13 @@ async def link_assertion_to_research_run(
     """Immutably associate a proposed assertion ID with an existing ResearchRun."""
     tenant_id = tenant_ctx.tenant_id
     try:
-        repo.link_assertion(run_id, body.assertion_id, tenant_id=tenant_id)
+        result = await to_thread.run_sync(
+            partial(_link_assertion_sync, repo, run_id, body.assertion_id, tenant_id=tenant_id)
+        )
     except ResearchRunNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
-    record = repo.get_run(run_id, tenant_id=tenant_id)
-    if record is None:
+    if result is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="ResearchRun not found")
-    return _to_response(record, linked=repo.list_linked_assertions(record.run_id, tenant_id=tenant_id))
+    record, linked = result
+    return _to_response(record, linked=linked)

@@ -464,9 +464,14 @@ def _create_postgres_connection(*, statement_timeout_milliseconds: int | None = 
     return conn
 
 
+class DatabasePoolExhaustedError(RuntimeError):
+    """Raised when the API database connection pool has no available capacity."""
+
+
 _DEFAULT_CREATE_POSTGRES_CONNECTION = _create_postgres_connection
 _POSTGRES_POOL_LOCK = threading.Lock()
 _POSTGRES_POOLS: dict[tuple[str, int | None], Any] = {}
+_POSTGRES_POOL_SEMAPHORES: dict[tuple[str, int | None], threading.BoundedSemaphore] = {}
 
 
 def _is_postgres_pool_enabled() -> bool:
@@ -484,6 +489,20 @@ def _postgres_pool_max_connections() -> int:
         return 5
 
 
+def get_auth_db_concurrency_limit() -> int:
+    """Return the reconciled worker concurrency limit matching the API DB pool capacity."""
+    return _postgres_pool_max_connections()
+
+
+def _postgres_pool_acquire_timeout_seconds() -> float:
+    """Return the bounded wait ceiling when acquiring a pooled PostgreSQL connection."""
+    raw = os.getenv("API_DB_POOL_ACQUIRE_TIMEOUT_SECONDS", "0.25").strip()
+    try:
+        return max(0.0, min(float(raw), 30.0))
+    except ValueError:
+        return 0.25
+
+
 def _get_or_create_postgres_pool(url: str, statement_timeout_milliseconds: int | None) -> Any:
     """Return a thread-safe psycopg2 ThreadedConnectionPool for the target and timeout."""
     key = (url, statement_timeout_milliseconds)
@@ -494,17 +513,33 @@ def _get_or_create_postgres_pool(url: str, statement_timeout_milliseconds: int |
 
         import psycopg2.pool  # type: ignore[import-untyped]
 
+        max_conn = _postgres_pool_max_connections()
         connection_options: dict[str, Any] = {"connect_timeout": _POSTGRES_CONNECT_TIMEOUT_SECONDS}
         if statement_timeout_milliseconds is not None:
             connection_options["options"] = f"-c statement_timeout={statement_timeout_milliseconds}"
         pool = psycopg2.pool.ThreadedConnectionPool(
             1,
-            _postgres_pool_max_connections(),
+            max_conn,
             url,
             **connection_options,
         )
         _POSTGRES_POOLS[key] = pool
+        _POSTGRES_POOL_SEMAPHORES[key] = threading.BoundedSemaphore(max_conn)
         return pool
+
+
+def _get_or_create_postgres_pool_with_gate(
+    url: str, statement_timeout_milliseconds: int | None
+) -> tuple[Any, threading.BoundedSemaphore]:
+    """Return the PostgreSQL pool and its paired checkout semaphore."""
+    key = (url, statement_timeout_milliseconds)
+    pool = _get_or_create_postgres_pool(url, statement_timeout_milliseconds)
+    with _POSTGRES_POOL_LOCK:
+        semaphore = _POSTGRES_POOL_SEMAPHORES.get(key)
+        if semaphore is None:
+            semaphore = threading.BoundedSemaphore(_postgres_pool_max_connections())
+            _POSTGRES_POOL_SEMAPHORES[key] = semaphore
+        return pool, semaphore
 
 
 def close_postgres_pool() -> None:
@@ -512,6 +547,7 @@ def close_postgres_pool() -> None:
     with _POSTGRES_POOL_LOCK:
         pools = list(_POSTGRES_POOLS.values())
         _POSTGRES_POOLS.clear()
+        _POSTGRES_POOL_SEMAPHORES.clear()
     for pool in pools:
         with suppress(Exception):
             pool.closeall()
@@ -807,8 +843,27 @@ def get_connection() -> Iterator[Any]:
             and _create_postgres_connection is _DEFAULT_CREATE_POSTGRES_CONNECTION
         )
         if use_pool:
-            pool = _get_or_create_postgres_pool(_effective_database_target().url, statement_timeout_milliseconds)
-            connection = pool.getconn()
+            import psycopg2.pool  # type: ignore[import-untyped]
+
+            pool, pool_gate = _get_or_create_postgres_pool_with_gate(
+                _effective_database_target().url, statement_timeout_milliseconds
+            )
+            acquire_timeout = _postgres_pool_acquire_timeout_seconds()
+            acquired = (
+                pool_gate.acquire(blocking=False)
+                if acquire_timeout <= 0.0
+                else pool_gate.acquire(timeout=acquire_timeout)
+            )
+            if not acquired:
+                raise DatabasePoolExhaustedError("Database connection pool exhausted")
+            try:
+                connection = pool.getconn()
+            except psycopg2.pool.PoolError:
+                pool_gate.release()
+                raise DatabasePoolExhaustedError("Database connection pool exhausted") from None
+            except Exception:
+                pool_gate.release()
+                raise
             broken = False
             try:
                 yield connection
@@ -818,8 +873,11 @@ def get_connection() -> Iterator[Any]:
                     connection.rollback()
                 raise
             finally:
-                is_closed = bool(getattr(connection, "closed", 0))
-                pool.putconn(connection, close=broken or is_closed)
+                try:
+                    is_closed = bool(getattr(connection, "closed", 0))
+                    pool.putconn(connection, close=broken or is_closed)
+                finally:
+                    pool_gate.release()
         else:
             connection = _create_postgres_connection(statement_timeout_milliseconds=statement_timeout_milliseconds)
             if operation_guard is not None:

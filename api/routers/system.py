@@ -36,6 +36,12 @@ from ..graph_lifecycle_providers import (
     resolve_hosted_graph_database_url,
 )
 from ..router_helpers import get_graph, logger
+from ..shared_state import (
+    SharedStateConfigurationError,
+    is_shared_state_required,
+    resolve_shared_state_redis_url,
+    validate_shared_redis_url,
+)
 from ..slo_evaluator import SLOEvaluator
 
 router = APIRouter()
@@ -249,6 +255,142 @@ def _check_coordination_database_reachable(*, deadline: float | None = None) -> 
     )
 
 
+def _probe_redis_url(
+    redis_url: str,
+    *,
+    event_prefix: str,
+    deadline: float,
+) -> bool:
+    """Execute a bounded Redis PING probe honoring the shared monotonic ``deadline``."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.0:
+        return False
+
+    from urllib.parse import urlsplit, urlunsplit
+
+    from redis import Redis
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    parsed = urlsplit(redis_url.strip())
+    normalized = urlunsplit(parsed._replace(scheme=parsed.scheme.lower()))
+    tls_kwargs: dict[str, Any] = (
+        {"ssl_cert_reqs": "required", "ssl_check_hostname": True} if normalized.startswith("rediss://") else {}
+    )
+    client: Redis | None = None
+    try:
+        timeout = max(0.05, remaining)
+        client = Redis.from_url(
+            normalized,
+            socket_connect_timeout=timeout,
+            socket_timeout=timeout,
+            max_connections=1,
+            retry=Retry(NoBackoff(), 0),
+            retry_on_timeout=False,
+            **tls_kwargs,
+        )
+        return bool(client.ping())
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            ObservabilityEvent(
+                event=f"readiness_{event_prefix}_unreachable",
+                message=f"Readiness {event_prefix} reachability probe failed: {type(exc).__name__}",
+                metadata={"error": type(exc).__name__},
+            ),
+        )
+        return False
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _resolve_required_redis_urls(
+    settings: Any,
+    *,
+    shared_required: bool,
+    quota_required: bool,
+) -> list[str] | None:
+    """Resolve and validate all required Redis URLs; return None when any required URL is missing/invalid."""
+    urls: list[str] = []
+    if shared_required:
+        try:
+            shared_url = resolve_shared_state_redis_url()
+        except SharedStateConfigurationError as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                ObservabilityEvent(
+                    event="readiness_shared_state_config_failed",
+                    message=f"Readiness shared_state config check failed: {type(exc).__name__}",
+                    metadata={"error": type(exc).__name__},
+                ),
+            )
+            return None
+        if not shared_url:
+            return None
+        urls.append(shared_url)
+
+    if quota_required:
+        quota_url = (getattr(settings, "tenant_quota_redis_url", None) or "").strip()
+        if not quota_url:
+            return None
+        try:
+            validated_quota_url = validate_shared_redis_url(quota_url, env_var="TENANT_QUOTA_REDIS_URL")
+        except SharedStateConfigurationError as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                ObservabilityEvent(
+                    event="readiness_tenant_quota_redis_config_failed",
+                    message=f"Readiness tenant_quota Redis config check failed: {type(exc).__name__}",
+                    metadata={"error": type(exc).__name__},
+                ),
+            )
+            return None
+        if validated_quota_url not in urls:
+            urls.append(validated_quota_url)
+
+    return urls
+
+
+def _check_shared_state_reachable(*, deadline: float | None = None) -> tuple[bool, bool, bool]:
+    """Check whether required shared state (Redis / institutional quota store) is reachable within deadline.
+
+    Returns:
+        tuple[bool, bool, bool]: ``(required, configured, reachable)``.
+        In optional mode (``required=False``), readiness does not block on or fail for optional Redis.
+        In required mode (``required=True``), missing/invalid/unreachable/slow Redis fails readiness.
+    """
+    settings = get_settings()
+    shared_required = is_shared_state_required()
+    quota_required = bool(getattr(settings, "tenant_quota_enabled", False))
+    if not (shared_required or quota_required):
+        try:
+            optional_url = resolve_shared_state_redis_url()
+        except SharedStateConfigurationError:
+            return False, False, True
+        return False, optional_url is not None, True
+
+    effective_deadline = deadline if deadline is not None else time.monotonic() + _READINESS_PROBE_TIMEOUT_SECONDS
+    urls_to_probe = _resolve_required_redis_urls(
+        settings, shared_required=shared_required, quota_required=quota_required
+    )
+    if not urls_to_probe:
+        return True, False, False
+
+    for url in urls_to_probe:
+        if effective_deadline - time.monotonic() <= 0.0:
+            return True, True, False
+        if not _probe_redis_url(url, event_prefix="shared_state", deadline=effective_deadline):
+            return True, True, False
+    return True, True, True
+
+
 def _is_serving_lifecycle_state(state_value: str | None) -> bool:
     """Return True only when lifecycle state is an active serving state (READY or REBUILDING)."""
     return (state_value or "").strip().lower() in _READY_LIFECYCLE_STATES
@@ -264,6 +406,9 @@ def _build_readiness_payload(
     graph_db_reachable: bool,
     coord_db_configured: bool,
     coord_db_reachable: bool,
+    shared_state_required: bool = False,
+    shared_state_configured: bool = False,
+    shared_state_reachable: bool = True,
     reason: str | None = None,
 ) -> dict[str, Any]:
     """Build a consistent readiness payload across all serving, draining, and timeout paths."""
@@ -289,6 +434,11 @@ def _build_readiness_payload(
                 "configured": coord_db_configured,
                 "reachable": coord_db_reachable,
             },
+            "shared_state": {
+                "required": shared_state_required,
+                "configured": shared_state_configured,
+                "reachable": shared_state_reachable,
+            },
         },
     }
     if reason is not None:
@@ -299,7 +449,7 @@ def _build_readiness_payload(
 def _evaluate_readiness_sync(
     *, timeout_seconds: float = _READINESS_PROBE_TIMEOUT_SECONDS
 ) -> tuple[bool, dict[str, Any]]:
-    """Run bounded graph, auth-DB, durable graph-DB, and coordination-DB probes under one monotonic deadline."""
+    """Run bounded graph, DB, and required shared-state probes under one monotonic deadline."""
     deadline = time.monotonic() + timeout_seconds
     pre_state = graph_lifecycle.get_runtime_lifecycle_state().value
     if not _is_serving_lifecycle_state(pre_state):
@@ -362,10 +512,48 @@ def _evaluate_readiness_sync(
         )
 
     coord_db_configured, coord_db_reachable = _check_coordination_database_reachable(deadline=deadline)
+    if deadline - time.monotonic() <= 0.0:
+        return False, _build_readiness_payload(
+            is_ready=False,
+            graph_health=graph_health,
+            reported_lifecycle_state=graph_health.lifecycle_state,
+            db_health=db_health,
+            graph_db_configured=graph_db_configured,
+            graph_db_reachable=graph_db_reachable,
+            coord_db_configured=coord_db_configured,
+            coord_db_reachable=coord_db_reachable,
+            reason="readiness_probe_timeout",
+        )
+
+    shared_state_required, shared_state_configured, shared_state_reachable = _check_shared_state_reachable(
+        deadline=deadline
+    )
+    if deadline - time.monotonic() <= 0.0:
+        return False, _build_readiness_payload(
+            is_ready=False,
+            graph_health=graph_health,
+            reported_lifecycle_state=graph_health.lifecycle_state,
+            db_health=db_health,
+            graph_db_configured=graph_db_configured,
+            graph_db_reachable=graph_db_reachable,
+            coord_db_configured=coord_db_configured,
+            coord_db_reachable=coord_db_reachable,
+            shared_state_required=shared_state_required,
+            shared_state_configured=shared_state_configured,
+            shared_state_reachable=shared_state_reachable,
+            reason="readiness_probe_timeout",
+        )
+
     post_state = graph_lifecycle.get_runtime_lifecycle_state().value
     post_serving = _is_serving_lifecycle_state(post_state)
+    shared_state_ok = (not shared_state_required) or shared_state_reachable
     is_ready = bool(
-        graph_health.available and post_serving and db_health.reachable and graph_db_reachable and coord_db_reachable
+        graph_health.available
+        and post_serving
+        and db_health.reachable
+        and graph_db_reachable
+        and coord_db_reachable
+        and shared_state_ok
     )
     return is_ready, _build_readiness_payload(
         is_ready=is_ready,
@@ -376,6 +564,9 @@ def _evaluate_readiness_sync(
         graph_db_reachable=graph_db_reachable,
         coord_db_configured=coord_db_configured,
         coord_db_reachable=coord_db_reachable,
+        shared_state_required=shared_state_required,
+        shared_state_configured=shared_state_configured,
+        shared_state_reachable=shared_state_reachable,
     )
 
 
