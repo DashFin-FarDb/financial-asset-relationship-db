@@ -253,8 +253,10 @@ def test_production_dockerfiles_and_lockfile_pin_build_inputs() -> None:
     assert re.search(r"(?m)^FROM\s+python:3\.12-slim@sha256:[0-9a-f]{64}\s+AS\s+base\b", api_dockerfile)
     assert "apt-get" not in api_dockerfile
     assert "pip install --no-cache-dir --require-hashes --no-deps -r requirements-api.lock" in api_dockerfile
-    assert re.search(r"(?m)^FROM\s+node:22-bookworm-slim@sha256:[0-9a-f]{64}\s+AS\s+builder\b", frontend_dockerfile)
-    assert re.search(r"(?m)^FROM\s+node:22-bookworm-slim@sha256:[0-9a-f]{64}\s+AS\s+runner\b", frontend_dockerfile)
+    assert re.search(r"(?m)^FROM\s+node:22-trixie-slim@sha256:[0-9a-f]{64}\s+AS\s+builder\b", frontend_dockerfile)
+    assert re.search(r"(?m)^FROM\s+node:22-trixie-slim@sha256:[0-9a-f]{64}\s+AS\s+runner\b", frontend_dockerfile)
+    assert "rm -rf /usr/local/lib/node_modules/npm" in frontend_dockerfile
+    assert 'CMD ["./node_modules/.bin/next", "start"]' in frontend_dockerfile
     assert 'org.opencontainers.image.revision="${VCS_REF}"' in frontend_dockerfile
 
     assert lockfile.is_file(), "requirements-api.lock must exist"

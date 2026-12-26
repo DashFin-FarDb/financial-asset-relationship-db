@@ -1,10 +1,9 @@
-FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS builder
+FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS builder
 
 WORKDIR /app
 ENV FARDB_CONTAINER_BUILD=1
 
-RUN test "$(node --version)" = "v22.23.4" \
-    && test "$(npm --version)" = "10.9.9"
+RUN test "$(node --version)" = "v22.24.0"
 
 COPY frontend/package*.json ./
 RUN npm ci
@@ -16,7 +15,7 @@ ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 
 RUN npm run build
 
-FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS runner
+FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS runner
 
 ARG VCS_REF=""
 ARG BUILD_DATE=""
@@ -31,13 +30,23 @@ ENV FARDB_CONTAINER_BUILD=1
 ENV NODE_ENV=production
 ENV PORT=3000
 
-RUN test "$(node --version)" = "v22.23.4" \
-    && test "$(npm --version)" = "10.9.9"
+RUN test "$(node --version)" = "v22.24.0"
 
 COPY --from=builder /app/package.json ./package.json
 COPY --from=builder /app/package-lock.json ./package-lock.json
 COPY --from=builder /app/next.config.js ./next.config.js
-RUN npm ci --omit=dev && npm cache clean --force
+# Install production dependencies, then strip package-manager CLIs (npm/corepack/yarn)
+# from the shipped runtime image so bundled CLI dependencies cannot enlarge the attack surface.
+RUN npm ci --omit=dev \
+    && npm cache clean --force \
+    && rm -rf /usr/local/lib/node_modules/npm \
+              /usr/local/lib/node_modules/corepack \
+              /usr/local/bin/npm \
+              /usr/local/bin/npx \
+              /usr/local/bin/corepack \
+              /opt/yarn* \
+              /usr/local/bin/yarn \
+              /usr/local/bin/yarnpkg
 COPY --from=builder /app/.next ./.next
 
 RUN mkdir -p .next/cache && chown -R node:node .next/cache
@@ -51,4 +60,4 @@ EXPOSE ${PORT}
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD node -e "require('http').get({host:'127.0.0.1',port:process.env.PORT||3000,path:'/'},r=>process.exit(r.statusCode>=200&&r.statusCode<400?0:1)).on('error',()=>process.exit(1))"
 
-CMD ["npm", "start"]
+CMD ["./node_modules/.bin/next", "start"]
