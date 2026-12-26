@@ -87,9 +87,17 @@ If provider-managed restore is unavailable or does not meet the target window, t
 
 ### 3. Portable `pg_dump` backup procedure
 
-Resolve the connection strings from the target environment as shown in the boundary-identification step. Then create timestamped dump files for every distinct database boundary.
+Resolve the connection strings from the target environment as shown in the boundary-identification step.
 
-For a deployment where all three logical boundaries are separate:
+**Pre-backup evidence capture (before taking the dump, during a quiescent window or coherent `REPEATABLE READ` snapshot aligned with the backup):**
+
+1. Compute and retain the pre-backup canonical catalog digest (`logical_restore_catalog_digest`) for the target profile (`graph` or `combined`).
+2. Capture and retain the independent pre-backup data evidence manifest JSON (latest publication `snapshot_attestation_sha256`, exact profile table counts, all `assertion_ids`, and exact `evidence_digests` mapping) from the same quiescent/repeatable-read snapshot as the dump.
+3. Retain the original GRAC evidence artifact files, the original pre-backup Gate 3 AGC certificate workspace (`gate3.lock.json`, `certificate-manifest.json`, `input.snapshot.json`, and pinned `verifier/`), and their independently recorded SHA-256 digests (`PRE_BACKUP_AGC_LOCK_SHA256`, `PRE_BACKUP_AGC_CERT_SHA256`, `PINNED_AGC_VERIFIER_SHA256`) in separate backup custody.
+
+Then create timestamped dump files for every distinct database boundary.
+
+For a deployment where all three logical boundaries are separate (omitting `--no-acl` so restricted capability-role grants are preserved for GRAC catalog parity; use `--no-acl` only for cross-provider transfers followed by explicit capability-role grant re-application):
 
 ```bash
 export BACKUP_TS="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -97,19 +105,16 @@ export BACKUP_TS="$(date -u +%Y%m%dT%H%M%SZ)"
 pg_dump "$AUTH_DATABASE_URL" \
   --format=custom \
   --no-owner \
-  --no-acl \
   --file="fardb-auth-${BACKUP_TS}.dump"
 
 pg_dump "$COORD_DATABASE_URL" \
   --format=custom \
   --no-owner \
-  --no-acl \
   --file="fardb-coordination-${BACKUP_TS}.dump"
 
 pg_dump "$GRAPH_DATABASE_URL" \
   --format=custom \
   --no-owner \
-  --no-acl \
   --file="fardb-graph-${BACKUP_TS}.dump"
 ```
 
@@ -119,7 +124,6 @@ If multiple logical boundaries point to the same database, run one dump for that
 pg_dump "$DATABASE_URL" \
   --format=custom \
   --no-owner \
-  --no-acl \
   --file="fardb-combined-${BACKUP_TS}.dump"
 ```
 
@@ -137,7 +141,6 @@ createdb fardb_restore_scratch
 pg_restore \
   --dbname="postgresql://USER:PASSWORD@HOST:PORT/fardb_restore_scratch" \
   --no-owner \
-  --no-acl \
   --single-transaction \
   "fardb-graph-${BACKUP_TS}.dump"
 ```
@@ -244,13 +247,15 @@ Provider notes:
 
 Prefer restoring into an empty target database. This keeps restore execution atomic with `--single-transaction` and avoids destructive cleanup of an existing database. When restoring onto a fresh PostgreSQL cluster that has not yet been bootstrapped for FarDb, first provision the three cluster-level NOLOGIN capability roles (`fardb_runtime_auth`, `fardb_runtime_graph`, `fardb_runtime_coordination`) via `scripts/bootstrap_database_capability_roles.py` (which executes `scripts/bootstrap_database_capability_roles.sql`), because database-scoped `pg_dump` archives do not carry cluster-global roles:
 
+> **ACL preservation requirement for GRAC catalog parity:** For matching-role restores (such as disposable qualification or same-cluster/same-role recovery where capability roles `fardb_runtime_auth`, `fardb_runtime_graph`, and `fardb_runtime_coordination` are pre-bootstrapped), **omit `--no-acl`** during both `pg_dump` and `pg_restore` so restricted-role grants are preserved verbatim for `scripts/postgresql_drift.py` parity verification. If a cross-provider restore requires `--no-acl`, you MUST re-apply the profile capability-role grants before running catalog parity and authorization verification.
+
 ```bash
 createdb fardb_restore_target
 
+# ACL-preserving portable restore (required for exact GRAC catalog parity on matching-role targets):
 pg_restore \
   --dbname="$TARGET_DATABASE_URL" \
   --no-owner \
-  --no-acl \
   --single-transaction \
   "fardb-graph-${BACKUP_TS}.dump"
 ```
@@ -261,7 +266,6 @@ Use `--clean` only when the operator has confirmed the target database can be ov
 pg_restore \
   --dbname="$TARGET_DATABASE_URL" \
   --no-owner \
-  --no-acl \
   --clean \
   --if-exists \
   "fardb-graph-${BACKUP_TS}.dump"
@@ -278,15 +282,17 @@ The physical restore rehearsal on PostgreSQL 15 and 16 verified exact managed-ca
 3. Start scratch as a standalone instance with its own container, volume, and loopback endpoint. The physical cluster system identifier is expected to match the source. Attest the scratch resources and endpoint independently, and reject the source endpoint under that attestation. Confirm no standby configuration, WAL receiver, upstream connection, or restore command is active.
 4. Before application startup, verify exact catalog and migration-history parity and exercise both permitted and denied operations with the existing restricted runtime roles. Verify preserved sealed snapshots and record cleanup for the scratch container, volume, and verification resources separately from the source.
 
-Logical portable restore compatibility and hosted-provider recovery qualification remain open. Use the existing approval and evidence gates for any hosted restore.
+Local disposable logical restore (`pg_dump`/`pg_restore`) catalog parity, GRAC assertion/projection/outbox recovery, and preserved pre-backup AGC certificate replay are qualified on PostgreSQL 15 and 16 via `scripts/postgresql_drift.py::verify_logical_restore_parity`, `scripts/check_restore_boundary_skew.py --require-grac-recovery`, and `tests/integration/test_dr_logical_restore_and_grac_agc_recovery.py`. Hosted-provider recovery qualification remains an open Stage 2 operational gate, and hosted activation remains on HOLD. Use the existing approval and evidence gates for any hosted restore.
 
 ### 3. Post-restore, pre-restart table-scoped cleanup
 
 Run this step after PITR/`pg_restore` has completed and before any application process is allowed to start against the restored database. Cleanup is **table-scoped**, not URL-label-scoped:
 
 1. Clear or expire `distributed_locks` on the **coordination** boundary (`COORDINATION_DATABASE_URL`, else `DATABASE_URL` / `POSTGRES_URL` fallback).
-2. Fail in-flight `rebuild_jobs` on the **Asset Graph / domain** boundary (`ASSET_GRAPH_DATABASE_URL`).
-3. Confirm `running_rebuild_jobs_count = 0` on the **job** boundary before restart.
+2. Reconcile in-flight `rebuild_jobs` on the **Asset Graph / domain** boundary (`ASSET_GRAPH_DATABASE_URL`) in accordance with the ratified rebuild lifecycle (`docs/governance/state-machine-and-operating-authority.md`):
+   - Mark stale `running` jobs as `failed`.
+   - Mark stale `cancel_requested` jobs as `cancelled` (never `failed`, preserving `CANCEL_REQUESTED -> CANCELLED`).
+3. Confirm `running_rebuild_jobs_count = 0` and `cancel_requested_rebuild_jobs_count = 0` on the **job** boundary before restart.
 
 Inspect restored locks (coordination boundary):
 
@@ -305,16 +311,26 @@ WHERE lock_name = 'graph_rebuild';
 
 A restored lock row with a mismatched `holder_id` can block new lock acquisition until it expires or is cleared.
 
-Clean up restored in-flight rebuild jobs on the **Asset Graph** boundary so RecoveryGate does not classify historical state as a live orphaned rebuild. For schemas using the current `sanitized_failure_category` and `sanitized_failure_message` columns:
+Clean up restored in-flight rebuild jobs on the **Asset Graph** boundary so RecoveryGate does not classify historical state as a live orphaned rebuild, while preserving the ratified cancellation lifecycle (`CANCEL_REQUESTED -> CANCELLED`, never `CANCEL_REQUESTED -> FAILED`). For schemas using the current `sanitized_failure_category` and `sanitized_failure_message` columns:
 
 ```sql
+-- 1. Stale RUNNING jobs transition to FAILED (pre_restore_cleanup)
 UPDATE rebuild_jobs
 SET status = 'failed',
+    active_worker_id = NULL,
     sanitized_failure_category = 'pre_restore_cleanup',
     sanitized_failure_message = 'Marked failed after restore and before restart to ensure clean RecoveryGate evaluation.',
     completed_at = CURRENT_TIMESTAMP,
     updated_at = CURRENT_TIMESTAMP
-WHERE status IN ('running', 'cancel_requested');
+WHERE status = 'running';
+
+-- 2. Stale CANCEL_REQUESTED jobs transition to CANCELLED (ratified cancellation lifecycle)
+UPDATE rebuild_jobs
+SET status = 'cancelled',
+    active_worker_id = NULL,
+    completed_at = CURRENT_TIMESTAMP,
+    updated_at = CURRENT_TIMESTAMP
+WHERE status = 'cancel_requested';
 ```
 
 If a future schema renames `sanitized_failure_category` to `failure_category`, use the equivalent field name in that environment. The operator intent must remain `pre_restore_cleanup`.
@@ -355,7 +371,7 @@ steps above. Follow [the database migration authority runbook](database-migratio
 python -m scripts.migrate_database
 ```
 
-Inspect the expected tables:
+Inspect the expected core, GRAC, and (for `combined` profile) airlock staging tables:
 
 ```sql
 SELECT table_name
@@ -367,7 +383,17 @@ WHERE table_schema = 'public'
     'regulatory_events',
     'regulatory_event_assets',
     'rebuild_jobs',
-    'distributed_locks'
+    'distributed_locks',
+    'relationship_assertions',
+    'relationship_assertion_events',
+    'relationship_evidence',
+    'relationship_assertion_evidence',
+    'relationship_projection_revisions',
+    'relationship_projection_edges',
+    'relationship_projection_publications',
+    'publication_asset_membership',
+    'airlock_staging_items',
+    'airlock_staging_authority'
   )
 ORDER BY table_name;
 ```
@@ -422,7 +448,45 @@ SELECT COUNT(*) AS relationships_count FROM asset_relationships;
 SELECT COUNT(*) AS regulatory_events_count FROM regulatory_events;
 SELECT COUNT(*) AS regulatory_event_assets_count FROM regulatory_event_assets;
 SELECT COUNT(*) AS running_rebuild_jobs_count FROM rebuild_jobs WHERE status = 'running';
+SELECT COUNT(*) AS cancel_requested_rebuild_jobs_count FROM rebuild_jobs WHERE status = 'cancel_requested';
 ```
+
+### 1b. GRAC catalog, restricted-role RLS, assertion/projection/outbox, and pre-backup AGC certificate verification
+
+Do **not** duplicate catalog or authorization queries manually or expand runtime role privileges. Reuse the existing repository verification tooling and fail closed on any missing or mismatched evidence:
+
+1. **Exact GRAC catalog & restricted-role ACL parity (`scripts/postgresql_drift.py`):**
+   - Compare the restored database against the pre-backup canonical digest via `logical_restore_catalog_digest` or `verify_logical_restore_parity` for the active profile (`graph` or `combined`).
+2. **Restricted-role permissions & PostgreSQL RLS posture (`scripts/check_database_authorization.py`):**
+   - Verify RLS is enabled on all exposed-schema tables and untrusted roles hold zero table/view/sequence/function privileges.
+3. **Cross-boundary skew, pre-backup data evidence, GRAC assertion/projection/outbox integrity, and original pre-backup AGC certificate replay (`scripts/check_restore_boundary_skew.py`):**
+   - Supply the **independently preserved pre-backup catalog digest** (`--expected-catalog-digest`), **independently preserved pre-backup data evidence manifest** (`--expected-data-evidence-file`, captured before backup with coherent snapshot timing and containing the pre-backup snapshot hash, exact profile table counts, assertion IDs, and evidence digests), and **expected pre-backup AGC lock, certificate, and pinned verifier SHA-256 digests** retained before backup.
+   - Replay the **original preserved pre-backup Gate 3 AGC certificate** (`gate3.lock.json` + `certificate-manifest.json`, binding only the named `--agc-snapshot-evidence-id` slots) against the separately restored evidence artifact bytes whose SHA-256 must match `relationship_evidence.content_sha256`. `scripts/check_restore_boundary_skew.py` passes `--lock synthetic/gate3/baseline/gate3.lock.json` **internally** when invoking the pinned AGC verifier (operators do not pass `--lock` on the checker CLI). **Never reissue an AGC certificate during recovery.**
+   - **Profile distinction (`combined` vs `graph`-only outbox proof):**
+     - `--profile combined` verifies airlock outbox/staging authority, tenant-private assertion ownership, and matching initial-proposal actor links, yielding `verification_scope: "synthetic_grac_agc_recovery"` and `synthetic_recovery_qualified: true` on PASS.
+     - `--profile graph` (split graph/coordination topology) does not verify airlock outbox/staging on the graph boundary and reports `outbox_staging_status: "unqualified_split_profile"`, `verification_scope: "synthetic_grac_graph_only_outbox_unqualified"`, and `synthetic_recovery_qualified: false`; outbox/staging recovery must be proven separately on the corresponding coordination/staging boundary.
+   - Inspect the output's explicit scope fields: neither a legacy skew check (`verification_scope: "legacy_boundary_skew_only"`, `synthetic_recovery_qualified: false`) nor a split graph-only run (`synthetic_grac_graph_only_outbox_unqualified`) may be mistaken for complete GRAC–AGC recovery, and `hosted_recovery_qualified` remains `false` until hosted Stage 2 qualification passes.
+
+```bash
+python -m scripts.check_restore_boundary_skew \
+  --graph-url "$GRAPH_DATABASE_URL" \
+  --coordination-url "$COORD_DATABASE_URL" \
+  --require-published-graph \
+  --require-grac-recovery \
+  --profile combined \
+  --expected-catalog-digest "$PRE_BACKUP_CATALOG_DIGEST" \
+  --expected-data-evidence-file "$PRE_BACKUP_DATA_EVIDENCE_JSON" \
+  --agc-root "$PRESERVED_AGC_CERT_DIR" \
+  --agc-evidence-file "$RESTORED_EVIDENCE_FILE" \
+  --agc-evidence-id "$EVIDENCE_RECORD_ID" \
+  --agc-snapshot-evidence-id fin-evidence-001-a \
+  --agc-snapshot-evidence-id fin-evidence-001-b \
+  --expected-agc-lock-sha256 "$PRE_BACKUP_AGC_LOCK_SHA256" \
+  --expected-agc-cert-sha256 "$PRE_BACKUP_AGC_CERT_SHA256" \
+  --expected-agc-verifier-sha256 "$PINNED_AGC_VERIFIER_SHA256"
+```
+
+Missing catalog baselines, same-DB source aliases, conflicting baselines, RLS/privilege findings, missing/unreadable/malformed/mismatched pre-backup data evidence manifests, orphaned GRAC assertion/successor/projection/outbox records, missing or mismatched AGC lock/certificate/verifier hashes, unpinned native modules, or tampered evidence digests MUST fail closed (exit code `1`; CLI usage or target-binding errors return exit code `2` before opening any database connection).
 
 Run foreign-key/orphan checks for graph relationships:
 
@@ -556,9 +620,9 @@ Private personal contact details, phone numbers, and provider account identifier
 A restore incident or rehearsal is complete only when:
 
 1. the selected database restore point is documented;
-2. stale lock state has been resolved on the coordination boundary and in-flight rebuild jobs have been cleaned on the Asset Graph (job) boundary;
-3. schema verification passes;
-4. graph integrity checks pass;
+2. stale lock state has been resolved on the coordination boundary and in-flight rebuild jobs have been reconciled on the Asset Graph (job) boundary (`running -> failed`, `cancel_requested -> cancelled`);
+3. schema, GRAC catalog parity (`scripts/postgresql_drift.py`), and restricted-role RLS/permission checks (`scripts/check_database_authorization.py`) pass;
+4. graph, GRAC assertion history, projection, outbox/staging integrity, and original pre-backup AGC certificate replay (without reissuance) pass via `scripts/check_restore_boundary_skew.py --require-published-graph --require-grac-recovery`;
 5. the application has restarted successfully;
 6. `/api/health/detailed` is healthy;
 7. lifecycle state reaches `READY`;
@@ -585,6 +649,9 @@ Effective database-boundary topology:
 Auth DB boundary result:
 Coordination DB boundary result:
 Asset graph DB boundary result:
+GRAC catalog parity & RLS result:
+GRAC assertion/projection/outbox integrity result:
+Original pre-backup AGC certificate replay result (no reissuance):
 Scratch restore verification results:
 Target miss classification (blocking/non-blocking):
 Readiness requirement: hosted readiness run with --require-persistence
