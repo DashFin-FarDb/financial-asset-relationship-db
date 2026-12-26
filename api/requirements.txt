@@ -7,12 +7,14 @@ fastapi==0.162.5
 anyio>=4.14.2,<5.0.0  # direct async worker-thread offload in api/rate_limit.py and routers; >=4.14.2 security floor
 uvicorn[standard]>=0.24.0
 pydantic==2.14.4
+typing-extensions>=4.16.0  # Direct runtime typing import in api/assertion_models.py (P2-NEW-003).
 h11==0.16.0
 python-multipart>=0.0.32,<1.0.0
 numpy>=1.26.0
 
 # Serverless / database dependencies
 boto3==1.44.15  # S3 Object Lock audit receipts
+botocore==1.44.15  # Direct runtime import in api/routers/system.py and src/governance/audit.py (P2-NEW-003).
 mangum==0.22.0
 psycopg2-binary>=2.9.9
 sqlalchemy>=2.0.0,<2.1.0

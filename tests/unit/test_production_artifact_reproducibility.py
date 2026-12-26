@@ -20,14 +20,10 @@ _IMPORT_TO_DIST: dict[str, str] = {
     "sentry_sdk": "sentry_sdk",
 }
 
-# Imports explicitly provided as direct dependencies of pinned runtime SDKs or optional try/except integrations:
-# - botocore: core runtime dependency of pinned boto3==1.44.15
-# - certifi: core TLS trust store dependency of requests
-# - typing_extensions: core typing backport dependency of pydantic/fastapi
+# Imports explicitly provided as optional try/except integrations:
 # - opentelemetry: optional OTLP tracing guarded by try/except in src/observability/tracing.py
-_ALLOWED_OPTIONAL_OR_SDK_IMPORTS: frozenset[str] = frozenset(
-    {"botocore", "certifi", "typing_extensions", "opentelemetry"}
-)
+# botocore, certifi, and typing_extensions are declared directly in requirements-api.txt (P2-NEW-003).
+_ALLOWED_OPTIONAL_OR_SDK_IMPORTS: frozenset[str] = frozenset({"opentelemetry"})
 
 
 def _declared_distributions(req_path: Path) -> set[str]:
@@ -167,7 +163,18 @@ def test_runtime_third_party_imports_are_declared_in_requirements_api() -> None:
     }
 
     assert missing == set(), f"Undeclared runtime imports missing from requirements-api.txt: {sorted(missing)}"
-    for required_pkg in ("anyio", "limits", "python_multipart", "cryptography", "redis", "fastapi", "pydantic"):
+    for required_pkg in (
+        "anyio",
+        "botocore",
+        "certifi",
+        "limits",
+        "python_multipart",
+        "cryptography",
+        "redis",
+        "fastapi",
+        "pydantic",
+        "typing_extensions",
+    ):
         assert required_pkg in declared
 
 
@@ -192,12 +199,14 @@ def test_slim_api_requirements_covers_reachable_runtime_imports() -> None:
     for required_pkg in (
         "anyio",
         "boto3",
+        "botocore",
         "cryptography",
         "fastapi",
         "limits",
         "pydantic",
         "python_multipart",
         "redis",
+        "typing_extensions",
     ):
         assert required_pkg in declared_slim
 
@@ -209,9 +218,9 @@ def test_slim_api_requirements_covers_reachable_runtime_imports() -> None:
         for pkg in slim_specs
         if pkg in full_specs and slim_specs[pkg] != full_specs[pkg]
     }
-    assert (
-        mismatched == {}
-    ), f"Version specifier mismatch between api/requirements.txt and requirements-api.txt: {mismatched}"
+    assert mismatched == {}, (
+        f"Version specifier mismatch between api/requirements.txt and requirements-api.txt: {mismatched}"
+    )
 
 
 def test_production_dockerfile_and_workflow_emit_provenance_and_sbom() -> None:
@@ -232,3 +241,46 @@ def test_production_dockerfile_and_workflow_emit_provenance_and_sbom() -> None:
     assert "anchore/sbom-action@" in workflow
     assert "production-api-sbom-spdx" in workflow
     assert "spdx-json" in workflow
+
+
+def test_production_dockerfiles_and_lockfile_pin_build_inputs() -> None:
+    """Production Dockerfiles digest-pin base images, avoid floating apt-get, and hash-lock Python deps."""
+    repo_root = Path(__file__).resolve().parents[2]
+    api_dockerfile = (repo_root / "Dockerfile.api").read_text(encoding="utf-8")
+    frontend_dockerfile = (repo_root / "Dockerfile.frontend").read_text(encoding="utf-8")
+    lockfile = repo_root / "requirements-api.lock"
+
+    assert re.search(r"(?m)^FROM\s+python:3\.12-slim@sha256:[0-9a-f]{64}\s+AS\s+base\b", api_dockerfile)
+    assert "apt-get" not in api_dockerfile
+    assert "pip install --no-cache-dir --require-hashes --no-deps -r requirements-api.lock" in api_dockerfile
+    assert re.search(r"(?m)^FROM\s+node:22-bookworm-slim@sha256:[0-9a-f]{64}\s+AS\s+builder\b", frontend_dockerfile)
+    assert re.search(r"(?m)^FROM\s+node:22-bookworm-slim@sha256:[0-9a-f]{64}\s+AS\s+runner\b", frontend_dockerfile)
+    assert 'org.opencontainers.image.revision="${VCS_REF}"' in frontend_dockerfile
+
+    assert lockfile.is_file(), "requirements-api.lock must exist"
+    lock_text = lockfile.read_text(encoding="utf-8")
+    locked_pkgs: set[str] = set()
+    current_pkg: str | None = None
+    has_hash: dict[str, bool] = {}
+    for raw in lock_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("--hash=sha256:"):
+            assert current_pkg is not None
+            has_hash[current_pkg] = True
+            continue
+        match = re.match(r"^([A-Za-z0-9_.-]+)==([^\\\s]+)", stripped)
+        assert match is not None, f"Unpinned line in requirements-api.lock: {raw}"
+        current_pkg = re.sub(r"[-_.]+", "_", match.group(1).lower())
+        locked_pkgs.add(current_pkg)
+        has_hash.setdefault(current_pkg, False)
+
+    assert locked_pkgs, "requirements-api.lock must declare locked packages"
+    missing_hashes = sorted(pkg for pkg, ok in has_hash.items() if not ok)
+    assert missing_hashes == [], f"Packages missing --hash=sha256 in requirements-api.lock: {missing_hashes}"
+    declared_api = {re.sub(r"[-_.]+", "_", pkg.lower()) for pkg in _declared_api_distributions(repo_root)}
+    missing_from_lock = sorted(declared_api - locked_pkgs)
+    assert missing_from_lock == [], (
+        f"requirements-api.txt packages missing from requirements-api.lock: {missing_from_lock}"
+    )

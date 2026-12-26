@@ -3,7 +3,9 @@
 
 Markdown>=3.4,<4.0
 boto3==1.44.15  # Match the GNC audit writer SDK used for conditional Object Lock writes.
+botocore==1.44.15  # Direct runtime import in api/routers/system.py and src/governance/audit.py (P2-NEW-003).
 bleach>=6.1.0
+certifi>=2024.8.30  # Direct runtime TLS trust-store import in src/ingestion/connectors/api_connector.py (P2-NEW-003).
 curl-cffi>=0.7.0  # >=0.7.0 required; libcurl vulnerability in <=0.6.4
 requests>=2.32.4
 websockets>=13.0
@@ -17,6 +19,7 @@ anyio>=4.14.2,<5.0.0  # direct async worker-thread offload in api/rate_limit.py 
 python-multipart>=0.0.32,<1.0.0  # required by FastAPI OAuth2PasswordRequestForm (/token); matches api/requirements.txt floor
 uvicorn[standard]>=0.24.0
 pydantic==2.14.4  # pinned for FastAPI compatibility
+typing-extensions>=4.16.0  # Direct runtime typing import in api/assertion_models.py (P2-NEW-003).
 h11==0.16.0  # pinned for compatibility with uvicorn/httpx
 
 # YAML / configuration dependencies

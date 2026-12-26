@@ -4,7 +4,9 @@
 gradio>=6.13.0  # >=6.6.0 for SSRF fix, >=6.7.0 for path traversal fix on Windows/Python 3.13+; >=6.9.0 to skip malformed audioop-lts marker in 6.8.0; >=6.12.0 to avoid unconditional audioop-lts conflict; >=6.13.0 for Python 3.13 compatibility
 Markdown>=3.4,<4.0
 boto3==1.44.15  # Match the GNC audit writer SDK used for conditional Object Lock writes.
+botocore==1.44.15  # Direct runtime import in api/routers/system.py and src/governance/audit.py (P2-NEW-003).
 bleach>=6.1.0
+certifi>=2024.8.30  # Direct runtime TLS trust-store import in src/ingestion/connectors/api_connector.py (P2-NEW-003).
 curl-cffi>=0.7.0  # >=0.7.0 required; libcurl vulnerability in <=0.6.4
 requests>=2.32.4
 websockets>=13.0
@@ -16,6 +18,7 @@ yfinance>=0.2.51
 fastapi==0.162.5  # pinned for API compatibility and stability; 0.133+ allows Starlette 1.x
 uvicorn[standard]>=0.24.0
 pydantic==2.14.4  # pinned for FastAPI compatibility
+typing-extensions>=4.16.0  # Direct runtime typing import in api/assertion_models.py (P2-NEW-003).
 h11==0.16.0  # pinned for compatibility with uvicorn/httpx
 
 # YAML / configuration dependencies
