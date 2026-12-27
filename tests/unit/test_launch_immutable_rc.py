@@ -107,6 +107,7 @@ def _render_valid_yaml(_compose: Path, env: dict[str, str]) -> str:
                     "DATABASE_URL": env["DATABASE_URL"],
                     "ASSET_GRAPH_DATABASE_URL": env["ASSET_GRAPH_DATABASE_URL"],
                     "COORDINATION_DATABASE_URL": env["COORDINATION_DATABASE_URL"],
+                    "FARDB_TENANT_AUTH_DATABASE_URL": env["FARDB_TENANT_AUTH_DATABASE_URL"],
                 },
             },
             "migrate": {
@@ -114,7 +115,12 @@ def _render_valid_yaml(_compose: Path, env: dict[str, str]) -> str:
                 "pull_policy": "never",
                 "profiles": ["operator"],
                 "volumes": [f"{env['FARDB_POSTGRES_TARGET_BINDINGS_FILE']}:{FIXED_BINDINGS_CONTAINER_PATH}:ro"],
-                "environment": {"FARDB_POSTGRES_TARGET_BINDINGS_FILE": FIXED_BINDINGS_CONTAINER_PATH},
+                "environment": {
+                    "DATABASE_URL": env["MIGRATION_DATABASE_URL"],
+                    "ASSET_GRAPH_DATABASE_URL": env["MIGRATION_ASSET_GRAPH_DATABASE_URL"],
+                    "COORDINATION_DATABASE_URL": env["MIGRATION_COORDINATION_DATABASE_URL"],
+                    "FARDB_POSTGRES_TARGET_BINDINGS_FILE": FIXED_BINDINGS_CONTAINER_PATH,
+                },
             },
             "frontend": {"image": APPROVED_IMAGES["frontend"], "pull_policy": "never"},
         }

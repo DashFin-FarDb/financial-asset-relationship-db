@@ -244,14 +244,23 @@ def _extract_env_map(svc_cfg: Mapping[str, Any]) -> dict[str, str]:
     return result
 
 
-def _has_ro_bindings_mount(migrate_cfg: Mapping[str, Any]) -> bool:
-    """Return True iff migrate mounts the target-bindings file read-only at FIXED_BINDINGS_CONTAINER_PATH."""
+def _has_ro_bindings_mount(migrate_cfg: Mapping[str, Any], expected_source: Path) -> bool:
+    """Return True iff migrate mounts exact expected_source read-only at FIXED_BINDINGS_CONTAINER_PATH."""
+    expected_resolved = str(expected_source.resolve())
     for vol in migrate_cfg.get("volumes") or []:
         if isinstance(vol, Mapping):
-            if vol.get("target") == FIXED_BINDINGS_CONTAINER_PATH and vol.get("read_only") is True:
+            src = str(vol.get("source") or "")
+            if (
+                vol.get("target") == FIXED_BINDINGS_CONTAINER_PATH
+                and vol.get("read_only") is True
+                and src
+                and str(Path(src).resolve()) == expected_resolved
+            ):
                 return True
         elif isinstance(vol, str) and f":{FIXED_BINDINGS_CONTAINER_PATH}:ro" in vol:
-            return True
+            src = vol.split(":", 1)[0]
+            if src and str(Path(src).resolve()) == expected_resolved:
+                return True
     return False
 
 
@@ -259,8 +268,9 @@ def validate_rendered_descriptor(
     rendered_doc: Mapping[str, Any],
     approved_images: Mapping[str, str],
     env: Mapping[str, str],
+    bindings_source: Path,
 ) -> None:
-    """Validate rendered services, images, pull_policy, profiles, env bindings, and RO target-bindings mount."""
+    """Validate rendered services, images, pull_policy, profiles, env bindings, and exact RO target-bindings mount."""
     services = rendered_doc.get("services")
     if not isinstance(services, Mapping) or set(services.keys()) != ALLOWED_SERVICES:
         raise ImmutableLaunchError("rendered compose services must match exact set {api, migrate, frontend}")
@@ -285,14 +295,24 @@ def validate_rendered_descriptor(
     for key in ("DATABASE_URL", "ASSET_GRAPH_DATABASE_URL", "COORDINATION_DATABASE_URL"):
         if api_env.get(key) != env.get(key):
             raise ImmutableLaunchError(f"rendered api environment mismatch for {key}")
+    if env.get("FARDB_TENANT_AUTH_DATABASE_URL", "").strip():
+        if api_env.get("FARDB_TENANT_AUTH_DATABASE_URL") != env.get("FARDB_TENANT_AUTH_DATABASE_URL"):
+            raise ImmutableLaunchError("rendered api environment mismatch for FARDB_TENANT_AUTH_DATABASE_URL")
     if "ADMIN_PASSWORD" in api_env and api_env["ADMIN_PASSWORD"]:
         raise ImmutableLaunchError("rendered api environment must not contain ADMIN_PASSWORD")
 
     migrate_env = _extract_env_map(services["migrate"])
+    for target_key, source_key in (
+        ("DATABASE_URL", "MIGRATION_DATABASE_URL"),
+        ("ASSET_GRAPH_DATABASE_URL", "MIGRATION_ASSET_GRAPH_DATABASE_URL"),
+        ("COORDINATION_DATABASE_URL", "MIGRATION_COORDINATION_DATABASE_URL"),
+    ):
+        if migrate_env.get(target_key) != env.get(source_key):
+            raise ImmutableLaunchError(f"rendered migrate environment mismatch for {target_key}")
     if migrate_env.get("FARDB_POSTGRES_TARGET_BINDINGS_FILE") != FIXED_BINDINGS_CONTAINER_PATH:
         raise ImmutableLaunchError("migrate must bind FARDB_POSTGRES_TARGET_BINDINGS_FILE to fixed container path")
-    if not _has_ro_bindings_mount(services["migrate"]):
-        raise ImmutableLaunchError("migrate must mount target-bindings file read-only at fixed container path")
+    if not _has_ro_bindings_mount(services["migrate"], bindings_source):
+        raise ImmutableLaunchError("migrate must mount exact target-bindings source read-only at fixed container path")
 
 
 def _docker_context_name(env: Mapping[str, str]) -> str:
@@ -333,8 +353,9 @@ def _docker_render_compose(compose_file: Path, context: str, env: Mapping[str, s
 
 def _docker_launch_validated(rendered_yaml: str, project_name: str, context: str) -> int:
     """Execute ONLY the validated rendered config in the pinned Docker context without re-interpolating env."""
+    escaped_yaml = rendered_yaml.replace("$", "$$")
     with tempfile.NamedTemporaryFile("w", suffix=".yml", encoding="utf-8", delete=False) as tmp:
-        tmp.write(rendered_yaml)
+        tmp.write(escaped_yaml)
         tmp_path = Path(tmp.name)
     try:
         minimal_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "")}
@@ -388,7 +409,7 @@ def run_preflight_and_launch(
 
     approved_images = _validate_images(env, manifest, inspector)
     _validate_db_boundaries(env, manifest)
-    _validate_target_bindings_file(env)
+    bindings_source = _validate_target_bindings_file(env)
 
     rendered_text = renderer(compose_file, env)
     try:
@@ -397,7 +418,7 @@ def run_preflight_and_launch(
         raise ImmutableLaunchError("malformed rendered compose YAML") from exc
     if not isinstance(rendered_doc, Mapping):
         raise ImmutableLaunchError("malformed rendered compose document")
-    validate_rendered_descriptor(rendered_doc, approved_images, env)
+    validate_rendered_descriptor(rendered_doc, approved_images, env, bindings_source)
 
     if not preflight_only:
         rc = launch_fn(rendered_text, project_name, context)
