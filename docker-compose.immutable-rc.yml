@@ -57,6 +57,7 @@ services:
     read_only: true
     volumes:
       - api-data:/data
+      - ${FARDB_POSTGRES_TARGET_BINDINGS_FILE:?FARDB_POSTGRES_TARGET_BINDINGS_FILE is required}:/run/fardb/target-bindings.json:ro
     tmpfs:
       - /tmp
     environment:
@@ -64,7 +65,7 @@ services:
       - DATABASE_URL=${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL must be explicitly set to a PostgreSQL target}
       - ASSET_GRAPH_DATABASE_URL=${MIGRATION_ASSET_GRAPH_DATABASE_URL:?MIGRATION_ASSET_GRAPH_DATABASE_URL must be explicitly set to a PostgreSQL target}
       - COORDINATION_DATABASE_URL=${MIGRATION_COORDINATION_DATABASE_URL:?MIGRATION_COORDINATION_DATABASE_URL must be explicitly set to a PostgreSQL target}
-      - FARDB_POSTGRES_TARGET_BINDINGS_FILE=${FARDB_POSTGRES_TARGET_BINDINGS_FILE:?FARDB_POSTGRES_TARGET_BINDINGS_FILE is required for PostgreSQL migration}
+      - FARDB_POSTGRES_TARGET_BINDINGS_FILE=/run/fardb/target-bindings.json
       - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required}
       - ADMIN_USERNAME=${ADMIN_USERNAME:?ADMIN_USERNAME is required for migration}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
