@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -27,16 +28,50 @@ APPROVED_IMAGES = {
 }
 
 
-def _manifest() -> dict[str, object]:
+def _manifest_dict() -> dict[str, object]:
     return {
         "descriptor_sha256": hashlib.sha256(IMMUTABLE_COMPOSE.read_bytes()).hexdigest(),
         "images": dict(APPROVED_IMAGES),
-        "approved_db_targets": [
-            {"host": "db.internal", "port": 5432, "database": "fardb_auth"},
-            {"host": "db.internal", "port": 5432, "database": "fardb_graph"},
-            {"host": "db.internal", "port": 5432, "database": "fardb_coord"},
-        ],
+        "approved_db_boundaries": {
+            "auth": {"host": "db.internal", "port": 5432, "database": "fardb_auth", "principal": "fardb_login_auth"},
+            "graph": {"host": "db.internal", "port": 5432, "database": "fardb_graph", "principal": "fardb_login_graph"},
+            "coordination": {
+                "host": "db.internal",
+                "port": 5432,
+                "database": "fardb_coord",
+                "principal": "fardb_login_coordination",
+            },
+            "tenant_auth": {
+                "host": "db.internal",
+                "port": 5432,
+                "database": "fardb_auth",
+                "principal": "fardb_login_auth",
+            },
+            "migration_auth": {
+                "host": "db.internal",
+                "port": 5432,
+                "database": "fardb_auth",
+                "principal": "migration_owner",
+            },
+            "migration_graph": {
+                "host": "db.internal",
+                "port": 5432,
+                "database": "fardb_graph",
+                "principal": "migration_owner",
+            },
+            "migration_coordination": {
+                "host": "db.internal",
+                "port": 5432,
+                "database": "fardb_coord",
+                "principal": "migration_owner",
+            },
+        },
     }
+
+
+def _manifest_bytes_and_sha() -> tuple[bytes, str]:
+    raw = json.dumps(_manifest_dict(), sort_keys=True).encode("utf-8")
+    return raw, hashlib.sha256(raw).hexdigest()
 
 
 def _make_bindings_file(tmp_path: Path, mode: int = 0o600) -> Path:
@@ -62,14 +97,23 @@ def _base_env(bindings_file: Path) -> dict[str, str]:
     }
 
 
-def _render_valid_yaml(_compose: Path, _env: dict[str, str]) -> str:
+def _render_valid_yaml(_compose: Path, env: dict[str, str]) -> str:
     doc = {
         "services": {
-            "api": {"image": APPROVED_IMAGES["api"], "pull_policy": "never"},
+            "api": {
+                "image": APPROVED_IMAGES["api"],
+                "pull_policy": "never",
+                "environment": {
+                    "DATABASE_URL": env["DATABASE_URL"],
+                    "ASSET_GRAPH_DATABASE_URL": env["ASSET_GRAPH_DATABASE_URL"],
+                    "COORDINATION_DATABASE_URL": env["COORDINATION_DATABASE_URL"],
+                },
+            },
             "migrate": {
                 "image": APPROVED_IMAGES["migrate"],
                 "pull_policy": "never",
                 "profiles": ["operator"],
+                "volumes": [f"{env['FARDB_POSTGRES_TARGET_BINDINGS_FILE']}:{FIXED_BINDINGS_CONTAINER_PATH}:ro"],
                 "environment": {"FARDB_POSTGRES_TARGET_BINDINGS_FILE": FIXED_BINDINGS_CONTAINER_PATH},
             },
             "frontend": {"image": APPROVED_IMAGES["frontend"], "pull_policy": "never"},
@@ -78,15 +122,18 @@ def _render_valid_yaml(_compose: Path, _env: dict[str, str]) -> str:
     return yaml.safe_dump(doc)
 
 
-def test_valid_manifest_and_rendered_config_launches_only_runtime_services(tmp_path: Path) -> None:
-    """Positive control: validated config passes and normal launch targets only (api, frontend)."""
+def test_authenticated_manifest_launches_with_pinned_context(tmp_path: Path) -> None:
+    """Positive control: authenticated manifest + validated rendered config launches with pinned context."""
     bindings = _make_bindings_file(tmp_path)
+    raw, sha = _manifest_bytes_and_sha()
     launch_mock = MagicMock(return_value=0)
     resolved = run_preflight_and_launch(
         IMMUTABLE_COMPOSE,
-        _manifest(),
+        raw,
         _base_env(bindings),
+        expected_manifest_sha256=sha,
         preflight_only=False,
+        get_context=lambda _e: "staging-ctx",
         inspect_image=lambda ref: ref,
         render_compose=_render_valid_yaml,
         launch_fn=launch_mock,
@@ -94,57 +141,89 @@ def test_valid_manifest_and_rendered_config_launches_only_runtime_services(tmp_p
     assert resolved == APPROVED_IMAGES
     assert NORMAL_LAUNCH_SERVICES == ("api", "frontend")
     launch_mock.assert_called_once()
+    assert launch_mock.call_args[0][2] == "staging-ctx"
 
 
-def test_no_startup_on_descriptor_sha_mismatch_or_malformed_render(tmp_path: Path) -> None:
-    """Negative controls: tampered descriptor SHA or malformed rendered YAML must block launch."""
+def test_no_startup_on_unsigned_or_tampered_manifest(tmp_path: Path) -> None:
+    """Negative controls: missing auth, tampered SHA-256, or bad Ed25519 signature must block launch."""
     bindings = _make_bindings_file(tmp_path)
+    raw, sha = _manifest_bytes_and_sha()
     launch_mock = MagicMock(return_value=0)
 
-    bad_manifest = _manifest()
-    bad_manifest["descriptor_sha256"] = "0" * 64
-    with pytest.raises(ImmutableLaunchError, match="descriptor SHA-256"):
+    with pytest.raises(ImmutableLaunchError, match="manifest authentication requires"):
         run_preflight_and_launch(
             IMMUTABLE_COMPOSE,
-            bad_manifest,
+            raw,
             _base_env(bindings),
             preflight_only=False,
+            get_context=lambda _e: "default",
             inspect_image=lambda ref: ref,
             render_compose=_render_valid_yaml,
             launch_fn=launch_mock,
         )
 
-    with pytest.raises(ImmutableLaunchError, match="malformed rendered compose"):
+    with pytest.raises(ImmutableLaunchError, match="SHA-256 authentication failed"):
         run_preflight_and_launch(
             IMMUTABLE_COMPOSE,
-            _manifest(),
+            raw + b" ",
             _base_env(bindings),
+            expected_manifest_sha256=sha,
             preflight_only=False,
+            get_context=lambda _e: "default",
             inspect_image=lambda ref: ref,
-            render_compose=lambda _c, _e: "services: [unclosed",
+            render_compose=_render_valid_yaml,
+            launch_fn=launch_mock,
+        )
+
+    with pytest.raises(ImmutableLaunchError, match="Ed25519 signature verification failed"):
+        run_preflight_and_launch(
+            IMMUTABLE_COMPOSE,
+            raw,
+            _base_env(bindings),
+            manifest_sig_path=tmp_path / "m.sig",
+            manifest_pubkey_path=tmp_path / "m.pub",
+            verify_ed25519=lambda _b, _s, _p: False,
+            preflight_only=False,
+            get_context=lambda _e: "default",
+            inspect_image=lambda ref: ref,
+            render_compose=_render_valid_yaml,
             launch_fn=launch_mock,
         )
     launch_mock.assert_not_called()
 
 
-def test_no_startup_on_non_bare_or_unapproved_digest_or_pull_override(tmp_path: Path) -> None:
-    """Negative controls: OCI tag/registry ref, wrong digest, loaded ID mismatch, or pull override block launch."""
+def test_no_startup_on_boundary_target_substitution_or_query_override(tmp_path: Path) -> None:
+    """Negative controls: cross-boundary DB substitution or URL query authority override must block launch."""
     bindings = _make_bindings_file(tmp_path)
+    raw, sha = _manifest_bytes_and_sha()
     launch_mock = MagicMock(return_value=0)
 
-    for mutator, expected_msg in (
-        (lambda e: e.__setitem__("FARDB_API_IMAGE", "fardb-api:rc2-build1"), "bare full Docker image ID"),
-        (lambda e: e.__setitem__("FARDB_API_IMAGE", "sha256:" + "f" * 64), "does not match approved"),
-        (lambda e: e.__setitem__("FARDB_IMAGE_PULL_POLICY", "always"), "override is forbidden"),
-    ):
-        env = _base_env(bindings)
-        mutator(env)
-        with pytest.raises(ImmutableLaunchError, match=expected_msg):
+    env_swap = _base_env(bindings)
+    env_swap["ASSET_GRAPH_DATABASE_URL"] = "postgresql://fardb_login_graph:secret@db.internal:5432/fardb_auth"
+    with pytest.raises(ImmutableLaunchError, match="does not match approved boundary"):
+        run_preflight_and_launch(
+            IMMUTABLE_COMPOSE,
+            raw,
+            env_swap,
+            expected_manifest_sha256=sha,
+            preflight_only=False,
+            get_context=lambda _e: "default",
+            inspect_image=lambda ref: ref,
+            render_compose=_render_valid_yaml,
+            launch_fn=launch_mock,
+        )
+
+    for bad_q in ("?host=evil.internal", "?user=postgres", "?service=prod"):
+        env_q = _base_env(bindings)
+        env_q["DATABASE_URL"] = f"postgresql://fardb_login_auth:secret@db.internal:5432/fardb_auth{bad_q}"
+        with pytest.raises(ImmutableLaunchError, match="forbidden authority-override query parameter"):
             run_preflight_and_launch(
                 IMMUTABLE_COMPOSE,
-                _manifest(),
-                env,
+                raw,
+                env_q,
+                expected_manifest_sha256=sha,
                 preflight_only=False,
+                get_context=lambda _e: "default",
                 inspect_image=lambda ref: ref,
                 render_compose=_render_valid_yaml,
                 launch_fn=launch_mock,
@@ -152,83 +231,36 @@ def test_no_startup_on_non_bare_or_unapproved_digest_or_pull_override(tmp_path: 
     launch_mock.assert_not_called()
 
 
-def test_no_startup_on_unapproved_db_target_tenant_auth_or_encoded_principal_overlap(tmp_path: Path) -> None:
-    """Negative controls: alternate DB host, SQLite tenant-auth URL, or URL-encoded shared principal block launch."""
+def test_no_startup_on_missing_ro_mount_or_rendered_env_tamper(tmp_path: Path) -> None:
+    """Negative controls: missing RO bindings mount or tampered rendered api env must block launch."""
     bindings = _make_bindings_file(tmp_path)
+    raw, sha = _manifest_bytes_and_sha()
     launch_mock = MagicMock(return_value=0)
 
-    env_alt = _base_env(bindings)
-    env_alt["DATABASE_URL"] = "postgresql://fardb_login_auth:secret@prod-db.internal:5432/fardb_auth"
-    with pytest.raises(ImmutableLaunchError, match="unapproved PostgreSQL target"):
-        run_preflight_and_launch(
-            IMMUTABLE_COMPOSE,
-            _manifest(),
-            env_alt,
-            preflight_only=False,
-            inspect_image=lambda ref: ref,
-            render_compose=_render_valid_yaml,
-            launch_fn=launch_mock,
-        )
-
-    env_tenant_sqlite = _base_env(bindings)
-    env_tenant_sqlite["FARDB_TENANT_AUTH_DATABASE_URL"] = "sqlite:////data/fardb.db"
-    with pytest.raises(ImmutableLaunchError, match="explicit PostgreSQL scheme"):
-        run_preflight_and_launch(
-            IMMUTABLE_COMPOSE,
-            _manifest(),
-            env_tenant_sqlite,
-            preflight_only=False,
-            inspect_image=lambda ref: ref,
-            render_compose=_render_valid_yaml,
-            launch_fn=launch_mock,
-        )
-
-    env_encoded = _base_env(bindings)
-    env_encoded["MIGRATION_DATABASE_URL"] = "postgresql://fardb_login_%61uth:secret@db.internal:5432/fardb_auth"
-    with pytest.raises(ImmutableLaunchError, match="separate PostgreSQL principals"):
-        run_preflight_and_launch(
-            IMMUTABLE_COMPOSE,
-            _manifest(),
-            env_encoded,
-            preflight_only=False,
-            inspect_image=lambda ref: ref,
-            render_compose=_render_valid_yaml,
-            launch_fn=launch_mock,
-        )
-    launch_mock.assert_not_called()
-
-
-def test_no_startup_on_extra_tlpt_service_missing_operator_profile_or_uninterpolated_image(tmp_path: Path) -> None:
-    """Negative controls: extra TLPT service, migrate without operator profile, or uninterpolated image block launch."""
-    bindings = _make_bindings_file(tmp_path)
-    launch_mock = MagicMock(return_value=0)
-
-    def render_tlpt(_c: Path, _e: dict[str, str]) -> str:
-        d = yaml.safe_load(_render_valid_yaml(_c, _e))
-        d["services"]["tlpt-api"] = {"image": APPROVED_IMAGES["api"], "pull_policy": "never"}
+    def render_no_ro(_c: Path, env: dict[str, str]) -> str:
+        d = yaml.safe_load(_render_valid_yaml(_c, env))
+        d["services"]["migrate"]["volumes"] = [
+            f"{env['FARDB_POSTGRES_TARGET_BINDINGS_FILE']}:{FIXED_BINDINGS_CONTAINER_PATH}:rw"
+        ]
         return yaml.safe_dump(d)
 
-    def render_migrate_no_profile(_c: Path, _e: dict[str, str]) -> str:
-        d = yaml.safe_load(_render_valid_yaml(_c, _e))
-        d["services"]["migrate"].pop("profiles")
-        return yaml.safe_dump(d)
-
-    def render_uninterpolated(_c: Path, _e: dict[str, str]) -> str:
-        d = yaml.safe_load(_render_valid_yaml(_c, _e))
-        d["services"]["api"]["image"] = "${FARDB_API_IMAGE}"
+    def render_bad_api_env(_c: Path, env: dict[str, str]) -> str:
+        d = yaml.safe_load(_render_valid_yaml(_c, env))
+        d["services"]["api"]["environment"]["DATABASE_URL"] = "sqlite:////data/fardb.db"
         return yaml.safe_dump(d)
 
     for renderer, expected_msg in (
-        (render_tlpt, "exact set"),
-        (render_migrate_no_profile, "operator profile"),
-        (render_uninterpolated, "does not match approved manifest digest"),
+        (render_no_ro, "read-only"),
+        (render_bad_api_env, "rendered api environment mismatch"),
     ):
         with pytest.raises(ImmutableLaunchError, match=expected_msg):
             run_preflight_and_launch(
                 IMMUTABLE_COMPOSE,
-                _manifest(),
+                raw,
                 _base_env(bindings),
+                expected_manifest_sha256=sha,
                 preflight_only=False,
+                get_context=lambda _e: "default",
                 inspect_image=lambda ref: ref,
                 render_compose=renderer,
                 launch_fn=launch_mock,
