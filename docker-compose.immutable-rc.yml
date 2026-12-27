@@ -1,0 +1,25 @@
+# Immutable-digest deployment override for Stage 2B+ release-candidate execution.
+# Consumes pre-qualified retained Build 1 images WITHOUT building (no `build:` blocks).
+# Usage:
+#   FARDB_API_IMAGE=fardb-api:rc2-build1 \
+#   FARDB_MIGRATION_IMAGE=fardb-migration:rc2-build1 \
+#   FARDB_FRONTEND_IMAGE=fardb-frontend:rc2-build1 \
+#   docker compose -f docker-compose.production.yml -f docker-compose.immutable-rc.yml up --no-build
+
+services:
+  api:
+    image: ${FARDB_API_IMAGE:?FARDB_API_IMAGE must be pinned to a qualified Build 1 digest or retained image}
+    build: !reset null
+    pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
+    environment:
+      - GRAPH_CACHE_PATH=${GRAPH_CACHE_PATH:-}
+
+  migrate:
+    image: ${FARDB_MIGRATION_IMAGE:?FARDB_MIGRATION_IMAGE must be pinned to a qualified Build 1 digest or retained image}
+    build: !reset null
+    pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
+
+  frontend:
+    image: ${FARDB_FRONTEND_IMAGE:?FARDB_FRONTEND_IMAGE must be pinned to a qualified Build 1 digest or retained image}
+    build: !reset null
+    pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
