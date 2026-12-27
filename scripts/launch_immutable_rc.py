@@ -39,7 +39,7 @@ BOUNDARY_ENV_MAP = (
     ("auth", "DATABASE_URL", True),
     ("graph", "ASSET_GRAPH_DATABASE_URL", True),
     ("coordination", "COORDINATION_DATABASE_URL", True),
-    ("tenant_auth", "FARDB_TENANT_AUTH_DATABASE_URL", False),
+    ("tenant_auth", "FARDB_TENANT_AUTH_DATABASE_URL", True),
     ("migration_auth", "MIGRATION_DATABASE_URL", True),
     ("migration_graph", "MIGRATION_ASSET_GRAPH_DATABASE_URL", True),
     ("migration_coordination", "MIGRATION_COORDINATION_DATABASE_URL", True),
@@ -264,6 +264,61 @@ def _has_ro_bindings_mount(migrate_cfg: Mapping[str, Any], expected_source: Path
     return False
 
 
+def _validate_rendered_service_config(svc_name: str, svc_cfg: Any, expected_image: str) -> None:
+    """Validate one rendered service's build absence, pull_policy, image digest, and profile gating."""
+    if not isinstance(svc_cfg, Mapping):
+        raise ImmutableLaunchError(f"invalid rendered service definition for {svc_name}")
+    if "build" in svc_cfg and svc_cfg["build"] is not None:
+        raise ImmutableLaunchError(f"service {svc_name!r} must not define a build block")
+    if svc_cfg.get("pull_policy") != "never":
+        raise ImmutableLaunchError(f"service {svc_name!r} must hard-code pull_policy: never")
+    rendered_image = str(svc_cfg.get("image") or "").strip()
+    if "${" in rendered_image or rendered_image != expected_image:
+        raise ImmutableLaunchError(f"rendered image for {svc_name!r} does not match approved manifest digest")
+    profiles = svc_cfg.get("profiles") or []
+    if svc_name == "migrate":
+        if set(str(p) for p in profiles) != ALLOWED_PROFILES:
+            raise ImmutableLaunchError("migrate service must be gated exclusively under the operator profile")
+    elif profiles:
+        raise ImmutableLaunchError(f"runtime service {svc_name!r} must not declare profiles")
+
+
+def _validate_rendered_api_env(api_cfg: Mapping[str, Any], env: Mapping[str, str]) -> None:
+    """Validate rendered api DB/tenant-auth environment equality and absence of ADMIN_PASSWORD."""
+    api_env = _extract_env_map(api_cfg)
+    for key in (
+        "DATABASE_URL",
+        "ASSET_GRAPH_DATABASE_URL",
+        "COORDINATION_DATABASE_URL",
+        "FARDB_TENANT_AUTH_DATABASE_URL",
+    ):
+        expected = env.get(key, "").strip()
+        if not expected or api_env.get(key) != expected:
+            raise ImmutableLaunchError(f"rendered api environment mismatch for {key}")
+    if api_env.get("ADMIN_PASSWORD"):
+        raise ImmutableLaunchError("rendered api environment must not contain ADMIN_PASSWORD")
+
+
+def _validate_rendered_migrate_env(
+    migrate_cfg: Mapping[str, Any],
+    env: Mapping[str, str],
+    bindings_source: Path,
+) -> None:
+    """Validate rendered migrate DB URLs, fixed bindings path, and exact RO mount source."""
+    migrate_env = _extract_env_map(migrate_cfg)
+    for target_key, source_key in (
+        ("DATABASE_URL", "MIGRATION_DATABASE_URL"),
+        ("ASSET_GRAPH_DATABASE_URL", "MIGRATION_ASSET_GRAPH_DATABASE_URL"),
+        ("COORDINATION_DATABASE_URL", "MIGRATION_COORDINATION_DATABASE_URL"),
+    ):
+        if migrate_env.get(target_key) != env.get(source_key):
+            raise ImmutableLaunchError(f"rendered migrate environment mismatch for {target_key}")
+    if migrate_env.get("FARDB_POSTGRES_TARGET_BINDINGS_FILE") != FIXED_BINDINGS_CONTAINER_PATH:
+        raise ImmutableLaunchError("migrate must bind FARDB_POSTGRES_TARGET_BINDINGS_FILE to fixed container path")
+    if not _has_ro_bindings_mount(migrate_cfg, bindings_source):
+        raise ImmutableLaunchError("migrate must mount exact target-bindings source read-only at fixed container path")
+
+
 def validate_rendered_descriptor(
     rendered_doc: Mapping[str, Any],
     approved_images: Mapping[str, str],
@@ -275,44 +330,9 @@ def validate_rendered_descriptor(
     if not isinstance(services, Mapping) or set(services.keys()) != ALLOWED_SERVICES:
         raise ImmutableLaunchError("rendered compose services must match exact set {api, migrate, frontend}")
     for svc_name, svc_cfg in services.items():
-        if not isinstance(svc_cfg, Mapping):
-            raise ImmutableLaunchError(f"invalid rendered service definition for {svc_name}")
-        if "build" in svc_cfg and svc_cfg["build"] is not None:
-            raise ImmutableLaunchError(f"service {svc_name!r} must not define a build block")
-        if svc_cfg.get("pull_policy") != "never":
-            raise ImmutableLaunchError(f"service {svc_name!r} must hard-code pull_policy: never")
-        rendered_image = str(svc_cfg.get("image") or "").strip()
-        if "${" in rendered_image or rendered_image != approved_images[svc_name]:
-            raise ImmutableLaunchError(f"rendered image for {svc_name!r} does not match approved manifest digest")
-        profiles = svc_cfg.get("profiles") or []
-        if svc_name == "migrate":
-            if set(str(p) for p in profiles) != ALLOWED_PROFILES:
-                raise ImmutableLaunchError("migrate service must be gated exclusively under the operator profile")
-        elif profiles:
-            raise ImmutableLaunchError(f"runtime service {svc_name!r} must not declare profiles")
-
-    api_env = _extract_env_map(services["api"])
-    for key in ("DATABASE_URL", "ASSET_GRAPH_DATABASE_URL", "COORDINATION_DATABASE_URL"):
-        if api_env.get(key) != env.get(key):
-            raise ImmutableLaunchError(f"rendered api environment mismatch for {key}")
-    if env.get("FARDB_TENANT_AUTH_DATABASE_URL", "").strip():
-        if api_env.get("FARDB_TENANT_AUTH_DATABASE_URL") != env.get("FARDB_TENANT_AUTH_DATABASE_URL"):
-            raise ImmutableLaunchError("rendered api environment mismatch for FARDB_TENANT_AUTH_DATABASE_URL")
-    if "ADMIN_PASSWORD" in api_env and api_env["ADMIN_PASSWORD"]:
-        raise ImmutableLaunchError("rendered api environment must not contain ADMIN_PASSWORD")
-
-    migrate_env = _extract_env_map(services["migrate"])
-    for target_key, source_key in (
-        ("DATABASE_URL", "MIGRATION_DATABASE_URL"),
-        ("ASSET_GRAPH_DATABASE_URL", "MIGRATION_ASSET_GRAPH_DATABASE_URL"),
-        ("COORDINATION_DATABASE_URL", "MIGRATION_COORDINATION_DATABASE_URL"),
-    ):
-        if migrate_env.get(target_key) != env.get(source_key):
-            raise ImmutableLaunchError(f"rendered migrate environment mismatch for {target_key}")
-    if migrate_env.get("FARDB_POSTGRES_TARGET_BINDINGS_FILE") != FIXED_BINDINGS_CONTAINER_PATH:
-        raise ImmutableLaunchError("migrate must bind FARDB_POSTGRES_TARGET_BINDINGS_FILE to fixed container path")
-    if not _has_ro_bindings_mount(services["migrate"], bindings_source):
-        raise ImmutableLaunchError("migrate must mount exact target-bindings source read-only at fixed container path")
+        _validate_rendered_service_config(svc_name, svc_cfg, approved_images[svc_name])
+    _validate_rendered_api_env(services["api"], env)
+    _validate_rendered_migrate_env(services["migrate"], env, bindings_source)
 
 
 def _docker_context_name(env: Mapping[str, str]) -> str:
@@ -352,30 +372,23 @@ def _docker_render_compose(compose_file: Path, project_name: str, context: str, 
 
 
 def _docker_launch_validated(rendered_yaml: str, project_name: str, context: str) -> int:
-    """Execute ONLY the validated rendered config in the pinned Docker context without re-interpolating env."""
-    # `docker compose config` already escapes literal `$` as `$$` in its rendered YAML output.
-    with tempfile.NamedTemporaryFile("w", suffix=".yml", encoding="utf-8", delete=False) as tmp:
-        tmp.write(rendered_yaml)
-        tmp_path = Path(tmp.name)
-    try:
-        minimal_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "")}
-        cmd = [
-            "docker",
-            "--context",
-            context,
-            "compose",
-            "-p",
-            project_name,
-            "-f",
-            str(tmp_path),
-            "up",
-            "-d",
-            "--no-build",
-            *NORMAL_LAUNCH_SERVICES,
-        ]
-        return subprocess.run(cmd, env=minimal_env, check=False).returncode
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    """Execute ONLY the validated rendered config via stdin (-f -) in the pinned Docker context (zero temp file)."""
+    minimal_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "")}
+    cmd = [
+        "docker",
+        "--context",
+        context,
+        "compose",
+        "-p",
+        project_name,
+        "-f",
+        "-",
+        "up",
+        "-d",
+        "--no-build",
+        *NORMAL_LAUNCH_SERVICES,
+    ]
+    return subprocess.run(cmd, input=rendered_yaml, text=True, env=minimal_env, check=False).returncode
 
 
 def run_preflight_and_launch(
