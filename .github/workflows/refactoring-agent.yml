@@ -17,7 +17,7 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: codescene-oss/pr-refactoring-agent@9984f4529551b4ca6de2b3da4b1571d176d2d472 # v1.1.11
+      - uses: codescene-oss/pr-refactoring-agent@c4aebba9da460d5e8eea59e53e1e834b1af3366f # v1.2.0
         with:
           pr_number: ${{ github.event.issue.number }}
           command: ${{ github.event.comment.body }}
