@@ -228,5 +228,9 @@ def test_production_compose_avoids_curl_healthchecks_and_supports_immutable_over
     assert override_path.is_file()
     override_raw = override_path.read_text(encoding="utf-8")
     for var in ("FARDB_API_IMAGE", "FARDB_MIGRATION_IMAGE", "FARDB_FRONTEND_IMAGE"):
-        assert var in override_raw
+        assert f"${{{var}:?" in override_raw
+    for db_var in ("DATABASE_URL", "ASSET_GRAPH_DATABASE_URL", "COORDINATION_DATABASE_URL"):
+        assert f"${{{db_var}:?" in override_raw
+    assert "sqlite:////" not in override_raw
+    assert "sha256" in override_raw
     assert "build: !reset null" in override_raw

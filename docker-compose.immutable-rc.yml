@@ -1,25 +1,35 @@
 # Immutable-digest deployment override for Stage 2B+ release-candidate execution.
-# Consumes pre-qualified retained Build 1 images WITHOUT building (no `build:` blocks).
-# Usage:
-#   FARDB_API_IMAGE=fardb-api:rc2-build1 \
-#   FARDB_MIGRATION_IMAGE=fardb-migration:rc2-build1 \
-#   FARDB_FRONTEND_IMAGE=fardb-frontend:rc2-build1 \
+# Consumes pre-qualified retained Build 1 images by EXACT cryptographic image identity
+# (`sha256:<digest>` or `<registry>/<repo>@sha256:<digest>`) WITHOUT building, and
+# disables silent SQLite fallback by requiring explicit PostgreSQL database URLs.
+#
+# Usage (example with exact Build 1 image IDs):
+#   FARDB_API_IMAGE=sha256:fa78e1091814a74d5e5a9b235746c26767f75d11d3774f12984ed148480f8d23 \
+#   FARDB_MIGRATION_IMAGE=sha256:119428cf14cdfa7ec5d0dd0a64d5e4ae184a0181ac30094fb6e7b64b9544f3a9 \
+#   FARDB_FRONTEND_IMAGE=sha256:8ca73e904a83f2a87a6d66b6be1a9ca0106e18dffdcf82e4fd5912157c1df498 \
 #   docker compose -f docker-compose.production.yml -f docker-compose.immutable-rc.yml up --no-build
 
 services:
   api:
-    image: ${FARDB_API_IMAGE:?FARDB_API_IMAGE must be pinned to a qualified Build 1 digest or retained image}
+    image: ${FARDB_API_IMAGE:?FARDB_API_IMAGE must be pinned to an exact sha256 image ID or @sha256 digest}
     build: !reset null
     pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
     environment:
+      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
+      - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:?ASSET_GRAPH_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
+      - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:?COORDINATION_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
       - GRAPH_CACHE_PATH=${GRAPH_CACHE_PATH:-}
 
   migrate:
-    image: ${FARDB_MIGRATION_IMAGE:?FARDB_MIGRATION_IMAGE must be pinned to a qualified Build 1 digest or retained image}
+    image: ${FARDB_MIGRATION_IMAGE:?FARDB_MIGRATION_IMAGE must be pinned to an exact sha256 image ID or @sha256 digest}
     build: !reset null
     pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
+    environment:
+      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
+      - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:?ASSET_GRAPH_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
+      - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:?COORDINATION_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
 
   frontend:
-    image: ${FARDB_FRONTEND_IMAGE:?FARDB_FRONTEND_IMAGE must be pinned to a qualified Build 1 digest or retained image}
+    image: ${FARDB_FRONTEND_IMAGE:?FARDB_FRONTEND_IMAGE must be pinned to an exact sha256 image ID or @sha256 digest}
     build: !reset null
     pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
