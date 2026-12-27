@@ -260,7 +260,19 @@ def test_production_dockerfiles_and_lockfile_pin_build_inputs() -> None:
     assert 'org.opencontainers.image.revision="${VCS_REF}"' in frontend_dockerfile
 
     assert lockfile.is_file(), "requirements-api.lock must exist"
-    lock_text = lockfile.read_text(encoding="utf-8")
+    locked_pkgs = _validate_hash_locked_requirements(lockfile.read_text(encoding="utf-8"))
+    declared_api = {re.sub(r"[-_.]+", "_", pkg.lower()) for pkg in _declared_api_distributions(repo_root)}
+    missing_from_lock = sorted(declared_api - locked_pkgs)
+    assert (
+        missing_from_lock == []
+    ), f"requirements-api.txt packages missing from requirements-api.lock: {missing_from_lock}"
+
+
+_FULL_SHA256_HASH_LINE = re.compile(r"^--hash=sha256:[0-9a-f]{64}(?:\s*\\)?$")
+
+
+def _validate_hash_locked_requirements(lock_text: str) -> set[str]:
+    """Validate that every locked requirement carries at least one full 64-hex SHA-256 hash."""
     locked_pkgs: set[str] = set()
     current_pkg: str | None = None
     has_hash: dict[str, bool] = {}
@@ -268,21 +280,45 @@ def test_production_dockerfiles_and_lockfile_pin_build_inputs() -> None:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        if stripped.startswith("--hash=sha256:"):
-            assert current_pkg is not None
+        if stripped.startswith("--hash="):
+            if current_pkg is None:
+                raise AssertionError(f"Orphaned hash line without package in lockfile: {raw}")
+            if not _FULL_SHA256_HASH_LINE.fullmatch(stripped):
+                raise AssertionError(f"Malformed --hash=sha256 digest in lockfile: {raw}")
             has_hash[current_pkg] = True
             continue
         match = re.match(r"^([A-Za-z0-9_.-]+)==([^\\\s]+)", stripped)
-        assert match is not None, f"Unpinned line in requirements-api.lock: {raw}"
+        if match is None:
+            raise AssertionError(f"Unpinned line in requirements-api.lock: {raw}")
         current_pkg = re.sub(r"[-_.]+", "_", match.group(1).lower())
         locked_pkgs.add(current_pkg)
         has_hash.setdefault(current_pkg, False)
 
-    assert locked_pkgs, "requirements-api.lock must declare locked packages"
+    if not locked_pkgs:
+        raise AssertionError("requirements-api.lock must declare locked packages")
     missing_hashes = sorted(pkg for pkg, ok in has_hash.items() if not ok)
-    assert missing_hashes == [], f"Packages missing --hash=sha256 in requirements-api.lock: {missing_hashes}"
-    declared_api = {re.sub(r"[-_.]+", "_", pkg.lower()) for pkg in _declared_api_distributions(repo_root)}
-    missing_from_lock = sorted(declared_api - locked_pkgs)
-    assert (
-        missing_from_lock == []
-    ), f"requirements-api.txt packages missing from requirements-api.lock: {missing_from_lock}"
+    if missing_hashes:
+        raise AssertionError(f"Packages missing valid --hash=sha256 in requirements-api.lock: {missing_hashes}")
+    return locked_pkgs
+
+
+def test_lockfile_validator_rejects_malformed_and_missing_hashes() -> None:
+    """Negative controls: malformed, truncated, non-hex, or missing SHA-256 hashes must fail."""
+    valid_digest = "a" * 64
+    assert _validate_hash_locked_requirements(f"fastapi==0.135.1 \\\n    --hash=sha256:{valid_digest}\n") == {
+        "fastapi"
+    }
+
+    for bad_lock, expected_msg in (
+        ("fastapi==0.135.1 \\\n    --hash=sha256:short\n", "Malformed --hash=sha256"),
+        (f"fastapi==0.135.1 \\\n    --hash=sha256:{"A" * 64}\n", "Malformed --hash=sha256"),
+        (f"fastapi==0.135.1 \\\n    --hash=sha512:{valid_digest}\n", "Malformed --hash=sha256"),
+        ("fastapi==0.135.1\n", "missing valid --hash=sha256"),
+        (f"--hash=sha256:{valid_digest}\n", "Orphaned hash line"),
+    ):
+        try:
+            _validate_hash_locked_requirements(bad_lock)
+        except AssertionError as exc:
+            assert expected_msg in str(exc), f"Unexpected error {exc!r} for {bad_lock!r}"
+        else:
+            raise AssertionError(f"Expected validation failure for {bad_lock!r}")
