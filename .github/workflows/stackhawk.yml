@@ -73,7 +73,7 @@ jobs:
         run: ./your-service.sh &                  # ✏️ Update this to run your own service to be scanned
 
       - name: Run HawkScan
-        uses: stackhawk/hawkscan-action@9d8651a084df3a0b71a47de3c74bbb9be6986b41
+        uses: stackhawk/hawkscan-action@d4e7bbecb55bb61d3c0c07a715c67cf85b468a43
         continue-on-error: true                   # ✏️ Set to false to break your build on scan errors
         with:
           apiKey: ${{ secrets.HAWK_API_KEY }}
