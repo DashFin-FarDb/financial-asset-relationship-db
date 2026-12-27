@@ -227,10 +227,22 @@ def test_production_compose_avoids_curl_healthchecks_and_supports_immutable_over
     override_path = REPO_ROOT / "docker-compose.immutable-rc.yml"
     assert override_path.is_file()
     override_raw = override_path.read_text(encoding="utf-8")
+    override_doc = yaml.safe_load(override_raw)
+    assert set(override_doc["services"].keys()) == {"api", "migrate", "frontend"}
+    for svc_name, svc_cfg in override_doc["services"].items():
+        assert "build" not in svc_cfg, f"{svc_name} must not define a build block"
+        assert svc_cfg.get("pull_policy") == "never", f"{svc_name} must hard-code pull_policy: never"
     for var in ("FARDB_API_IMAGE", "FARDB_MIGRATION_IMAGE", "FARDB_FRONTEND_IMAGE"):
         assert f"${{{var}:?" in override_raw
-    for db_var in ("DATABASE_URL", "ASSET_GRAPH_DATABASE_URL", "COORDINATION_DATABASE_URL"):
+    for db_var in (
+        "DATABASE_URL",
+        "ASSET_GRAPH_DATABASE_URL",
+        "COORDINATION_DATABASE_URL",
+        "MIGRATION_DATABASE_URL",
+        "MIGRATION_ASSET_GRAPH_DATABASE_URL",
+        "MIGRATION_COORDINATION_DATABASE_URL",
+    ):
         assert f"${{{db_var}:?" in override_raw
     assert "sqlite:////" not in override_raw
-    assert "sha256" in override_raw
-    assert "build: !reset null" in override_raw
+    assert "tlpt" not in override_doc["services"]
+    assert "FARDB_IMAGE_PULL_POLICY" not in override_raw

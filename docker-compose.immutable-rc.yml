@@ -1,35 +1,91 @@
-# Immutable-digest deployment override for Stage 2B+ release-candidate execution.
-# Consumes pre-qualified retained Build 1 images by EXACT cryptographic image identity
-# (`sha256:<digest>` or `<registry>/<repo>@sha256:<digest>`) WITHOUT building, and
-# disables silent SQLite fallback by requiring explicit PostgreSQL database URLs.
-#
-# Usage (example with exact Build 1 image IDs):
-#   FARDB_API_IMAGE=sha256:fa78e1091814a74d5e5a9b235746c26767f75d11d3774f12984ed148480f8d23 \
-#   FARDB_MIGRATION_IMAGE=sha256:119428cf14cdfa7ec5d0dd0a64d5e4ae184a0181ac30094fb6e7b64b9544f3a9 \
-#   FARDB_FRONTEND_IMAGE=sha256:8ca73e904a83f2a87a6d66b6be1a9ca0106e18dffdcf82e4fd5912157c1df498 \
-#   docker compose -f docker-compose.production.yml -f docker-compose.immutable-rc.yml up --no-build
+# Standalone immutable-digest deployment descriptor for Stage 2B+ release-candidate execution.
+# - Tightly scoped to {api, migrate, frontend}; TLPT is intentionally excluded.
+# - Hard-codes `pull_policy: never` and omits all `build:` blocks (zero pulling, zero building).
+# - Requires explicit PostgreSQL URLs (zero silent SQLite fallback) and mode-0600 target bindings on migrate.
+# - Must be invoked through `python -m scripts.launch_immutable_rc` which validates exact approved digests,
+#   loaded Docker image identities, PostgreSQL schemes, target bindings, and migration/runtime role separation.
 
 services:
   api:
-    image: ${FARDB_API_IMAGE:?FARDB_API_IMAGE must be pinned to an exact sha256 image ID or @sha256 digest}
-    build: !reset null
-    pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
+    image: ${FARDB_API_IMAGE:?FARDB_API_IMAGE must be pinned to an approved sha256 image ID or @sha256 digest}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "8000:8000"
+    volumes:
+      - api-data:/data
+    tmpfs:
+      - /tmp
     environment:
-      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
-      - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:?ASSET_GRAPH_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
-      - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:?COORDINATION_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
+      - ENV=production
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:?ALLOWED_ORIGINS must be explicitly set}
+      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be explicitly set to a PostgreSQL target}
+      - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:?ASSET_GRAPH_DATABASE_URL must be explicitly set to a PostgreSQL target}
+      - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:?COORDINATION_DATABASE_URL must be explicitly set to a PostgreSQL target}
+      - FARDB_TENANT_AUTH_DATABASE_URL=${FARDB_TENANT_AUTH_DATABASE_URL:-}
+      - FARDB_TENANT_CUSTODY_JOURNAL_DIR=${FARDB_TENANT_CUSTODY_JOURNAL_DIR:-}
+      - FARDB_TENANT_CUSTODY_PUBLIC_KEY=${FARDB_TENANT_CUSTODY_PUBLIC_KEY:-}
+      - FARDB_TENANT_CUSTODY_OPENSSL=${FARDB_TENANT_CUSTODY_OPENSSL:-/usr/bin/openssl}
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:?ADMIN_USERNAME is required for rebuild authorization}
       - GRAPH_CACHE_PATH=${GRAPH_CACHE_PATH:-}
+      - RATE_LIMIT_STORAGE_URI=${RATE_LIMIT_STORAGE_URI:-}
+      - REQUIRE_SHARED_RATE_LIMIT_STORE=${REQUIRE_SHARED_RATE_LIMIT_STORE:-false}
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port = os.environ.get('PORT', '8000'); resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/api/ready', timeout=4); raise SystemExit(0 if 200 <= resp.status < 400 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   migrate:
-    image: ${FARDB_MIGRATION_IMAGE:?FARDB_MIGRATION_IMAGE must be pinned to an exact sha256 image ID or @sha256 digest}
-    build: !reset null
-    pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
+    image: ${FARDB_MIGRATION_IMAGE:?FARDB_MIGRATION_IMAGE must be pinned to an approved sha256 image ID or @sha256 digest}
+    pull_policy: never
+    profiles: ["operator"]
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    volumes:
+      - api-data:/data
+    tmpfs:
+      - /tmp
     environment:
-      - DATABASE_URL=${DATABASE_URL:?DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
-      - ASSET_GRAPH_DATABASE_URL=${ASSET_GRAPH_DATABASE_URL:?ASSET_GRAPH_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
-      - COORDINATION_DATABASE_URL=${COORDINATION_DATABASE_URL:?COORDINATION_DATABASE_URL must be explicitly set; silent SQLite fallback is disabled}
+      - ENV=production
+      - DATABASE_URL=${MIGRATION_DATABASE_URL:?MIGRATION_DATABASE_URL must be explicitly set to a PostgreSQL target}
+      - ASSET_GRAPH_DATABASE_URL=${MIGRATION_ASSET_GRAPH_DATABASE_URL:?MIGRATION_ASSET_GRAPH_DATABASE_URL must be explicitly set to a PostgreSQL target}
+      - COORDINATION_DATABASE_URL=${MIGRATION_COORDINATION_DATABASE_URL:?MIGRATION_COORDINATION_DATABASE_URL must be explicitly set to a PostgreSQL target}
+      - FARDB_POSTGRES_TARGET_BINDINGS_FILE=${FARDB_POSTGRES_TARGET_BINDINGS_FILE:?FARDB_POSTGRES_TARGET_BINDINGS_FILE is required for PostgreSQL migration}
+      - SECRET_KEY=${SECRET_KEY:?SECRET_KEY is required}
+      - ADMIN_USERNAME=${ADMIN_USERNAME:?ADMIN_USERNAME is required for migration}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
+      - ALLOW_BOOT_ADMIN_UPSERT=${ALLOW_BOOT_ADMIN_UPSERT:-false}
+    command: ["python", "-m", "scripts.migrate_database"]
 
   frontend:
-    image: ${FARDB_FRONTEND_IMAGE:?FARDB_FRONTEND_IMAGE must be pinned to an exact sha256 image ID or @sha256 digest}
-    build: !reset null
-    pull_policy: ${FARDB_IMAGE_PULL_POLICY:-never}
+    image: ${FARDB_FRONTEND_IMAGE:?FARDB_FRONTEND_IMAGE must be pinned to an approved sha256 image ID or @sha256 digest}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1000,gid=1000,mode=0700
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  api-data:
