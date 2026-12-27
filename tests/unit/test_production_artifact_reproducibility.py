@@ -218,9 +218,9 @@ def test_slim_api_requirements_covers_reachable_runtime_imports() -> None:
         for pkg in slim_specs
         if pkg in full_specs and slim_specs[pkg] != full_specs[pkg]
     }
-    assert mismatched == {}, (
-        f"Version specifier mismatch between api/requirements.txt and requirements-api.txt: {mismatched}"
-    )
+    assert (
+        mismatched == {}
+    ), f"Version specifier mismatch between api/requirements.txt and requirements-api.txt: {mismatched}"
 
 
 def test_production_dockerfile_and_workflow_emit_provenance_and_sbom() -> None:
@@ -283,6 +283,6 @@ def test_production_dockerfiles_and_lockfile_pin_build_inputs() -> None:
     assert missing_hashes == [], f"Packages missing --hash=sha256 in requirements-api.lock: {missing_hashes}"
     declared_api = {re.sub(r"[-_.]+", "_", pkg.lower()) for pkg in _declared_api_distributions(repo_root)}
     missing_from_lock = sorted(declared_api - locked_pkgs)
-    assert missing_from_lock == [], (
-        f"requirements-api.txt packages missing from requirements-api.lock: {missing_from_lock}"
-    )
+    assert (
+        missing_from_lock == []
+    ), f"requirements-api.txt packages missing from requirements-api.lock: {missing_from_lock}"
