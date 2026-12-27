@@ -271,9 +271,25 @@ def test_production_dockerfiles_and_lockfile_pin_build_inputs() -> None:
 _FULL_SHA256_HASH_LINE = re.compile(r"^--hash=sha256:[0-9a-f]{64}(?:\s*\\)?$")
 
 
+def _record_lockfile_hash(raw: str, stripped: str, current_pkg: str | None, has_hash: dict[str, bool]) -> None:
+    """Validate and record one --hash=sha256 line against the active locked package."""
+    if current_pkg is None:
+        raise AssertionError(f"Orphaned hash line without package in lockfile: {raw}")
+    if not _FULL_SHA256_HASH_LINE.fullmatch(stripped):
+        raise AssertionError(f"Malformed --hash=sha256 digest in lockfile: {raw}")
+    has_hash[current_pkg] = True
+
+
+def _parse_locked_package_name(raw: str, stripped: str) -> str:
+    """Parse and normalize one pinned requirement line from requirements-api.lock."""
+    match = re.match(r"^([A-Za-z0-9_.-]+)==([^\\\s]+)", stripped)
+    if match is None:
+        raise AssertionError(f"Unpinned line in requirements-api.lock: {raw}")
+    return re.sub(r"[-_.]+", "_", match.group(1).lower())
+
+
 def _validate_hash_locked_requirements(lock_text: str) -> set[str]:
     """Validate that every locked requirement carries at least one full 64-hex SHA-256 hash."""
-    locked_pkgs: set[str] = set()
     current_pkg: str | None = None
     has_hash: dict[str, bool] = {}
     for raw in lock_text.splitlines():
@@ -281,25 +297,17 @@ def _validate_hash_locked_requirements(lock_text: str) -> set[str]:
         if not stripped or stripped.startswith("#"):
             continue
         if stripped.startswith("--hash="):
-            if current_pkg is None:
-                raise AssertionError(f"Orphaned hash line without package in lockfile: {raw}")
-            if not _FULL_SHA256_HASH_LINE.fullmatch(stripped):
-                raise AssertionError(f"Malformed --hash=sha256 digest in lockfile: {raw}")
-            has_hash[current_pkg] = True
+            _record_lockfile_hash(raw, stripped, current_pkg, has_hash)
             continue
-        match = re.match(r"^([A-Za-z0-9_.-]+)==([^\\\s]+)", stripped)
-        if match is None:
-            raise AssertionError(f"Unpinned line in requirements-api.lock: {raw}")
-        current_pkg = re.sub(r"[-_.]+", "_", match.group(1).lower())
-        locked_pkgs.add(current_pkg)
+        current_pkg = _parse_locked_package_name(raw, stripped)
         has_hash.setdefault(current_pkg, False)
 
-    if not locked_pkgs:
+    if not has_hash:
         raise AssertionError("requirements-api.lock must declare locked packages")
     missing_hashes = sorted(pkg for pkg, ok in has_hash.items() if not ok)
     if missing_hashes:
         raise AssertionError(f"Packages missing valid --hash=sha256 in requirements-api.lock: {missing_hashes}")
-    return locked_pkgs
+    return set(has_hash)
 
 
 def test_lockfile_validator_rejects_malformed_and_missing_hashes() -> None:
