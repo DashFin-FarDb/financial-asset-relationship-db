@@ -46,7 +46,13 @@ services:
       - SLA_METRICS_TOKEN_FILE=${SLA_API_METRICS_TOKEN_FILE:-}
       - TENANT_USER_BINDINGS=${TENANT_USER_BINDINGS:-}
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/ready"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port = os.environ.get('PORT', '8000'); resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/api/ready', timeout=4); raise SystemExit(0 if 200 <= resp.status < 400 else 1)",
+        ]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -89,12 +95,19 @@ services:
     command: ["python", "-m", "scripts.migrate_database"]
 
   frontend:
+    image: ${FARDB_FRONTEND_IMAGE:-fardb-frontend}
     build:
       context: .
       dockerfile: Dockerfile.frontend
       args:
         NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?NEXT_PUBLIC_API_URL is required}
     restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1000,gid=1000,mode=0700
     ports:
       - "3000:3000"
     depends_on:
@@ -136,7 +149,13 @@ services:
       ADMIN_PASSWORD: ""
       ALLOWED_ORIGINS: ${TLPT_FRONTEND_ORIGIN:-https://ui.tlpt.invalid}
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/ready"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port = os.environ.get('PORT', '8000'); resp = urllib.request.urlopen(f'http://127.0.0.1:{port}/api/ready', timeout=4); raise SystemExit(0 if 200 <= resp.status < 400 else 1)",
+        ]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -171,6 +190,7 @@ services:
     command: ["python", "-m", "scripts.migrate_database"]
 
   tlpt-frontend:
+    image: ${FARDB_TLPT_FRONTEND_IMAGE:-fardb-tlpt-frontend}
     build:
       context: .
       dockerfile: Dockerfile.frontend
