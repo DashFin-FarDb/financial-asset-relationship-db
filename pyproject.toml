@@ -43,7 +43,7 @@ dependencies = [
     "pydantic==2.14.4",
     "typing-extensions>=4.16.0",
     "h11==0.16.0",
-    "PyYAML==6.0.4",
+    "PyYAML==6.0.5",
     "prometheus-client>=0.19.0",
     "ruamel.yaml==0.19.1",
     "mangum==0.22.0",
@@ -75,7 +75,7 @@ dev = [
     "mypy>=1.0.0",
     "black>=23.0.0",
     "isort>=5.13.0",
-    "ruff==0.17.6",
+    "ruff==0.17.8",
     "types-PyYAML>=6.0.12",
 ]
 
