@@ -337,10 +337,10 @@ def _docker_inspect_image_id(image_ref: str, context: str, env: Mapping[str, str
     return proc.stdout.strip()
 
 
-def _docker_render_compose(compose_file: Path, context: str, env: Mapping[str, str]) -> str:
-    """Render the standalone compose file via `docker --context <ctx> compose config`."""
+def _docker_render_compose(compose_file: Path, project_name: str, context: str, env: Mapping[str, str]) -> str:
+    """Render the standalone compose file via `docker --context <ctx> compose -p <proj> config`."""
     proc = subprocess.run(
-        ["docker", "--context", context, "compose", "-f", str(compose_file), "--profile", "operator", "config"],
+        ["docker", "--context", context, "compose", "-p", project_name, "-f", str(compose_file), "--profile", "operator", "config"],
         capture_output=True,
         text=True,
         env=dict(env),
@@ -353,9 +353,9 @@ def _docker_render_compose(compose_file: Path, context: str, env: Mapping[str, s
 
 def _docker_launch_validated(rendered_yaml: str, project_name: str, context: str) -> int:
     """Execute ONLY the validated rendered config in the pinned Docker context without re-interpolating env."""
-    escaped_yaml = rendered_yaml.replace("$", "$$")
+    # `docker compose config` already escapes literal `$` as `$$` in its rendered YAML output.
     with tempfile.NamedTemporaryFile("w", suffix=".yml", encoding="utf-8", delete=False) as tmp:
-        tmp.write(escaped_yaml)
+        tmp.write(rendered_yaml)
         tmp_path = Path(tmp.name)
     try:
         minimal_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "")}
@@ -405,7 +405,7 @@ def run_preflight_and_launch(
     validate_descriptor_identity(compose_file, manifest)
     context = get_context(env)
     inspector = inspect_image or (lambda ref: _docker_inspect_image_id(ref, context, env))
-    renderer = render_compose or (lambda path, e: _docker_render_compose(path, context, e))
+    renderer = render_compose or (lambda path, e: _docker_render_compose(path, project_name, context, e))
 
     approved_images = _validate_images(env, manifest, inspector)
     _validate_db_boundaries(env, manifest)
