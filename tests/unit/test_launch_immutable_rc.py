@@ -13,8 +13,8 @@ import yaml
 
 from scripts.launch_immutable_rc import (
     FIXED_BINDINGS_CONTAINER_PATH,
-    ImmutableLaunchError,
     NORMAL_LAUNCH_SERVICES,
+    ImmutableLaunchError,
     run_preflight_and_launch,
 )
 
@@ -289,12 +289,14 @@ def test_no_startup_on_missing_ro_mount_or_rendered_env_tamper(tmp_path: Path) -
 
     def render_bad_tenant_auth(_c: Path, env: dict[str, str]) -> str:
         d = yaml.safe_load(_render_valid_yaml(_c, env))
-        d["services"]["api"]["environment"]["FARDB_TENANT_AUTH_DATABASE_URL"] = (
-            "postgresql://fardb_login_auth:secret@other.internal:5432/fardb_auth"
-        )
+        d["services"]["api"]["environment"][
+            "FARDB_TENANT_AUTH_DATABASE_URL"
+        ] = "postgresql://fardb_login_auth:secret@other.internal:5432/fardb_auth"
         return yaml.safe_dump(d)
 
-    with pytest.raises(ImmutableLaunchError, match="rendered api environment mismatch for FARDB_TENANT_AUTH_DATABASE_URL"):
+    with pytest.raises(
+        ImmutableLaunchError, match="rendered api environment mismatch for FARDB_TENANT_AUTH_DATABASE_URL"
+    ):
         run_preflight_and_launch(
             IMMUTABLE_COMPOSE,
             raw,
