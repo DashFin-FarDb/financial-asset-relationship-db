@@ -70,7 +70,9 @@ def authenticate_manifest_bytes(
     has_sha = bool((expected_sha256 or "").strip())
     has_sig = signature_path is not None and pubkey_path is not None
     if not has_sha and not has_sig:
-        raise ImmutableLaunchError("manifest authentication requires --manifest-sha256 or --manifest-sig + --manifest-pubkey")
+        raise ImmutableLaunchError(
+            "manifest authentication requires --manifest-sha256 or --manifest-sig + --manifest-pubkey"
+        )
     if has_sha:
         expected = (expected_sha256 or "").strip().lower()
         if not _HEX64_RE.fullmatch(expected):
@@ -135,7 +137,9 @@ def _parse_postgres_url(env_key: str, raw_value: str | None) -> tuple[str, str, 
     database = parsed.path.lstrip("/")
     if not database:
         raise ImmutableLaunchError(f"{env_key} must include an explicit PostgreSQL database name")
-    bad_params = sorted({k.lower() for k, _ in parse_qsl(parsed.query, keep_blank_values=True)} & _FORBIDDEN_QUERY_PARAMS)
+    bad_params = sorted(
+        {k.lower() for k, _ in parse_qsl(parsed.query, keep_blank_values=True)} & _FORBIDDEN_QUERY_PARAMS
+    )
     if bad_params:
         raise ImmutableLaunchError(f"{env_key} contains forbidden authority-override query parameter(s): {bad_params}")
     return unquote(parsed.username), parsed.hostname.lower(), parsed.port or 5432, database
@@ -360,7 +364,19 @@ def _docker_inspect_image_id(image_ref: str, context: str, env: Mapping[str, str
 def _docker_render_compose(compose_file: Path, project_name: str, context: str, env: Mapping[str, str]) -> str:
     """Render the standalone compose file via `docker --context <ctx> compose -p <proj> config`."""
     proc = subprocess.run(
-        ["docker", "--context", context, "compose", "-p", project_name, "-f", str(compose_file), "--profile", "operator", "config"],
+        [
+            "docker",
+            "--context",
+            context,
+            "compose",
+            "-p",
+            project_name,
+            "-f",
+            str(compose_file),
+            "--profile",
+            "operator",
+            "config",
+        ],
         capture_output=True,
         text=True,
         env=dict(env),
@@ -446,7 +462,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compose-file", type=Path, default=Path("docker-compose.immutable-rc.yml"))
     parser.add_argument("--release-manifest", type=Path, required=True)
     parser.add_argument("--manifest-sha256", default=None, help="Separately trusted 64-hex SHA-256 of manifest bytes")
-    parser.add_argument("--manifest-sig", type=Path, default=None, help="Detached Ed25519 signature over manifest bytes")
+    parser.add_argument(
+        "--manifest-sig", type=Path, default=None, help="Detached Ed25519 signature over manifest bytes"
+    )
     parser.add_argument("--manifest-pubkey", type=Path, default=None, help="Pinned Ed25519 public key PEM")
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--project-name", default="fardb-immutable-rc")
