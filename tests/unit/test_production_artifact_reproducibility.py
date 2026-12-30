@@ -313,9 +313,7 @@ def _validate_hash_locked_requirements(lock_text: str) -> set[str]:
 def test_lockfile_validator_rejects_malformed_and_missing_hashes() -> None:
     """Negative controls: malformed, truncated, non-hex, or missing SHA-256 hashes must fail."""
     valid_digest = "a" * 64
-    assert _validate_hash_locked_requirements(f"fastapi==0.135.1 \\\n    --hash=sha256:{valid_digest}\n") == {
-        "fastapi"
-    }
+    assert _validate_hash_locked_requirements(f"fastapi==0.135.1 \\\n    --hash=sha256:{valid_digest}\n") == {"fastapi"}
 
     for bad_lock, expected_msg in (
         ("fastapi==0.135.1 \\\n    --hash=sha256:short\n", "Malformed --hash=sha256"),

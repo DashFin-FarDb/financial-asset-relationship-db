@@ -137,6 +137,7 @@ async def run_auth_db_bounded(func: Callable[..., _AuthResultT], *args: Any) -> 
                 slot_semaphore.release()
         raise
 
+
 UTC = timezone.utc
 
 
